@@ -355,6 +355,15 @@ def get_account(aid: str):
         return dict(r) if r else None
 
 
+def find_account_by_uid(platform: str, uid: str):
+    """按 平台+用户ID 查已有账号（用于 OAuth 重复添加去重）。"""
+    with db() as conn:
+        r = conn.execute(
+            "SELECT * FROM accounts WHERE platform=? AND uid=? "
+            "ORDER BY created_at LIMIT 1", (platform, uid)).fetchone()
+        return dict(r) if r else None
+
+
 def create_account(platform: str, name: str, uid: str, credentials: dict,
                    group_id: str | None, aid: str | None = None,
                    created_at: float | None = None,

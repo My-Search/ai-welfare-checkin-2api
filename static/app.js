@@ -593,7 +593,7 @@ const AddModal = {
                     group: this.groupForPlatform("workbuddy") };
       window.open(res.auth_url, "_blank");
       this.showStep2(
-        `1. 已在新窗口打开腾讯授权页面（若被拦截，点击下方链接）。<br>2. 完成登录后本窗口会自动检测并保存凭证。`);
+        `1. 已在新窗口打开腾讯授权页面（若被拦截，点击下方链接）。<br>2. 完成登录后本窗口会自动检测并保存凭证。`, false);
       document.getElementById("oauth-link").href = res.auth_url;
       this.pollWorkbuddy();
     } catch (e) { toast(e.message, "err"); }
@@ -606,15 +606,17 @@ const AddModal = {
                     group: this.groupForPlatform("trae") };
       window.open(res.login_url, "_blank");
       this.showStep2(
-        `1. 已在新窗口打开 Trae 登录页（若被拦截，点击下方链接）。<br>2. 用手机号验证码完成登录，登录成功后会跳转本机 <code>127.0.0.1:18080</code> 回调并自动完成添加（页面显示成功图标即成功）。`);
+        `1. 已在新窗口打开 Trae 登录页（若被拦截，点击下方链接）。<br>2. 用手机号验证码完成登录，登录成功后浏览器会跳转 <code>127.0.0.1:18080</code> 回调并自动完成添加。<br>3. <b>若页面没有反应</b>（服务器部署时回调只会落在你本机、服务器收不到），请把地址栏中 <code>127.0.0.1:18080/authorize?...</code> 的完整链接粘贴到下方输入框手动提交。`, true);
       document.getElementById("oauth-link").href = res.login_url;
       this.pollTrae();
     } catch (e) { toast(e.message, "err"); }
   },
-  showStep2(hint) {
+  showStep2(hint, showManual) {
     document.getElementById("add-step1").hidden = true;
     document.getElementById("add-step2").hidden = false;
     document.getElementById("oauth-hint").innerHTML = hint;
+    const manual = document.getElementById("oauth-manual");
+    if (manual) manual.hidden = !showManual;
     const status = document.getElementById("oauth-status");
     status.className = "oauth-status";
     document.getElementById("oauth-status-text").textContent = "等待你在授权页面完成登录…";
@@ -642,9 +644,7 @@ const AddModal = {
       try {
         const res = await api(`/api/oauth/trae/poll?flow_id=${this.flow.flow_id}`);
         if (res.status === "done") {
-          clearInterval(this.timer); this.timer = null;
-          const who = res.screen_name || res.user_id || "trae";
-          await this.saveAccount("trae", who, res.credentials);
+          await this.handleTraeDone(res);
         } else if (res.status === "failed") {
           clearInterval(this.timer); this.timer = null;
           this.failStatus(`添加失败：${res.error || "未知错误"}`);
@@ -654,6 +654,37 @@ const AddModal = {
         }
       } catch (e) { /* 网络抖动忽略 */ }
     }, 2000);
+  },
+  async handleTraeDone(res) {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    const who = res.screen_name || res.user_id || "trae";
+    await this.saveAccount("trae", who, res.credentials);
+  },
+  // 服务器部署兜底：浏览器被 Trae 跳到本机 127.0.0.1:18080 后服务器收不到回调，
+  // 用户把地址栏完整链接粘贴过来，走和回调一样的换 token / 保存流程。
+  async submitManualCallback() {
+    const url = document.getElementById("oauth-manual-input").value.trim();
+    if (!url) { toast("请先粘贴回调链接", "err"); return; }
+    // 先停轮询，避免手动提交与轮询同时命中 done 导致重复建号
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    const btn = document.getElementById("oauth-manual-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/oauth/trae/manual-callback", {
+        method: "POST",
+        body: { flow_id: this.flow.flow_id, url },
+      });
+      if (res.status === "done") {
+        toast("回调已接收，正在保存账号…", "ok");
+        await this.handleTraeDone(res);
+      } else {
+        this.failStatus(`添加失败：${res.error || "未知错误"}`);
+      }
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
   },
   failStatus(msg) {
     const status = document.getElementById("oauth-status");
@@ -673,7 +704,15 @@ const AddModal = {
       toast("账号添加成功，正在执行首次签到…", "ok");
       // 后端已自动触发首次签到；弹窗保持在「签到中」状态直到出结果
       this.pollFirstCheckin(res.id, platform, uid);
-    } catch (e) { this.failStatus(`保存失败：${e.message}`); }
+    } catch (e) {
+      if (e.message.includes("已存在")) {
+        // 重复账号：后端已拒绝，直接关闭弹窗即可（账号列表本来就有）
+        toast(e.message, "err");
+        this.close();
+        return;
+      }
+      this.failStatus(`保存失败：${e.message}`);
+    }
   },
   async pollFirstCheckin(accountId, platform, uid) {
     const statusEl = document.getElementById("oauth-status");

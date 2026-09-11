@@ -57,6 +57,18 @@
           <a id="oauth-link" class="oauth-link" target="_blank" rel="noopener">打开授权页面</a>
           <button class="btn btn-ghost btn-sm" onclick="AddModal.copyLink()">{{ icon('copy') }} 复制链接</button>
         </div>
+        <div class="oauth-manual" id="oauth-manual" hidden>
+          <div class="oauth-manual-tip">
+            没有自动添加？当应用部署在服务器上时，Trae 会把浏览器先重定向到你<em>本机</em>的
+            <code>127.0.0.1:18080</code>，服务器收不到回调。请复制浏览器地址栏中
+            <code>127.0.0.1:18080/authorize?...</code> 的<em>完整链接</em>粘贴到下面并提交。
+          </div>
+          <textarea id="oauth-manual-input" class="input oauth-manual-input" rows="2"
+            placeholder="http://127.0.0.1:18080/authorize?isRedirect=true&scope=solo&data=...&refreshToken=..."></textarea>
+          <div class="oauth-manual-actions">
+            <button class="btn btn-primary btn-sm" id="oauth-manual-btn" onclick="AddModal.submitManualCallback()">{{ icon('key') }} 手动提交回调</button>
+          </div>
+        </div>
         <div class="oauth-status" id="oauth-status">
           <span class="spinner"></span> <span id="oauth-status-text">等待你在授权页面完成登录…</span>
         </div>

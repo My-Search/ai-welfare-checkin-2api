@@ -376,6 +376,19 @@ a { color: var(--primary); text-decoration: none; }
 }
 .oauth-link-row { display: flex; gap: 8px; align-items: center; margin: 12px 0; }
 .oauth-link { word-break: break-all; font-size: 13px; }
+.oauth-manual {
+  border: 1px dashed var(--border); border-radius: 10px; padding: 12px 14px; margin: 10px 0;
+}
+.oauth-manual-tip { font-size: 12.5px; line-height: 1.7; color: var(--muted); margin-bottom: 8px; }
+.oauth-manual-tip code {
+  background: #f1f3f9; border: 1px solid #e3e8f2; border-radius: 5px; padding: 0 4px;
+  color: var(--text); font-size: 12px;
+}
+.oauth-manual-input {
+  font-family: ui-monospace, Consolas, "Courier New", monospace; font-size: 12.5px;
+  resize: vertical; min-height: 52px;
+}
+.oauth-manual-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
 .oauth-status { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
 .oauth-status.done { color: var(--ok); }
 .oauth-status.failed { color: var(--err); }

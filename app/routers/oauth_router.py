@@ -16,6 +16,7 @@ import base64
 import json
 import secrets
 import time
+import urllib.parse
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -163,6 +164,41 @@ async def trae_poll(flow_id: str, user=Depends(require_user)):
                              json.dumps({"error": processed.get("error", "处理失败")},
                                         ensure_ascii=False))
         return {"status": "failed", "error": processed.get("error")}
+
+    result = {"user_id": processed["user_id"], "screen_name": processed["screen_name"],
+              "credentials": processed["credentials"]}
+    db.finish_oauth_flow(flow["state"], "done", json.dumps(result, ensure_ascii=False))
+    return {"status": "done", **result}
+
+
+@router.post("/trae/manual-callback")
+async def trae_manual_callback(body: dict, user=Depends(require_user)):
+    """服务器部署兜底：Trae 会把浏览器重定向到用户*本机*的 127.0.0.1:18080，
+    线上部署时该地址落在浏览器所在机器，服务器上的回调服务收不到。
+    此时让用户把地址栏中 ``127.0.0.1:18080/authorize?refreshToken=...`` 的
+    完整链接粘贴过来，服务端直接解析 query 参数走同一套换 token 流程。"""
+    flow_id = str(body.get("flow_id") or "").strip()
+    url = str(body.get("url") or "").strip()
+    if not flow_id or not url:
+        raise HTTPException(400, "缺少 flow_id 或回调 URL")
+
+    query = url.split("?", 1)[1] if "?" in url else url
+    query = {k: (v[0] if v else "") for k, v in
+             urllib.parse.parse_qs(query).items()}
+    if not (query.get("refreshToken") or query.get("refresh_token") or query.get("data")):
+        raise HTTPException(400, "回调链接中没有 token 参数，请复制地址栏的完整链接")
+
+    flow = db.get_oauth_flow_by_flow_id(flow_id)
+    if not flow or flow["platform"] != "trae":
+        raise HTTPException(404, "流程不存在")
+
+    processed = trae_callback_server.process_callback(
+        query, fallback_device_id=flow["device_id"] or "")
+    if not processed.get("ok"):
+        error = processed.get("error", "处理失败")
+        db.finish_oauth_flow(flow["state"], "failed",
+                             json.dumps({"error": error}, ensure_ascii=False))
+        return {"status": "failed", "error": error}
 
     result = {"user_id": processed["user_id"], "screen_name": processed["screen_name"],
               "credentials": processed["credentials"]}

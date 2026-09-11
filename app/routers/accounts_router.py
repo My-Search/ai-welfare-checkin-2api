@@ -26,6 +26,13 @@ async def create_account(body: dict, user=Depends(require_user)):
     uid = str(body.get("uid") or credentials.get("uid")
               or credentials.get("userId") or credentials.get("screenName") or "")
 
+    # 同一平台下已存在相同用户 ID 则拒绝，避免 OAuth 重复添加（手动回调/重复提交场景）
+    if uid and uid.strip().lower() not in ("workbuddy", "trae") and len(uid.strip()) >= 4:
+        existed = db.find_account_by_uid(platform, uid.strip())
+        if existed:
+            raise HTTPException(
+                409, f"该平台下已存在相同账号「{existed['name'] or uid}」，未重复添加")
+
     group_id = body.get("group_id")
     if group_id in (None, "", f"root:{platform}"):
         group_id = f"root:{platform}"
