@@ -118,18 +118,21 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | POST/PATCH/DELETE | `/api/tree/group[/{id}]` | 分组增改删（移动/重命名） |
 | PATCH/DELETE | `/api/tree/account/{id}` | 账号重命名/启停/移动/删除 |
 | POST | `/api/accounts` | OAuth 完成后落库 |
-| POST | `/api/oauth/workbuddy/start` `/poll` | 设备授权流程 |
+| POST | `/api/accounts/{id}/reauth` | **重新授权**：新凭证覆盖已有账号（保留分组/备注名/启用状态），清空失效快照并后台刷新+签到 |
+| GET | `/api/accounts/{id}/reauth-check` | 重新授权可用性校验（真实请求一次额度接口） |
+| POST | `/api/oauth/workbuddy/start` `/poll` | 设备授权流程（`start` 可带 `account_id` 走重新授权） |
 | POST/GET | `/api/oauth/trae/start` `/poll` | 回调流程（回调由内嵌 127.0.0.1:18080 服务接收） |
 | POST | `/api/checkin/run` `/api/checkin/run/{id}` | 全部/单账号签到 |
 | GET/DELETE | `/api/logs` | 日志查询/清空 |
 | GET/POST | `/api/settings` | 签到 cron 设置 |
 | GET | `/api/quota` | 全部账号额度缓存 + 汇总（`?refresh=1` 触发后台刷新） |
 | POST | `/api/quota/refresh` `/api/quota/refresh/{id}` | 刷新全部 / 单账号额度 |
+| POST | `/api/quota/refresh-missing` | 只补齐「无额度快照」的账号（导入后免防抖立即刷新） |
 | GET | `/api/quota/status` | 额度刷新进度 |
 | GET/POST | `/api/apikeys` | 反代 API Key 列表/创建 |
 | PATCH/DELETE | `/api/apikeys/{id}` | Key 启停/改名/删除 |
 | GET/DELETE | `/api/proxy/logs` | 反代调用日志查询/清空 |
-| GET | `/api/proxy/status` | 反代账号池状态 + 模型列表 |
+| GET | `/api/proxy/status` | 反代账号池状态 + 模型目录（`?refresh_models=1` 强制刷新 Trae 动态模型） |
 | GET | `/api/backup/export` | 导出 JSON 备份（仅管理员，兼容 9router 格式） |
 | POST | `/api/backup/import` | 导入 JSON 备份（仅管理员） |
 
@@ -140,6 +143,40 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | POST | `/v1/chat/completions` | OpenAI Chat Completions（支持 `stream`） |
 | GET | `/v1/models` | 模型列表（`平台/模型` 格式） |
 | GET | `/v1/health` | 健康检查 |
+
+### 模型列表（`/v1/models`）
+
+模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`workbuddy/deepseek-v4-pro`）。**两个平台都支持动态拉取**
+账号真实可用模型，失败时回退内置默认表：
+
+| 平台 | 动态来源 | 说明 |
+|---|---|---|
+| WorkBuddy | `GET copilot.tencent.com/v2/enterprises/personal/models` | Bearer 鉴权 + IDE 头，返回含 `supportsImages` / `maxInputTokens` 等能力字段 |
+| Trae | `POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param` | 解析 `config_info_list[].config_name` |
+
+**缓存策略**（对齐 trae2api）：
+
+- **成功缓存 1h**：命中期内直接返回，不重复请求上游
+- **失败负缓存 5min**：拉取失败后 5 分钟内不再重试，立即回退默认表
+- **回退兜底**：无可用账号、账号登录失效或上游报错时回退默认表，接口始终可用
+- 账号从反代账号池中按健康度选取，**依次尝试最多 3 个候选账号**（池内可能有登录失效账号）
+
+模型名为上游 ID **透传**，因此静态表未列出的模型同样可以直接调用。WorkBuddy 侧还做了两项
+规范化：剔除图片生成等非对话模型（`text-to-image` tag），并去掉客户端思考变体后缀
+（`kimi-k3-1` → `kimi-k3`，后端只按基础 ID 路由）。
+
+「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae 分区展示，标注来源：
+
+| 标识 | 含义 |
+|---|---|
+| `实时拉取` | 成功从账号动态获取，显示更新时间 |
+| `拉取失败` | 拉取失败已回退默认表，并显示失败原因 |
+| `默认列表` | 尚未拉取，点「刷新模型」即可获取 |
+
+点击任一模型名即可复制。点「刷新模型」强制重新拉取两个平台。
+
+> ⚠️ 模型列表与账号额度相互独立：即使额度已用尽，仍能拉到该账号的模型清单；
+> 实际调用时才由上游按额度返回 `14018 额度已用尽`（WorkBuddy）或 `4008`（Trae）。
 
 ## OpenAI 兼容反代
 
@@ -171,7 +208,7 @@ curl http://localhost:8765/v1/chat/completions \
 ### 平台实现要点
 
 - **WorkBuddy**：上游 `copilot.tencent.com/v2/chat/completions` 本身是 OpenAI 兼容格式。强制流式（上游拒绝非流式）；自动中性化 agent 类 system prompt 以规避腾讯内容过滤；非流式请求由本地聚合。
-- **Trae**：上游 `trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 为自定义 SOLO 协议，服务端做请求改写与 SSE 事件（`output`/`token_usage`/`done`/`error`）到 OpenAI 的转换。请求携带完整客户端指纹头，设备 ID 按账号 uid 确定性派生（跨重启稳定）。
+- **Trae**：上游 `trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 为自定义 SOLO 协议，服务端做请求改写与 SSE 事件（`output`/`token_usage`/`done`/`error`）到 OpenAI 的转换。请求携带完整客户端指纹头，设备 ID 按账号 uid 确定性派生（跨重启稳定）。模型表走同主机的 `/api/ide/v1/get_detail_param` 动态拉取（见上）。
 - **额度查询**同样遵循上述指纹要求：Trae 额度接口（`api.trae.cn/trae/api/v2/pay/ide_user_ent_usage`）对新签发 JWT 会校验设备指纹，缺少完整指纹头会 401。
 
 > 反代为本地进程内实现，凭证只在本机内存/数据库中流转；请勿将 8765 端口直接暴露到公网。
@@ -244,6 +281,7 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 |---|---|
 | [9router](https://github.com/decolua/9router) | WorkBuddy 反代参考 |
 | [trae2api](https://github.com/JeffHu0912/trae2api) | Trae 反代参考 |
+| [CodeRelay-tools](https://github.com/Senguk520/CodeRelay-tools) | WorkBuddy 动态模型清单 + 图片接口参考 |
 | [WorkDaddy](https://github.com/babygoton/WorkDaddy) | WorkBuddy 额度可视化参考 |
 | [TraeWorkAssistant](https://github.com/smart-open/TraeWorkAssistant) | Trae 额度查询参考 |
 | [auto-checkin](https://github.com/iicookies/auto-checkin) | WorkBuddy / Trae 签到参考 |

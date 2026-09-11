@@ -1,12 +1,36 @@
-"""账号落库：OAuth 流程完成后由前端调用保存。"""
+"""账号落库：OAuth 流程完成后由前端调用保存；重新授权复用同一流程绑定已有账号。"""
+import json
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from .. import db
+from ..clients.base import PlatformError
 from ..core.auth import require_user
+from ..services import checkin_service, quota_service
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
 PLATFORMS = ("workbuddy", "trae")
+
+# 凭证中一定属于「本次授权结果」的字段：重新授权时整体替换这些键，
+# 其余历史字段（如企业 ID、设备指纹等）保留，避免授权后丢信息。
+AUTH_CREDENTIAL_KEYS = ("accessToken", "refreshToken", "expiresAt", "domain", "uid")
+
+
+def _pick_uid(credentials: dict, uid: str = "") -> str:
+    """从显式 uid 或凭证中提取用户 ID。"""
+    return str(uid or credentials.get("uid") or credentials.get("userId")
+               or credentials.get("screenName") or "")
+
+
+def _conflict_with_other_account(platform: str, uid: str, self_id: str) -> dict | None:
+    """同平台下 uid 已被**其它**账号占用时返回该账号，否则 None。"""
+    if not uid:
+        return None
+    existed = db.find_account_by_uid(platform, uid)
+    if existed and existed["id"] != self_id:
+        return existed
+    return None
 
 
 @router.post("/accounts")
@@ -23,12 +47,11 @@ async def create_account(body: dict, user=Depends(require_user)):
     if not credentials.get("accessToken"):
         raise HTTPException(400, "凭证缺少 accessToken")
 
-    uid = str(body.get("uid") or credentials.get("uid")
-              or credentials.get("userId") or credentials.get("screenName") or "")
+    uid = _pick_uid(credentials, str(body.get("uid") or ""))
 
     # 同一平台下已存在相同用户 ID 则拒绝，避免 OAuth 重复添加（手动回调/重复提交场景）
     if uid and uid.strip().lower() not in ("workbuddy", "trae") and len(uid.strip()) >= 4:
-        existed = db.find_account_by_uid(platform, uid.strip())
+        existed = _conflict_with_other_account(platform, uid.strip(), "")
         if existed:
             raise HTTPException(
                 409, f"该平台下已存在相同账号「{existed['name'] or uid}」，未重复添加")
@@ -48,7 +71,86 @@ async def create_account(body: dict, user=Depends(require_user)):
     aid = db.create_account(platform, name, uid, credentials, group_id)
 
     # 添加成功后立即触发一次首次签到（后台执行，失败不影响账号保存）
-    from ..services import checkin_service
     checkin_service.run_account_async(aid)
 
     return {"id": aid, "ok": True}
+
+
+@router.post("/accounts/{aid}/reauth")
+async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
+    """登录失效账号的重新授权：用新凭证覆盖已有账号，不新建账号。
+
+    保留原账号的分组、备注名、启用状态与反代开关；清空「登录已失效」的额度
+    快照后立即后台刷新额度并触发一次签到，使账号状态尽快回到正常。
+    """
+    a = db.get_account(aid)
+    if not a:
+        raise HTTPException(404, "账号不存在")
+
+    credentials = body.get("credentials") or {}
+    if not credentials.get("accessToken"):
+        raise HTTPException(400, "凭证缺少 accessToken")
+
+    uid = _pick_uid(credentials, str(body.get("uid") or "")).strip()
+
+    # 同一平台下 uid 已被别的账号占用：说明这次授权登的是另一个号，
+    # 直接覆盖会造成两个账号指向同一用户，故拒绝并提示。
+    if uid and uid.lower() not in ("workbuddy", "trae") and len(uid) >= 4:
+        conflict = _conflict_with_other_account(a["platform"], uid, aid)
+        if conflict:
+            raise HTTPException(
+                409, f"该授权登录的是另一个账号，已被「{conflict['name'] or uid}」使用；"
+                     f"如确需添加请到「添加账号」新建")
+
+    # 用新凭证覆盖共享字段，保留企业 ID / 设备指纹等历史字段
+    try:
+        old_cred = json.loads(a.get("credentials") or "{}")
+        if not isinstance(old_cred, dict):
+            old_cred = {}
+    except (ValueError, TypeError):
+        old_cred = {}
+    merged = dict(old_cred)
+    for k, v in credentials.items():
+        if v is None:
+            continue
+        merged[k] = v
+    for k in ("_refresh_rejected",):
+        merged.pop(k, None)
+
+    fields = {"credentials": merged}
+    if uid:
+        fields["uid"] = uid
+    db.update_account(aid, **fields)
+
+    # 清空旧的失效额度快照（否则页面仍显示「登录已失效」直到刷新完成）
+    try:
+        db.set_account_quota(aid, "", db.now_ts())
+    except Exception:
+        pass
+
+    # 后台立即刷新额度并触发一次签到（失败不影响授权结果）
+    quota_service.refresh_account_async(aid)
+    checkin_service.run_account_async(aid)
+
+    return {"id": aid, "uid": uid, "ok": True}
+
+
+@router.get("/accounts/{aid}/reauth-check")
+async def reauth_check(aid: str, user=Depends(require_user)):
+    """重新授权后的校验：用新凭证实际请求一次额度接口，确认授权真的生效。"""
+    a = db.get_account(aid)
+    if not a:
+        raise HTTPException(404, "账号不存在")
+    try:
+        result = quota_service.refresh_account_quota(a)
+    except PlatformError as e:
+        raise HTTPException(502, f"校验失败: {e}")
+
+    expired = bool(result.get("expired"))
+    return {
+        "ok": not expired,
+        "expired": expired,
+        "remaining": result.get("remaining"),
+        "unlimited": bool(result.get("unlimited")),
+        "error": result.get("error", ""),
+    }

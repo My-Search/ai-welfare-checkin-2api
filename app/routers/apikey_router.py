@@ -2,6 +2,7 @@
 import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 
 from .. import db
 from ..core.auth import require_user
@@ -68,13 +69,17 @@ async def delete_key(kid: str, user=Depends(require_user)):
 # 账号池状态 / 日志
 # ---------------------------------------------------------------------------
 @router.get("/proxy/status")
-async def proxy_status(user=Depends(require_user)):
+async def proxy_status(refresh_models: bool = Query(False), user=Depends(require_user)):
     accounts = pool.status()
+    if refresh_models:
+        # 主动刷新两个平台的动态模型；同步网络 IO 放线程池
+        await run_in_threadpool(catalog.refresh_all)
     return {
         "accounts": accounts,
         "healthy": sum(1 for a in accounts if a["healthy"]),
         "total": len(accounts),
         "models": catalog.openai_model_list(),
+        "catalog": catalog.catalog_snapshot(),
     }
 
 

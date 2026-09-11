@@ -603,4 +603,22 @@ def import_payloads(files: list, mode: str = "merge") -> dict:
 
     result = imp.report.as_dict()
     result["errors"] = errors
+
+    # 导入后立刻在后台补齐新账号的额度快照：
+    # 导入账号一律没有 quota_json，若不主动触发，前端要等自动刷新的防抖窗口过去
+    # 才可能看到额度，表现为"要刷新好几次才显示完整"。
+    if result.get("imported"):
+        try:
+            from . import quota_service
+            quota_service.refresh_all_async(_missing_account_ids())
+        except Exception as e:  # 刷新失败不影响导入结果本身
+            print(f"[backup] 导入后额度刷新触发失败: {e}", flush=True)
+
     return result
+
+
+def _missing_account_ids() -> list[str]:
+    """当前「无额度快照」且已启用的账号 id（导入后针对性刷新用）。"""
+    from . import quota_service
+    return [a["id"] for a in db.list_accounts()
+            if a["enabled"] and not quota_service.has_quota(a)]

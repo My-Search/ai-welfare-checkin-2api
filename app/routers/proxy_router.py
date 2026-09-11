@@ -6,6 +6,7 @@
 import json
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db
@@ -57,6 +58,10 @@ def _error(message: str, status: int, code: str = "api_error") -> JSONResponse:
 @router.get("/models")
 @root_router.get("/models")
 async def list_models(key=Depends(require_api_key)):
+    # 两个平台都走动态拉取（带 1h 缓存 / 5min 负缓存，失败回退静态表）；
+    # 动态拉取涉及同步网络 IO，放线程池避免阻塞事件循环。
+    for platform in (catalog.WORKBUDDY, catalog.TRAE):
+        await run_in_threadpool(catalog.dynamic_models, platform)
     return {"object": "list", "data": catalog.openai_model_list()}
 
 

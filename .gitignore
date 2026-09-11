@@ -27,5 +27,8 @@ logs/
 .verify_judge/
 .zcode/
 
+# AI 助手工作区（本地记忆/日志，非项目产物）
+.workbuddy-ai/
+
 # Windows 设备名空文件（误生成的 "nul"）
 nul

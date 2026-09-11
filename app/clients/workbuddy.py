@@ -12,6 +12,20 @@ AUTH_BASE = "https://copilot.tencent.com"
 CHECKIN_BASE = "https://www.codebuddy.cn"
 UA = "CLI/2.63.2 CodeBuddy/2.63.2"
 
+# 模型清单接口（国内站走 copilot.tencent.com，与推理同主机）。
+# 参考：CodeRelay-tools CLIProxyAPI internal/auth/codebuddy/codebuddy.go
+#   ModelsPath = "/v2/enterprises/personal/models"
+MODELS_PATH = "/v2/enterprises/personal/models"
+# 模型清单接口要求「同推理一致」的 IDE 头，与签到头的 UA 不同。
+MODELS_UA = "CodeBuddyIDE"
+
+# 客户端会在模型 ID 上追加思考变体后缀（如 kimi-k3-1 = kimi-k3 的思考模式），
+# 后端只按基础 ID 路由；不过滤会导致 auth_not_found。
+THINKING_SUFFIXES = ("-1",)
+
+# 非对话模型（图片生成等）需从列表剔除，与官方客户端 listAvailableModels 一致。
+NON_CHAT_TAGS = {"text-to-image"}
+
 # 会话失效特征
 DEAD_MARKERS = ("Offline user session not found", "12153")
 
@@ -94,6 +108,84 @@ class WorkBuddyClient(BaseClient):
         return http_request(
             "POST", f"{CHECKIN_BASE}/v2/billing/meter/get-user-resource",
             self._auth_headers(), body={})
+
+    # --- 模型清单（动态拉取） -----------------------------------------------
+    def _models_headers(self) -> dict:
+        """模型清单接口所需头（与推理请求一致，区别于签到头）。
+
+        参考 CodeRelay-tools ``codebuddy.ApplyHeaders``：除 Bearer 外还需
+        X-Product / X-IDE-Name / X-Requested-With，以及可选的 UID / Domain。
+        """
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self.cred.get('accessToken', '')}",
+            "X-Product": "SaaS",
+            "X-IDE-Name": MODELS_UA,
+            "X-Requested-With": "XMLHttpRequest",
+            "User-Agent": MODELS_UA,
+        }
+        uid = str(self.cred.get("uid") or self.cred.get("userId") or "").strip()
+        if uid:
+            headers["X-User-Id"] = uid
+        enterprise = str(self.cred.get("enterpriseId") or self.cred.get("tenantId") or "").strip()
+        if enterprise:
+            headers["X-Enterprise-Id"] = enterprise
+            headers["X-Tenant-Id"] = enterprise
+        domain = str(self.cred.get("domain") or "").strip()
+        if domain:
+            headers["X-Domain"] = domain
+        return headers
+
+    def fetch_models(self) -> list[dict]:
+        """从官方后端拉取账号真实可用模型清单。
+
+        返回 ``[{"id", "name", "supports_images", "max_input_tokens",
+        "max_output_tokens", "tags"}, ...]``；业务错误或空列表抛 PlatformError。
+
+        参考：CodeRelay-tools ``codebuddy.go`` ``syncCodebuddyModelsFromBackend``。
+        """
+        resp = http_request("GET", f"{AUTH_BASE}{MODELS_PATH}", self._models_headers())
+        code = resp.get("code")
+        if code not in (0, None):
+            raise PlatformError(f"模型接口业务错误 code={code}: "
+                                f"{str(resp.get('msg') or '')[:120]}")
+        data = resp.get("data")
+        if not isinstance(data, dict):
+            raise PlatformError("模型接口响应缺少 data")
+        raw_models = data.get("models")
+        if not isinstance(raw_models, list):
+            raise PlatformError("模型接口响应缺少 data.models")
+
+        out, seen = [], set()
+        for m in raw_models:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip()
+            if not mid:
+                continue
+            tags = [str(t).strip().lower() for t in (m.get("tags") or [])
+                    if isinstance(t, (str, int, float))]
+            if any(t in NON_CHAT_TAGS for t in tags):
+                continue
+            for suffix in THINKING_SUFFIXES:
+                if mid.endswith(suffix) and len(mid) > len(suffix):
+                    mid = mid[: -len(suffix)]
+                    break
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            out.append({
+                "id": mid,
+                "name": str(m.get("name") or "").strip(),
+                "supports_images": bool(m.get("supportsImages")),
+                "max_input_tokens": m.get("maxInputTokens") or 0,
+                "max_output_tokens": m.get("maxOutputTokens") or 0,
+                "tags": [t for t in (m.get("tags") or []) if isinstance(t, str)],
+            })
+        if not out:
+            raise PlatformError("模型接口返回空列表")
+        return out
 
     # --- 额度明细（结构化，供可视化） ---------------------------------------
     def query_credits_detail(self) -> dict:

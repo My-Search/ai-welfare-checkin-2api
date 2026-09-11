@@ -3,8 +3,21 @@
 命名约定：``<platform>/<model>``，例如 ``workbuddy/glm-5.2``、``trae/DeepSeek-V4-Pro``。
 - ``codebuddy/*`` / ``cbcn/*`` 视为 workbuddy 别名。
 - 不带前缀时使用 ``config.PROXY_DEFAULT_PLATFORM``。
+
+两个平台都支持**动态拉取账号真实可用模型**，失败时回退静态表：
+
+- **WorkBuddy**：``GET copilot.tencent.com/v2/enterprises/personal/models``
+  （Bearer 鉴权 + IDE 头），参考 CodeRelay-tools CLIProxyAPI。
+- **Trae**：``POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param``，
+  参考 trae2api internal/server/handler.go。
+
+缓存策略（对齐 trae2api）：成功 1h、失败负缓存 5min、兜底静态表。
 """
+import threading
+import time
+
 from ... import config
+from . import trae_solo
 
 WORKBUDDY = "workbuddy"
 TRAE = "trae"
@@ -20,11 +33,12 @@ PLATFORM_ALIASES = {
 
 PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae"}
 
-# WorkBuddy（CodeBuddy 国内版）统一 OpenAI 兼容网关的模型表。
+# WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
+# 注意：kimi-k3-1 是客户端思考变体后缀，上游只认 kimi-k3（与动态拉取一致）。
 WORKBUDDY_MODELS = [
     "glm-5.2", "glm-5.1", "glm-5v-turbo", "minimax-m3",
-    "kimi-k2.7", "kimi-k2.6", "kimi-k3-1", "hy3", "hy4-preview",
+    "kimi-k2.7", "kimi-k2.6", "kimi-k3", "hy3", "hy4-preview",
     "glm-5.3", "glm-5.3-flash", "deepseek-v4-pro", "deepseek-v4.1-flash",
 ]
 
@@ -38,6 +52,23 @@ TRAE_MODELS = [
 ]
 
 TRAE_DEFAULT_MODEL = "glm-5.2"
+
+MODEL_CREATED = 1753600000
+
+# 动态模型缓存 TTL（对齐 trae2api：成功 1h / 失败 5min 负缓存）
+DYNAMIC_TTL = 3600
+FAIL_COOLDOWN = 300
+
+_cache_lock = threading.Lock()
+# platform -> {"models": [...], "fetched": ts}
+_dynamic: dict[str, dict] = {}
+# platform -> {"at": ts, "error": str}  最近一次拉取失败（负缓存 + 展示原因）
+_last_fail: dict[str, dict] = {}
+
+
+def _static_models(platform: str) -> list[dict]:
+    ids = TRAE_MODELS if platform == TRAE else WORKBUDDY_MODELS
+    return [{"id": m, "name": ""} for m in ids]
 
 
 def resolve_model(model: str) -> tuple[str, str]:
@@ -58,10 +89,123 @@ def resolve_model(model: str) -> tuple[str, str]:
     return platform, raw
 
 
-def models_for(platform: str) -> list[str]:
+def _cache_valid(platform: str, now: float) -> bool:
+    cached = _dynamic.get(platform)
+    return bool(cached and cached.get("fetched") and now - cached["fetched"] < DYNAMIC_TTL)
+
+
+def _in_fail_cooldown(platform: str, now: float) -> bool:
+    last = _last_fail.get(platform)
+    return bool(last and now - last["at"] < FAIL_COOLDOWN)
+
+
+def _fetch_from_account(platform: str, account: dict, client) -> list[dict]:
+    """按平台调用对应上游接口，返回 ``[{"id","name",...}, ...]``。"""
     if platform == TRAE:
-        return list(TRAE_MODELS)
-    return list(WORKBUDDY_MODELS)
+        from . import trae_solo as _ts
+        token = client.cred.get("accessToken", "")
+        account["_cred"] = client.cred
+        return _run_async(_ts.fetch_models(account, token))
+    return client.fetch_models()
+
+
+def _fetch_dynamic(platform: str) -> tuple[list[dict], str]:
+    """从池中依次尝试健康账号拉取动态模型。
+
+    返回 ``(models, error)``：成功时 error 为空；全部失败时返回
+    ``([], 原因)``，原因用于在管理页展示（区分「未拉取」与「拉取失败」）。
+    """
+    from . import pool       # 延迟导入，避免与 pool 的循环依赖
+    from ..checkin_service import make_client
+
+    tried: set[str] = set()
+    last_error = ""
+    for _ in range(3):
+        account = pool.pick(platform, exclude=tried)
+        if not account:
+            break
+        tried.add(account["id"])
+        try:
+            client = make_client(account)
+            if not client.ensure_token():
+                last_error = "账号登录已失效"
+                continue
+            models = _fetch_from_account(platform, account, client)
+            if models:
+                return models, ""
+            last_error = "上游返回空列表"
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {str(e)[:160]}"
+            continue
+    if not last_error:
+        # 没有候选账号（未启用/都在冷却）
+        last_error = "没有可用的账号参与反代"
+    return [], last_error
+
+
+def _run_async(coro):
+    """在同步上下文中执行协程（Trae 上游接口是异步的）。"""
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    # 已在事件循环内（FastAPI 异步路由）：在线程池中跑独立循环，避免嵌套
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        return ex.submit(lambda: asyncio.run(coro)).result()
+
+
+def dynamic_models(platform: str, force: bool = False) -> list[dict]:
+    """取该平台的动态模型表（带缓存 + 失败负缓存）。
+
+    返回 ``[{"id","name"}, ...]``；不可用时返回空列表（由调用方回退静态表）。
+    """
+    now = time.time()
+    with _cache_lock:
+        if not force and _cache_valid(platform, now):
+            return list(_dynamic[platform]["models"])
+        if not force and _in_fail_cooldown(platform, now):
+            return []
+
+    models, error = _fetch_dynamic(platform)
+
+    with _cache_lock:
+        if models:
+            _dynamic[platform] = {"models": models, "fetched": time.time()}
+            _last_fail.pop(platform, None)
+        else:
+            _last_fail[platform] = {"at": time.time(), "error": error}
+        return list(models)
+
+
+def models_for(platform: str) -> list[str]:
+    """该平台可用模型 id 列表：优先动态结果，失败回退静态表。"""
+    models = dynamic_models(platform)
+    if models:
+        return [m["id"] for m in models]
+    return [m["id"] for m in _static_models(platform)]
+
+
+def model_entries(platform: str) -> dict:
+    """供管理页展示：``{source, models, fetched_at, error}``。
+
+    ``source`` 三态：
+    - ``dynamic`` 动态拉取成功
+    - ``static``  有失败记录（回退静态表，error 说明原因）
+    - ``none``    尚未拉取（无缓存、无失败记录）
+    """
+    with _cache_lock:
+        cached = _dynamic.get(platform)
+        if cached and cached.get("models"):
+            return {"source": "dynamic", "models": list(cached["models"]),
+                    "fetched_at": cached.get("fetched"), "error": ""}
+        failed = _last_fail.get(platform)
+    if failed:
+        return {"source": "static", "models": _static_models(platform),
+                "fetched_at": None, "error": failed.get("error", "")}
+    return {"source": "none", "models": _static_models(platform),
+            "fetched_at": None, "error": ""}
 
 
 def openai_model_list(platform: str | None = None) -> list[dict]:
@@ -73,7 +217,33 @@ def openai_model_list(platform: str | None = None) -> list[dict]:
             out.append({
                 "id": f"{pf}/{mid}",
                 "object": "model",
-                "created": 1753600000,
+                "created": MODEL_CREATED,
                 "owned_by": PLATFORM_LABELS.get(pf, pf),
             })
+    return out
+
+
+def catalog_snapshot() -> list[dict]:
+    """分平台模型目录快照（管理页「可用模型」块）。"""
+    out = []
+    for pf in (WORKBUDDY, TRAE):
+        info = model_entries(pf)
+        out.append({
+            "platform": pf,
+            "label": PLATFORM_LABELS.get(pf, pf),
+            "source": info["source"],
+            "fetched_at": info["fetched_at"],
+            "error": info["error"],
+            "models": [{"id": f"{pf}/{m['id']}", "name": m.get("name") or ""}
+                       for m in info["models"]],
+        })
+    return out
+
+
+def refresh_all() -> dict:
+    """强制刷新两个平台的动态模型（管理页「刷新模型」）。"""
+    out = {}
+    for pf in (WORKBUDDY, TRAE):
+        models = dynamic_models(pf, force=True)
+        out[pf] = len(models)
     return out

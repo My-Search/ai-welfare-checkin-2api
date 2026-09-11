@@ -311,6 +311,27 @@ a { color: var(--primary); text-decoration: none; }
 .pool-name { font-weight: 500; }
 .pool-state { margin-left: auto; }
 
+/* ---- 可用模型（反代页） ---- */
+.model-catalog { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
+.model-group {
+  border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px 13px;
+  background: #fbfcfe;
+}
+.model-group-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.model-group-name { font-weight: 600; font-size: 13.5px; }
+.model-count { font-size: 12px; }
+.model-meta { font-size: 12px; margin-left: auto; }
+.model-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.model-chip {
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 12px; line-height: 1.5; cursor: pointer;
+  background: #fff; color: var(--text);
+  border: 1px solid var(--border); border-radius: 7px; padding: 4px 9px;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.model-chip:hover { border-color: var(--primary); color: var(--primary); background: #f3f7ff; }
+.model-chip:active { background: #e8f0ff; }
+
 /* ---- table ---- */
 .table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .table th { text-align: left; color: var(--muted); font-weight: 500; padding: 8px 10px; border-bottom: 1px solid var(--border); }
@@ -392,6 +413,32 @@ a { color: var(--primary); text-decoration: none; }
 .oauth-status { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
 .oauth-status.done { color: var(--ok); }
 .oauth-status.failed { color: var(--err); }
+.oauth-status[hidden] { display: none; }
+
+/* ---- 重新授权 ---- */
+.reauth-entry {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: #fdecec; border: 1px solid #f8d7d7; border-radius: 10px;
+  padding: 10px 12px; margin-bottom: 4px;
+}
+.reauth-entry[hidden] { display: none; }
+.reauth-entry-text {
+  display: flex; align-items: flex-start; gap: 7px; font-size: 12.5px;
+  line-height: 1.6; color: var(--err); flex: 1; min-width: 0;
+}
+.reauth-entry-icon { width: 14px; height: 14px; margin-top: 2px; flex-shrink: 0; }
+.reauth-entry .btn { flex-shrink: 0; }
+.reauth-account {
+  display: flex; align-items: center; gap: 8px; font-size: 13.5px;
+  padding: 8px 12px; border-radius: 9px; background: #f7f9fc;
+  border: 1px solid var(--border); margin-bottom: 12px;
+}
+.reauth-account-name { font-weight: 600; }
+.reauth-actions { display: flex; margin-top: 12px; }
+.reauth-actions .btn { width: 100%; justify-content: center; }
+.reauth-actions .btn:disabled { opacity: .5; cursor: not-allowed; }
+.oauth-link-row[hidden] { display: none; }
+.oauth-manual[hidden] { display: none; }
 .spinner {
   width: 14px; height: 14px; border: 2px solid #d8deec; border-top-color: var(--primary);
   border-radius: 50%; animation: spin .8s linear infinite; flex-shrink: 0; display: inline-block;

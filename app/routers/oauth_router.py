@@ -1,4 +1,4 @@
-"""Web 端 OAuth 添加账号。
+"""Web 端 OAuth 添加账号 / 重新授权。
 
 WorkBuddy（设备授权流程，服务端轮询）：
   1. POST copilot.tencent.com/v2/plugin/auth/state 拿 state + authUrl
@@ -11,6 +11,10 @@ Trae（本地回调流程，与 auto-checkin-master/login.py 一致）：
   1. /trae/start 生成登录 URL（回调指向内嵌 18080 回调服务，见 trae_callback_server.py）
   2. 用户在 trae.cn 登录 → 平台跳转 127.0.0.1:18080/authorize → 回调服务捕获参数
   3. 前端轮询 /trae/poll 时，服务端取走回调参数、ExchangeToken 换 accessToken
+
+**重新授权**：start 接口可带 ``account_id``（已存在的待重新授权账号），启动时校验
+平台一致并写入 flow，前端授权完成后改调 /api/accounts/{id}/reauth 覆盖凭证，
+不再新建账号（详见 accounts_router.reauth_account）。
 """
 import base64
 import json
@@ -37,12 +41,36 @@ def _new_flow_id() -> str:
     return secrets.token_urlsafe(16)
 
 
+def _reauth_account(account_id) -> dict:
+    """重新授权场景：解析待更新的已有账号（无 account_id 时返回空 dict）。"""
+    aid = str(account_id or "").strip()
+    if not aid:
+        return {}
+    a = db.get_account(aid)
+    if not a:
+        raise HTTPException(404, "待重新授权的账号不存在（可能已被删除）")
+    # 停用账号也允许重新授权，授权完成后仍保持停用状态
+    return a
+
+
+def _assert_platform_match(account: dict, platform: str) -> None:
+    if account and account["platform"] != platform:
+        raise HTTPException(400, f"该账号属于 {account['platform']}，不能在此平台重新授权")
+
+
 # ---------------------------------------------------------------------------
 # WorkBuddy
 # ---------------------------------------------------------------------------
 @router.post("/workbuddy/start")
-async def workbuddy_start(user=Depends(require_user)):
-    """发起 WorkBuddy 设备授权，返回登录 URL + flow_id。"""
+async def workbuddy_start(body: dict | None = None, user=Depends(require_user)):
+    """发起 WorkBuddy 设备授权，返回登录 URL + flow_id。
+
+    ``body.account_id`` 非空时表示「重新授权已有账号」，流程结束后前端改调
+    /api/accounts/{id}/reauth 覆盖凭证。
+    """
+    account = _reauth_account((body or {}).get("account_id"))
+    _assert_platform_match(account, "workbuddy")
+
     try:
         resp = http_request(
             "POST", f"{WORKBUDDY_AUTH_BASE}/v2/plugin/auth/state?platform=CLI",
@@ -118,7 +146,13 @@ async def workbuddy_poll(flow_id: str, user=Depends(require_user)):
 # ---------------------------------------------------------------------------
 @router.post("/trae/start")
 async def trae_start(body: dict | None = None, user=Depends(require_user)):
-    """构造 Trae 登录 URL。回调指向本机 18080 回调服务（与官方客户端一致）。"""
+    """构造 Trae 登录 URL。回调指向本机 18080 回调服务（与官方客户端一致）。
+
+    ``body.account_id`` 非空时表示「重新授权已有账号」。
+    """
+    account = _reauth_account((body or {}).get("account_id"))
+    _assert_platform_match(account, "trae")
+
     flow_id = _new_flow_id()
     login_url, device_id, machine_id = trae_callback_server.build_login_url(flow_id)
 

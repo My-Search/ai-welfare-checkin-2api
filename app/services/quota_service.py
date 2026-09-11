@@ -8,7 +8,7 @@ import json
 import threading
 import time
 
-from .. import db
+from .. import config, db
 from ..clients import credit_parse
 from .checkin_service import make_client
 from ..clients.base import PlatformError
@@ -19,8 +19,8 @@ _state_lock = threading.Lock()
 _refresh_lock = threading.Lock()
 
 # 自动刷新防抖：避免每次打开页面都触发全量刷新
-_AUTO_MIN_INTERVAL = 1800     # 上次自动刷新后 30 分钟内不重复全量刷新
-_AUTO_MISSING_INTERVAL = 600  # 存在「从未查询」账号时，10 分钟重试一次
+_AUTO_MIN_INTERVAL = 1800      # 全量刷新最短间隔 30 分钟（快照过期时）
+_AUTO_MISSING_MIN_INTERVAL = 30  # 「缺失账号补齐」最短间隔 30 秒（仅防请求风暴）
 _auto_lock = threading.Lock()
 _auto_last = {"ts": 0.0}
 
@@ -97,20 +97,48 @@ def refresh_account_quota(account: dict) -> dict:
 
 
 def refresh_all(account_ids: list[str] | None = None) -> list[dict]:
-    """串行刷新全部（或指定）启用账号。"""
+    """并发刷新全部（或指定）启用账号。
+
+    原为串行 + 每账号 sleep 0.4s：账号多时单轮耗时 = 账号数 ×（请求耗时 + 0.4s），
+    导入几十个账号后前端要等很久、看起来像"刷不出来"。改为小并发（默认 4）：
+    总耗时约缩短到 1/4，同时并发数受限以避免触发平台风控。
+    """
     if not _refresh_lock.acquire(blocking=False):
         raise RuntimeError("已有额度刷新任务在执行中")
     try:
-        out = []
-        for a in db.list_accounts():
-            if account_ids is not None and a["id"] not in account_ids:
-                continue
-            if not a["enabled"]:
-                continue
-            out.append({"id": a["id"], "name": a["name"],
-                        "platform": a["platform"],
-                        **refresh_account_quota(a)})
-            time.sleep(0.4)  # 账号间错峰，降低风控风险
+        targets = [a for a in db.list_accounts()
+                   if a["enabled"] and (account_ids is None or a["id"] in account_ids)]
+        if not targets:
+            return []
+
+        workers = max(1, min(config.QUOTA_REFRESH_WORKERS, len(targets)))
+        out: list[dict] = []
+        lock = threading.Lock()
+        queue = list(targets)
+
+        def _worker():
+            while True:
+                with lock:
+                    if not queue:
+                        return
+                    account = queue.pop(0)
+                try:
+                    res = refresh_account_quota(account)
+                except Exception as e:  # 防御：单账号异常不应中断整轮
+                    res = credit_parse.error_result(f"刷新异常: {e}")
+                with lock:
+                    out.append({"id": account["id"], "name": account["name"],
+                                "platform": account["platform"], **res})
+
+        threads = [threading.Thread(target=_worker, daemon=True,
+                                    name=f"quota-refresh-{i}") for i in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # 保持与账号列表一致的稳定顺序，便于日志/调试对照
+        order = {a["id"]: i for i, a in enumerate(targets)}
+        out.sort(key=lambda r: order.get(r["id"], 0))
         return out
     finally:
         _refresh_lock.release()
@@ -144,6 +172,11 @@ def _parsed(account: dict) -> dict | None:
         return None
 
 
+def has_quota(account: dict) -> bool:
+    """该账号是否已有额度快照（含「登录失效」等失败快照）。"""
+    return _parsed(account) is not None
+
+
 def account_quota_view(account: dict) -> dict:
     """账号的额度视图（含缓存数据与刷新状态）。"""
     return {
@@ -161,27 +194,42 @@ def _needs_refresh(account: dict) -> bool:
     return bool(ts and time.time() - ts > _AUTO_MIN_INTERVAL)
 
 
-def ensure_auto_refresh() -> bool:
-    """额度自动刷新（无手动触发）：有账号缺失或快照过期时，后台全量刷新一次。
+def ensure_auto_refresh(force_missing: bool = False) -> bool:
+    """额度自动刷新：优先补齐「从未查询过」的账号，其次刷新过期快照。
 
-    带防抖限流：全量刷新最短间隔 30 分钟；存在从未查询的账号时 10 分钟可重试。
+    原实现的问题：只要有缺失账号就整轮刷新全部，且用 10 分钟防抖，导致导入后
+    首次刷新若中途被打断（或账号很多、单轮耗时长），缺失账号要等到下一轮才补上，
+    表现为"要刷新好几次才显示完整"。
+
+    现在改为：
+    1. 优先**只刷缺失账号**（精准补齐，代价小、见效快），且缺失补齐不受长时间防抖限制
+       （仅 30 秒最小间隔，避免并发重复触发）；
+    2. 没有缺失、只是快照过期时，才做全量刷新，并保留 30 分钟防抖。
+    ``force_missing=True``：导入等场景显式要求立即补齐缺失账号。
     """
     with _auto_lock:
         accounts = [a for a in db.list_accounts() if a["enabled"]]
         if not accounts:
             return False
         missing = [a for a in accounts if not _parsed(a)]
-        stale = [a for a in accounts if _needs_refresh(a)]
         now = time.time()
-        if missing and now - _auto_last["ts"] < _AUTO_MISSING_INTERVAL:
-            return False
-        if not missing and now - _auto_last["ts"] < _AUTO_MIN_INTERVAL:
-            return False
-        if not (missing or stale):
-            _auto_last["ts"] = now  # 记录检查时间，避免反复扫描
-            return False
-        _auto_last["ts"] = now
-    refresh_all_async()
+
+        if missing:
+            # 缺失补齐不受 10 分钟防抖影响，只留 30 秒最小间隔防止请求风暴
+            if not force_missing and now - _auto_last["ts"] < _AUTO_MISSING_MIN_INTERVAL:
+                return False
+            _auto_last["ts"] = now
+            ids = [a["id"] for a in missing]
+        else:
+            stale = [a for a in accounts if _needs_refresh(a)]
+            if not stale:
+                _auto_last["ts"] = now  # 记录检查时间，避免反复扫描
+                return False
+            if now - _auto_last["ts"] < _AUTO_MIN_INTERVAL:
+                return False
+            _auto_last["ts"] = now
+            ids = None  # None = 全量刷新
+    refresh_all_async(ids)
     return True
 
 

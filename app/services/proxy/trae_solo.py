@@ -19,7 +19,9 @@ import uuid
 from ...clients.trae_device import derive_device
 from . import http
 
-CHAT_URL = "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat"
+AGENT_BASE = "https://trae-api-cn.mchost.guru"
+CHAT_URL = f"{AGENT_BASE}/api/agent/v3/llm_utils_chat"
+MODELS_URL = f"{AGENT_BASE}/api/ide/v1/get_detail_param"
 
 APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 IDE_VERSION = "0.1.52"
@@ -129,8 +131,13 @@ def prepare_body(body: dict) -> dict:
     return obj
 
 
-def build_headers(access_token: str, uid: str = "", cred: dict | None = None) -> dict:
-    """构造 SOLO 请求头矩阵。"""
+def build_headers(access_token: str, uid: str = "", cred: dict | None = None,
+                  stream: bool = True) -> dict:
+    """构造 SOLO 请求头矩阵。
+
+    ``stream=True`` 用于对话（Accept: text/event-stream）；``False`` 用于
+    同主机的非流式接口（get_detail_param 等，Accept: application/json）。
+    """
     dev = derive_device(uid or "trae")
     if isinstance(cred, dict):
         fp = cred.get("deviceFingerprint")
@@ -140,7 +147,7 @@ def build_headers(access_token: str, uid: str = "", cred: dict | None = None) ->
                    "machine_id": fp.get("machine_id") or dev["machine_id"]}
     headers = {
         "Content-Type": "application/json",
-        "Accept": "text/event-stream",
+        "Accept": "text/event-stream" if stream else "application/json",
         "User-Agent": UA,
         "Authorization": f"Cloud-IDE-JWT {access_token}",
         "X-Cloudide-Token": access_token,
@@ -161,6 +168,62 @@ def build_headers(access_token: str, uid: str = "", cred: dict | None = None) ->
     if uid:
         headers["X-Uid"] = str(uid)
     return headers
+
+
+# ---------------------------------------------------------------------------
+# 动态模型列表：get_detail_param
+# ---------------------------------------------------------------------------
+MODELS_BODY = {
+    "function": FUNCTION,
+    "config_names": None,
+    "need_prompt": False,
+    "current_config_info": None,
+    "poly_prompt": True,
+    "mode_type": None,
+    "agent_type": None,
+}
+
+
+async def fetch_models(account: dict, access_token: str) -> list[dict]:
+    """拉取账号真实可用模型表（get_detail_param）。
+
+    返回 ``[{"id", "name"}, ...]``（id 即上游 config_name，可直接作为
+    ``trae/<id>`` 使用；name 为展示名，可能为空）。
+
+    上游任何异常（网络 / 非 200 / 空列表）都抛 UpstreamError，由调用方
+    决定是否回退静态表。参考 trae2api internal/upstream/client.go FetchModels。
+    """
+    uid = str(account.get("uid") or "")
+    headers = build_headers(access_token, uid, account.get("_cred"), stream=False)
+    client = http.get_client()
+    resp = await client.post(MODELS_URL, json=MODELS_BODY, headers=headers,
+                             timeout=http.SHORT_TIMEOUT)
+    if resp.status_code >= 400:
+        raise UpstreamError(resp.status_code, resp.text)
+
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise UpstreamError(200, f"models parse: {e}") from e
+    if not isinstance(data, dict):
+        raise UpstreamError(200, "models: unexpected payload")
+
+    out, seen = [], set()
+    for cfg in data.get("config_info_list") or []:
+        if not isinstance(cfg, dict):
+            continue
+        cid = str(cfg.get("config_name") or "").strip()
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        display = cfg.get("display_config")
+        name = ""
+        if isinstance(display, dict):
+            name = str(display.get("display_name") or "").strip()
+        out.append({"id": cid, "name": name})
+    if not out:
+        raise UpstreamError(200, "models api returned empty list")
+    return out
 
 
 # ---------------------------------------------------------------------------

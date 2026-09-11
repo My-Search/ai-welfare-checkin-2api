@@ -28,6 +28,7 @@ const ICONS = {
   coins: '<ellipse cx="9" cy="7" rx="5.5" ry="2.5"/><path d="M3.5 7v4c0 1.4 2.5 2.5 5.5 2.5s5.5-1.1 5.5-2.5V7"/><path d="M3.5 11v4c0 1.4 2.5 2.5 5.5 2.5 1 0 2-.1 2.8-.4"/><ellipse cx="15.5" cy="15.5" rx="5" ry="2.3"/><path d="M10.5 15.5v4c0 1.3 2.2 2.3 5 2.3s5-1 5-2.3v-4"/>',
   server: '<rect x="3.5" y="4" width="17" height="6.5" rx="2"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/><path d="M7 7.2h.01M7 16.7h.01"/>',
   zap: '<path d="M13 2.5 5 13.5h6l-1 8 8-11h-6l1-8z"/>',
+  sparkle: '<path d="M12 3.5c.7 3.9 2.6 5.8 6.5 6.5-3.9.7-5.8 2.6-6.5 6.5-.7-3.9-2.6-5.8-6.5-6.5 3.9-.7 5.8-2.6 6.5-6.5z"/><path d="M18.5 15.5c.3 1.7 1.1 2.5 2.8 2.8-1.7.3-2.5 1.1-2.8 2.8-.3-1.7-1.1-2.5-2.8-2.8 1.7-.3 2.5-1.1 2.8-2.8z"/>',
   key: '<circle cx="8" cy="15.5" r="4"/><path d="m10.8 12.7 8-8"/><path d="M16.5 7l2.5 2.5M14 9.5l2.5 2.5"/>',
 };
 
@@ -505,6 +506,72 @@ const Tree = {
   },
 };
 
+/* ---------- 授权流程（添加账号 / 重新授权共用） ----------
+ * OAuth 逻辑不关心「新建」还是「覆盖已有账号」，只负责：
+ *   发起授权 → 打开授权页 → 轮询直到拿到凭证 → 交给回调 onGranted 落库。
+ * AddModal（新建）与 ReauthModal（重新授权）各自提供 onGranted。
+ */
+const AuthFlow = {
+  // ctx: { platform, accountId, onGranted(platform, uid, credentials, flow), onFailed(msg) }
+  start(ctx) {
+    this.ctx = ctx;
+    this.timer = null;
+    if (ctx.platform === "workbuddy") return this.startWorkbuddy();
+    return this.startTrae();
+  },
+  stop() {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+  },
+  async startWorkbuddy() {
+    const { platform, accountId } = this.ctx;
+    const res = await api("/api/oauth/workbuddy/start", {
+      method: "POST", body: { account_id: accountId || "" },
+    });
+    window.open(res.auth_url, "_blank");
+    this.ctx.onStarted?.({
+      authUrl: res.auth_url,
+      manual: false,
+      hint: "1. 已在新窗口打开腾讯授权页面（若被拦截，点击下方链接）。<br>2. 完成登录后本窗口会自动检测并保存凭证。",
+      flowId: res.flow_id,
+    });
+    this.poll(`/api/oauth/workbuddy/poll?flow_id=${res.flow_id}`, 3000);
+  },
+  async startTrae() {
+    const { accountId } = this.ctx;
+    const res = await api("/api/oauth/trae/start", {
+      method: "POST", body: { account_id: accountId || "" },
+    });
+    window.open(res.login_url, "_blank");
+    this.ctx.onStarted?.({
+      authUrl: res.login_url,
+      manual: true,
+      flowId: res.flow_id,
+      hint: "1. 已在新窗口打开 Trae 登录页（若被拦截，点击下方链接）。<br>"
+        + "2. 用手机号验证码完成登录，登录成功后浏览器会跳转 <code>127.0.0.1:18080</code> 回调并自动完成。<br>"
+        + "3. <b>若页面没有反应</b>（服务器部署时回调只会落在你本机、服务器收不到），"
+        + "请把地址栏中 <code>127.0.0.1:18080/authorize?...</code> 的完整链接粘贴到下方输入框手动提交。",
+    });
+    this.poll(`/api/oauth/trae/poll?flow_id=${res.flow_id}`, 2000, "trae");
+  },
+  poll(url, interval, kind) {
+    this.timer = setInterval(async () => {
+      try {
+        const res = await api(url);
+        if (res.status === "done") {
+          this.stop();
+          await this.ctx.onGranted(this.ctx.platform, res.uid || res.user_id || "", res.credentials);
+        } else if (res.status === "failed") {
+          this.stop();
+          this.ctx.onFailed?.(res.error || "未知错误");
+        } else if (res.status === "expired") {
+          this.stop();
+          this.ctx.onFailed?.("授权已超时，请关闭后重试。");
+        }
+      } catch (e) { /* 网络抖动忽略 */ }
+    }, interval);
+  },
+};
+
 /* ---------- 添加账号弹窗 ---------- */
 const AddModal = {
   flow: null, timer: null, groups: [], tree: null,
@@ -534,6 +601,7 @@ const AddModal = {
   close() {
     document.getElementById("modal-add").hidden = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    AuthFlow.stop();
   },
   groupName() {
     const v = document.getElementById("add-group").value;
@@ -581,34 +649,20 @@ const AddModal = {
   },
   async startOAuth() {
     const platform = this.platformOfGroup();
-    if (platform === "workbuddy") return this.startWorkbuddy();
-    if (platform === "trae") return this.startTrae();
-    toast("无法识别分组所属平台，请重新选择", "err");
-  },
-  async startWorkbuddy() {
     const { name } = this.groupName();
+    this.flow = { platform, name, group: this.groupForPlatform(platform) };
     try {
-      const res = await api("/api/oauth/workbuddy/start", { method: "POST" });
-      this.flow = { flow_id: res.flow_id, platform: "workbuddy", name,
-                    group: this.groupForPlatform("workbuddy") };
-      window.open(res.auth_url, "_blank");
-      this.showStep2(
-        `1. 已在新窗口打开腾讯授权页面（若被拦截，点击下方链接）。<br>2. 完成登录后本窗口会自动检测并保存凭证。`, false);
-      document.getElementById("oauth-link").href = res.auth_url;
-      this.pollWorkbuddy();
-    } catch (e) { toast(e.message, "err"); }
-  },
-  async startTrae() {
-    const { name } = this.groupName();
-    try {
-      const res = await api("/api/oauth/trae/start", { method: "POST", body: {} });
-      this.flow = { flow_id: res.flow_id, platform: "trae", name,
-                    group: this.groupForPlatform("trae") };
-      window.open(res.login_url, "_blank");
-      this.showStep2(
-        `1. 已在新窗口打开 Trae 登录页（若被拦截，点击下方链接）。<br>2. 用手机号验证码完成登录，登录成功后浏览器会跳转 <code>127.0.0.1:18080</code> 回调并自动完成添加。<br>3. <b>若页面没有反应</b>（服务器部署时回调只会落在你本机、服务器收不到），请把地址栏中 <code>127.0.0.1:18080/authorize?...</code> 的完整链接粘贴到下方输入框手动提交。`, true);
-      document.getElementById("oauth-link").href = res.login_url;
-      this.pollTrae();
+      await AuthFlow.start({
+        platform,
+        accountId: "",
+        onStarted: (info) => {
+          this.flow.flow_id = info.flowId;
+          this.showStep2(info.hint, info.manual);
+          document.getElementById("oauth-link").href = info.authUrl;
+        },
+        onGranted: (pf, uid, credentials) => this.saveAccount(pf, uid, credentials),
+        onFailed: (msg) => this.failStatus(`添加失败：${msg}`),
+      });
     } catch (e) { toast(e.message, "err"); }
   },
   showStep2(hint, showManual) {
@@ -625,47 +679,13 @@ const AddModal = {
     navigator.clipboard.writeText(document.getElementById("oauth-link").href)
       .then(() => toast("已复制", "ok")).catch(() => toast("复制失败", "err"));
   },
-  pollWorkbuddy() {
-    this.timer = setInterval(async () => {
-      try {
-        const res = await api(`/api/oauth/workbuddy/poll?flow_id=${this.flow.flow_id}`);
-        if (res.status === "done") {
-          clearInterval(this.timer); this.timer = null;
-          await this.saveAccount("workbuddy", res.uid, res.credentials);
-        } else if (res.status === "expired") {
-          clearInterval(this.timer); this.timer = null;
-          this.failStatus("授权已超时，请关闭后重试。");
-        }
-      } catch (e) { /* 网络抖动忽略 */ }
-    }, 3000);
-  },
-  pollTrae() {
-    this.timer = setInterval(async () => {
-      try {
-        const res = await api(`/api/oauth/trae/poll?flow_id=${this.flow.flow_id}`);
-        if (res.status === "done") {
-          await this.handleTraeDone(res);
-        } else if (res.status === "failed") {
-          clearInterval(this.timer); this.timer = null;
-          this.failStatus(`添加失败：${res.error || "未知错误"}`);
-        } else if (res.status === "expired") {
-          clearInterval(this.timer); this.timer = null;
-          this.failStatus("授权已超时，请关闭后重试。");
-        }
-      } catch (e) { /* 网络抖动忽略 */ }
-    }, 2000);
-  },
-  async handleTraeDone(res) {
-    if (this.timer) { clearInterval(this.timer); this.timer = null; }
-    const who = res.screen_name || res.user_id || "trae";
-    await this.saveAccount("trae", who, res.credentials);
-  },
   // 服务器部署兜底：浏览器被 Trae 跳到本机 127.0.0.1:18080 后服务器收不到回调，
   // 用户把地址栏完整链接粘贴过来，走和回调一样的换 token / 保存流程。
   async submitManualCallback() {
     const url = document.getElementById("oauth-manual-input").value.trim();
     if (!url) { toast("请先粘贴回调链接", "err"); return; }
     // 先停轮询，避免手动提交与轮询同时命中 done 导致重复建号
+    AuthFlow.stop();
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     const btn = document.getElementById("oauth-manual-btn");
     btn.disabled = true;
@@ -676,7 +696,7 @@ const AddModal = {
       });
       if (res.status === "done") {
         toast("回调已接收，正在保存账号…", "ok");
-        await this.handleTraeDone(res);
+        await this.saveAccount("trae", res.screen_name || res.user_id || "trae", res.credentials);
       } else {
         this.failStatus(`添加失败：${res.error || "未知错误"}`);
       }
@@ -742,12 +762,160 @@ const AddModal = {
   },
 };
 
+/* ---------- 重新授权弹窗（编辑账号时凭证失效） ---------- */
+const ReauthModal = {
+  account: null,
+  async open(accountId) {
+    const a = await this.findAccount(accountId);
+    if (!a) { toast("账号不存在", "err"); return; }
+    this.account = a;
+
+    // 标题与说明跟随平台
+    document.getElementById("reauth-title").textContent = "重新授权";
+    document.getElementById("reauth-account").innerHTML =
+      `<span class="platform-icon ${a.platform}">${a.platform === "trae" ? svgIcon("play") : svgIcon("check-shield")}</span>
+       <span class="reauth-account-name">${esc(a.name)}</span>
+       ${a.uid ? `<span class="muted">${esc(a.uid)}</span>` : ""}`;
+    const tip = document.getElementById("reauth-tip");
+    tip.innerHTML = a.platform === "trae"
+      ? "将打开 Trae 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
+      : "将打开腾讯授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。";
+    tip.hidden = false;
+    document.getElementById("reauth-link-row").hidden = true;
+    document.getElementById("reauth-manual").hidden = true;
+    const status = document.getElementById("reauth-status");
+    status.hidden = true;
+    status.className = "oauth-status";
+
+    document.getElementById("modal-reauth").hidden = false;
+  },
+  close() {
+    AuthFlow.stop();
+    document.getElementById("modal-reauth").hidden = true;
+    this.account = null;
+  },
+  async findAccount(accountId) {
+    try {
+      const data = await api("/api/tree");
+      let found = null;
+      const walk = (n) => { if (n.id === accountId) found = n; (n.children || []).forEach(walk); };
+      (data.platforms || []).forEach(walk);
+      return found;
+    } catch (e) { return null; }
+  },
+  async start() {
+    const a = this.account;
+    if (!a) return;
+    const btn = document.getElementById("reauth-btn");
+    btn.disabled = true;
+    try {
+      await AuthFlow.start({
+        platform: a.platform,
+        accountId: a.id,
+        onStarted: (info) => {
+          this.flowId = info.flowId;
+          const row = document.getElementById("reauth-link-row");
+          row.hidden = false;
+          document.getElementById("reauth-link").href = info.authUrl;
+          const manual = document.getElementById("reauth-manual");
+          manual.hidden = !info.manual;
+          const status = document.getElementById("reauth-status");
+          status.hidden = false;
+          status.className = "oauth-status";
+          document.getElementById("reauth-status-text").textContent =
+            "等待你在授权页面完成登录…";
+        },
+        onGranted: (pf, uid, credentials) => this.apply(pf, uid, credentials),
+        onFailed: (msg) => this.fail(`重新授权失败：${msg}`),
+      });
+    } catch (e) {
+      btn.disabled = false;
+      this.fail(e.message);
+    }
+  },
+  async submitManualCallback() {
+    const url = document.getElementById("reauth-manual-input").value.trim();
+    if (!url) { toast("请先粘贴回调链接", "err"); return; }
+    AuthFlow.stop();
+    const btn = document.getElementById("reauth-manual-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/oauth/trae/manual-callback", {
+        method: "POST", body: { flow_id: this.flowId, url },
+      });
+      if (res.status === "done") {
+        toast("回调已接收，正在更新授权…", "ok");
+        await this.apply("trae", res.screen_name || res.user_id || "", res.credentials);
+      } else {
+        this.fail(`重新授权失败：${res.error || "未知错误"}`);
+      }
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  },
+  copyLink() {
+    navigator.clipboard.writeText(document.getElementById("reauth-link").href)
+      .then(() => toast("已复制", "ok")).catch(() => toast("复制失败", "err"));
+  },
+  // 授权拿到凭证：覆盖已有账号，随后实际校验一次是否真的可用
+  async apply(platform, uid, credentials) {
+    const a = this.account;
+    const statusEl = document.getElementById("reauth-status");
+    const statusText = document.getElementById("reauth-status-text");
+    statusEl.hidden = false;
+    statusEl.className = "oauth-status";
+    statusText.innerHTML = `<span class="spinner spinner-sm"></span> 正在更新授权信息…`;
+    try {
+      await api(`/api/accounts/${a.id}/reauth`, {
+        method: "POST", body: { uid, credentials },
+      });
+    } catch (e) {
+      this.fail(`保存授权失败：${e.message}`);
+      return;
+    }
+
+    statusText.innerHTML = `<span class="spinner spinner-sm"></span> 正在校验新授权是否可用…`;
+    try {
+      const chk = await api(`/api/accounts/${a.id}/reauth-check`, { method: "POST" });
+      if (chk.expired) {
+        this.fail(chk.error || "新授权校验未通过，仍提示登录失效，请重新授权");
+        return;
+      }
+    } catch (e) {
+      // 校验请求本身失败（网络/限流）不否定授权已保存，提示后正常关闭
+      toast("授权已更新，但可用性校验未完成，可稍后手动刷新额度", "err");
+    }
+
+    statusEl.className = "oauth-status done";
+    statusText.textContent = "授权已更新，账号恢复正常";
+    document.getElementById("reauth-btn").disabled = false;
+    toast("重新授权成功", "ok");
+    this.close();
+    Tree.load();
+    Quota.load();
+    // 新授权的账号可能带来新的可用模型（尤其 Trae 动态拉取），强制刷新模型列表
+    if (window.ProxyLogs) ProxyLogs.reloadModels();
+  },
+  fail(msg) {
+    const statusEl = document.getElementById("reauth-status");
+    statusEl.hidden = false;
+    statusEl.className = "oauth-status failed";
+    document.getElementById("reauth-status-text").textContent = msg;
+    document.getElementById("reauth-btn").disabled = false;
+  },
+};
+
+
 /* ---------- 重命名/移动弹窗 ---------- */
 const RenameModal = {
-  id: null, type: null,
+  id: null, type: null, account: null, quotaExpired: false,
   async open(id, type) {
     this.id = id; this.type = type;
     const isAccount = type === "account";
+    this.account = null;
+    this.quotaExpired = false;
     document.getElementById("rename-title").textContent = isAccount ? "账号设置" : "分组设置";
     document.getElementById("rename-proxy-label").hidden = !isAccount;
     // 取当前值
@@ -755,13 +923,22 @@ const RenameModal = {
     try {
       const data = await api("/api/tree");
       const walk = (node) => {
-        if (node.id === id) { currentName = node.name; if (isAccount) this.proxyEnabled = node.proxy_enabled !== false; }
+        if (node.id === id) {
+          currentName = node.name;
+          if (isAccount) {
+            this.account = node;
+            this.proxyEnabled = node.proxy_enabled !== false;
+          }
+        }
         for (const c of node.children || []) walk(c);
       };
       for (const p of data.platforms) walk(p);
     } catch (e) {}
     document.getElementById("rename-input").value = currentName;
     if (isAccount) document.getElementById("rename-proxy").checked = this.proxyEnabled !== false;
+
+    // 登录失效提示 + 重新授权入口（仅账号，且额度快照标记为失效时展示）
+    this.renderReauthEntry();
 
     // 目标位置选项
     const sel = document.getElementById("rename-target");
@@ -807,6 +984,24 @@ const RenameModal = {
     } catch (e) {}
 
     document.getElementById("modal-rename").hidden = false;
+  },
+  /** 额度快照标记 expired 时，在编辑弹窗顶部给出「重新授权」入口。 */
+  renderReauthEntry() {
+    const box = document.getElementById("rename-reauth");
+    if (!box) return;
+    const q = this.account?.quota;
+    const expired = this.type === "account" && !!q?.expired;
+    this.quotaExpired = expired;
+    if (!expired) { box.hidden = true; return; }
+    const reason = q.error || "登录已失效，请重新授权";
+    document.getElementById("rename-reauth-text").textContent = reason;
+    box.hidden = false;
+  },
+  async reauth() {
+    if (!this.account) return;
+    const id = this.id;
+    this.close();
+    await ReauthModal.open(id);
   },
   close() { document.getElementById("modal-rename").hidden = true; },
   async save() {
@@ -1029,12 +1224,49 @@ const Backup = {
       this.showResult(res);
       Tree.load();
       Settings.load();
+      // 导入的账号没有额度快照，后端已在后台触发补齐；这里跟随进度并重绘，
+      // 避免用户手动反复刷新才看到完整额度。
+      if (res.imported) this.trackQuota(res.imported);
     } catch (e) {
       panel.innerHTML = `<div class="notice notice-error">${svgIcon("x-circle", "notice-icon")}<span>${esc(e.message)}</span></div>`;
     } finally {
       if (input) input.value = "";
       this.files = [];
     }
+  },
+  /** 导入后跟踪额度补齐进度：轮询到没有缺失账号为止，期间在结果面板显示进度。 */
+  async trackQuota(imported) {
+    if (!document.getElementById("tree")) return;   // 非账号管理页不跟踪
+    const panel = document.getElementById("backup-result");
+    const tip = document.createElement("div");
+    tip.className = "backup-loading";
+    tip.innerHTML = `<span class="spinner spinner-sm"></span> 正在查询新导入账号的额度…`;
+    panel.appendChild(tip);
+
+    // 显式触发一次缺失补齐，不受自动刷新防抖影响
+    try { await api("/api/quota/refresh-missing", { method: "POST" }); } catch (e) {}
+
+    const deadline = Date.now() + 300000;
+    let lastPending = -1;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2500));
+      try {
+        const res = await api("/api/quota");
+        const accounts = res.accounts || [];
+        const pending = accounts.filter((a) => !a.quota).length;
+        if (pending !== lastPending) {
+          lastPending = pending;
+          tip.innerHTML = pending
+            ? `<span class="spinner spinner-sm"></span> 正在查询额度…剩余 <b>${pending}</b> 个账号待完成`
+            : `<span class="spinner spinner-sm"></span> 额度查询完成`;
+        }
+        Quota.accounts = accounts;
+        Quota.renderSummary(res.summary);
+        if (!pending) break;
+      } catch (e) { /* 网络抖动忽略 */ }
+    }
+    tip.remove();
+    await Tree.load();
   },
   showResult(res) {
     const panel = document.getElementById("backup-result");
@@ -1244,11 +1476,84 @@ const ProxyLogs = {
     navigator.clipboard.writeText(url)
       .then(() => toast("已复制 Base URL", "ok")).catch(() => toast("复制失败", "err"));
   },
+  /** 可用模型块：按平台分区渲染，支持复制单个模型名。 */
+  renderCatalog(catalog) {
+    const el = document.getElementById("model-catalog");
+    if (!el) return;
+    if (!catalog || !catalog.length) {
+      el.innerHTML = `<div class="muted">暂无模型信息。</div>`;
+      return;
+    }
+    el.innerHTML = catalog.map((g) => {
+      const src = g.source;
+      let badge, meta = "";
+      if (src === "dynamic") {
+        badge = `<span class="tag ok">实时拉取</span>`;
+        if (g.fetched_at) meta = `<span class="muted model-meta">更新于 ${fmtTime(g.fetched_at)}</span>`;
+      } else if (src === "static") {
+        badge = `<span class="tag fail">拉取失败</span>`;
+        meta = `<span class="muted model-meta" title="${esc(g.error || "")}">已回退默认列表${g.error ? " · " + esc(g.error) : ""}</span>`;
+      } else {
+        badge = `<span class="tag">默认列表</span>`;
+        meta = `<span class="muted model-meta">点击「刷新模型」获取该账号真实可用模型</span>`;
+      }
+      const chips = g.models.map((m) =>
+        `<button type="button" class="model-chip" data-model="${esc(m.id)}" title="${esc(m.name || m.id)} · 点击复制">${esc(m.id)}</button>`
+      ).join("");
+      return `<div class="model-group">
+        <div class="model-group-head">
+          <span class="platform-icon ${g.platform}">${g.platform === "trae" ? svgIcon("play") : svgIcon("check-shield")}</span>
+          <span class="model-group-name">${esc(g.label)}</span>
+          ${badge}
+          <span class="muted model-count">${g.models.length} 个</span>
+          ${meta}
+        </div>
+        <div class="model-chips">${chips}</div>
+      </div>`;
+    }).join("");
+    el.querySelectorAll("[data-model]").forEach((b) => {
+      b.onclick = () => navigator.clipboard.writeText(b.dataset.model)
+        .then(() => toast(`已复制 ${b.dataset.model}`, "ok")).catch(() => toast("复制失败", "err"));
+    });
+  },
+  async loadModels(force) {
+    const el = document.getElementById("model-catalog");
+    if (!el) return;
+    try {
+      const res = await api(`/api/proxy/status${force ? "?refresh_models=1" : ""}`);
+      this.renderCatalog(res.catalog);
+      this.lastStatus = res;
+    } catch (e) {
+      el.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
+    }
+  },
+  async reloadModels(btn) {
+    const el = document.getElementById("model-catalog");
+    // 不在反代页（无模型块）时静默跳过，避免误报「模型已刷新」
+    if (!el) return;
+    el.innerHTML = `<div class="muted"><span class="spinner spinner-sm"></span> 正在拉取上游模型…</div>`;
+    if (btn) btn.disabled = true;
+    try {
+      await this.loadModels(true);
+      const groups = (this.lastStatus && this.lastStatus.catalog) || [];
+      const bad = groups.filter((g) => g.source === "static");
+      const ok = groups.filter((g) => g.source === "dynamic");
+      if (bad.length) {
+        const names = bad.map((g) => `${g.label}（${g.error || "未知原因"}）`).join("；");
+        toast(`部分平台拉取失败：${names}`, "err");
+      } else if (ok.length) {
+        toast(`已刷新：${ok.map((g) => `${g.label} ${g.models.length} 个`).join("，")}`, "ok");
+      }
+    }
+    catch (e) { toast(e.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  },
   async loadPool() {
     const el = document.getElementById("pool-status");
     if (!el) return;
     try {
-      const res = await api("/api/proxy/status");
+      const res = this.lastStatus || await api("/api/proxy/status");
+      this.lastStatus = res;
       if (!res.accounts.length) {
         el.innerHTML = `<div class="muted">没有账号参与反代，请在账号管理中启用账号。</div>`;
         return;
@@ -1308,6 +1613,6 @@ document.addEventListener("DOMContentLoaded", () => {
   const path = location.pathname;
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
-  else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); }
+  else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
   else if (path === "/settings-view") { Settings.load(); Users.load(); }
 });

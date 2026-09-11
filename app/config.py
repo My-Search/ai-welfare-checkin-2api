@@ -23,6 +23,10 @@ TZ_NAME = os.environ.get("TZ", "Asia/Shanghai")
 # Token 临期刷新余量（秒）
 REFRESH_MARGIN = 24 * 3600
 
+# 额度全量刷新的并发数。串行刷新在账号多时（如刚导入几十个）耗时过长，
+# 前端会误以为"额度刷不出来"；提高到 4 并发可在不触发平台风控的前提下大幅缩短耗时。
+QUOTA_REFRESH_WORKERS = int(os.environ.get("QUOTA_REFRESH_WORKERS", "4"))
+
 # Trae OAuth 本地回调服务。
 # Trae 授权页校验回调地址，必须与官方客户端/auto-checkin-master 相同：
 # http://127.0.0.1:18080/authorize 。Docker 部署时 HOST 设 0.0.0.0 并映射端口。

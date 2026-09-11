@@ -49,6 +49,24 @@ async def refresh_all(user=Depends(require_user)):
     return {"ok": True, "started": True}
 
 
+@router.post("/refresh-missing")
+async def refresh_missing(user=Depends(require_user)):
+    """立即补齐「从未查询过额度」的账号（导入后用）。
+
+    导入新账号后清一色没有额度快照，走这个接口可以立刻针对性刷新，
+    不受 auto_refresh 的防抖限制，避免前端"要刷好几次才齐全"。
+    """
+    accounts = [a for a in db.list_accounts() if a["enabled"]]
+    missing = [a["id"] for a in accounts if not quota_service.has_quota(a)]
+    if not missing:
+        return {"ok": True, "started": False, "count": 0}
+    try:
+        quota_service.refresh_all_async(missing)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True, "started": True, "count": len(missing)}
+
+
 @router.post("/refresh/{account_id}")
 async def refresh_one(account_id: str, user=Depends(require_user)):
     a = db.get_account(account_id)

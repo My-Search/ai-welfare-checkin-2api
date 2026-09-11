@@ -41,6 +41,21 @@
 </div>
 
 <div class="card settings-card">
+  <div class="users-head">
+    <h3>{{ icon('sparkle') }} 可用模型</h3>
+    <button class="btn btn-ghost btn-sm" onclick="ProxyLogs.reloadModels(this)">{{ icon('refresh') }} 刷新模型</button>
+  </div>
+  <p class="muted">
+    反代模型名格式为 <code>平台/模型</code>，可直接填入客户端。
+    两个平台均<strong>从账号实时拉取</strong>可用模型（WorkBuddy / Trae），
+    拉取失败或尚未拉取时回退默认列表。
+  </p>
+  <div id="model-catalog" class="model-catalog">
+    <div class="muted"><span class="spinner spinner-sm"></span> 加载中…</div>
+  </div>
+</div>
+
+<div class="card settings-card">
   <h3>{{ icon('server') }} 账号池状态</h3>
   <p class="muted">仅启用且在账号管理中勾选参与反代的账号会被调度。冷却中的账号将暂时跳过。</p>
   <div id="pool-status" class="pool-status"><span class="spinner spinner-sm"></span> 加载中…</div>
