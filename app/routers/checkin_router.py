@@ -1,4 +1,6 @@
-"""签到触发 + 日志查询 + 设置接口。"""
+"""签到触发 + 日志查询 + 设置接口（按用户隔离）。"""
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from .. import config, db
@@ -15,7 +17,7 @@ async def run_checkin(body: dict | None = None, user=Depends(require_user)):
     if account_ids is not None and not isinstance(account_ids, list):
         raise HTTPException(400, "account_ids 应为列表")
     try:
-        results = checkin_service.run_checkin_all(account_ids)
+        results = checkin_service.run_checkin_all(account_ids, user["id"])
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return {"results": results}
@@ -23,7 +25,7 @@ async def run_checkin(body: dict | None = None, user=Depends(require_user)):
 
 @router.post("/checkin/run/{account_id}")
 async def run_checkin_one(account_id: str, user=Depends(require_user)):
-    a = db.get_account(account_id)
+    a = db.get_account(account_id, user["id"])
     if not a:
         raise HTTPException(404, "账号不存在")
     if not a["enabled"]:
@@ -31,14 +33,14 @@ async def run_checkin_one(account_id: str, user=Depends(require_user)):
     if checkin_service.account_checking(account_id):
         raise HTTPException(409, "该账号签到正在执行中")
     # 单账号后台执行，前端轮询账号状态
-    checkin_service.run_account_async(account_id)
+    checkin_service.run_account_async(account_id, user["id"])
     return {"ok": True}
 
 
 @router.get("/accounts/{account_id}/status")
 async def account_status(account_id: str, user=Depends(require_user)):
     """前端轮询：签到是否仍在执行 + 最近一次结果。"""
-    a = db.get_account(account_id)
+    a = db.get_account(account_id, user["id"])
     if not a:
         raise HTTPException(404, "账号不存在")
     st = str(a["last_status"] or "")
@@ -56,30 +58,62 @@ async def account_status(account_id: str, user=Depends(require_user)):
 async def get_logs(limit: int = 200, account_id: str | None = None,
                    platform: str | None = None, user=Depends(require_user)):
     limit = max(1, min(limit, 1000))
-    return {"logs": db.list_logs(limit, account_id, platform)}
+    return {"logs": db.list_logs(user["id"], limit, account_id, platform)}
 
 
 @router.delete("/logs")
 async def clear_logs(user=Depends(require_user)):
-    db.clear_logs()
+    db.clear_logs(user["id"])
     return {"ok": True}
+
+
+def _schedule_parts(user_row) -> tuple[str, int]:
+    """当前用户的 (cron, 偏移)：未设置时回退环境变量默认值。"""
+    expr = (user_row["checkin_schedule"] or "").strip() or config.CHECKIN_SCHEDULE
+    raw = user_row["checkin_schedule_offset"]
+    if raw is None or str(raw).strip() == "":
+        raw = config.CHECKIN_SCHEDULE_OFFSET
+    return expr, scheduler.parse_offset(raw)
+
+
+def _settings_payload(user_row) -> dict:
+    """设置页数据：cron、随机偏移、下次执行预览（带启用账号信息，避免误导）。"""
+    expr, offset = _schedule_parts(user_row)
+    accounts = db.list_accounts(user_row["id"])
+    ran_today = (user_row["last_auto_checkin_date"] or "") == scheduler.today_key()
+    payload = {
+        "schedule": expr,
+        "offset": offset,
+        "max_offset": scheduler.MAX_OFFSET_MINUTES,
+        "tz": config.TZ_NAME,
+        "has_accounts": len(accounts) > 0,
+        "has_enabled_accounts": any(a["enabled"] for a in accounts),
+        "last_run_date": user_row["last_auto_checkin_date"],
+    }
+    if not scheduler.validate_cron(expr):
+        payload.update(scheduler.preview(expr, offset, datetime.now(), ran_today))
+    return payload
 
 
 @router.get("/settings")
 async def get_settings(user=Depends(require_user)):
-    return {
-        "schedule": db.meta_get("checkin_schedule", config.CHECKIN_SCHEDULE),
-        "tz": config.TZ_NAME,
-        "has_accounts": len(db.list_accounts()) > 0,
-    }
+    return _settings_payload(db.get_user(user["id"]))
 
 
 @router.post("/settings")
 async def save_settings(body: dict, user=Depends(require_user)):
+    uid = user["id"]
     if "schedule" in body:
         expr = str(body["schedule"]).strip()
         err = scheduler.validate_cron(expr)
         if err:
             raise HTTPException(400, err)
-        db.meta_set("checkin_schedule", expr)
-    return {"ok": True}
+        db.set_user_schedule(uid, schedule=expr)
+    if "offset" in body:
+        err = scheduler.validate_offset(body["offset"])
+        if err:
+            raise HTTPException(400, err)
+        off = scheduler.parse_offset(body["offset"])
+        db.set_user_schedule(uid, offset=str(off))
+    # 返回保存后的完整状态（含下次执行预览），前端可直接刷新提示
+    return {"ok": True, **_settings_payload(db.get_user(uid))}

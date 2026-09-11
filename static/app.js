@@ -32,8 +32,40 @@ const ICONS = {
   key: '<circle cx="8" cy="15.5" r="4"/><path d="m10.8 12.7 8-8"/><path d="M16.5 7l2.5 2.5M14 9.5l2.5 2.5"/>',
 };
 
+/* 填充风格图标：外部图标库原样引入（viewBox 非 24，靠 fill 上色）。
+   与描边图标分开放，避免破坏 svgIcon 的 stroke 约定。 */
+const FILL_ICONS = {
+  // 「刷新额度」专用：单色填充循环箭头，与「重置设备号并重试签到」的描边 refresh 区分
+  "refresh-fill": {
+    viewBox: "0 0 1024 1024",
+    body: '<path d="M958.72 225.856l-82.688 211.136-13.76 35.2c-3.776 9.728-14.784 14.528-24.512 10.688l-35.2-13.76L591.36 386.368C581.632 382.528 576.832 371.584 580.672 361.856l13.76-35.2c3.776-9.728 14.784-14.528 24.512-10.688l174.912 68.544c-50.56-124.416-171.584-212.672-314.112-212.672-187.84 0-340.16 152.32-340.16 340.16s152.256 340.16 340.16 340.16c148.032 0 273.6-94.72 320.384-226.752l79.296 0c-49.408 174.4-209.408 302.336-399.68 302.336C250.112 927.744 64 741.632 64 512s186.112-415.744 415.744-415.744c157.056 0 293.376 87.296 363.968 215.872l44.608-113.856c3.776-9.728 14.784-14.528 24.512-10.688l35.2 13.76C957.696 205.184 962.496 216.128 958.72 225.856z"/>',
+  },
+  // 账号管理统计块右下角的水印图标（靠 .stat-bg 的 color 上色）
+  "stat-points": {
+    viewBox: "0 0 1024 1024",
+    body: '<path d="M326.217143 938.666667c-161.645714 0-288.426667-66.072381-288.426667-150.430477V235.76381c0-84.358095 126.780952-150.430476 288.426667-150.430477s288.426667 66.072381 288.426667 150.430477v100.693333c0 6.826667-5.36381 12.190476-12.190477 12.190476s-12.190476-5.36381-12.190476-12.190476V235.76381c0-68.266667-120.929524-126.049524-264.045714-126.049524S62.171429 167.497143 62.171429 235.76381v552.47238c0 68.266667 120.929524 126.049524 264.045714 126.049524 52.906667 0 104.350476-7.558095 147.992381-22.186666a12.190476 12.190476 0 0 1 7.558095 23.161904c-46.08 15.36-99.961905 23.405714-155.550476 23.405715z"/><path d="M326.217143 494.933333c-161.645714 0-288.426667-66.072381-288.426667-150.430476 0-6.826667 5.36381-12.190476 12.190476-12.190476s12.190476 5.36381 12.190477 12.190476c0 68.266667 120.929524 126.049524 264.045714 126.049524 26.331429 0 52.419048-1.950476 77.287619-5.607619a12.190476 12.190476 0 1 1 3.657143 24.137143c-26.331429 3.900952-53.394286 5.851429-80.944762 5.851428zM326.217143 605.866667c-161.645714 0-288.426667-66.072381-288.426667-150.430477 0-6.826667 5.36381-12.190476 12.190476-12.190476s12.190476 5.36381 12.190477 12.190476c0 68.266667 120.929524 126.049524 264.045714 126.049524 11.215238 0 22.186667-0.24381 32.914286-0.975238 6.826667-0.975238 12.434286 4.632381 12.921904 11.459048 0.487619 6.826667-4.632381 12.434286-11.459047 12.921905-11.215238 0.487619-22.674286 0.975238-34.377143 0.975238zM326.217143 716.8c-161.645714 0-288.426667-66.072381-288.426667-150.430476 0-6.826667 5.36381-12.190476 12.190476-12.190476s12.190476 5.36381 12.190477 12.190476c0 68.266667 120.929524 126.049524 264.045714 126.049524 10.971429 0 21.699048-0.24381 32.426667-0.975238 7.070476-0.731429 12.434286 4.632381 12.921904 11.459047 0.487619 6.826667-4.632381 12.434286-11.459047 12.921905-11.215238 0.487619-22.430476 0.975238-33.889524 0.975238zM326.217143 827.733333c-161.645714 0-288.426667-66.072381-288.426667-150.430476 0-6.826667 5.36381-12.190476 12.190476-12.190476s12.190476 5.36381 12.190477 12.190476c0 68.266667 120.929524 126.049524 264.045714 126.049524 23.649524 0 47.299048-1.462857 69.973333-4.632381 6.826667-1.219048 12.921905 3.900952 13.653334 10.48381s-3.900952 12.921905-10.48381 13.653333c-23.893333 3.169524-48.274286 4.87619-73.142857 4.87619z"/><path d="M326.217143 385.950476c-161.645714 0-288.426667-66.072381-288.426667-150.430476s126.780952-150.430476 288.426667-150.430476S614.64381 151.161905 614.64381 235.52c0 84.601905-126.780952 150.430476-288.426667 150.430476z m0-276.23619C183.100952 109.714286 62.171429 167.497143 62.171429 235.76381s120.929524 126.049524 264.045714 126.049523 264.045714-57.782857 264.045714-126.049523S469.333333 109.714286 326.217143 109.714286zM681.447619 938.666667c-167.984762 0-304.761905-136.777143-304.761905-304.761905s136.777143-304.761905 304.761905-304.761905 304.761905 136.777143 304.761905 304.761905-136.533333 304.761905-304.761905 304.761905z m0-585.142857c-154.575238 0-280.380952 125.805714-280.380952 280.380952s125.805714 280.380952 280.380952 280.380952 280.380952-125.805714 280.380952-280.380952-125.805714-280.380952-280.380952-280.380952z"/><path d="M681.447619 598.064762a11.459048 11.459048 0 0 1-8.533333-3.657143l-59.245715-59.245714c-4.87619-4.87619-4.87619-12.434286 0-17.310476s12.434286-4.87619 17.310477 0l50.468571 50.468571 50.468571-50.468571c4.87619-4.87619 12.434286-4.87619 17.310477 0s4.87619 12.434286 0 17.310476l-59.245715 59.245714a11.459048 11.459048 0 0 1-8.533333 3.657143zM760.685714 628.540952h-158.232381c-6.826667 0-12.190476-5.36381-12.190476-12.190476s5.36381-12.190476 12.190476-12.190476h158.232381c6.826667 0 12.190476 5.36381 12.190476 12.190476s-5.607619 12.190476-12.190476 12.190476zM760.685714 689.249524h-158.232381c-6.826667 0-12.190476-5.36381-12.190476-12.190476s5.36381-12.190476 12.190476-12.190477h158.232381c6.826667 0 12.190476 5.36381 12.190476 12.190477s-5.607619 12.190476-12.190476 12.190476z"/><path d="M681.447619 753.127619c-6.826667 0-12.190476-5.36381-12.190476-12.190476v-155.062857c0-6.826667 5.36381-12.190476 12.190476-12.190476s12.190476 5.36381 12.190476 12.190476v155.062857c0 6.826667-5.36381 12.190476-12.190476 12.190476z"/><path d="M841.630476 777.264762c-2.681905 0-5.36381-0.975238-7.801905-2.681905a12.04419 12.04419 0 0 1-1.706666-17.066667c51.2-62.415238 58.514286-151.161905 18.041905-220.891428-40.228571-69.729524-120.685714-107.76381-200.411429-94.841905a11.946667 11.946667 0 0 1-13.897143-9.99619c-0.975238-6.582857 3.413333-12.921905 9.996191-13.897143 89.478095-14.872381 180.175238 28.281905 225.523809 106.544762 45.348571 78.506667 37.059048 178.468571-20.48 248.685714-2.194286 2.681905-5.607619 4.144762-9.264762 4.144762zM681.935238 853.089524c-77.531429 0-150.918095-41.20381-190.415238-109.470476-45.348571-78.506667-37.059048-178.468571 20.48-248.685715 4.144762-5.12 11.946667-6.095238 17.066667-1.706666 5.12 4.144762 6.095238 11.946667 1.706666 17.066666-51.2 62.415238-58.514286 151.161905-18.041904 220.891429 40.228571 69.729524 120.685714 107.76381 200.411428 94.841905 6.826667-0.975238 12.921905 3.413333 13.897143 9.99619 0.975238 6.582857-3.413333 12.921905-9.99619 13.897143-11.702857 2.194286-23.405714 3.169524-35.108572 3.169524z"/><path d="M477.379048 298.422857a12.312381 12.312381 0 0 1-5.607619-23.161905c22.918095-11.459048 36.571429-25.35619 37.546666-38.278095 0.975238-12.921905-10.971429-24.380952-20.967619-31.451428-38.278095-27.062857-115.809524-41.691429-193.340952-36.571429a12.385524 12.385524 0 0 1-12.921905-11.459048c-0.487619-6.826667 4.632381-12.434286 11.459048-12.921904 83.870476-5.607619 165.790476 10.48381 208.944762 40.96 27.550476 19.504762 32.182857 39.740952 31.207619 53.150476-1.219048 15.60381-10.971429 38.278095-50.956191 58.270476a8.533333 8.533333 0 0 1-5.363809 1.462857zM325.729524 327.92381c-71.68 0-138.48381-15.60381-176.030476-42.179048-27.794286-19.748571-32.182857-39.740952-31.207619-53.150476 1.219048-15.60381 10.971429-38.521905 50.95619-58.270476 6.095238-3.169524 13.409524-0.731429 16.335238 5.363809s0.487619 13.409524-5.363809 16.335238c-22.918095 11.459048-36.571429 25.35619-37.546667 38.278095-0.975238 12.921905 10.971429 24.380952 20.967619 31.451429 38.278095 27.062857 115.809524 41.691429 193.340952 36.571429 6.826667 0 12.434286 4.632381 12.921905 11.459047s-4.632381 12.434286-11.459047 12.921905c-10.971429 0.731429-22.186667 1.219048-32.914286 1.219048z"/>',
+  },
+  "stat-workbuddy": {
+    viewBox: "0 0 1024 1024",
+    body: '<path d="M218.624 1022.976h138.752l-1.024-2.048H189.952c9.216 1.024 18.944 2.048 28.672 2.048z"/><path d="M1021.952 1.024H2.048v1020.416h187.904c-18.944-2.56-36.864-7.168-53.76-14.336-7.168-40.96 0-76.288 19.968-99.328 6.656-7.68 7.168-8.192 5.632-20.992-2.56-24.064-3.584-48.64-2.56-72.704l1.024-18.944-28.16-50.176c-44.032-78.336-72.192-143.872-82.944-194.048-5.632-27.648-5.12-39.936 1.536-48.64 4.096-5.632 18.432-11.264 34.816-14.336 42.496-7.68 134.656-0.512 237.568 17.408l10.752 2.048 23.552-20.992c38.912-34.304 65.024-53.76 112.64-83.456 49.664-31.232 105.984-56.832 168.96-76.8l20.48-6.656 11.264-29.184c39.936-105.472 80.896-182.784 110.08-208.896 10.24-8.704 10.752-9.216 17.92-9.728 11.776-1.024 23.04 4.608 41.472 21.504 43.52 39.424 103.936 120.32 141.312 189.44l14.336 26.624 20.48 10.24 4.608 2.56v155.136c-59.392-58.88-147.456-79.36-226.816-52.224-20.992 7.168-43.52 19.968-88.576 46.08l-259.584 150.016c-45.056 26.112-67.584 38.912-83.968 53.76-67.072 58.88-92.16 152.576-63.488 237.568 7.168 20.992 19.968 43.52 46.08 88.576l12.288 20.992h666.112V1.024z m-397.824 975.36c-25.088 14.336-56.832 5.632-71.168-18.944l-55.808-96.768c-14.336-25.088-5.632-56.832 18.944-71.168 25.088-14.336 56.832-5.632 71.168 18.944l55.808 96.768c14.336 25.088 5.632 56.832-18.944 71.168z m283.136-163.328c-25.088 14.336-56.832 5.632-71.168-18.944l-55.808-96.768c-14.336-25.088-5.632-56.832 18.944-71.168 25.088-14.336 56.832-5.632 71.168 18.944l55.808 96.768c14.336 25.088 5.632 56.832-18.944 71.168z"/>',
+  },
+  "stat-trae": {
+    viewBox: "0 0 1024 1024",
+    body: '<path d="M981.333333 847.061333H176.768v-133.973333H42.666667V176.64h938.666666v670.421333z m-804.565333-133.973333h670.464V310.656H176.768v402.346667zM512 509.781333l-94.848 94.805334-94.805333-94.805334 94.805333-94.805333 94.848 94.805333z m268.16-0.042666l-94.805333 94.805333-94.805334-94.805333 94.805334-94.848 94.805333 94.848z"/>',
+  },
+  // 「最近到期」统计块：日历时钟水印（iconfont 原样引入，靠 fill 上色）
+  "stat-expire": {
+    viewBox: "0 0 1024 1024",
+    body: '<path d="M336.2 145.5h249.1v50H336.2z"/><path d="M852.5 500.1c-12.3-12.3-25.7-23.2-39.9-32.5V205c0-32.8-26.7-59.5-59.5-59.5h-65.6v50h65.6c5.2 0 9.5 4.2 9.5 9.5v107H149.9V205c0-5.2 4.2-9.5 9.5-9.5H234v-50h-74.7c-32.8 0-59.5 26.7-59.5 59.5v541.9c0 32.8 26.7 59.5 59.5 59.5h299.9c10.5 17.5 23.3 33.9 38.1 48.8 47.4 47.4 110.5 73.5 177.5 73.5s130.1-26.1 177.5-73.5S926 744.7 926 677.6c0-67-26.1-130.1-73.5-177.5zM159.3 756.4c-5.2 0-9.5-4.2-9.5-9.5V362h612.7v80.2c-27.7-10.3-57.3-15.7-87.7-15.7-67.1 0-130.1 26.1-177.5 73.5-47.4 47.4-73.5 110.5-73.5 177.5 0 27.2 4.3 53.7 12.5 78.7h-277z m515.6 122.3c-61.9 0-117.4-28.1-154.3-72.3-12.5-15-22.9-31.8-30.7-50-10.3-24.2-16.1-50.8-16.1-78.7 0-110.9 90.2-201.1 201.1-201.1 31.4 0 61.2 7.2 87.7 20.1 18.4 9 35.3 20.6 50 34.5 39 36.7 63.4 88.8 63.4 146.4 0 110.9-90.2 201.1-201.1 201.1z"/><path d="M591 562.8h-37.4v50h39.3c4.8 30.5 18.1 56.1 36.6 72.1-18.4 16-31.8 41.6-36.6 72.1h-39.3v50H796.2v-50h-39.3c-4.8-30.5-18.1-56.1-36.6-72.1 18.4-16 31.8-41.6 36.6-72.1h39.3v-50H591zM643.9 757c5.7-23.9 18.9-39.9 31.1-39.9 12.1 0 25.4 16 31.1 39.9h-62.2z m31-104.3c-12.1 0-25.4-16-31.1-39.9H706c-5.7 23.9-18.9 39.9-31.1 39.9zM285.1 229.1c13.8 0 25-11.2 25-25V124c0-6.9-2.8-13.2-7.3-17.7S292 99 285.1 99c-13.8 0-25 11.2-25 25v80c0 13.9 11.2 25.1 25 25.1zM636.5 229.1c13.8 0 25-11.2 25-25V124c0-6.9-2.8-13.2-7.3-17.7S643.4 99 636.5 99c-13.8 0-25 11.2-25 25v80c0 13.9 11.1 25.1 25 25.1z"/>',
+  },
+};
+
 /** 生成内联 SVG 图标 HTML */
 function svgIcon(name, cls = "") {
+  const fill = FILL_ICONS[name];
+  if (fill) {
+    return `<svg class="icon ${cls}" viewBox="${fill.viewBox}" fill="currentColor" aria-hidden="true">${fill.body}</svg>`;
+  }
   return `<svg class="icon ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
 }
 
@@ -54,7 +86,8 @@ function toast(msg, type = "") {
   const box = document.getElementById("toast-box");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
-  el.innerHTML = `${svgIcon(type === "err" ? "x-circle" : "check-circle")} <span></span>`;
+  const icon = type === "err" ? "x-circle" : type === "warn" ? "clock" : "check-circle";
+  el.innerHTML = `${svgIcon(icon)} <span></span>`;
   el.querySelector("span").textContent = msg;
   box.appendChild(el);
   setTimeout(() => el.remove(), 2600);
@@ -70,6 +103,11 @@ function fmtTime(ts) {
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function shortText(s, n = 60) {
+  s = String(s ?? "").replace(/\s+/g, " ").trim();
+  return s.length > n ? s.slice(0, n) + "…" : s;
 }
 
 /* ---------- 额度可视化工具 ---------- */
@@ -137,6 +175,36 @@ function quotaState(q) {
   if (!q.ok) return { cls: "fail", text: "查询失败", bar: "" };
   const bar = creditBarHtml(q.segments, q.remaining);
   return { cls: "ok", text: `剩余 ${fmtCredits(q.remaining)}`, bar };
+}
+
+/** 秒数转人类可读时长（冷却剩余时间用）。 */
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.ceil(sec));
+  if (sec >= 3600) {
+    const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+    return m ? `${h}小时${m}分` : `${h}小时`;
+  }
+  if (sec >= 60) {
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return s ? `${m}分${s}秒` : `${m}分钟`;
+  }
+  return `${sec}秒`;
+}
+
+/** 账号反代运行态（与 API 反代页账号池同源）：
+    cls 同 account-status 配色（ok/fail/warn/off），short 供行内徽章，long 供悬浮与展开面板。 */
+function proxyStateOf(a) {
+  const px = a.proxy || {};
+  if (!a.enabled) return { cls: "off", short: "已停用", long: "已停用（不参与反代）" };
+  if (a.proxy_enabled === false) return { cls: "off", short: "不反代", long: "未参与反代（可在账号编辑中开启）" };
+  if (px.disabled) return { cls: "fail", short: "登录失效", long: `登录失效：${px.reason || "凭证无效"}，反代不再调度该账号` };
+  if (px.cooling) {
+    const left = px.cooldown_until ? fmtDuration(px.cooldown_until - Date.now() / 1000) : "";
+    return { cls: "warn", short: "冷却中",
+             long: `冷却中：${px.reason || "未知原因"}${left ? `，约 ${left} 后自动恢复` : ""}` };
+  }
+  const busy = px.in_flight > 0 ? `，进行中请求 ${px.in_flight}` : "";
+  return { cls: "ok", short: "可用", long: `反代可用${busy}` };
 }
 
 /** 账号额度详情 HTML（账号行展开面板）。 */
@@ -207,6 +275,22 @@ const CreditTooltip = {
     this.el.style.top = `${Math.max(4, y)}px`;
   },
 };
+
+/* 同步账号签到状态：行内徽章（桌面端显示）+ 展开面板「签到状态」行（移动端收纳处）。
+   行内徽章在触屏/窄屏由 CSS 隐藏，避免挤占账号名；状态文案统一走这里更新。 */
+function applyAccountStatus(node, cls, text) {
+  const badge = node?.querySelector(".account-status");
+  if (badge) {
+    badge.className = `account-status ${cls}`;
+    badge.textContent = text;
+    badge.title = text;
+  }
+  const meta = node?.querySelector(".account-meta-status .meta-status");
+  if (meta) {
+    meta.className = `account-meta-value meta-status ${cls}`;
+    meta.textContent = text;
+  }
+}
 
 /* ---------- 树 ---------- */
 const Tree = {
@@ -281,43 +365,61 @@ const Tree = {
   },
   renderAccount(a) {
     const fullStatus = a.last_status || "";
-    const st = !a.enabled ? `<span class="account-status off">已停用</span>`
-      : fullStatus
-        ? (fullStatus.includes("成功") || fullStatus.includes("已签") || fullStatus.includes("已领")
-          ? `<span class="account-status ok">${esc(fullStatus)}</span>`
-          : `<span class="account-status fail">${esc(fullStatus)}</span>`)
-      : `<span class="account-status off">未签到</span>`;
-    const stHtml = fullStatus ? st.replace('class="account-status', `title="${esc(fullStatus)}" class="account-status`) : st;
+    // 状态：桌面端行内显示文字徽章；触屏/窄屏行内隐藏，收进展开面板（account-meta-status）
+    let stCls, stText;
+    if (!a.enabled) { stCls = "off"; stText = "已停用"; }
+    else if (!fullStatus) { stCls = "warn"; stText = "未签到"; }
+    else if (fullStatus.includes("成功") || fullStatus.includes("已签") || fullStatus.includes("已领")) {
+      stCls = "ok"; stText = fullStatus;
+    } else { stCls = "fail"; stText = fullStatus; }
+    const stHtml = `<span class="account-status ${stCls}" data-status="${esc(stText)}" title="${esc(stText)}">${esc(stText)}</span>`;
+    // 反代状态：与 API 反代页账号池同源；桌面端行内显示短徽章，完整原因/剩余时间在悬浮提示与展开面板
+    const ps = proxyStateOf(a);
+    const psBadge = `<span class="account-proxy ${ps.cls}" title="反代状态：${esc(ps.long)}">${esc(ps.short)}</span>`;
     const toggleIcon = a.enabled ? svgIcon("pause") : svgIcon("power");
     const qs = quotaState(a.quota);
     const detailOpen = this.detailOpen.has(a.id);
+    // 次要信息统一收纳进账号行展开面板；移动端 UID/签到状态也放这里（行内不再显示）
+    const metaRows = [];
+    metaRows.push(`<div class="account-meta-row account-meta-status" title="签到状态"><span class="account-meta-label">签到状态</span><span class="account-meta-value meta-status ${stCls}">${esc(stText)}</span></div>`);
+    metaRows.push(`<div class="account-meta-row account-meta-proxy" title="API 反代状态"><span class="account-meta-label">反代状态</span><span class="account-meta-value meta-status ${ps.cls}">${esc(ps.long)}</span></div>`);
+    if (a.uid) {
+      metaRows.push(`<div class="account-meta-row account-meta-uid" title="账号 UID"><span class="account-meta-label">UID</span><code>${esc(a.uid)}</code></div>`);
+    }
+    if (a.platform === "trae") {
+      // 重置设备号按钮收纳到设备号值右侧（原行内按钮已移除，空出行宽）
+      const dev = a.device_id
+        ? `<code>${esc(a.device_id)}</code>`
+        : `<span class="account-meta-value muted">未生成</span>`;
+      metaRows.push(`<div class="account-meta-row" title="签到设备号"><span class="account-meta-label">设备号</span>${dev}<button class="icon-btn meta-device-reset" title="重置设备号并重试签到" data-reset-device="${a.id}">${svgIcon("refresh")}</button></div>`);
+    }
+    metaRows.push(`<div class="account-meta-row" title="账号添加时间"><span class="account-meta-label">添加时间</span><span class="account-meta-value">${a.created_at ? fmtDateTime(a.created_at) : "—"}</span></div>`);
+    metaRows.push(`<div class="account-meta-row" title="最近签到时间"><span class="account-meta-label">最近签到</span><span class="account-meta-value" data-last-checkin>${a.last_checkin_at ? fmtDateTime(a.last_checkin_at) : "从未签到"}</span></div>`);
     return `
     <div class="tree-node" data-id="${a.id}" data-type="account" data-platform="${a.platform}">
       <div class="tree-row" draggable="true" data-drop="${a.id}" data-row-account="${a.id}" title="点击查看额度详情">
         <span class="tree-caret ${detailOpen ? "" : "collapsed"}">${svgIcon("chevron-down")}</span>
         <span class="platform-icon ${a.platform}">${a.platform === "trae" ? svgIcon("play") : svgIcon("check-shield")}</span>
         <span class="tree-label">
-          <span class="tree-name name-editable" data-rename="${a.id}" data-type="account"
-                title="点击重命名">${esc(a.name)}</span>
-          ${a.uid ? `<span class="muted" style="font-size:12px">${esc(a.uid)}</span>` : ""}
+          <span class="tree-name" title="${esc(a.name)}">${esc(a.name)}</span>
+          ${a.uid ? `<span class="tree-uid" title="${esc(a.uid)}">${esc(a.uid)}</span>` : ""}
 </span>
         ${stHtml}
+        ${psBadge}
         <span class="account-quota">
           ${qs.bar}
           <span class="account-quota-text ${qs.cls}" title="额度">${esc(qs.text)}</span>
-          <button class="icon-btn quota-refresh" title="刷新额度" data-quota-refresh="${a.id}">${svgIcon("refresh")}</button>
+          <button class="icon-btn quota-refresh" title="刷新额度" data-quota-refresh="${a.id}">${svgIcon("refresh-fill")}</button>
         </span>
-        <span class="account-time">${fmtTime(a.last_checkin_at)}</span>
         <span class="tree-actions">
           <button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>
-          ${a.platform === "trae" ? `<button class="icon-btn" title="重置设备号并重试签到" data-reset-device="${a.id}">${svgIcon("refresh")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
           <button class="icon-btn" title="${a.enabled ? "停用" : "启用"}" data-toggle-enable="${a.id}" data-enabled="${a.enabled}">${toggleIcon}</button>
           <button class="icon-btn danger" title="删除" data-delaccount="${a.id}">${svgIcon("trash")}</button>
         </span>
       </div>
       <div class="tree-account-detail ${detailOpen ? "" : "collapsed-detail"}">
-        ${a.platform === "trae" && a.device_id ? `<div class="device-info-row" title="签到设备号"><span class="device-info-label">设备号</span><code>${esc(a.device_id)}</code></div>` : ""}
+        <div class="account-meta">${metaRows.join("")}</div>
         ${quotaDetailHtml(a)}
       </div>
     </div>`;
@@ -432,16 +534,17 @@ const Tree = {
     root.querySelectorAll("[data-checkin]").forEach((el) => {
       el.onclick = async (ev) => {
         ev.stopPropagation();
-        const row = el.closest(".tree-node");
-        const statusEl = row?.querySelector(".account-status");
-        const old = statusEl?.textContent;
-        if (statusEl) { statusEl.className = "account-status off"; statusEl.textContent = "签到中…（限流会自动重试，约 1-2 分钟）"; }
+        const node = el.closest(".tree-node");
+        const badge = node?.querySelector(".account-status");
+        const old = badge?.dataset.status || badge?.textContent || "";
+        const oldCls = badge ? [...badge.classList].find(c => c !== "account-status") || "off" : "off";
+        applyAccountStatus(node, "warn", "签到中…（限流会自动重试，约 1-2 分钟）");
         try {
           await api(`/api/checkin/run/${el.dataset.checkin}`, { method: "POST" });
-          this.pollAccount(el.dataset.checkin, statusEl, old);
+          this.pollAccount(el.dataset.checkin, node, old, oldCls);
         } catch (e) {
           toast(e.message, "err");
-          if (statusEl && old != null) { statusEl.textContent = old; }
+          if (node && old) applyAccountStatus(node, oldCls, old);
         }
       };
     });
@@ -490,23 +593,23 @@ const Tree = {
     }
     this.load();
   },
-  async pollAccount(accountId, statusEl, oldText) {    const deadline = Date.now() + 180000;  // 最多等 3 分钟
+  async pollAccount(accountId, node, oldText, oldCls) {
+    const deadline = Date.now() + 180000;  // 最多等 3 分钟
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 5000));
       try {
         const res = await api(`/api/accounts/${accountId}/status`);
         if (res.checking) continue;           // 仍在执行
-        if (statusEl && res.last_status) {
-          statusEl.textContent = res.last_status;
-          statusEl.className = "account-status " + (res.ok ? "ok" : "fail");
-          const t = statusEl.closest(".tree-row")?.querySelector(".account-time");
-          if (t && res.last_checkin_at) t.textContent = fmtTime(res.last_checkin_at);
+        if (node && res.last_status) {
+          applyAccountStatus(node, res.ok ? "ok" : "fail", res.last_status);
+          const t = node.querySelector("[data-last-checkin]");
+          if (t && res.last_checkin_at) t.textContent = fmtDateTime(res.last_checkin_at);
           toast(res.ok ? "签到成功" : "签到未成功", res.ok ? "ok" : "");
         }
         return;
       } catch (e) { /* 轮询失败继续 */ }
     }
-    if (statusEl && oldText != null) statusEl.textContent = oldText;
+    if (node && oldText) applyAccountStatus(node, oldCls || "off", oldText);
   },
   async runAll(btn) {
     btn.disabled = true;
@@ -616,6 +719,17 @@ const AddModal = {
     sel.onchange = () => this.syncOAuthButton();
     this.syncOAuthButton();
   },
+  // 备注名跟随所选平台预填前缀（WorkBuddy- / Trae-）：
+  // 未填或只留前缀时替换为新前缀；已带旧前缀的自定义后缀保留，纯自定义名不动
+  syncNamePrefix(platform) {
+    const input = document.getElementById("add-name");
+    if (!input) return;
+    const cur = input.value.trim();
+    const newPrefix = `${PLATFORM_LABEL[platform]}-`;
+    if (!cur) { input.value = newPrefix; return; }
+    const hit = Object.values(PLATFORM_LABEL).find((l) => cur.startsWith(`${l}-`));
+    if (hit) input.value = newPrefix + cur.slice(hit.length + 1);
+  },
   close() {
     document.getElementById("modal-add").hidden = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
@@ -661,6 +775,7 @@ const AddModal = {
     const btn = document.getElementById("add-oauth-btn");
     const label = document.getElementById("add-oauth-label");
     if (!btn || !label) return;
+    if (platform) this.syncNamePrefix(platform);
     btn.classList.toggle("btn-workbuddy", platform !== "trae");
     btn.classList.toggle("btn-trae", platform === "trae");
     label.textContent = `${PLATFORM_LABEL[platform] || ""} 授权添加`;
@@ -732,12 +847,14 @@ const AddModal = {
   async saveAccount(platform, uid, credentials) {
     // 用发起授权时校正过的分组（flow.group），避免用户中途改下拉导致跨平台
     const group = this.flow?.group || `root:${platform}`;
-    const name = this.flow?.name || "";
+    // 只填了平台前缀（或留空）→ 后缀用账号 UID 补全；填了自定义名则原样使用
+    const prefix = `${PLATFORM_LABEL[platform]}-`;
+    const typed = (this.flow?.name || "").trim();
+    const name = typed && typed !== prefix ? typed : prefix + (uid || "");
     try {
       const res = await api("/api/accounts", {
         method: "POST",
-        body: { platform, name: name || `${PLATFORM_LABEL[platform]}-${uid}`, uid,
-                group_id: group, credentials },
+        body: { platform, name, uid, group_id: group, credentials },
       });
       toast("账号添加成功，正在执行首次签到…", "ok");
       // 后端已自动触发首次签到；弹窗保持在「签到中」状态直到出结果
@@ -1173,19 +1290,55 @@ const Settings = {
     try {
       const res = await api("/api/settings");
       document.getElementById("schedule-input").value = res.schedule;
+      document.getElementById("offset-input").value = res.offset || 0;
+      this.renderPreview(res);
     } catch (e) {}
   },
   preset(expr) { document.getElementById("schedule-input").value = expr; },
+  presetOffset(min) { document.getElementById("offset-input").value = min; },
+  /** 展示「下次执行」提示；带随机偏移时同时显示随机到的偏移量。 */
+  renderPreview(res) {
+    const el = document.getElementById("settings-preview");
+    if (!el) return;
+    if (!res || !res.next_run) { el.textContent = ""; return; }
+    if (!res.has_enabled_accounts) {
+      el.textContent = "暂无启用账号，到达时间也不会触发签到";
+      return;
+    }
+    const next = fmtDateTime(res.next_run);
+    if (res.pending) {
+      el.textContent = `今日计划时间（${next}）已到，即将自动执行`;
+      return;
+    }
+    const fmtShift = (shift) => {
+      if (!shift) return "";
+      return `（随机${shift < 0 ? "提前" : "延后"} ${Math.abs(shift)} 分钟）`;
+    };
+    // 用时间戳比较判断 next_run 落在今天还是明天，分别展示对应的随机量
+    const isToday = res.today_target != null && res.next_run === res.today_target;
+    const isTomorrow = res.tomorrow != null && res.next_run === res.tomorrow;
+    let text = `下次自动签到：${next}`;
+    if (isToday) text += fmtShift(res.today_shift);
+    else if (isTomorrow) text += fmtShift(res.tomorrow_shift);
+    if (isToday && res.tomorrow) {
+      text += ` · 明日约 ${fmtDateTime(res.tomorrow)}${fmtShift(res.tomorrow_shift)}`;
+    }
+    el.textContent = text;
+  },
   async save() {
     const expr = document.getElementById("schedule-input").value.trim();
+    const offset = document.getElementById("offset-input").value.trim();
     try {
-      await api("/api/settings", { method: "POST", body: { schedule: expr } });
+      const res = await api("/api/settings", {
+        method: "POST", body: { schedule: expr, offset: offset === "" ? 0 : offset },
+      });
       toast("已保存，下次将按新时间执行", "ok");
+      this.renderPreview(res);
     } catch (e) { toast(e.message, "err"); }
   },
 };
 
-/* ---------- 数据导入 / 导出（仅管理员） ---------- */
+/* ---------- 数据导入 / 导出（所有登录用户可用） ---------- */
 const Backup = {
   files: [],
   async exportData(btn) {
@@ -1218,7 +1371,7 @@ const Backup = {
     if (!this.files.length) return;
     const names = this.files.map((f) => f.name).join("、");
     const replace = document.getElementById("backup-replace").checked;
-    if (replace && !confirm(`⚠️ 覆盖导入将先清空现有全部账号与分组，然后导入：\n${names}\n\n确定继续？`)) {
+    if (replace && !confirm(`⚠️ 覆盖导入将先清空你名下的全部账号与分组，然后导入：\n${names}\n\n确定继续？`)) {
       input.value = ""; this.files = []; return;
     }
     if (!replace && !confirm(`确定导入以下文件？\n${names}`)) {
@@ -1330,7 +1483,7 @@ const Quota = {
       this.renderSummary(res.summary);
       return res;
     } catch (e) {
-      summaryEl.innerHTML = `<div class="quota-stat"><div class="quota-stat-label">可用总积分</div><div class="quota-stat-value quota-stat-value-sm">${esc(e.message)}</div></div>`;
+      summaryEl.innerHTML = `<div class="quota-stat stat-total"><div class="stat-bg">${svgIcon("stat-points")}</div><div class="quota-stat-label">可用总积分</div><div class="quota-stat-value quota-stat-value-sm">${esc(e.message)}</div></div>`;
       return null;
     }
   },
@@ -1343,21 +1496,25 @@ const Quota = {
     if (s.expired_count) warn.push(`${s.expired_count} 个账号登录失效`);
     if (s.unlimited_count) warn.push(`${s.unlimited_count} 个企业账号不限量`);
     el.innerHTML = `
-      <div class="quota-stat">
+      <div class="quota-stat stat-total">
+        <div class="stat-bg">${svgIcon("stat-points")}</div>
         <div class="quota-stat-label">${svgIcon("coins")} 可用总积分</div>
         <div class="quota-stat-value">${fmtCredits(s.total)}</div>
       </div>
-      <div class="quota-stat">
-        <div class="quota-stat-label">${svgIcon("check-shield")} WorkBuddy</div>
+      <div class="quota-stat stat-workbuddy">
+        <div class="stat-bg">${svgIcon("stat-workbuddy")}</div>
+        <div class="quota-stat-label">${svgIcon("stat-workbuddy")} WorkBuddy</div>
         <div class="quota-stat-value">${fmtCredits(s.workbuddy)}</div>
       </div>
-      <div class="quota-stat">
-        <div class="quota-stat-label">${svgIcon("play")} Trae</div>
+      <div class="quota-stat stat-trae">
+        <div class="stat-bg">${svgIcon("stat-trae")}</div>
+        <div class="quota-stat-label">${svgIcon("stat-trae")} Trae</div>
         <div class="quota-stat-value">${fmtCredits(s.trae)}</div>
         ${traeSplit}
       </div>
-      <div class="quota-stat">
-        <div class="quota-stat-label">${svgIcon("clock")} 最近到期</div>
+      <div class="quota-stat stat-expire">
+        <div class="stat-bg">${svgIcon("stat-expire")}</div>
+        <div class="quota-stat-label">${svgIcon("stat-expire")} 最近到期</div>
         <div class="quota-stat-value quota-stat-value-sm">${fmtDateTime(s.earliest_expire)}</div>
         ${warn.length ? `<div class="quota-stat-sub warn">${esc(warn.join(" · "))}</div>` : ""}
       </div>`;
@@ -1459,6 +1616,7 @@ const ApiKeys = {
   openCreate() {
     this.createdKey = "";
     document.getElementById("apikey-name").value = "";
+    document.getElementById("apikey-custom").value = "";
     document.getElementById("apikey-created").hidden = true;
     document.getElementById("apikey-modal-title").textContent = "新建 API Key";
     document.getElementById("modal-apikey").hidden = false;
@@ -1467,8 +1625,14 @@ const ApiKeys = {
   async save() {
     const name = document.getElementById("apikey-name").value.trim();
     if (!name) { toast("请填写名称", "err"); return; }
+    const custom = document.getElementById("apikey-custom").value.trim();
+    if (custom && !/^sk-[A-Za-z0-9_-]{8,64}$/.test(custom)) {
+      toast("自定义 Key 需以 sk- 开头，后缀为 8~64 位字母、数字、_ 或 -", "err");
+      return;
+    }
     try {
-      const res = await api("/api/apikeys", { method: "POST", body: { name } });
+      const res = await api("/api/apikeys", {
+        method: "POST", body: custom ? { name, key: custom } : { name } });
       this.createdKey = res.key.key;
       document.getElementById("apikey-value-text").textContent = this.createdKey;
       document.getElementById("apikey-created").hidden = false;
@@ -1483,10 +1647,9 @@ const ApiKeys = {
   },
 };
 
-/* ---------- 账号池状态 + 调用日志 ---------- */
+/* ---------- 调用日志 ---------- */
 const ProxyLogs = {
   async load() {
-    this.loadPool();
     this.loadLogs();
   },
   copyBase() {
@@ -1566,32 +1729,6 @@ const ProxyLogs = {
     catch (e) { toast(e.message, "err"); }
     finally { if (btn) btn.disabled = false; }
   },
-  async loadPool() {
-    const el = document.getElementById("pool-status");
-    if (!el) return;
-    try {
-      const res = this.lastStatus || await api("/api/proxy/status");
-      this.lastStatus = res;
-      if (!res.accounts.length) {
-        el.innerHTML = `<div class="muted">没有账号参与反代，请在账号管理中启用账号。</div>`;
-        return;
-      }
-      el.innerHTML = res.accounts.map((a) => {
-        let state = '<span class="tag ok">可用</span>';
-        if (!a.enabled) state = '<span class="tag">已停用</span>';
-        else if (a.disabled) state = `<span class="tag fail">登录失效</span>`;
-        else if (a.cooling) state = `<span class="tag fail">冷却中：${esc(a.reason || "")}</span>`;
-        return `<div class="pool-item">
-          <span class="platform-icon ${a.platform}">${a.platform === "trae" ? svgIcon("play") : svgIcon("check-shield")}</span>
-          <span class="pool-name">${esc(a.name)}</span>
-          <span class="muted">剩余 ${fmtCredits(a.remaining)}</span>
-          <span class="pool-state">${state}</span>
-        </div>`;
-      }).join("");
-    } catch (e) {
-      el.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
-    }
-  },
 _logPage: 1,
 	  _logPageSize: 20,
 	  async loadLogs() {
@@ -1614,7 +1751,7 @@ _logPage: 1,
 	          <td>${l.stream ? "流式" : "非流式"}</td>
 	          <td>${l.status === "ok"
 	            ? `<span class="tag ok">成功${l.completion_tokens != null ? ` · ${l.completion_tokens} tok` : ""}</span>`
-	            : `<span class="tag fail" title="${esc(l.error || "")}">失败</span>`}</td>
+	            : `<span class="tag fail tag-reason" title="${esc(l.error || "")}">失败${l.error ? ` · ${esc(shortText(l.error))}` : ""}</span>`}</td>
 	        </tr>`).join("");
 	      const totalPages = Math.ceil(res.total / res.page_size) || 1;
 	      if (pag) this._renderPagination(pag, res.page, totalPages);

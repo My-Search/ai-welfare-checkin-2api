@@ -1,4 +1,4 @@
-"""签到执行服务：对单个/全部账号执行签到并记录结果。"""
+"""签到执行服务：对单个/全部账号执行签到并记录结果（按用户隔离）。"""
 import json
 import threading
 import time
@@ -8,7 +8,8 @@ from ..clients.base import BaseClient
 from ..clients.trae import TraeClient
 from ..clients.workbuddy import WorkBuddyClient
 
-# 同一时间只允许一个签到任务在跑（避免定时任务与手动触发叠加）
+# 同一时间只允许一个签到任务在跑（避免定时任务与手动触发叠加）。
+# 全局锁：所有用户共用，跨用户串行以降低平台风控风险。
 _lock = threading.Lock()
 
 # 正在执行签到/最近完成的账号：account_id -> {"checking": bool, "ts": float}
@@ -27,9 +28,10 @@ def account_checking(account_id: str) -> bool:
 def make_client(account: dict) -> BaseClient:
     """根据账号构造客户端；凭证刷新时自动写回数据库。"""
     aid = account["id"]
+    uid = account["user_id"]
 
     def on_change(cred: dict):
-        db.update_account(aid, credentials=cred)
+        db.update_account(aid, uid, credentials=cred)
 
     return CLIENTS[account["platform"]](json.loads(account["credentials"]), on_change)
 
@@ -52,43 +54,68 @@ def checkin_account(account: dict) -> dict:
     status = str(res.get("status", "未知"))
     credits = str(res.get("credits") or "")
     db.set_account_result(account["id"], ok, status, credits)
-    db.add_log(account["id"], account["name"], account["platform"],
-               status, credits, ok, detail="")
+    db.add_log(account["user_id"], account["id"], account["name"],
+               account["platform"], status, credits, ok, detail="")
     if ok:
         # 签到成功后顺带刷新额度快照（best-effort，失败不影响签到结果）
         try:
             from . import quota_service  # 延迟导入避免循环依赖
-            quota_service.refresh_account_quota(db.get_account(account["id"]))
+            quota_service.refresh_account_quota(account)
         except Exception:
             pass
     return {"ok": ok, "status": status, "credits": credits}
 
 
-def run_checkin_all(account_ids: list[str] | None = None) -> list[dict]:
-    """串行签到所有（或指定）启用的账号。"""
+def try_acquire() -> bool:
+    """尝试取得签到执行权（非阻塞）。调度器用：占用中则本轮不触发、稍后重试。"""
+    return _lock.acquire(blocking=False)
+
+
+def release() -> None:
+    """释放签到执行权（与 try_acquire 配对使用）。"""
+    _lock.release()
+
+
+def run_checkin_all_locked(user_id: str,
+                           account_ids: list[str] | None = None) -> list[dict]:
+    """串行签到**该用户**全部（或指定）启用的账号。**调用方须已持有执行权**。"""
+    results = []
+    for a in db.list_accounts(user_id):
+        if account_ids is not None and a["id"] not in account_ids:
+            continue
+        if not a["enabled"]:
+            continue
+        r = checkin_account(a)
+        results.append({"id": a["id"], "name": a["name"],
+                        "platform": a["platform"], **r})
+        # 账号间稍微错开，降低风控风险
+        time.sleep(1)
+    return results
+
+
+def run_checkin_all(account_ids: list[str] | None = None,
+                    user_id: str = "") -> list[dict]:
+    """串行签到该用户全部（或指定）启用的账号。"""
+    if not user_id:
+        raise RuntimeError("缺少用户上下文")
     if not _lock.acquire(blocking=False):
         raise RuntimeError("已有签到任务在执行中，请稍后再试")
     try:
-        results = []
-        for a in db.list_accounts():
-            if account_ids is not None and a["id"] not in account_ids:
-                continue
-            if not a["enabled"]:
-                continue
-            r = checkin_account(a)
-            results.append({"id": a["id"], "name": a["name"],
-                            "platform": a["platform"], **r})
-            # 账号间稍微错开，降低风控风险
-            time.sleep(1)
-        return results
+        return run_checkin_all_locked(user_id, account_ids)
     finally:
         _lock.release()
 
 
-def run_account_async(account_id: str) -> None:
-    """后台线程执行单个账号签到。"""
+def run_account_async(account_id: str, user_id: str) -> None:
+    """后台线程执行单个账号签到（仅当账号属于该用户）。
+
+    与「全部签到」/保活巡检共用同一把执行权：等待期间不标记「签到中」，
+    排到自己才开始，避免同账号 token 刷新与保活巡检并发轮换 refreshToken。
+    """
     def _worker():
-        a = db.get_account(account_id)
-        if a:
+        a = db.get_account(account_id, user_id)
+        if not a:
+            return
+        with _lock:
             checkin_account(a)
     threading.Thread(target=_worker, daemon=True).start()

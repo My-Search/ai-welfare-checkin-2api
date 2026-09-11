@@ -1,25 +1,29 @@
-"""数据导入/导出 API（仅管理员）。
+"""数据导入/导出 API（所有登录用户可用，只操作自己的数据）。
 
-- GET  /api/backup/export  → 下载兼容 9router 的 JSON 备份
-- POST /api/backup/import  → 导入 JSON（本系统 / 9router / 裸凭证）
+- GET  /api/backup/export  → 下载兼容 9router 的 JSON 备份（仅本人账号与分组）
+- POST /api/backup/import  → 导入 JSON（本系统 / 9router / 裸凭证），写入本人名下
+
+权限说明：本系统登录即可操作账号（增删签到、反代 Key 等），导入/导出同样
+对所有登录用户开放；仅「用户管理」保留管理员限制。备份文件含账号凭证，
+前端与文档均已提醒妥善保管。
 """
 import json
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
-from ..core.auth import require_admin
+from ..core.auth import require_user
 from ..services import backup_service
 
-router = APIRouter(prefix="/api/backup", dependencies=[Depends(require_admin)])
+router = APIRouter(prefix="/api/backup", dependencies=[Depends(require_user)])
 
 MAX_FILES = 50
 MAX_FILE_BYTES = 8 * 1024 * 1024  # 单文件 8MB
 
 
 @router.get("/export")
-async def export_data(user=Depends(require_admin)):
-    payload = backup_service.export_backup()
+async def export_data(user=Depends(require_user)):
+    payload = backup_service.export_backup(user["id"])
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     filename = backup_service.export_filename()
     return Response(
@@ -33,7 +37,7 @@ async def export_data(user=Depends(require_admin)):
 
 
 @router.post("/import")
-async def import_data(body: dict, user=Depends(require_admin)):
+async def import_data(body: dict, user=Depends(require_user)):
     raw_files = body.get("files")
     if not isinstance(raw_files, list) or not raw_files:
         raise HTTPException(400, "请至少选择一个备份文件")
@@ -63,5 +67,5 @@ async def import_data(body: dict, user=Depends(require_admin)):
     if mode == "replace" and not body.get("confirm"):
         raise HTTPException(400, "覆盖导入需要确认（confirm=true）")
 
-    result = backup_service.import_payloads(files, mode=mode)
+    result = backup_service.import_payloads(files, mode=mode, user_id=user["id"])
     return result

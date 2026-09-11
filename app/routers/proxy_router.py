@@ -1,7 +1,9 @@
 """OpenAI 兼容反代接口（``/v1/*``）。
 
 鉴权：``Authorization: Bearer sk-...``（或 ``x-api-key``），Key 存 api_keys 表。
-``PROXY_REQUIRE_KEY=false`` 时跳过校验（本机调试）。
+Key 归属决定账号池：每个 Key 只能调度**创建它的用户**的账号（多用户隔离）。
+``PROXY_REQUIRE_KEY=false`` 时可不带 Key 访问，但这种请求无法确定账号归属，
+会返回 401（若带了 Key 则照常按 Key 归属调度）。
 """
 import json
 
@@ -34,11 +36,11 @@ def extract_api_key(authorization: str | None, x_api_key: str | None) -> str | N
 
 async def require_api_key(authorization: str | None = Header(default=None),
                           x_api_key: str | None = Header(default=None)):
-    """校验反代 API Key，返回 Key 记录（或 None 表示免鉴权模式）。"""
+    """校验反代 API Key，返回 Key 记录（含 user_id，决定可调度哪些账号）。"""
     key = extract_api_key(authorization, x_api_key)
     if not config.PROXY_REQUIRE_KEY:
-        record = db.find_api_key_by_value(key) if key else None
-        return record
+        # 免鉴权模式：带了 Key 仍按其归属调度；不带 Key 返回 None（路由侧拒绝）
+        return db.find_api_key_by_value(key) if key else None
     if not key:
         raise HTTPException(401, "缺少 API Key")
     record = db.find_api_key_by_value(key)
@@ -58,11 +60,15 @@ def _error(message: str, status: int, code: str = "api_error") -> JSONResponse:
 @router.get("/models")
 @root_router.get("/models")
 async def list_models(key=Depends(require_api_key)):
+    if not key or not key.get("user_id"):
+        return _error("需要有效的 API Key（反代按 Key 归属调度账号）", 401,
+                      "invalid_api_key")
+    uid = key["user_id"]
     # 两个平台都走动态拉取（带 1h 缓存 / 5min 负缓存，失败回退静态表）；
     # 动态拉取涉及同步网络 IO，放线程池避免阻塞事件循环。
     for platform in (catalog.WORKBUDDY, catalog.TRAE):
-        await run_in_threadpool(catalog.dynamic_models, platform)
-    return {"object": "list", "data": catalog.openai_model_list()}
+        await run_in_threadpool(catalog.dynamic_models, uid, platform)
+    return {"object": "list", "data": catalog.openai_model_list(uid)}
 
 
 @router.post("/chat/completions")

@@ -153,6 +153,8 @@ a { color: var(--primary); text-decoration: none; }
   min-width: 0;
 }
 .tree-row:hover { background: #f2f5fb; }
+/* 账号行与平台行整行可点击（展开/收起），鼠标显示为手型 */
+.tree-row[data-row-account], .tree-row.platform-row { cursor: pointer; }
 .tree-row.drop-target { background: #e5edff; outline: 1.5px dashed var(--primary); }
 .tree-row > .tree-actions { flex-shrink: 0; }
 .tree-caret {
@@ -164,8 +166,13 @@ a { color: var(--primary); text-decoration: none; }
 .tree-caret.leaf-hidden { visibility: hidden; }
 .tree-children { margin-left: 22px; border-left: 1px dashed var(--border); padding-left: 8px; min-width: 0; }
 .tree-children.collapsed-tree { display: none; }
-.tree-label { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
-.tree-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* flex-shrink: 100 → 空间不足时整个名称区先压缩（名称再内部先省略），
+   右侧状态/额度最后才被压缩，避免额度文字先被截断成残骸。 */
+.tree-label { display: flex; align-items: center; gap: 8px; flex: 1 100 auto; min-width: 76px; }
+/* 名称内部优先压缩（999），下限 48px 兜底（约 4 字符+省略号），把空间让给右侧额度 */
+.tree-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 999 auto; min-width: 48px; }
+/* UID 在名称之后压缩；下限 56px 保证省略号下还能辨认，避免只剩一两位数字的残骸 */
+.tree-uid { font-size: 12px; color: var(--muted); flex: 0 4 auto; min-width: 56px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-name.name-editable { cursor: pointer; }
 .tree-name.name-editable:hover { color: var(--primary); }
 .platform-icon {
@@ -189,15 +196,26 @@ a { color: var(--primary); text-decoration: none; }
 .icon-btn.danger:hover { color: var(--err); background: #fdecec; }
 
 .account-status {
-  font-size: 11px; border-radius: 10px; padding: 2px 8px; flex-shrink: 0;
-  width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11px; border-radius: 10px; padding: 2px 8px;
+  width: 140px; min-width: 36px; flex-shrink: 1;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   text-align: center;
 }
 .account-status.ok { background: #e5f7eb; color: var(--ok); }
 .account-status.fail { background: #fdecec; color: var(--err); }
+.account-status.warn { background: #fdf3e0; color: var(--warn); }
 .account-status.off { background: #f0f2f8; color: var(--muted); }
+/* 反代运行状态徽章（与反代页账号池同源）：可用/冷却中/登录失效/不反代 */
+.account-proxy {
+  font-size: 11px; border-radius: 10px; padding: 2px 8px; flex-shrink: 0;
+  max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-align: center;
+}
+.account-proxy.ok { background: #e5f7eb; color: var(--ok); }
+.account-proxy.fail { background: #fdecec; color: var(--err); }
+.account-proxy.warn { background: #fdf3e0; color: var(--warn); }
+.account-proxy.off { background: #f0f2f8; color: var(--muted); }
 .account-credits { font-size: 12px; color: var(--muted); flex-shrink: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.account-time { font-size: 11px; color: var(--muted); flex-shrink: 0; }
 .dragging { opacity: .4; }
 
 /* ---- 额度可视化 ---- */
@@ -214,9 +232,10 @@ a { color: var(--primary); text-decoration: none; }
 .credit-segment.within3 { background: rgba(217,119,6,.85); }
 .credit-segment.within1 { background: #dc2626; }
 
-.account-quota { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; width: 190px; }
-.account-quota .credit-bar { width: 70px; flex-shrink: 0; }
-.account-quota-text { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 可压缩但 min-width:auto（默认）保证不低于内容宽，文字/刷新按钮不会被压出重叠 */
+.account-quota { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; width: 190px; }
+.account-quota .credit-bar { width: 70px; min-width: 0; flex: 0 1 70px; }
+.account-quota-text { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex-shrink: 0; }
 .account-quota-text.ok { color: var(--text); }
 .account-quota-text.off, .account-quota-text.fail { color: var(--muted); }
 .account-quota-text.expired { color: var(--err); }
@@ -224,6 +243,11 @@ a { color: var(--primary); text-decoration: none; }
 .quota-refresh { opacity: 0; transition: opacity .15s; }
 .tree-row:hover .quota-refresh { opacity: .6; }
 .quota-refresh:hover { opacity: 1; }
+/* 触屏设备没有 hover：额度刷新按钮直接常显，避免"找不到刷新入口" */
+@media (hover: none) {
+  .quota-refresh { opacity: .6; }
+  .quota-refresh:active { opacity: 1; }
+}
 
 .credit-tooltip {
   position: fixed; z-index: 400; min-width: 170px; max-width: 280px; padding: 8px 10px;
@@ -237,7 +261,15 @@ a { color: var(--primary); text-decoration: none; }
   display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 12px; margin-bottom: 16px;
 }
-.quota-stat { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; min-width: 0; }
+.quota-stat { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; min-width: 0; position: relative; overflow: hidden; }
+/* 统计块装饰水印图标（高度占块 70%、上下居中、靠右留边；stat-bg 用 color 上色，svgIcon 输出 currentColor 填充） */
+.stat-bg { position: absolute; right: 12px; top: 50%; height: 70%; aspect-ratio: 1 / 1; transform: translateY(-50%); opacity: .14; pointer-events: none; }
+.stat-bg svg { display: block; width: 100%; height: 100%; }
+.stat-total .stat-bg { color: var(--warn); }
+.stat-workbuddy .stat-bg { color: var(--workbuddy); }
+.stat-trae .stat-bg { color: #2ccf7a; }  /* Trae 图标原色（品牌绿） */
+.stat-trae .quota-stat-label .icon { color: #2ccf7a; }  /* Trae 实心 logo 用品牌绿，避免默认主题蓝走样 */
+.stat-expire .stat-bg { color: var(--primary); }  /* 最近到期：沿用默认主题蓝 */
 .quota-stat-label { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .quota-stat-label .icon { width: 14px; height: 14px; color: var(--primary); }
 .quota-stat-value { font-size: 24px; font-weight: 600; margin-top: 6px; font-variant-numeric: tabular-nums; }
@@ -286,17 +318,23 @@ a { color: var(--primary); text-decoration: none; }
 	.tree-account-detail .quota-card-bar { margin-bottom: 4px; }
 	.tree-account-detail .quota-seg-list { margin-top: 8px; }
 	.tree-account-detail .quota-card-hint { padding: 2px 0; }
-	.device-info-row {
-	  display: flex; align-items: center; gap: 8px;
-	  padding: 6px 0 8px; margin-bottom: 6px;
-	  border-bottom: 1px solid #eef1f7; font-size: 12.5px;
+	.account-meta {
+	  display: flex; flex-wrap: wrap; gap: 4px 20px;
+	  padding: 2px 0 8px; margin-bottom: 8px;
+	  border-bottom: 1px solid #eef1f7;
 	}
-	.device-info-label { color: var(--muted); font-size: 12px; }
-	.device-info-row code {
+	.account-meta-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; min-width: 0; }
+	.account-meta-label { color: var(--muted); font-size: 12px; flex-shrink: 0; }
+	.account-meta-value { color: var(--text); font-variant-numeric: tabular-nums; }
+	.account-meta-row code {
 	  font-family: ui-monospace, Consolas, "Courier New", monospace;
 	  font-size: 12.5px; background: #eef1f7; border-radius: 5px;
 	  padding: 2px 8px; color: var(--text);
 	}
+	/* 设备号右侧的「重置设备号并重试签到」按钮：常显、随文字大小、带悬停反馈 */
+	.meta-device-reset { padding: 3px; margin-left: -2px; opacity: .7; transition: opacity .15s; }
+	.meta-device-reset .icon { width: 13px; height: 13px; }
+	.meta-device-reset:hover { opacity: 1; background: #e6eaf4; color: var(--primary); }
 	.quota-detail-updated { font-size: 11px; color: var(--muted); margin-bottom: 2px; line-height: 1.6; }
 
 /* ---- API 反代页 ---- */
@@ -316,13 +354,6 @@ a { color: var(--primary); text-decoration: none; }
 .proxy-curl .hl { color: #7ea2ff; }
 .apikey-value { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 .apikey-value code { flex: 1; min-width: 0; word-break: break-all; }
-.pool-status { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-.pool-item {
-  display: flex; align-items: center; gap: 9px; font-size: 13px;
-  background: #f7f9fc; border: 1px solid var(--border); border-radius: 9px; padding: 8px 12px;
-}
-.pool-name { font-weight: 500; }
-.pool-state { margin-left: auto; }
 
 /* ---- 可用模型（反代页） ---- */
 .model-catalog { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
@@ -355,6 +386,8 @@ a { color: var(--primary); text-decoration: none; }
 .tag.trae { background: #fdeaea; color: var(--trae); }
 .tag.ok { background: #e5f7eb; color: var(--ok); }
 .tag.fail { background: #fdecec; color: var(--err); }
+/* 最近调用：失败原因直接拼在标签里，超长时省略号截断，完整原因看悬停提示 */
+.tag-reason { display: inline-block; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .empty { text-align: center; color: var(--muted); padding: 26px 0 !important; }
 
 /* ---- pagination ---- */
@@ -497,6 +530,7 @@ a { color: var(--primary); text-decoration: none; }
 .toast .icon { width: 15px; height: 15px; flex-shrink: 0; }
 .toast.ok { background: var(--ok); }
 .toast.err { background: var(--err); }
+.toast.warn { background: var(--warn); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-8px); } }
 .notice { border-radius: 10px; padding: 10px 14px; font-size: 13px; margin-bottom: 12px; text-align: left; display: flex; align-items: flex-start; gap: 7px; line-height: 1.65; }
 .notice .notice-icon { width: 14px; height: 14px; margin-top: 3px; flex-shrink: 0; }
@@ -536,8 +570,9 @@ a { color: var(--primary); text-decoration: none; }
   .account-quota .credit-bar { display: none; }
   .account-quota-text { font-size: 11px; }
   .account-credits { max-width: 90px; font-size: 11px; }
-  .account-time { font-size: 10px; }
   .tree-actions .icon-btn { padding: 3px; }
+  /* 窄屏/移动端：额度刷新按钮常显（无需鼠标悬停） */
+  .quota-refresh { opacity: .6; }
 
   /* 额度总览 */
   .quota-summary { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
@@ -606,14 +641,21 @@ a { color: var(--primary); text-decoration: none; }
   .tree-name { font-size: 13px; }
   .tree-children { margin-left: 10px; padding-left: 4px; }
 
-  /* 账号行——隐藏次要信息 */
+  /* 账号行——精简：UID 收进展开面板；额度文字保留（名称会先省略，不会被挤成残骸） */
   .account-status { min-width: 0; max-width: 70px; font-size: 10px; padding: 0 5px; line-height: 1.8; }
-  .account-quota { min-width: 0; max-width: 90px; }
-  .account-quota-text { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55px; }
-  .account-quota .quota-refresh { width: 20px; height: 20px; }
-  .account-time { display: none; }
-  .tree-row .tree-actions .icon-btn { opacity: .7; }
+  .account-quota { min-width: 0; max-width: none; width: auto; flex: 0 0 auto; }
+  .account-quota-text { font-size: 10px; }
+  /* 极窄屏：名称区下限再降，优先保住额度文字与操作按钮不溢出 */
+  .tree-label { min-width: 48px; }
+  .tree-name { min-width: 40px; }
+  .tree-row .tree-actions { gap: 2px; }
+  .tree-row .tree-actions .icon-btn { opacity: .7; padding: 3px 2px; }
   .tree-row .tree-actions .icon-btn .icon { width: 13px; height: 13px; }
+
+  /* 展开面板里的次要信息：窄屏改为纵向堆叠 */
+  .account-meta { flex-direction: column; gap: 3px; }
+  .account-meta-row { font-size: 12px; }
+  .account-meta-row code { font-size: 11.5px; word-break: break-all; }
 
   /* 账号展开额度详情 */
   .tree-account-detail { margin-left: 14px; padding: 8px 10px; font-size: 12px; }
@@ -680,9 +722,6 @@ a { color: var(--primary); text-decoration: none; }
   .apikey-value code { word-break: break-all; font-size: 11px; }
   .apikey-value .btn { align-self: flex-end; }
 
-  /* pool item */
-  .pool-item { font-size: 12px; padding: 6px 10px; gap: 6px; flex-wrap: wrap; }
-
   /* toast */
   #toast-box { top: 10px; width: 90%; }
   .toast { font-size: 13px; padding: 8px 14px; }
@@ -738,3 +777,18 @@ a { color: var(--primary); text-decoration: none; }
   .auth-decor-3 { width: 160px; height: 160px; bottom: 80px; left: 8%; }
   .auth-foot { font-size: 11px; }
 }
+
+/* ===== 触屏/窄屏：行内签到状态与 UID 收纳进展开面板 =====
+   行内徽章/UID 隐藏，避免挤占账号名；完整信息展示在展开面板对应行。 */
+.account-meta-status, .account-meta-uid { display: none; }   /* 桌面端行内已展示，避免重复 */
+@media (max-width: 720px), (hover: none) {
+  .account-status { display: none; }
+  .account-proxy { display: none; }
+  .tree-uid { display: none; }
+  .account-meta-status, .account-meta-uid { display: flex; }
+}
+.meta-status { font-weight: 500; word-break: break-all; }
+.meta-status.ok { color: var(--ok); }
+.meta-status.fail { color: var(--err); }
+.meta-status.warn { color: var(--warn); }
+.meta-status.off { color: var(--muted); }

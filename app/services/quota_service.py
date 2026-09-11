@@ -1,4 +1,4 @@
-"""额度刷新服务：查询并持久化各账号额度快照供前端可视化。
+"""额度刷新服务：查询并持久化各账号额度快照供前端可视化（按用户隔离）。
 
 流程：make_client → ensure_token → query_credits_detail → credit_parse → 落库。
 - 401 / token 失效：标记 ``expired``，**不伪造 0**。
@@ -16,13 +16,24 @@ from ..clients.base import PlatformError
 # 账号刷新进度：account_id -> {"refreshing": bool, "ts": float}
 _states: dict[str, dict] = {}
 _state_lock = threading.Lock()
-_refresh_lock = threading.Lock()
 
-# 自动刷新防抖：避免每次打开页面都触发全量刷新
+# 刷新执行权：每个用户一把锁（一个用户的刷新不该挡住另一个用户）
+_refresh_locks_lock = threading.Lock()
+_refresh_locks: dict[str, threading.Lock] = {}
+
+# 自动刷新防抖：避免每次打开页面都触发全量刷新（按用户独立计时）
 _AUTO_MIN_INTERVAL = 1800      # 全量刷新最短间隔 30 分钟（快照过期时）
 _AUTO_MISSING_MIN_INTERVAL = 30  # 「缺失账号补齐」最短间隔 30 秒（仅防请求风暴）
 _auto_lock = threading.Lock()
-_auto_last = {"ts": 0.0}
+_auto_last: dict[str, float] = {}
+
+
+def _user_lock(user_id: str) -> threading.Lock:
+    with _refresh_locks_lock:
+        lock = _refresh_locks.get(user_id)
+        if lock is None:
+            lock = _refresh_locks[user_id] = threading.Lock()
+        return lock
 
 
 def account_refreshing(account_id: str) -> bool:
@@ -96,29 +107,33 @@ def refresh_account_quota(account: dict) -> dict:
     return result
 
 
-def refresh_all(account_ids: list[str] | None = None) -> list[dict]:
-    """并发刷新全部（或指定）启用账号。
+def refresh_all(account_ids: list[str] | None = None,
+                user_id: str = "") -> list[dict]:
+    """并发刷新**该用户**全部（或指定）启用账号。
 
     原为串行 + 每账号 sleep 0.4s：账号多时单轮耗时 = 账号数 ×（请求耗时 + 0.4s），
     导入几十个账号后前端要等很久、看起来像"刷不出来"。改为小并发（默认 4）：
     总耗时约缩短到 1/4，同时并发数受限以避免触发平台风控。
     """
-    if not _refresh_lock.acquire(blocking=False):
+    if not user_id:
+        raise RuntimeError("缺少用户上下文")
+    refresh_lock = _user_lock(user_id)
+    if not refresh_lock.acquire(blocking=False):
         raise RuntimeError("已有额度刷新任务在执行中")
     try:
-        targets = [a for a in db.list_accounts()
+        targets = [a for a in db.list_accounts(user_id)
                    if a["enabled"] and (account_ids is None or a["id"] in account_ids)]
         if not targets:
             return []
 
         workers = max(1, min(config.QUOTA_REFRESH_WORKERS, len(targets)))
         out: list[dict] = []
-        lock = threading.Lock()
+        queue_lock = threading.Lock()
         queue = list(targets)
 
         def _worker():
             while True:
-                with lock:
+                with queue_lock:
                     if not queue:
                         return
                     account = queue.pop(0)
@@ -126,7 +141,7 @@ def refresh_all(account_ids: list[str] | None = None) -> list[dict]:
                     res = refresh_account_quota(account)
                 except Exception as e:  # 防御：单账号异常不应中断整轮
                     res = credit_parse.error_result(f"刷新异常: {e}")
-                with lock:
+                with queue_lock:
                     out.append({"id": account["id"], "name": account["name"],
                                 "platform": account["platform"], **res})
 
@@ -141,21 +156,22 @@ def refresh_all(account_ids: list[str] | None = None) -> list[dict]:
         out.sort(key=lambda r: order.get(r["id"], 0))
         return out
     finally:
-        _refresh_lock.release()
+        refresh_lock.release()
 
 
-def refresh_all_async(account_ids: list[str] | None = None) -> None:
+def refresh_all_async(account_ids: list[str] | None = None,
+                      user_id: str = "") -> None:
     def _worker():
         try:
-            refresh_all(account_ids)
+            refresh_all(account_ids, user_id)
         except Exception as e:
             print(f"[quota] 刷新失败: {e}", flush=True)
     threading.Thread(target=_worker, daemon=True, name="quota-refresh").start()
 
 
-def refresh_account_async(account_id: str) -> None:
+def refresh_account_async(account_id: str, user_id: str) -> None:
     def _worker():
-        a = db.get_account(account_id)
+        a = db.get_account(account_id, user_id)
         if a:
             refresh_account_quota(a)
     threading.Thread(target=_worker, daemon=True, name="quota-refresh-one").start()
@@ -194,8 +210,8 @@ def _needs_refresh(account: dict) -> bool:
     return bool(ts and time.time() - ts > _AUTO_MIN_INTERVAL)
 
 
-def ensure_auto_refresh(force_missing: bool = False) -> bool:
-    """额度自动刷新：优先补齐「从未查询过」的账号，其次刷新过期快照。
+def ensure_auto_refresh(user_id: str, force_missing: bool = False) -> bool:
+    """额度自动刷新（按用户）：优先补齐「从未查询过」的账号，其次刷新过期快照。
 
     原实现的问题：只要有缺失账号就整轮刷新全部，且用 10 分钟防抖，导致导入后
     首次刷新若中途被打断（或账号很多、单轮耗时长），缺失账号要等到下一轮才补上，
@@ -208,40 +224,41 @@ def ensure_auto_refresh(force_missing: bool = False) -> bool:
     ``force_missing=True``：导入等场景显式要求立即补齐缺失账号。
     """
     with _auto_lock:
-        accounts = [a for a in db.list_accounts() if a["enabled"]]
+        accounts = [a for a in db.list_accounts(user_id) if a["enabled"]]
         if not accounts:
             return False
         missing = [a for a in accounts if not _parsed(a)]
         now = time.time()
+        last = _auto_last.get(user_id, 0.0)
 
         if missing:
-            # 缺失补齐不受 10 分钟防抖影响，只留 30 秒最小间隔防止请求风暴
-            if not force_missing and now - _auto_last["ts"] < _AUTO_MISSING_MIN_INTERVAL:
+            # 缺失补齐不受 30 分钟防抖影响，只留 30 秒最小间隔防止请求风暴
+            if not force_missing and now - last < _AUTO_MISSING_MIN_INTERVAL:
                 return False
-            _auto_last["ts"] = now
+            _auto_last[user_id] = now
             ids = [a["id"] for a in missing]
         else:
             stale = [a for a in accounts if _needs_refresh(a)]
             if not stale:
-                _auto_last["ts"] = now  # 记录检查时间，避免反复扫描
+                _auto_last[user_id] = now  # 记录检查时间，避免反复扫描
                 return False
-            if now - _auto_last["ts"] < _AUTO_MIN_INTERVAL:
+            if now - last < _AUTO_MIN_INTERVAL:
                 return False
-            _auto_last["ts"] = now
+            _auto_last[user_id] = now
             ids = None  # None = 全量刷新
-    refresh_all_async(ids)
+    refresh_all_async(ids, user_id)
     return True
 
 
-def summary() -> dict:
-    """聚合全部账号额度：总剩余、按平台、通用/Work 拆分、最近到期。"""
+def summary(user_id: str) -> dict:
+    """聚合**该用户**账号额度：总剩余、按平台、通用/Work 拆分、最近到期。"""
     total = general = work = 0.0
     by_platform: dict[str, float] = {"workbuddy": 0.0, "trae": 0.0}
     earliest = None
     unlimited_count = 0
     expired_count = 0
     missing = 0
-    for a in db.list_accounts():
+    for a in db.list_accounts(user_id):
         data = _parsed(a)
         if not data:
             missing += 1

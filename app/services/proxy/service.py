@@ -86,6 +86,38 @@ async def _chain(first, gen):
         yield item
 
 
+async def _logged_stream(gen, user_id, key_id, key_name, account, model):
+    """包装流式生成器：流结束后按实际结果补写日志。
+
+    流中途失败的场景（HTTP 200 已发出、无法换号）：模块把错误写入
+    ``account["_stream_error"]``，这里记为 error 而不是 ok。
+    客户端在首个内容前断开（没收到任何东西）也记为 error，避免"客户端拿到
+    错误但日志是成功"。正常输出完的流则不因客户端提前停止读取而误报。
+    """
+    error = ""
+    completed = False
+    yield_count = 0
+    try:
+        async for item in gen:
+            yield_count += 1
+            yield item
+        completed = True
+    except Exception as e:  # 上游异常：先记日志，再让异常继续抛给下游
+        error = f"{type(e).__name__}: {e}"
+        raise
+    finally:
+        err = error or str(account.get("_stream_error") or "")
+        if not err and not completed and yield_count == 0:
+            err = "客户端在返回内容前断开"
+        if err:
+            _log(user_id, key_id, key_name, account, model, "error", True,
+                 {"error": _short(err, 200)})
+        else:
+            usage = account.get("_stream_usage") or {}
+            _log(user_id, key_id, key_name, account, model, "ok", True,
+                 {"result": {"usage": usage}})
+
+
 async def _empty_stream():
     yield "data: [DONE]\n\n"
 
@@ -100,9 +132,15 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
 
     返回 ``{"stream": async_gen}`` 或 ``{"result": dict}``；
     全部账号失败时抛 ProxyError。
+    账号轮转只在 **API Key 所属用户** 的账号池内进行（多用户隔离）。
     """
     if not config.PROXY_ENABLED:
         raise ProxyError("反代功能未启用", status=403, code="proxy_disabled")
+
+    if not api_key or not api_key.get("user_id"):
+        # 无 Key（或旧库无归属）时无法确定账号归属，拒绝请求
+        raise ProxyError("需要有效的 API Key", status=401, code="invalid_api_key")
+    user_id = api_key["user_id"]
 
     body = dict(raw_body or {})
     stream = bool(body.get("stream"))
@@ -112,14 +150,16 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
     session_key = _session_key(headers)
     tried: set[str] = set()
     last_error = None
+    last_account = None
     key_id = api_key["id"] if api_key else None
     key_name = api_key["name"] if api_key else ""
 
     for _ in range(3):
-        account = pool.pick(platform, session_key, exclude=tried)
+        account = pool.pick(platform, session_key, user_id=user_id, exclude=tried)
         if not account:
             break
         tried.add(account["id"])
+        last_account = account
         pool.acquire(account["id"])
         started = time.time()
         try:
@@ -129,9 +169,12 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
 
         if outcome.get("ok"):
             pool.note_success(account["id"])
-            _log(key_id, key_name, account, model, "ok", stream, outcome)
             if outcome.get("stream"):
-                return {"stream": outcome["stream"]}
+                # 流式：日志推迟到流结束再写。若中途出现业务错误（已输出内容后
+                # 无法换号），模块会设置 account["_stream_error"]，据此记 error。
+                return {"stream": _logged_stream(outcome["stream"], user_id,
+                                                 key_id, key_name, account, model)}
+            _log(user_id, key_id, key_name, account, model, "ok", stream, outcome)
             return {"result": outcome["result"]}
 
         last_error = outcome
@@ -139,23 +182,50 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
         if outcome.get("kind") == pool.ERR_PLAN_LIMIT:
             # 权益不足：换号继续
             continue
+        if outcome.get("kind") in (pool.ERR_CLIENT, pool.ERR_NOT_FOUND):
+            # 请求本身被上游拒绝（如 4001 参数/模型名错误）：换号也不会好，直接返回
+            break
         continue
 
     reason = (last_error or {}).get("error") or "没有可用账号"
-    _log(key_id, key_name, None, model, "error", stream, last_error or {})
+    last_kind = (last_error or {}).get("kind")
+    if not last_kind and not last_account:
+        # 一个账号都没选到（都在冷却/未启用）：用池状态解释原因
+        last_kind = pool.blocking_reason(platform, user_id)
+        if last_kind == pool.ERR_PLAN_LIMIT:
+            reason = "所有账号额度/权益不足，请稍后再试"
+        elif last_kind == pool.ERR_SOFT_RATE:
+            reason = "所有账号触发限流，请稍后再试"
+        elif last_kind == pool.ERR_SESSION_DEAD:
+            reason = "所有账号登录已失效，请重新授权"
+    # 全部失败：错误日志带上最后尝试的账号（未选到号时记录原因）
+    _log(user_id, key_id, key_name, last_account, model, "error", stream,
+         last_error or {"error": reason if not last_account else ""})
     code = "no_healthy_account"
-    if last_error and last_error.get("kind") == pool.ERR_SESSION_DEAD:
+    status = 502
+    if last_kind == pool.ERR_SESSION_DEAD:
         code = "account_expired"
-    raise ProxyError(reason, status=502, code=code)
+    elif last_kind == pool.ERR_PLAN_LIMIT:
+        # 全部账号额度耗尽：对客户端是「配额用尽」而非网关错误
+        code = "insufficient_quota"
+        status = 429
+    elif last_kind == pool.ERR_SOFT_RATE:
+        status = 429
+    elif last_kind in (pool.ERR_CLIENT, pool.ERR_NOT_FOUND):
+        # 请求本身的问题（参数/模型名/路径）：透传上游状态码，别伪装成 502
+        code = "invalid_request"
+        upstream_status = int((last_error or {}).get("status") or 400)
+        status = upstream_status if 400 <= upstream_status < 500 else 400
+    raise ProxyError(reason, status=status, code=code)
 
 
-def _log(key_id, key_name, account, model, status, stream, outcome):
+def _log(user_id, key_id, key_name, account, model, status, stream, outcome):
     try:
         usage = {}
         if isinstance(outcome.get("result"), dict):
             usage = outcome["result"].get("usage") or {}
         db.add_proxy_log(
-            key_id, key_name,
+            user_id, key_id, key_name,
             account["id"] if account else "",
             account["platform"] if account else "",
             model, status, stream,

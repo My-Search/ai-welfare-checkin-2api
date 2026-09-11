@@ -46,10 +46,16 @@ async def login(request: Request):
 
     user = db.get_user_by_name(username)
     if user is None or not verify_password(password, user["password_hash"]):
+        # data/need-reset-pwd.req 只能重置管理员密码，该指引仅对管理员账号展示；
+        # 普通用户（含用户名不存在）提示联系管理员重置。
+        if user is not None and user["is_admin"]:
+            error = ("用户名或密码错误，如需重置请创建data/need-reset-pwd.req文件"
+                     "直接输入新密码保存并重启服务。")
+        else:
+            error = "用户名或密码错误，请联系管理员重置密码"
         return TEMPLATES.TemplateResponse(
             request, "login.html",
-            {"first": first,
-             "error": "用户名或密码错误，如需重置请创建data/need-reset-pwd.req文件直接输入新密码保存并重启服务。"},
+            {"first": first, "error": error},
             status_code=401,
         )
 

@@ -9,6 +9,9 @@
   ``chat.completion``。
 - Header：``Authorization: Cloud-IDE-JWT`` + 完整 SOLO 头矩阵（X-App-Id / 版本 /
   设备等），设备 ID 复用 trae_device 派生指纹。
+- **流内业务错误**（``event: error``，如 4008 额度耗尽）：只要还没向下游输出
+  任何内容，就抛 ``UpstreamError`` 交给上层换号/冷却；已输出内容后只能把错误
+  注入 SSE（HTTP 200 已发出，无法再改状态码）。
 
 参考：trae2api internal/upstream/{payload.go,solosse.go,headers.go}
 """
@@ -259,7 +262,13 @@ def _solose_tool_calls(raw) -> list | None:
 
 
 async def stream_chat(account: dict, body: dict, access_token: str):
-    """向上游发起流式请求，yield OpenAI SSE 文本（含结尾 [DONE]）。"""
+    """向上游发起流式请求，yield OpenAI SSE 文本（含结尾 [DONE]）。
+
+    流内 ``event: error``（额度 4008 / 权益 1005 / 限流 4011 等）的处理：
+    - 未输出任何内容前：抛 ``UpstreamError``，由 service 换号重试 + 冷却记日志；
+    - 已输出内容后：HTTP 200 已发给下游无法改状态，注入错误事件 + [DONE] 收尾，
+      并顺带把账号标记为对应错误（能冷却就冷却，避免继续被选中）。
+    """
     payload = prepare_body(body)
     uid = str(account.get("uid") or "")
     headers = build_headers(access_token, uid, account.get("_cred"))
@@ -268,6 +277,7 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     model = payload.get("config_name") or ""
     pending_usage = None
     saw_done = False
+    emitted = False  # 是否已向下游输出过 chunk（决定错误能否换号重试）
 
     client = http.get_client()
     async with client.stream("POST", CHAT_URL, json=payload, headers=headers,
@@ -292,10 +302,13 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                     if pending_usage:
                         text = _inject_usage(text, pending_usage)
                         pending_usage = None
+                    emitted = True
                     yield text
             elif event == "token_usage":
                 pending_usage = data
+                account["_stream_usage"] = data
             elif event == "done":
+                emitted = True
                 yield _chunk(cid, model, {}, data.get("finish_reason") or "stop")
                 if pending_usage:
                     yield _usage_chunk(cid, model, pending_usage)
@@ -305,9 +318,28 @@ async def stream_chat(account: dict, body: dict, access_token: str):
             elif event == "error":
                 code = data.get("code")
                 msg = data.get("message") or "upstream error"
+                if saw_done:
+                    break  # done 之后的迟到错误：流已正常收尾，忽略
+                if not emitted:
+                    # 还没输出内容：直接抛错，让上层换号重试并做冷却/日志。
+                    # status 恒为 200，业务码在 body 里，交给 pool.classify 判定。
+                    raise UpstreamError(
+                        200, json.dumps({"code": code, "message": msg},
+                                        ensure_ascii=False))
+                # 已输出内容：只能注入错误事件，同时冷却该账号（尽力而为）。
+                # 标记 _stream_error 供 service 在流结束后记 error 日志。
+                try:
+                    from . import pool as _pool
+                    kind = _pool.classify(200, json.dumps({"code": code, "message": msg},
+                                                          ensure_ascii=False))
+                    _pool.note_error(account["id"], kind)
+                except Exception:
+                    pass
+                account["_stream_error"] = msg
                 yield (f'event: error\ndata: {json.dumps({"error": {"message": msg, "code": code}}, ensure_ascii=False)}\n\n')
                 yield "data: [DONE]\n\n"
                 saw_done = True
+                break
     if not saw_done:
         yield "data: [DONE]\n\n"
 

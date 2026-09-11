@@ -1,4 +1,7 @@
-"""账号落库：OAuth 流程完成后由前端调用保存；重新授权复用同一流程绑定已有账号。"""
+"""账号落库：OAuth 流程完成后由前端调用保存；重新授权复用同一流程绑定已有账号。
+
+所有操作按 user_id 归属：账号属于添加它的用户，跨用户访问一律 404。
+"""
 import json
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -24,11 +27,12 @@ def _pick_uid(credentials: dict, uid: str = "") -> str:
                or credentials.get("screenName") or "")
 
 
-def _conflict_with_other_account(platform: str, uid: str, self_id: str) -> dict | None:
-    """同平台下 uid 已被**其它**账号占用时返回该账号，否则 None。"""
+def _conflict_with_other_account(platform: str, uid: str, self_id: str,
+                                 user_id: str) -> dict | None:
+    """同一用户下 uid 已被**其它**账号占用时返回该账号，否则 None。"""
     if not uid:
         return None
-    existed = db.find_account_by_uid(platform, uid)
+    existed = db.find_account_by_uid(platform, uid, user_id)
     if existed and existed["id"] != self_id:
         return existed
     return None
@@ -36,6 +40,7 @@ def _conflict_with_other_account(platform: str, uid: str, self_id: str) -> dict 
 
 @router.post("/accounts")
 async def create_account(body: dict, user=Depends(require_user)):
+    uid = user["id"]
     platform = body.get("platform")
     if platform not in PLATFORMS:
         raise HTTPException(400, f"不支持的平台: {platform}")
@@ -48,14 +53,15 @@ async def create_account(body: dict, user=Depends(require_user)):
     if not credentials.get("accessToken"):
         raise HTTPException(400, "凭证缺少 accessToken")
 
-    uid = _pick_uid(credentials, str(body.get("uid") or ""))
+    acc_uid = _pick_uid(credentials, str(body.get("uid") or ""))
 
-    # 同一平台下已存在相同用户 ID 则拒绝，避免 OAuth 重复添加（手动回调/重复提交场景）
-    if uid and uid.strip().lower() not in ("workbuddy", "trae") and len(uid.strip()) >= 4:
-        existed = _conflict_with_other_account(platform, uid.strip(), "")
+    # 同一用户同平台下已存在相同用户 ID 则拒绝，避免 OAuth 重复添加（手动回调/重复提交场景）
+    if acc_uid and acc_uid.strip().lower() not in ("workbuddy", "trae") \
+            and len(acc_uid.strip()) >= 4:
+        existed = _conflict_with_other_account(platform, acc_uid.strip(), "", uid)
         if existed:
             raise HTTPException(
-                409, f"该平台下已存在相同账号「{existed['name'] or uid}」，未重复添加")
+                409, f"该平台下已存在相同账号「{existed['name'] or acc_uid}」，未重复添加")
 
     group_id = body.get("group_id")
     if group_id in (None, "", f"root:{platform}"):
@@ -63,16 +69,16 @@ async def create_account(body: dict, user=Depends(require_user)):
     elif str(group_id).startswith("root:"):
         raise HTTPException(400, "账号不能跨平台存放")
     else:
-        g = db.get_group(group_id)
+        g = db.get_group(group_id, uid)
         if not g:
             raise HTTPException(404, "目标分组不存在")
         if g["platform"] != platform:
             raise HTTPException(400, "账号不能跨平台存放")
 
-    aid = db.create_account(platform, name, uid, credentials, group_id)
+    aid = db.create_account(uid, platform, name, acc_uid, credentials, group_id)
 
     # 添加成功后立即触发一次首次签到（后台执行，失败不影响账号保存）
-    checkin_service.run_account_async(aid)
+    checkin_service.run_account_async(aid, uid)
 
     return {"id": aid, "ok": True}
 
@@ -84,7 +90,8 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
     保留原账号的分组、备注名、启用状态与反代开关；清空「登录已失效」的额度
     快照后立即后台刷新额度并触发一次签到，使账号状态尽快回到正常。
     """
-    a = db.get_account(aid)
+    uid = user["id"]
+    a = db.get_account(aid, uid)
     if not a:
         raise HTTPException(404, "账号不存在")
 
@@ -92,15 +99,15 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
     if not credentials.get("accessToken"):
         raise HTTPException(400, "凭证缺少 accessToken")
 
-    uid = _pick_uid(credentials, str(body.get("uid") or "")).strip()
+    acc_uid = _pick_uid(credentials, str(body.get("uid") or "")).strip()
 
-    # 同一平台下 uid 已被别的账号占用：说明这次授权登的是另一个号，
+    # 同一用户下 uid 已被别的账号占用：说明这次授权登的是另一个号，
     # 直接覆盖会造成两个账号指向同一用户，故拒绝并提示。
-    if uid and uid.lower() not in ("workbuddy", "trae") and len(uid) >= 4:
-        conflict = _conflict_with_other_account(a["platform"], uid, aid)
+    if acc_uid and acc_uid.lower() not in ("workbuddy", "trae") and len(acc_uid) >= 4:
+        conflict = _conflict_with_other_account(a["platform"], acc_uid, aid, uid)
         if conflict:
             raise HTTPException(
-                409, f"该授权登录的是另一个账号，已被「{conflict['name'] or uid}」使用；"
+                409, f"该授权登录的是另一个账号，已被「{conflict['name'] or acc_uid}」使用；"
                      f"如确需添加请到「添加账号」新建")
 
     # 用新凭证覆盖共享字段，保留企业 ID / 设备指纹等历史字段
@@ -119,9 +126,9 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
         merged.pop(k, None)
 
     fields = {"credentials": merged}
-    if uid:
-        fields["uid"] = uid
-    db.update_account(aid, **fields)
+    if acc_uid:
+        fields["uid"] = acc_uid
+    db.update_account(aid, uid, **fields)
 
     # 清空旧的失效额度快照（否则页面仍显示「登录已失效」直到刷新完成）
     try:
@@ -130,16 +137,16 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
         pass
 
     # 后台立即刷新额度并触发一次签到（失败不影响授权结果）
-    quota_service.refresh_account_async(aid)
-    checkin_service.run_account_async(aid)
+    quota_service.refresh_account_async(aid, uid)
+    checkin_service.run_account_async(aid, uid)
 
-    return {"id": aid, "uid": uid, "ok": True}
+    return {"id": aid, "uid": acc_uid, "ok": True}
 
 
 @router.get("/accounts/{aid}/reauth-check")
 async def reauth_check(aid: str, user=Depends(require_user)):
     """重新授权后的校验：用新凭证实际请求一次额度接口，确认授权真的生效。"""
-    a = db.get_account(aid)
+    a = db.get_account(aid, user["id"])
     if not a:
         raise HTTPException(404, "账号不存在")
     try:
@@ -167,7 +174,8 @@ async def reset_device(aid: str, body: dict | None = None, user=Depends(require_
 
     可选 ``body.retry_checkin``（默认 true）：重置后立即后台重试一次签到。
     """
-    a = db.get_account(aid)
+    uid = user["id"]
+    a = db.get_account(aid, uid)
     if not a:
         raise HTTPException(404, "账号不存在")
     if a["platform"] != "trae":
@@ -182,16 +190,16 @@ async def reset_device(aid: str, body: dict | None = None, user=Depends(require_
 
     old_device = device_id_of(cred)
     dev = reset_trae_device(cred)
-    db.update_account(aid, credentials=cred)
+    db.update_account(aid, uid, credentials=cred)
 
     retry = True
     if isinstance(body, dict) and "retry_checkin" in body:
         retry = bool(body["retry_checkin"])
     if retry:
         # 后台重试：重置只改设备号，是否真能领到仍需向上游确认
-        checkin_service.run_account_async(aid)
+        checkin_service.run_account_async(aid, uid)
 
-    db.add_log(aid, a["name"], a["platform"],
+    db.add_log(uid, aid, a["name"], a["platform"],
                f"设备号已重置 {mask_device_id(old_device)} → "
                f"{mask_device_id(dev['device_id'])}", "", True, detail="")
 

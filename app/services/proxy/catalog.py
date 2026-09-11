@@ -60,10 +60,10 @@ DYNAMIC_TTL = 3600
 FAIL_COOLDOWN = 300
 
 _cache_lock = threading.Lock()
-# platform -> {"models": [...], "fetched": ts}
-_dynamic: dict[str, dict] = {}
-# platform -> {"at": ts, "error": str}  最近一次拉取失败（负缓存 + 展示原因）
-_last_fail: dict[str, dict] = {}
+# (user_id, platform) -> {"models": [...], "fetched": ts}
+_dynamic: dict[tuple[str, str], dict] = {}
+# (user_id, platform) -> {"at": ts, "error": str}  最近一次拉取失败（负缓存 + 展示原因）
+_last_fail: dict[tuple[str, str], dict] = {}
 
 
 def _static_models(platform: str) -> list[dict]:
@@ -89,13 +89,17 @@ def resolve_model(model: str) -> tuple[str, str]:
     return platform, raw
 
 
-def _cache_valid(platform: str, now: float) -> bool:
-    cached = _dynamic.get(platform)
+def _cache_key(user_id: str, platform: str) -> tuple[str, str]:
+    return (user_id, platform)
+
+
+def _cache_valid(key: tuple[str, str], now: float) -> bool:
+    cached = _dynamic.get(key)
     return bool(cached and cached.get("fetched") and now - cached["fetched"] < DYNAMIC_TTL)
 
 
-def _in_fail_cooldown(platform: str, now: float) -> bool:
-    last = _last_fail.get(platform)
+def _in_fail_cooldown(key: tuple[str, str], now: float) -> bool:
+    last = _last_fail.get(key)
     return bool(last and now - last["at"] < FAIL_COOLDOWN)
 
 
@@ -109,8 +113,8 @@ def _fetch_from_account(platform: str, account: dict, client) -> list[dict]:
     return client.fetch_models()
 
 
-def _fetch_dynamic(platform: str) -> tuple[list[dict], str]:
-    """从池中依次尝试健康账号拉取动态模型。
+def _fetch_dynamic(platform: str, user_id: str) -> tuple[list[dict], str]:
+    """从**该用户**的池中依次尝试健康账号拉取动态模型。
 
     返回 ``(models, error)``：成功时 error 为空；全部失败时返回
     ``([], 原因)``，原因用于在管理页展示（区分「未拉取」与「拉取失败」）。
@@ -121,7 +125,10 @@ def _fetch_dynamic(platform: str) -> tuple[list[dict], str]:
     tried: set[str] = set()
     last_error = ""
     for _ in range(3):
-        account = pool.pick(platform, exclude=tried)
+        # 模型列表接口不吃额度：额度用尽而冷却中的账号也能返回真实清单，
+        # 故 ignore_cooldown=True（登录失效 disabled 的账号仍会被排除）。
+        account = pool.pick(platform, user_id=user_id, exclude=tried,
+                            ignore_cooldown=True)
         if not account:
             break
         tried.add(account["id"])
@@ -156,38 +163,39 @@ def _run_async(coro):
         return ex.submit(lambda: asyncio.run(coro)).result()
 
 
-def dynamic_models(platform: str, force: bool = False) -> list[dict]:
-    """取该平台的动态模型表（带缓存 + 失败负缓存）。
+def dynamic_models(user_id: str, platform: str, force: bool = False) -> list[dict]:
+    """取该用户该平台的动态模型表（带缓存 + 失败负缓存）。
 
     返回 ``[{"id","name"}, ...]``；不可用时返回空列表（由调用方回退静态表）。
     """
+    key = _cache_key(user_id, platform)
     now = time.time()
     with _cache_lock:
-        if not force and _cache_valid(platform, now):
-            return list(_dynamic[platform]["models"])
-        if not force and _in_fail_cooldown(platform, now):
+        if not force and _cache_valid(key, now):
+            return list(_dynamic[key]["models"])
+        if not force and _in_fail_cooldown(key, now):
             return []
 
-    models, error = _fetch_dynamic(platform)
+    models, error = _fetch_dynamic(platform, user_id)
 
     with _cache_lock:
         if models:
-            _dynamic[platform] = {"models": models, "fetched": time.time()}
-            _last_fail.pop(platform, None)
+            _dynamic[key] = {"models": models, "fetched": time.time()}
+            _last_fail.pop(key, None)
         else:
-            _last_fail[platform] = {"at": time.time(), "error": error}
+            _last_fail[key] = {"at": time.time(), "error": error}
         return list(models)
 
 
-def models_for(platform: str) -> list[str]:
-    """该平台可用模型 id 列表：优先动态结果，失败回退静态表。"""
-    models = dynamic_models(platform)
+def models_for(user_id: str, platform: str) -> list[str]:
+    """该用户该平台可用模型 id 列表：优先动态结果，失败回退静态表。"""
+    models = dynamic_models(user_id, platform)
     if models:
         return [m["id"] for m in models]
     return [m["id"] for m in _static_models(platform)]
 
 
-def model_entries(platform: str) -> dict:
+def model_entries(user_id: str, platform: str) -> dict:
     """供管理页展示：``{source, models, fetched_at, error}``。
 
     ``source`` 三态：
@@ -195,12 +203,13 @@ def model_entries(platform: str) -> dict:
     - ``static``  有失败记录（回退静态表，error 说明原因）
     - ``none``    尚未拉取（无缓存、无失败记录）
     """
+    key = _cache_key(user_id, platform)
     with _cache_lock:
-        cached = _dynamic.get(platform)
+        cached = _dynamic.get(key)
         if cached and cached.get("models"):
             return {"source": "dynamic", "models": list(cached["models"]),
                     "fetched_at": cached.get("fetched"), "error": ""}
-        failed = _last_fail.get(platform)
+        failed = _last_fail.get(key)
     if failed:
         return {"source": "static", "models": _static_models(platform),
                 "fetched_at": None, "error": failed.get("error", "")}
@@ -208,12 +217,12 @@ def model_entries(platform: str) -> dict:
             "fetched_at": None, "error": ""}
 
 
-def openai_model_list(platform: str | None = None) -> list[dict]:
+def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
     """构造 OpenAI ``/v1/models`` 的 data 数组（带 platform 前缀）。"""
     platforms = [platform] if platform else [WORKBUDDY, TRAE]
     out = []
     for pf in platforms:
-        for mid in models_for(pf):
+        for mid in models_for(user_id, pf):
             out.append({
                 "id": f"{pf}/{mid}",
                 "object": "model",
@@ -223,11 +232,11 @@ def openai_model_list(platform: str | None = None) -> list[dict]:
     return out
 
 
-def catalog_snapshot() -> list[dict]:
+def catalog_snapshot(user_id: str) -> list[dict]:
     """分平台模型目录快照（管理页「可用模型」块）。"""
     out = []
     for pf in (WORKBUDDY, TRAE):
-        info = model_entries(pf)
+        info = model_entries(user_id, pf)
         out.append({
             "platform": pf,
             "label": PLATFORM_LABELS.get(pf, pf),
@@ -240,10 +249,10 @@ def catalog_snapshot() -> list[dict]:
     return out
 
 
-def refresh_all() -> dict:
-    """强制刷新两个平台的动态模型（管理页「刷新模型」）。"""
+def refresh_all(user_id: str) -> dict:
+    """强制刷新该用户两个平台的动态模型（管理页「刷新模型」）。"""
     out = {}
     for pf in (WORKBUDDY, TRAE):
-        models = dynamic_models(pf, force=True)
+        models = dynamic_models(user_id, pf, force=True)
         out[pf] = len(models)
     return out

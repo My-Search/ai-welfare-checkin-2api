@@ -45,8 +45,8 @@
       <div id="add-step1">
         <label class="field-label">所属分组</label>
         <select id="add-group" class="input"></select>
-        <label class="field-label">账号备注名（添加后可修改）</label>
-        <input id="add-name" class="input" placeholder="例如：主号 / 测试号">
+        <label class="field-label">账号备注名（添加后可修改，仅留前缀则自动补账号 ID）</label>
+        <input id="add-name" class="input" placeholder="例如：WorkBuddy-主号 / Trae-测试号">
         <div class="add-actions">
           <button class="btn btn-workbuddy" id="add-oauth-btn" onclick="AddModal.startOAuth()">{{ icon('plus') }} <span id="add-oauth-label">WorkBuddy 授权添加</span></button>
         </div>

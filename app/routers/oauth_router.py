@@ -41,12 +41,15 @@ def _new_flow_id() -> str:
     return secrets.token_urlsafe(16)
 
 
-def _reauth_account(account_id) -> dict:
-    """重新授权场景：解析待更新的已有账号（无 account_id 时返回空 dict）。"""
+def _reauth_account(account_id, user_id: str) -> dict:
+    """重新授权场景：解析待更新的已有账号（无 account_id 时返回空 dict）。
+
+    账号必须属于当前用户，否则按不存在处理（404）。
+    """
     aid = str(account_id or "").strip()
     if not aid:
         return {}
-    a = db.get_account(aid)
+    a = db.get_account(aid, user_id)
     if not a:
         raise HTTPException(404, "待重新授权的账号不存在（可能已被删除）")
     # 停用账号也允许重新授权，授权完成后仍保持停用状态
@@ -68,7 +71,7 @@ async def workbuddy_start(body: dict | None = None, user=Depends(require_user)):
     ``body.account_id`` 非空时表示「重新授权已有账号」，流程结束后前端改调
     /api/accounts/{id}/reauth 覆盖凭证。
     """
-    account = _reauth_account((body or {}).get("account_id"))
+    account = _reauth_account((body or {}).get("account_id"), user["id"])
     _assert_platform_match(account, "workbuddy")
 
     try:
@@ -85,13 +88,13 @@ async def workbuddy_start(body: dict | None = None, user=Depends(require_user)):
         raise HTTPException(502, f"无法获取授权 state: {json.dumps(resp, ensure_ascii=False)[:300]}")
 
     flow_id = _new_flow_id()
-    db.create_oauth_flow("workbuddy", state, flow_id, ttl_seconds=FLOW_TTL)
+    db.create_oauth_flow(user["id"], "workbuddy", state, flow_id, ttl_seconds=FLOW_TTL)
     return {"flow_id": flow_id, "auth_url": auth_url}
 
 
 @router.get("/workbuddy/poll")
 async def workbuddy_poll(flow_id: str, user=Depends(require_user)):
-    flow = db.get_oauth_flow_by_flow_id(flow_id)
+    flow = db.get_oauth_flow_by_flow_id(flow_id, user["id"])
     if not flow or flow["platform"] != "workbuddy":
         raise HTTPException(404, "流程不存在")
     if flow["status"] == "done":
@@ -150,7 +153,7 @@ async def trae_start(body: dict | None = None, user=Depends(require_user)):
 
     ``body.account_id`` 非空时表示「重新授权已有账号」。
     """
-    account = _reauth_account((body or {}).get("account_id"))
+    account = _reauth_account((body or {}).get("account_id"), user["id"])
     _assert_platform_match(account, "trae")
 
     flow_id = _new_flow_id()
@@ -159,7 +162,7 @@ async def trae_start(body: dict | None = None, user=Depends(require_user)):
     # 确保回调服务已启动
     trae_callback_server.ensure_callback_server()
 
-    db.create_oauth_flow("trae", flow_id, flow_id,
+    db.create_oauth_flow(user["id"], "trae", flow_id, flow_id,
                          device_id=device_id, machine_id=machine_id,
                          ttl_seconds=FLOW_TTL)
     return {"flow_id": flow_id, "login_url": login_url,
@@ -168,7 +171,7 @@ async def trae_start(body: dict | None = None, user=Depends(require_user)):
 
 @router.get("/trae/poll")
 async def trae_poll(flow_id: str, user=Depends(require_user)):
-    flow = db.get_oauth_flow_by_flow_id(flow_id)
+    flow = db.get_oauth_flow_by_flow_id(flow_id, user["id"])
     if not flow or flow["platform"] != "trae":
         raise HTTPException(404, "流程不存在")
     if flow["status"] == "done":
@@ -182,9 +185,11 @@ async def trae_poll(flow_id: str, user=Depends(require_user)):
         return {"status": "expired"}
 
     # 从内嵌回调服务取走本流程的回调参数（若有）。
-    # Trae 平台不回传 state：优先按 state 匹配，否则由最新活跃流程认领无 state 回调。
+    # Trae 平台不回传 state：优先按 state 匹配；无 state 回调只在系统内**仅有一个**
+    # 活跃 Trae 流程时认领（多用户并发授权时无法区分归属，强行认领会让 A 的回调
+    # 落到 B 的流程；此时用户可用「手动粘贴回调链接」兜底）。
     query = trae_callback_server.take_callback(flow_id)
-    if not query:
+    if not query and db.count_active_flows("trae") <= 1:
         query = trae_callback_server.take_stateless()
         if query:
             print(f"[oauth] flow {flow_id[:8]}… 认领了无 state 回调", flush=True)
@@ -222,7 +227,7 @@ async def trae_manual_callback(body: dict, user=Depends(require_user)):
     if not (query.get("refreshToken") or query.get("refresh_token") or query.get("data")):
         raise HTTPException(400, "回调链接中没有 token 参数，请复制地址栏的完整链接")
 
-    flow = db.get_oauth_flow_by_flow_id(flow_id)
+    flow = db.get_oauth_flow_by_flow_id(flow_id, user["id"])
     if not flow or flow["platform"] != "trae":
         raise HTTPException(404, "流程不存在")
 

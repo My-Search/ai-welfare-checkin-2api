@@ -18,10 +18,22 @@ SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "168"))  # 会话有
 
 # 签到调度
 CHECKIN_SCHEDULE = os.environ.get("CHECKIN_SCHEDULE", "05 9 * * *")  # 默认每天 09:05
+# 随机偏移（分钟）：在 cron 时间基础上随机提前（负）/延后（正），0 表示不随机。
+# 默认提前 30 分钟内随机。随机量按「日期」确定性生成，同一天内固定，
+# 容器重启不会改变当天已定的时刻。
+try:
+    CHECKIN_SCHEDULE_OFFSET = int(os.environ.get("CHECKIN_SCHEDULE_OFFSET", "-30"))
+except ValueError:
+    CHECKIN_SCHEDULE_OFFSET = -30
 TZ_NAME = os.environ.get("TZ", "Asia/Shanghai")
 
 # Token 临期刷新余量（秒）
 REFRESH_MARGIN = 24 * 3600
+
+# Token 保活巡检间隔（小时）：后台线程每轮遍历**全部**账号（含禁用），
+# accessToken 进入临期窗口才用 refreshToken 换新并落库，保证禁用账号
+# 重新启用时登录仍有效。设为 0 关闭巡检。
+TOKEN_KEEPALIVE_HOURS = int(os.environ.get("TOKEN_KEEPALIVE_HOURS", "6"))
 
 # 额度全量刷新的并发数。串行刷新在账号多时（如刚导入几十个）耗时过长，
 # 前端会误以为"额度刷不出来"；提高到 4 并发可在不触发平台风控的前提下大幅缩短耗时。

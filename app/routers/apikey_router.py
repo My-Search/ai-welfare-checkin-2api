@@ -1,5 +1,7 @@
-"""反代管理接口：API Key 管理、账号池状态、调用日志（需登录）。"""
+"""反代管理接口：API Key 管理、模型目录、调用日志（需登录，按用户隔离）。"""
+import re
 import secrets
+import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
@@ -9,6 +11,9 @@ from ..core.auth import require_user
 from ..services.proxy import catalog, pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
+
+# 自定义 Key：sk- 前缀 + 8~64 位 URL 安全字符（反代按值全局反查，故必须唯一）
+CUSTOM_KEY_RE = re.compile(r"^sk-[A-Za-z0-9_-]{8,64}$")
 
 
 def _key_view(k: dict) -> dict:
@@ -28,7 +33,7 @@ def _key_view(k: dict) -> dict:
 # ---------------------------------------------------------------------------
 @router.get("/apikeys")
 async def list_keys(user=Depends(require_user)):
-    return {"keys": [_key_view(k) for k in db.list_api_keys()]}
+    return {"keys": [_key_view(k) for k in db.list_api_keys(user["id"])]}
 
 
 @router.post("/apikeys")
@@ -38,14 +43,26 @@ async def create_key(body: dict, user=Depends(require_user)):
         raise HTTPException(400, "名称不能为空")
     if len(name) > 64:
         raise HTTPException(400, "名称过长")
-    key = "sk-" + secrets.token_urlsafe(32)
-    kid = db.create_api_key(name, key)
-    return {"key": _key_view(db.get_api_key(kid))}
+    custom = str(body.get("key") or "").strip()
+    if custom:
+        if not CUSTOM_KEY_RE.match(custom):
+            raise HTTPException(400, "自定义 Key 需以 sk- 开头，后缀为 8~64 位字母、数字、_ 或 -")
+        if db.find_api_key_by_value(custom):
+            raise HTTPException(409, "该 Key 已存在，请更换")
+        key = custom
+    else:
+        key = "sk-" + secrets.token_urlsafe(32)
+    try:
+        kid = db.create_api_key(user["id"], name, key)
+    except sqlite3.IntegrityError:
+        # 唯一索引兜底：并发创建同一 Key 时可能晚于上面的查重命中
+        raise HTTPException(409, "该 Key 已存在，请更换")
+    return {"key": _key_view(db.get_api_key(kid, user["id"]))}
 
 
 @router.patch("/apikeys/{kid}")
 async def update_key(kid: str, body: dict, user=Depends(require_user)):
-    if not db.get_api_key(kid):
+    if not db.get_api_key(kid, user["id"]):
         raise HTTPException(404, "Key 不存在")
     name = None
     enabled = None
@@ -55,31 +72,34 @@ async def update_key(kid: str, body: dict, user=Depends(require_user)):
             raise HTTPException(400, "名称不能为空")
     if "enabled" in body:
         enabled = 1 if body["enabled"] else 0
-    db.update_api_key(kid, name, enabled)
-    return {"key": _key_view(db.get_api_key(kid))}
+    db.update_api_key(kid, user["id"], name, enabled)
+    return {"key": _key_view(db.get_api_key(kid, user["id"]))}
 
 
 @router.delete("/apikeys/{kid}")
 async def delete_key(kid: str, user=Depends(require_user)):
-    db.delete_api_key(kid)
+    if not db.get_api_key(kid, user["id"]):
+        raise HTTPException(404, "Key 不存在")
+    db.delete_api_key(kid, user["id"])
     return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
-# 账号池状态 / 日志
+# 模型目录 / 日志
 # ---------------------------------------------------------------------------
 @router.get("/proxy/status")
 async def proxy_status(refresh_models: bool = Query(False), user=Depends(require_user)):
-    accounts = pool.status()
+    uid = user["id"]
+    accounts = pool.status(uid)
     if refresh_models:
         # 主动刷新两个平台的动态模型；同步网络 IO 放线程池
-        await run_in_threadpool(catalog.refresh_all)
+        await run_in_threadpool(catalog.refresh_all, uid)
     return {
         "accounts": accounts,
         "healthy": sum(1 for a in accounts if a["healthy"]),
         "total": len(accounts),
-        "models": catalog.openai_model_list(),
-        "catalog": catalog.catalog_snapshot(),
+        "models": catalog.openai_model_list(uid),
+        "catalog": catalog.catalog_snapshot(uid),
     }
 
 
@@ -87,12 +107,13 @@ async def proxy_status(refresh_models: bool = Query(False), user=Depends(require
 async def proxy_logs(limit: int = Query(100, ge=1, le=500),
                      page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=200),
                      user=Depends(require_user)):
-    total = db.count_proxy_logs()
-    logs = db.list_proxy_logs_page(page, page_size)
+    uid = user["id"]
+    total = db.count_proxy_logs(uid)
+    logs = db.list_proxy_logs_page(uid, page, page_size)
     return {"logs": logs, "total": total, "page": page, "page_size": page_size}
 
 
 @router.delete("/proxy/logs")
 async def clear_proxy_logs(user=Depends(require_user)):
-    db.clear_proxy_logs()
+    db.clear_proxy_logs(user["id"])
     return {"ok": True}

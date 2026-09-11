@@ -5,10 +5,9 @@
 <div class="page-head"><h2>设置</h2></div>
 <div class="card settings-card">
   <h3>{{ icon('clock') }} 每日自动签到时间</h3>
-  <p class="muted">使用 cron 表达式（分 时 日 月 周），容器时区默认 Asia/Shanghai。当前值每天 09:05 执行。</p>
+  <p class="muted">使用 cron 表达式（分 时 日 月 周），容器时区默认 Asia/Shanghai。<strong>每个用户独立配置</strong>，仅对本人账号生效。</p>
   <div class="settings-row">
     <input id="schedule-input" class="input" placeholder="05 9 * * *" style="max-width:240px">
-    <button class="btn btn-primary" onclick="Settings.save()">保存</button>
   </div>
   <div class="preset-row">
     <span class="muted">快速选择：</span>
@@ -16,6 +15,29 @@
     <button class="btn btn-ghost btn-sm" onclick="Settings.preset('30 8 * * *')">每天 08:30</button>
     <button class="btn btn-ghost btn-sm" onclick="Settings.preset('0 12 * * *')">每天 12:00</button>
     <button class="btn btn-ghost btn-sm" onclick="Settings.preset('0 9 * * 1-5')">工作日 09:00</button>
+  </div>
+
+  <h3 style="margin-top:18px">{{ icon('refresh') }} 随机偏移</h3>
+  <p class="muted">
+    在 cron 时间基础上随机浮动，避免每天固定时刻触发。负数为提前、正数为延后，单位分钟；
+    填 0 或留空后保存表示不随机（未保存过的用户默认提前 30 分钟内随机）。
+    <strong>每天的随机结果固定</strong>（按日期生成，重启不会改变当天已定时刻）。
+  </p>
+  <div class="settings-row">
+    <input id="offset-input" class="input" type="number" step="1" placeholder="0" style="max-width:160px">
+    <span class="muted" style="align-self:center">分钟，如 -60 = 提前 0~60 分钟随机，60 = 延后 0~60 分钟随机</span>
+  </div>
+  <div class="preset-row">
+    <span class="muted">快速选择：</span>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(0)">不随机</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(-30)">提前 30 分钟内</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(-60)">提前 60 分钟内</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(60)">延后 60 分钟内</button>
+  </div>
+
+  <div class="settings-row" style="align-items:center">
+    <button class="btn btn-primary" onclick="Settings.save()">保存</button>
+    <span id="settings-preview" class="muted"></span>
   </div>
 </div>
 
@@ -37,25 +59,23 @@
 </div>
 {% endif %}
 
-{% if user['is_admin'] %}
 <div class="card settings-card">
   <h3>{{ icon('database') }} 数据导入 / 导出</h3>
   <p class="muted">
     导出为 JSON 备份，格式兼容 <strong>9router</strong> 备份（<code>providerConnections</code>）；
     导入支持本系统备份、9router 备份，以及 auto-checkin-master 的 <code>auths/*.json</code> 凭证。
-    仅管理员可操作，备份文件含账号凭证，请妥善保管。
+    <strong>仅包含当前登录用户自己的数据</strong>，与其它用户互不影响；备份文件含账号凭证，请妥善保管。
   </p>
   <div class="settings-row" style="flex-wrap:wrap">
-    <button class="btn btn-primary" onclick="Backup.exportData(this)">{{ icon('download') }} 导出全部数据</button>
+    <button class="btn btn-primary" onclick="Backup.exportData(this)">{{ icon('download') }} 导出我的数据</button>
     <button class="btn btn-ghost" onclick="Backup.pickFile()">{{ icon('upload') }} 选择文件导入</button>
     <input id="backup-file" type="file" accept=".json,application/json" multiple hidden onchange="Backup.onFiles(this)">
-    <label class="checkbox-inline muted" title="先清空现有全部账号与分组再导入">
-      <input type="checkbox" id="backup-replace"> 覆盖导入（清空现有账号/分组）
+    <label class="checkbox-inline muted" title="先清空自己名下的全部账号与分组再导入">
+      <input type="checkbox" id="backup-replace"> 覆盖导入（清空我的账号/分组）
     </label>
   </div>
   <div id="backup-result" class="backup-result" hidden></div>
 </div>
-{% endif %}
 
 <div class="card settings-card">
   <h3>{{ icon('shield') }} 关于</h3>

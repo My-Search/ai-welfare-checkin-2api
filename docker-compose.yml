@@ -13,6 +13,8 @@ services:
       TZ: Asia/Shanghai
       # 每日自动签到时间（cron：分 时 日 月 周），默认每天 09:05
       CHECKIN_SCHEDULE: "05 9 * * *"
+      # 随机偏移（分钟）：负数提前、正数延后，0 不随机。如 -60 表示提前 0~60 分钟随机触发
+      CHECKIN_SCHEDULE_OFFSET: "-30"
       # 登录会话有效期（小时），默认 7 天
       SESSION_TTL_HOURS: "168"
       # 建议固定一个随机 SECRET_KEY（不设则自动生成并持久化到 data/）

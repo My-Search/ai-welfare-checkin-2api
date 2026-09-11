@@ -159,11 +159,11 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
     return conn
 
 
-def export_backup() -> dict:
-    """构造兼容 9router 的备份字典。"""
-    groups = db.list_groups()
+def export_backup(user_id: str) -> dict:
+    """构造兼容 9router 的备份字典（仅含该用户的账号与分组）。"""
+    groups = db.list_groups(user_id)
     groups_by_id = {g["id"]: g for g in groups}
-    accounts = db.list_accounts()
+    accounts = db.list_accounts(user_id)
 
     connections = []
     for i, a in enumerate(accounts, start=1):
@@ -187,6 +187,13 @@ def export_backup() -> dict:
             "credentials": json.loads(a.get("credentials") or "{}"),
         })
 
+    row = db.get_user(user_id)
+    schedule = (row["checkin_schedule"] if row and row["checkin_schedule"]
+                else config.CHECKIN_SCHEDULE)
+    raw_off = row["checkin_schedule_offset"] if row else None
+    schedule_offset = (raw_off if raw_off not in (None, "")
+                       else str(config.CHECKIN_SCHEDULE_OFFSET))
+
     now_iso = _iso(time.time())
     return {
         "settings": {
@@ -208,7 +215,8 @@ def export_backup() -> dict:
             "version": EXPORT_VERSION,
             "exportedAt": now_iso,
             "settings": {
-                "schedule": db.meta_get("checkin_schedule", config.CHECKIN_SCHEDULE),
+                "schedule": schedule,
+                "scheduleOffset": schedule_offset,
             },
             "groups": [
                 {
@@ -256,25 +264,26 @@ class _Report:
         }
 
 
-def _existing_uids() -> set[tuple[str, str]]:
+def _existing_uids(user_id: str) -> set[tuple[str, str]]:
     out = set()
-    for a in db.list_accounts():
+    for a in db.list_accounts(user_id):
         if a.get("uid"):
             out.add((a["platform"], str(a["uid"])))
     return out
 
 
 class _Importer:
-    """单次导入会话：维护分组索引、去重集合与统计。"""
+    """单次导入会话：维护分组索引、去重集合与统计（只操作该用户的数据）。"""
 
-    def __init__(self, mode: str):
+    def __init__(self, user_id: str, mode: str):
+        self.user_id = user_id
         self.mode = mode
         self.report = _Report()
-        self.groups = db.list_groups()
+        self.groups = db.list_groups(user_id)
         self.group_index: dict[tuple, str] = {
             (g["parent_id"], g["name"]): g["id"] for g in self.groups
         }
-        self.existing = _existing_uids()
+        self.existing = _existing_uids(user_id)
         self._wiped = False
 
     # --- 分组 ---------------------------------------------------------------
@@ -287,7 +296,8 @@ class _Importer:
             key = (parent, name)
             gid = self.group_index.get(key)
             if not gid:
-                gid = db.create_group(name, parent, platform=platform)["id"]
+                gid = db.create_group(self.user_id, name, parent,
+                                      platform=platform)["id"]
                 self.group_index[key] = gid
                 self.report.groups_created += 1
             parent = gid
@@ -295,7 +305,7 @@ class _Importer:
 
     def prepare(self) -> None:
         if self.mode == "replace" and not self._wiped:
-            db.wipe_accounts_and_groups()
+            db.wipe_accounts_and_groups(self.user_id)
             self.groups = []
             self.group_index = {}
             self.existing = set()
@@ -320,11 +330,11 @@ class _Importer:
             _assign_fresh_device(credentials)
         label = (name or "").strip() or f"{PLATFORM_LABEL[platform]}-{uid or '未命名'}"
         aid = db.create_account(
-            platform, label, uid or "", credentials, group_id,
+            self.user_id, platform, label, uid or "", credentials, group_id,
             created_at=created_at, enabled=1 if enabled else 0,
         )
         if not proxy_enabled:
-            db.update_account(aid, proxy_enabled=0)
+            db.update_account(aid, self.user_id, proxy_enabled=0)
         if uid:
             self.existing.add((platform, str(uid)))
         self.report.imported += 1
@@ -438,7 +448,7 @@ def _import_native(wc: dict, imp: _Importer) -> None:
                 continue
             new_parent = id_map.get(parent, parent)
             name = (g.get("name") or "未命名").strip() or "未命名"
-            # 合并模式下若目标层级已有同名分组则复用，避免 UNIQUE(parent_id,name) 冲突
+            # 合并模式下若目标层级已有同名分组则复用，避免 UNIQUE 冲突
             existing = imp.group_index.get((new_parent, name))
             if existing:
                 id_map[g["id"]] = existing
@@ -449,7 +459,7 @@ def _import_native(wc: dict, imp: _Importer) -> None:
             if platform not in ("workbuddy", "trae"):
                 platform = ("trae" if str(new_parent).endswith("trae") else "workbuddy")
             db.create_group(
-                name, new_parent, platform=platform,
+                imp.user_id, name, new_parent, platform=platform,
                 gid=new_id, sort_order=int(g.get("sort_order") or 0),
             )
             imp.group_index[(new_parent, name)] = new_id
@@ -479,8 +489,15 @@ def _import_native(wc: dict, imp: _Importer) -> None:
 
     sch = (wc.get("settings") or {}).get("schedule")
     if sch:
-        db.meta_set("checkin_schedule", str(sch).strip())
+        db.set_user_schedule(imp.user_id, schedule=str(sch).strip())
         imp.report.settings_applied = True
+    off = (wc.get("settings") or {}).get("scheduleOffset", None)
+    if off is not None and str(off).strip() != "":
+        try:
+            db.set_user_schedule(imp.user_id, offset=str(int(str(off).strip())))
+            imp.report.settings_applied = True
+        except ValueError:
+            pass
 
 
 def _import_connections(conns: list, imp: _Importer) -> None:
@@ -580,15 +597,18 @@ def _iter_payloads(files: list) -> list:
     return out
 
 
-def import_payloads(files: list, mode: str = "merge") -> dict:
-    """导入一批文件内容。
+def import_payloads(files: list, mode: str = "merge",
+                    user_id: str = "") -> dict:
+    """导入一批文件内容（写入该用户名下）。
 
     ``files``: ``[{"name": str, "content": dict|list|str}, ...]``
-    ``mode``: ``merge``（追加）或 ``replace``（先清空全部账号与分组）
+    ``mode``: ``merge``（追加）或 ``replace``（先清空**该用户**全部账号与分组）
     """
+    if not user_id:
+        raise ValueError("缺少用户上下文")
     if mode not in ("merge", "replace"):
         mode = "merge"
-    imp = _Importer(mode)
+    imp = _Importer(user_id, mode)
     errors = []
     low_name = ""
 
@@ -604,9 +624,17 @@ def import_payloads(files: list, mode: str = "merge") -> dict:
                 _import_connections(payload.get("providerConnections") or [], imp)
                 wc = payload.get("wcCheckin")
                 if isinstance(wc, dict) and wc.get("settings", {}).get("schedule"):
-                    db.meta_set("checkin_schedule",
-                                str(wc["settings"]["schedule"]).strip())
+                    db.set_user_schedule(
+                        user_id, schedule=str(wc["settings"]["schedule"]).strip())
                     imp.report.settings_applied = True
+                off = (wc or {}).get("settings", {}).get("scheduleOffset") \
+                    if isinstance(wc, dict) else None
+                if off is not None and str(off).strip() != "":
+                    try:
+                        db.set_user_schedule(user_id, offset=str(int(str(off).strip())))
+                        imp.report.settings_applied = True
+                    except ValueError:
+                        pass
             elif isinstance(payload, list):
                 _import_bare(payload, imp, hint=low_name)
             elif isinstance(payload, dict):
@@ -630,15 +658,15 @@ def import_payloads(files: list, mode: str = "merge") -> dict:
     if result.get("imported"):
         try:
             from . import quota_service
-            quota_service.refresh_all_async(_missing_account_ids())
+            quota_service.refresh_all_async(_missing_account_ids(user_id), user_id)
         except Exception as e:  # 刷新失败不影响导入结果本身
             print(f"[backup] 导入后额度刷新触发失败: {e}", flush=True)
 
     return result
 
 
-def _missing_account_ids() -> list[str]:
-    """当前「无额度快照」且已启用的账号 id（导入后针对性刷新用）。"""
+def _missing_account_ids(user_id: str) -> list[str]:
+    """该用户「无额度快照」且已启用的账号 id（导入后针对性刷新用）。"""
     from . import quota_service
-    return [a["id"] for a in db.list_accounts()
+    return [a["id"] for a in db.list_accounts(user_id)
             if a["enabled"] and not quota_service.has_quota(a)]

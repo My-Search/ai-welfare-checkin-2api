@@ -82,12 +82,17 @@ def prepare_body(body: dict) -> dict:
 
 
 async def stream_chat(account: dict, body: dict, access_token: str):
-    """向上游发起流式请求，yield 已清洗的 OpenAI SSE 文本（含结尾 [DONE]）。"""
+    """向上游发起流式请求，yield 已清洗的 OpenAI SSE 文本（含结尾 [DONE]）。
+
+    上游可能用 HTTP 200 的 SSE 帧下发业务错误（如 14018 额度用尽）。未输出内容
+    前抛 ``UpstreamError`` 交给上层换号/冷却；已输出内容后透传错误帧 + [DONE]。
+    """
     payload = prepare_body(body)
     headers = dict(CHAT_HEADERS)
     headers["Authorization"] = f"Bearer {access_token}"
     headers["Accept"] = "text/event-stream"
 
+    emitted = False  # 是否已输出过有效内容（决定错误能否换号重试）
     client = http.get_client()
     async with client.stream("POST", CHAT_URL, json=payload, headers=headers,
                              timeout=http.STREAM_TIMEOUT) as resp:
@@ -102,10 +107,53 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                 continue
             if not isinstance(data, dict):
                 continue
+            if _is_error_frame(data):
+                raw = json.dumps(data, ensure_ascii=False)
+                if not emitted:
+                    raise UpstreamError(200, raw)
+                try:
+                    from . import pool as _pool
+                    _pool.note_error(account["id"], _pool.classify(200, raw))
+                except Exception:
+                    pass
+                account["_stream_error"] = raw[:300]
+                yield f"data: {raw}\n\n"
+                yield "data: [DONE]\n\n"
+                saw_done = True
+                break
+            # 仅「有效内容」才阻断重试：role-only 的空 chunk 重发无害
+            for choice in data.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta") or {}
+                if (delta.get("content") or delta.get("reasoning_content")
+                        or delta.get("tool_calls")):
+                    emitted = True
+            if data.get("usage"):
+                account["_stream_usage"] = data["usage"]
             _clean_chunk(data)
             yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
         if not saw_done:
             yield "data: [DONE]\n\n"
+
+
+def _is_error_frame(data: dict) -> bool:
+    """判断 SSE 帧是否为业务错误（无 choices 且带 error / 非零非 200 业务码）。
+
+    CodeBuddy 成功信封的 code 为 0 或 200（见 CLIProxyAPI codebuddy_executor.go
+    的 token 刷新判定），不能误判成错误。
+    """
+    if data.get("choices"):
+        return False
+    if isinstance(data.get("error"), (dict, str)):
+        return True
+    code = data.get("code")
+    if code not in (None, 0, "0", ""):
+        try:
+            return int(code) not in (0, 200)
+        except (TypeError, ValueError):
+            return False
+    return False
 
 
 def _clean_chunk(chunk: dict) -> None:
@@ -147,6 +195,8 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
         async for _event, data in http.iter_sse(resp):
             if not isinstance(data, dict):
                 continue
+            if _is_error_frame(data):
+                raise UpstreamError(200, json.dumps(data, ensure_ascii=False))
             if data.get("usage"):
                 usage = data["usage"]
             for choice in data.get("choices") or []:

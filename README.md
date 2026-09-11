@@ -8,23 +8,30 @@ WorkBuddy（腾讯 CodeBuddy 国内版）和 Trae（字节 Trae Work 国内版�
 
 ## 功能
 
-- **首次访问建号**：系统无用户时，访问任意页面自动进入「创建管理员账号」页；之后可注册普通账号
+- **首次访问建号**：系统无用户时，访问任意页面自动进入「创建管理员账号」页；之后由管理员在
+  「设置 → 用户管理」添加普通账号
+- **多用户数据隔离**：账号/分组/签到日志/签到时间/反代 Key/反代日志均按用户隔离，
+  任何用户（含管理员）只能看到和操作自己的数据；管理员仅额外拥有「用户管理」权限
 - **OAuth 添加账号**：
   - WorkBuddy：设备授权流程（服务端轮询腾讯 SSO 授权状态）
   - Trae：浏览器回调流程（trae.cn 登录后跳转回本服务，自动 ExchangeToken）
 - **树状管理**：平台根（WorkBuddy / Trae）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除
-- **签到执行**：手动单号/全部签到；内置每日定时调度（cron，默认每天 09:05）
-- **token 自动维护**：临期前 24h 自动刷新并持久化；失效账号明确标记「请重新登录」
+- **签到执行**：手动单号/全部签到；内置每日定时调度（cron，默认每天 09:05，随机偏移
+  默认提前 30 分钟内随机），**每个用户可在「设置」页配置自己的签到时间**
+- **token 自动维护**：临期前 24h 自动刷新并持久化；**禁用账号也定时保活**（后台巡检默认
+  每 6 小时，临期才发请求），重新启用时登录状态仍然有效；refreshToken 被平台拒绝的账号
+  标记「登录已失效，请重新授权」，重新授权后自动恢复保活
 - **额度可视化**：账号树内联「剩余 + 到期分布条」，独立「额度」页汇总总积分/通用·Work 拆分/分片明细。
   WorkBuddy 与 Trae 的额度包按剩余量与到期紧迫度分色展示（越淡越紧迫），悬浮显示来源/金额/到期时间。
 - **OpenAI 兼容反代**：把已授权账号反代为标准 `/v1/chat/completions` + `/v1/models`，支持流式与非流式，
-  可直接接入 Cline / Cursor / Continue 等工具；sk- API Key 鉴权 + 多账号轮转/冷却。详见下文。
+  可直接接入 Cline / Cursor / Continue 等工具；sk- API Key 鉴权 + 多账号轮转/冷却。
+  **每个 Key 只能调度创建者自己的账号**。详见下文。
 - **日志**：每次签到记录状态与积分，支持按平台筛选、清空；反代页另有调用日志
-- **数据导入/导出**（管理员）：一键导出 JSON 备份，格式兼容
-  [9router](https://github.com/) 的 `providerConnections`；导入支持本系统备份、9router 备份
-  及 auto-checkin-master 的 `auths/*.json`。可选「覆盖导入」先清空再导入。详见下文。
+- **数据导入/导出**：一键导出 JSON 备份（**只含本人数据**，格式兼容
+  [9router](https://github.com/) 的 `providerConnections`）；导入支持本系统备份、9router 备份
+  及 auto-checkin-master 的 `auths/*.json`。可选「覆盖导入」先清空自己的账号再导入。详见下文。
 
 ## 技术栈
 
@@ -50,7 +57,7 @@ web-checkin/
 │   └── services/
 │       ├── checkin_service.py # 签到执行
 │       ├── quota_service.py   # 额度刷新与汇总
-│       ├── scheduler.py       # cron 调度线程
+│       ├── scheduler.py       # cron 调度线程 + token 保活巡检（含禁用账号）
 │       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo）
 ├── templates/                 # 登录/仪表盘/额度/反代/日志/设置
 ├── static/                    # style.css / app.js
@@ -70,24 +77,27 @@ docker compose up -d --build
 浏览器打开 `http://<主机>:8765`：
 
 1. 首次访问显示「创建管理员账号」，设置用户名密码
-2. 进入「账号管理」→「＋ 添加账号」
-3. 选择所属分组、填备注名，点击 **WorkBuddy 授权添加** 或 **Trae 授权添加**
-4. 在弹出的新窗口完成平台登录；授权成功后账号自动落入所选分组
-5. 点「▶ 全部签到」立即签到，或在「设置」里调整每日自动签到时间
+2. 管理员在「设置 → 用户管理」添加普通账号（系统不开放自主注册）
+3. 进入「账号管理」→「＋ 添加账号」
+4. 选择所属分组、填备注名，点击 **WorkBuddy 授权添加** 或 **Trae 授权添加**
+5. 在弹出的新窗口完成平台登录；授权成功后账号自动落入所选分组
+6. 点「▶ 全部签到」立即签到，或在「设置」里调整每日自动签到时间（每人独立）
 
 ### 环境变量（docker-compose.yml）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `TZ` | `Asia/Shanghai` | 定时任务时区 |
-| `CHECKIN_SCHEDULE` | `05 9 * * *` | 每日签到 cron（分 时 日 月 周），也可在网页设置里改 |
+| `CHECKIN_SCHEDULE` | `05 9 * * *` | 每日签到 cron（分 时 日 月 周）。**未在网页设置过的用户**的默认值；每个用户可在「设置」页独立修改 |
+| `CHECKIN_SCHEDULE_OFFSET` | `-30` | 随机偏移分钟数：负数提前、正数延后、0 不随机（默认提前 30 分钟内随机）。同样只是未设置用户的默认值 |
 | `SESSION_TTL_HOURS` | `168` | 登录会话有效期（小时） |
 | `SECRET_KEY` | 自动生成 | 建议显式设置；自动生成时持久化在 `data/` |
 | `DB_PATH` | `/app/data/checkin.db` | SQLite 路径 |
 | `PROXY_ENABLED` | `true` | 是否启用 `/v1` 反代接口 |
-| `PROXY_REQUIRE_KEY` | `true` | 是否强制校验 sk- API Key（本机调试可设 `false`） |
+| `PROXY_REQUIRE_KEY` | `true` | 是否强制校验 sk- API Key（本机调试可设 `false`，但请求仍需带 Key 以确定账号归属） |
 | `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`） |
 | `PROXY_TIMEOUT` | `120` | 反代上游短请求超时（秒） |
+| `TOKEN_KEEPALIVE_HOURS` | `6` | Token 保活巡检间隔（小时）：遍历**全部账号（含禁用）**，accessToken 临期（24h 内）才用 refreshToken 换新并落库；`0` 关闭巡检 |
 
 ### 数据持久化
 
@@ -109,12 +119,13 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 - 签到 `POST api.trae.cn/trae/api/v2/ug/checkin_credits/claim`（Cloud-IDE-JWT + `x-device-id` 设备去重，服务端限流 9074 自动重试 3 次）
 - Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加
 
-## API 一览（均需登录，Cookie 会话）
+## API 一览（均需登录，Cookie 会话；数据按用户隔离）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET/POST | `/login` `/register` `/logout` | 用户体系（首个注册用户自动成为管理员） |
-| GET | `/api/tree` | 平台→分组→账号树 |
+| GET/POST | `/login` `/logout` `/setup` | 用户体系（首个注册用户自动成为管理员；`/register` 仅未初始化时可用） |
+| GET/POST | `/api/users` `PATCH/DELETE /api/users/{id}` | 用户管理（**仅管理员**） |
+| GET | `/api/tree` | 平台→分组→账号树（仅本人数据） |
 | POST/PATCH/DELETE | `/api/tree/group[/{id}]` | 分组增改删（移动/重命名） |
 | PATCH/DELETE | `/api/tree/account/{id}` | 账号重命名/启停/移动/删除 |
 | POST | `/api/accounts` | OAuth 完成后落库 |
@@ -124,17 +135,19 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | POST/GET | `/api/oauth/trae/start` `/poll` | 回调流程（回调由内嵌 127.0.0.1:18080 服务接收） |
 | POST | `/api/checkin/run` `/api/checkin/run/{id}` | 全部/单账号签到 |
 | GET/DELETE | `/api/logs` | 日志查询/清空 |
-| GET/POST | `/api/settings` | 签到 cron 设置 |
-| GET | `/api/quota` | 全部账号额度缓存 + 汇总（`?refresh=1` 触发后台刷新） |
+| GET/POST | `/api/settings` | **当前用户**的签到 cron / 随机偏移设置 |
+| GET | `/api/quota` | 本人全部账号额度缓存 + 汇总（`?refresh=1` 触发后台刷新） |
 | POST | `/api/quota/refresh` `/api/quota/refresh/{id}` | 刷新全部 / 单账号额度 |
 | POST | `/api/quota/refresh-missing` | 只补齐「无额度快照」的账号（导入后免防抖立即刷新） |
 | GET | `/api/quota/status` | 额度刷新进度 |
-| GET/POST | `/api/apikeys` | 反代 API Key 列表/创建 |
+| GET/POST | `/api/apikeys` | 反代 API Key 列表/创建（仅本人 Key；创建时 `key` 可选，留空自动生成） |
 | PATCH/DELETE | `/api/apikeys/{id}` | Key 启停/改名/删除 |
 | GET/DELETE | `/api/proxy/logs` | 反代调用日志查询/清空 |
-| GET | `/api/proxy/status` | 反代账号池状态 + 模型目录（`?refresh_models=1` 强制刷新 Trae 动态模型） |
-| GET | `/api/backup/export` | 导出 JSON 备份（仅管理员，兼容 9router 格式） |
-| POST | `/api/backup/import` | 导入 JSON 备份（仅管理员） |
+| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新 Trae 动态模型） |
+| GET | `/api/backup/export` | 导出 JSON 备份（仅本人数据，兼容 9router 格式） |
+| POST | `/api/backup/import` | 导入 JSON 备份（写入本人名下） |
+
+> 跨用户的资源 id（账号/分组/Key/流程）一律返回 404（不暴露存在性）。
 
 ### 反代接口（`/v1/*`，API Key 鉴权，无需 Cookie）
 
@@ -143,6 +156,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | POST | `/v1/chat/completions` | OpenAI Chat Completions（支持 `stream`） |
 | GET | `/v1/models` | 模型列表（`平台/模型` 格式） |
 | GET | `/v1/health` | 健康检查 |
+
+> **Key 与账号的归属**：每个 API Key 只能调度**创建它的用户**名下的账号；不带 Key 的请求
+> 无法确定账号归属，返回 401（`PROXY_REQUIRE_KEY=false` 仅跳过 Key 有效性校验，仍建议带 Key）。
 
 ### 模型列表（`/v1/models`）
 
@@ -202,7 +218,8 @@ curl http://localhost:8765/v1/chat/completions \
 
 - 仅 **启用** 且账号设置中勾选「参与 API 反代」的账号加入调度（账号管理 → 编辑账号可切换）
 - 多账号轮转：请求失败自动换号重试（最多 3 个），并按剩余额度/闲置时间加权选号
-- 冷却状态机：`401/403` → 账号登录失效（需重新授权）；`1005` → 权益不足冷却 12h；`429` → 限流 60s；连续错误 → 冷却 10min
+- 冷却状态机：`401/403` → 账号登录失效（需重新授权）；`1005/4008`（Trae）、`14018`（WorkBuddy）→ 权益/额度不足冷却 12h；`4011`/`429` → 限流 60s；连续错误 → 冷却 10min
+- 上游用 **HTTP 200 + 流内错误**（Trae SOLO `event: error`、WorkBuddy SSE 错误帧）下发业务错误的场景已覆盖：未输出内容前抛错换号并冷却；已输出内容后透传错误事件并记为失败日志
 - 会话粘性：同一 `X-Session-ID` 的请求优先复用同一账号（提升上游缓存命中）
 
 ### 平台实现要点
@@ -215,7 +232,9 @@ curl http://localhost:8765/v1/chat/completions \
 
 ## 数据导入 / 导出
 
-入口：**设置 → 数据导入 / 导出**（仅管理员可见，因备份文件包含账号凭证）。
+入口：**设置 → 数据导入 / 导出**（所有登录用户可用）。
+**导出只包含当前登录用户自己的账号与分组**；导入写入当前用户名下，覆盖导入也只清空
+自己的账号/分组，不影响其它用户。备份文件包含账号凭证，请妥善保管。
 
 ### 导出
 
@@ -246,6 +265,7 @@ curl http://localhost:8765/v1/chat/completions \
 
 - **平台映射**：WorkBuddy ↔ `codebuddy-cn`，Trae ↔ `trae`；`expiresAt` 统一为 ISO-8601。
 - 分组树、启停状态、签到时间等 9router 无对应概念的字段放在 `wcCheckin` 与 `wc*` 扩展字段里。
+- `wcCheckin.settings.schedule / scheduleOffset` 为该用户自己的签到设置。
 
 ### 导入
 
@@ -260,8 +280,8 @@ curl http://localhost:8765/v1/chat/completions \
 
 导入选项：
 
-- **合并导入**（默认）：追加账号，按 `(平台, UID)` 去重，已有账号跳过。
-- **覆盖导入**：先清空现有全部账号与分组，再导入（前端二次确认，后端要求 `confirm=true`）。
+- **合并导入**（默认）：追加账号，在本用户名下按 `(平台, UID)` 去重，已有账号跳过。
+- **覆盖导入**：先清空**自己名下**的全部账号与分组，再导入（前端二次确认，后端要求 `confirm=true`）。
 
 导入结果会展示成功数量、新建分组数，以及每一条跳过/失败的原因。
 

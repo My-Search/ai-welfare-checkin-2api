@@ -127,11 +127,12 @@ async def on_startup():
     apply_password_reset_request()
     ensure_callback_server()   # Trae OAuth 本地回调（127.0.0.1:18080）
     start_scheduler()
-    # 启动后自动刷新一次额度（若存在缺失/过期快照），无需手动触发
-    try:
-        quota_service.ensure_auto_refresh()
-    except Exception:
-        pass
+    # 启动后自动刷新一次额度（按用户各自补齐缺失/过期快照），无需手动触发
+    for u in db.list_users():
+        try:
+            quota_service.ensure_auto_refresh(u["id"])
+        except Exception:
+            pass
 
 
 @app.on_event("shutdown")

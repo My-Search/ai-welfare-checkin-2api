@@ -58,12 +58,6 @@
 </div>
 
 <div class="card settings-card">
-  <h3>{{ icon('server') }} 账号池状态</h3>
-  <p class="muted">仅启用且在账号管理中勾选参与反代的账号会被调度。冷却中的账号将暂时跳过。</p>
-  <div id="pool-status" class="pool-status"><span class="spinner spinner-sm"></span> 加载中…</div>
-</div>
-
-<div class="card settings-card">
   <div class="users-head">
     <h3>{{ icon('list') }} 最近调用</h3>
     <button class="btn btn-danger-ghost btn-sm" onclick="ProxyLogs.clear()">{{ icon('trash') }} 清空</button>
@@ -88,6 +82,9 @@
       <label class="field-label">名称</label>
       <input id="apikey-name" class="input" maxlength="64" placeholder="例如：Cline / 我的笔记本">
       <div class="user-modal-hint">名称仅用于区分用途。</div>
+      <label class="field-label" style="margin-top:12px">自定义 Key（可选）</label>
+      <input id="apikey-custom" class="input" maxlength="67" placeholder="留空自动生成，如 sk-my-cline-key">
+      <div class="user-modal-hint">需以 <code>sk-</code> 开头，后接 8~64 位字母、数字、<code>_</code> 或 <code>-</code>；全局不可重复。</div>
       <button class="btn btn-primary" style="margin-top:14px;width:100%" onclick="ApiKeys.save()">创建</button>
       <div id="apikey-created" hidden>
         <div class="notice notice-info" style="margin-top:14px">

@@ -1,6 +1,8 @@
 @echo off
 setlocal enabledelayedexpansion
 chcp 65001 >nul
+rem 强制 Python 全程 UTF-8：管道/重定向输出（日志文件等）也不再退回 GBK 乱码
+set "PYTHONUTF8=1"
 title AI 福利签到平台 - 关闭本窗口即停止服务
 
 rem ============ 1. 定位项目目录（从脚本所在位置） ============

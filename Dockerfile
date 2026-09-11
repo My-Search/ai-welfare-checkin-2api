@@ -2,6 +2,7 @@ FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUTF8=1 \
     TZ=Asia/Shanghai \
     DATA_DIR=/app/data \
     AUTHS_DIR=/app/auths \
