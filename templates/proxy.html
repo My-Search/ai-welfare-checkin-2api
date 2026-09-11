@@ -34,10 +34,12 @@
     <button class="btn btn-primary btn-sm" onclick="ApiKeys.openCreate()">{{ icon('plus') }} 新建 Key</button>
   </div>
   <p class="muted">调用方使用 <code>Authorization: Bearer sk-...</code> 鉴权。Key 仅在创建后展示完整值，可随时停用或删除。</p>
+  <div class="table-wrapper">
   <table class="table">
     <thead><tr><th>名称</th><th>Key</th><th>调用次数</th><th>最近使用</th><th>状态</th><th class="th-actions">操作</th></tr></thead>
     <tbody id="apikey-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
   </table>
+  </div>
 </div>
 
 <div class="card settings-card">
@@ -66,10 +68,13 @@
     <h3>{{ icon('list') }} 最近调用</h3>
     <button class="btn btn-danger-ghost btn-sm" onclick="ProxyLogs.clear()">{{ icon('trash') }} 清空</button>
   </div>
+<div class="table-wrapper">
   <table class="table">
     <thead><tr><th>时间</th><th>Key</th><th>模型</th><th>账号</th><th>模式</th><th>结果</th></tr></thead>
     <tbody id="proxy-log-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
   </table>
+  </div>
+  <div id="proxy-log-pagination" class="pagination-bar"></div>
 </div>
 
 <!-- 新建 Key 弹窗 -->

@@ -300,8 +300,7 @@ const Tree = {
           <span class="tree-name name-editable" data-rename="${a.id}" data-type="account"
                 title="点击重命名">${esc(a.name)}</span>
           ${a.uid ? `<span class="muted" style="font-size:12px">${esc(a.uid)}</span>` : ""}
-          ${a.platform === "trae" && a.device_id_masked ? `<span class="muted" style="font-size:11px" title="签到设备号（已脱敏）">设备 ${esc(a.device_id_masked)}</span>` : ""}
-        </span>
+</span>
         ${stHtml}
         <span class="account-quota">
           ${qs.bar}
@@ -317,7 +316,10 @@ const Tree = {
           <button class="icon-btn danger" title="删除" data-delaccount="${a.id}">${svgIcon("trash")}</button>
         </span>
       </div>
-      <div class="tree-account-detail ${detailOpen ? "" : "collapsed-detail"}">${quotaDetailHtml(a)}</div>
+      <div class="tree-account-detail ${detailOpen ? "" : "collapsed-detail"}">
+        ${a.platform === "trae" && a.device_id ? `<div class="device-info-row" title="签到设备号"><span class="device-info-label">设备号</span><code>${esc(a.device_id)}</code></div>` : ""}
+        ${quotaDetailHtml(a)}
+      </div>
     </div>`;
   },
   bind() {
@@ -402,7 +404,7 @@ const Tree = {
           const res = await api(`/api/accounts/${el.dataset.resetDevice}/reset-device`, {
             method: "POST", body: { retry_checkin: true },
           });
-          toast(`设备号已重置为 ${res.device_id_masked}，正在重试签到…`, "ok");
+          toast(`设备号已重置为 ${res.device_id}，正在重试签到…`, "ok");
           this.load();
         } catch (e) { toast(e.message, "err"); }
       };
@@ -1590,25 +1592,50 @@ const ProxyLogs = {
       el.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
     }
   },
-  async loadLogs() {
-    const body = document.getElementById("proxy-log-body");
-    if (!body) return;
-    try {
-      const res = await api("/api/proxy/logs?limit=100");
-      if (!res.logs.length) { body.innerHTML = `<tr><td colspan="6" class="empty">暂无调用记录</td></tr>`; return; }
-      body.innerHTML = res.logs.map((l) => `
-        <tr>
-          <td class="muted">${fmtTime(l.created_at)}</td>
-          <td>${esc(l.key_name || "—")}</td>
-          <td>${esc(l.model || "—")}</td>
-          <td>${esc(l.platform ? (PLATFORM_LABEL[l.platform] || l.platform) : "—")}</td>
-          <td>${l.stream ? "流式" : "非流式"}</td>
-          <td>${l.status === "ok"
-            ? `<span class="tag ok">成功${l.completion_tokens != null ? ` · ${l.completion_tokens} tok` : ""}</span>`
-            : `<span class="tag fail" title="${esc(l.error || "")}">失败</span>`}</td>
-        </tr>`).join("");
-    } catch (e) { body.innerHTML = `<tr><td colspan="6" class="empty">${esc(e.message)}</td></tr>`; }
-  },
+_logPage: 1,
+	  _logPageSize: 20,
+	  async loadLogs() {
+	    const body = document.getElementById("proxy-log-body");
+	    const pag = document.getElementById("proxy-log-pagination");
+	    if (!body) return;
+	    try {
+	      const res = await api(`/api/proxy/logs?page=${this._logPage}&page_size=${this._logPageSize}`);
+	      if (!res.logs.length) {
+	        body.innerHTML = `<tr><td colspan="6" class="empty">暂无调用记录</td></tr>`;
+	        if (pag) pag.innerHTML = "";
+	        return;
+	      }
+	      body.innerHTML = res.logs.map((l) => `
+	        <tr>
+	          <td class="muted">${fmtTime(l.created_at)}</td>
+	          <td>${esc(l.key_name || "—")}</td>
+	          <td>${esc(l.model || "—")}</td>
+	          <td>${esc(l.platform ? (PLATFORM_LABEL[l.platform] || l.platform) : "—")}</td>
+	          <td>${l.stream ? "流式" : "非流式"}</td>
+	          <td>${l.status === "ok"
+	            ? `<span class="tag ok">成功${l.completion_tokens != null ? ` · ${l.completion_tokens} tok` : ""}</span>`
+	            : `<span class="tag fail" title="${esc(l.error || "")}">失败</span>`}</td>
+	        </tr>`).join("");
+	      const totalPages = Math.ceil(res.total / res.page_size) || 1;
+	      if (pag) this._renderPagination(pag, res.page, totalPages);
+	    } catch (e) { body.innerHTML = `<tr><td colspan="6" class="empty">${esc(e.message)}</td></tr>`; }
+	  },
+	  _renderPagination(el, cur, total) {
+	    if (total <= 1) { el.innerHTML = ""; return; }
+	    let html = `<button class="btn btn-sm" onclick="ProxyLogs.goPage(${cur - 1})" ${cur <= 1 ? 'disabled' : ''}>‹ 上一页</button>`;
+	    const range = 2;
+	    const start = Math.max(1, cur - range);
+	    const end = Math.min(total, cur + range);
+	    if (start > 1) { html += `<button class="btn btn-sm" onclick="ProxyLogs.goPage(1)">1</button>`; if (start > 2) html += `<span class="pagi-ellipsis">…</span>`; }
+	    for (let i = start; i <= end; i++) html += `<button class="btn btn-sm ${i === cur ? 'btn-primary' : ''}" onclick="ProxyLogs.goPage(${i})">${i}</button>`;
+	    if (end < total) { if (end < total - 1) html += `<span class="pagi-ellipsis">…</span>`; html += `<button class="btn btn-sm" onclick="ProxyLogs.goPage(${total})">${total}</button>`; }
+	    html += `<button class="btn btn-sm" onclick="ProxyLogs.goPage(${cur + 1})" ${cur >= total ? 'disabled' : ''}>下一页 ›</button>`;
+	    el.innerHTML = html;
+	  },
+	  goPage(p) {
+	    this._logPage = p;
+	    this.loadLogs();
+	  },
   async clear() {
     if (!confirm("确定清空全部反代调用日志？")) return;
     try { await api("/api/proxy/logs", { method: "DELETE" }); toast("已清空", "ok"); this.loadLogs(); }

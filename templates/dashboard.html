@@ -4,7 +4,7 @@
 {% block body %}
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand"><span class="brand-icon">{{ icon('brand-logo') }}</span> AI福利自动签到系统</div>
+    <div class="brand"><span class="brand-icon">{{ icon('brand-logo') }}</span><span class="brand-text">AI福利自动签到系统</span></div>
     <nav class="nav">
       <a href="/dashboard" class="nav-item {% if request.url.path == '/dashboard' %}active{% endif %}">{{ icon('folder') }} 账号管理</a>
       <a href="/proxy-view" class="nav-item {% if request.url.path == '/proxy-view' %}active{% endif %}">{{ icon('server') }} API 反代</a>
@@ -13,7 +13,7 @@
     </nav>
     <div class="sidebar-foot">
       <div class="me" title="{{ user['username'] }}">
-        <span class="me-name">{{ icon('user') }} {{ user['username'] }}</span>
+        <span class="me-name">{{ icon('user') }} <span class="me-name-text">{{ user['username'] }}</span></span>
         <form method="post" action="/logout"><button class="logout-btn" type="submit" title="退出登录" aria-label="退出登录">{{ icon('logout') }}</button></form>
       </div>
     </div>

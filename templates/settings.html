@@ -26,12 +26,14 @@
     <button class="btn btn-primary btn-sm" onclick="Users.openCreate()">{{ icon('user-plus') }} 添加用户</button>
   </div>
   <p class="muted">本系统不开放注册，账号由管理员在此创建。管理员账号不可删除，但可修改用户名和密码。</p>
+  <div class="table-wrapper">
   <table class="table" id="users-table">
     <thead>
       <tr><th>用户名</th><th>角色</th><th>创建时间</th><th class="th-actions">操作</th></tr>
     </thead>
     <tbody id="users-body"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
   </table>
+  </div>
 </div>
 {% endif %}
 

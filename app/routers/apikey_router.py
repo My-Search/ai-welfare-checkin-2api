@@ -85,8 +85,11 @@ async def proxy_status(refresh_models: bool = Query(False), user=Depends(require
 
 @router.get("/proxy/logs")
 async def proxy_logs(limit: int = Query(100, ge=1, le=500),
+                     page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=200),
                      user=Depends(require_user)):
-    return {"logs": db.list_proxy_logs(limit)}
+    total = db.count_proxy_logs()
+    logs = db.list_proxy_logs_page(page, page_size)
+    return {"logs": logs, "total": total, "page": page, "page_size": page_size}
 
 
 @router.delete("/proxy/logs")

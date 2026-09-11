@@ -54,8 +54,9 @@ def _account_view(a: dict) -> dict:
         "last_credits": a["last_credits"],
     }
     if a["platform"] == "trae":
-        # 仅返回脱敏值，完整 deviceId 仍只保存在服务端凭证中。
-        view["device_id_masked"] = mask_device_id(device_id_of(a))
+        full_id = device_id_of(a)
+        view["device_id"] = full_id
+        view["device_id_masked"] = mask_device_id(full_id)
     view.update(quota_service.account_quota_view(a))
     return view
 

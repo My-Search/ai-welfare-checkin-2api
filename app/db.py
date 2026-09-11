@@ -517,6 +517,20 @@ def list_proxy_logs(limit: int = 100) -> list:
         return [dict(r) for r in rows]
 
 
+def count_proxy_logs() -> int:
+    with db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM proxy_logs").fetchone()[0]
+
+
+def list_proxy_logs_page(page: int, page_size: int) -> list:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM proxy_logs ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (page_size, (page - 1) * page_size),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def clear_proxy_logs() -> None:
     with db() as conn:
         conn.execute("DELETE FROM proxy_logs")
