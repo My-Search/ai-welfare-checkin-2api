@@ -1,0 +1,343 @@
+"""Trae SOLO 通道 → OpenAI 兼容反代。
+
+上游 ``POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat``
+是自定义协议（强制流式 SSE，事件 output/token_usage/done/error）。
+
+- 请求改写：``stream=true``、``function="solo_work_lite"``、字符串 content → 数组、
+  ``model`` → ``config_name`` + ``model``、tools/tool_choice 归一化。
+- 响应转换：SOLO 事件 → OpenAI ``chat.completion.chunk``；非流式聚合为
+  ``chat.completion``。
+- Header：``Authorization: Cloud-IDE-JWT`` + 完整 SOLO 头矩阵（X-App-Id / 版本 /
+  设备等），设备 ID 复用 trae_device 派生指纹。
+
+参考：trae2api internal/upstream/{payload.go,solosse.go,headers.go}
+"""
+import json
+import time
+import uuid
+
+from ...clients.trae_device import derive_device
+from . import http
+
+CHAT_URL = "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat"
+
+APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
+IDE_VERSION = "0.1.52"
+IDE_VERSION_CODE = "20260811"
+FUNCTION = "solo_work_lite"
+DEVICE_BRAND = "Apple"
+OS_VERSION = "macOS 15.7.4"
+UA = f"Trae/{IDE_VERSION}"
+
+
+# ---------------------------------------------------------------------------
+# 请求改写：OpenAI → SOLO
+# ---------------------------------------------------------------------------
+def _normalize_tool_choice(obj: dict) -> None:
+    tc = obj.get("tool_choice")
+    if tc is None:
+        return
+    if isinstance(tc, str):
+        if tc.lower() == "none":
+            obj.pop("tool_choice", None)
+            obj.pop("tools", None)
+            obj.pop("functions", None)
+        return
+    if isinstance(tc, dict):
+        typ = str(tc.get("type") or "").lower()
+        if typ == "none":
+            obj.pop("tool_choice", None)
+            obj.pop("tools", None)
+            obj.pop("functions", None)
+        elif typ in ("auto", "required"):
+            obj["tool_choice"] = typ
+        elif typ == "function":
+            name = (tc.get("function") or {}).get("name") or tc.get("name") or ""
+            obj["tool_choice"] = name.strip() or "auto"
+        else:
+            obj.pop("tool_choice", None)
+    else:
+        obj.pop("tool_choice", None)
+
+
+def _normalize_tools(obj: dict) -> None:
+    tools = obj.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return
+    out = []
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if not isinstance(fn, dict):
+            continue
+        params = fn.get("parameters")
+        # 上游 FunctionDefinition.tools[].function.parameters 是 string 类型
+        if isinstance(params, dict):
+            fn["parameters"] = json.dumps(params, ensure_ascii=False)
+        out.append(item)
+    if out:
+        obj["tools"] = out
+    else:
+        obj.pop("tools", None)
+
+
+def prepare_body(body: dict) -> dict:
+    """OpenAI 请求体 → SOLO llm_utils_chat 请求体。"""
+    obj = json.loads(json.dumps(body))
+    obj["stream"] = True
+    obj["function"] = FUNCTION
+
+    messages = obj.get("messages")
+    if isinstance(messages, list):
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            content = m.get("content")
+            if m.get("role") == "assistant":
+                tcs = m.get("tool_calls")
+                if isinstance(tcs, list):
+                    kept = []
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function")
+                        if isinstance(fn, dict):
+                            tc["function_call"] = fn
+                            tc.pop("function", None)
+                        fc = tc.get("function_call")
+                        if isinstance(fc, dict) and not str(fc.get("name") or "").strip():
+                            continue  # 上游 FunctionCall.Name 必填
+                        kept.append(tc)
+                    if kept:
+                        m["tool_calls"] = kept
+                    else:
+                        m.pop("tool_calls", None)
+            if content is None:
+                continue
+            if isinstance(content, str):
+                m["content"] = [{"type": "text", "text": content}]
+
+    model = str(obj.get("model") or "").strip()
+    if not model:
+        model = "glm-5.2"
+    obj["config_name"] = model
+    obj["model"] = model
+
+    _normalize_tool_choice(obj)
+    _normalize_tools(obj)
+    return obj
+
+
+def build_headers(access_token: str, uid: str = "", cred: dict | None = None) -> dict:
+    """构造 SOLO 请求头矩阵。"""
+    dev = derive_device(uid or "trae")
+    if isinstance(cred, dict):
+        fp = cred.get("deviceFingerprint")
+        if isinstance(fp, dict) and fp.get("device_id"):
+            dev = {"device_id": fp.get("device_id") or dev["device_id"],
+                   "session_id": fp.get("session_id") or dev["session_id"],
+                   "machine_id": fp.get("machine_id") or dev["machine_id"]}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": UA,
+        "Authorization": f"Cloud-IDE-JWT {access_token}",
+        "X-Cloudide-Token": access_token,
+        "X-Ide-Token": access_token,
+        "X-App-Id": APP_ID,
+        "X-App-Version": "default",
+        "X-Ide-Version": IDE_VERSION,
+        "X-Ide-Version-Code": IDE_VERSION_CODE,
+        "X-App-Version-Code": IDE_VERSION_CODE,
+        "X-Ide-Version-Type": "stable",
+        "X-Device-Type": "macos",
+        "X-OS-Version": OS_VERSION,
+        "X-Device-Brand": DEVICE_BRAND,
+        "Request-Traffic-Type": "prod",
+        "X-Device-Id": dev["device_id"],
+        "X-Machine-Id": dev["machine_id"],
+    }
+    if uid:
+        headers["X-Uid"] = str(uid)
+    return headers
+
+
+# ---------------------------------------------------------------------------
+# 响应转换：SOLO SSE → OpenAI SSE
+# ---------------------------------------------------------------------------
+def _chunk(cid: str, model: str, delta: dict, finish: str = "") -> str:
+    choice = {"index": 0, "delta": delta}
+    if finish:
+        choice["finish_reason"] = finish
+    payload = {
+        "id": cid, "object": "chat.completion.chunk",
+        "created": int(time.time()), "model": model, "choices": [choice],
+    }
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _solose_tool_calls(raw) -> list | None:
+    if raw is None:
+        return None
+    arr = raw if isinstance(raw, list) else [raw]
+    out = []
+    for call in arr:
+        if not isinstance(call, dict):
+            continue
+        if isinstance(call.get("function_call"), dict):
+            call["function"] = call.pop("function_call")
+        fn = call.get("function")
+        if isinstance(fn, dict):
+            fn.pop("namespace", None)
+            fn.pop("partial_arguments", None)
+        out.append(call)
+    return out or None
+
+
+async def stream_chat(account: dict, body: dict, access_token: str):
+    """向上游发起流式请求，yield OpenAI SSE 文本（含结尾 [DONE]）。"""
+    payload = prepare_body(body)
+    uid = str(account.get("uid") or "")
+    headers = build_headers(access_token, uid, account.get("_cred"))
+
+    cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    model = payload.get("config_name") or ""
+    pending_usage = None
+    saw_done = False
+
+    client = http.get_client()
+    async with client.stream("POST", CHAT_URL, json=payload, headers=headers,
+                             timeout=http.STREAM_TIMEOUT) as resp:
+        if resp.status_code >= 400:
+            raw = (await resp.aread()).decode("utf-8", errors="replace")
+            raise UpstreamError(resp.status_code, raw)
+        async for event, data in http.iter_sse(resp):
+            if not isinstance(data, dict):
+                continue
+            if event == "output":
+                delta = {}
+                if data.get("response"):
+                    delta["content"] = data["response"]
+                if data.get("reasoning_content"):
+                    delta["reasoning_content"] = data["reasoning_content"]
+                tcs = _solose_tool_calls(data.get("tool_calls"))
+                if tcs:
+                    delta["tool_calls"] = tcs
+                if delta:
+                    text = _chunk(cid, model, delta)
+                    if pending_usage:
+                        text = _inject_usage(text, pending_usage)
+                        pending_usage = None
+                    yield text
+            elif event == "token_usage":
+                pending_usage = data
+            elif event == "done":
+                yield _chunk(cid, model, {}, data.get("finish_reason") or "stop")
+                if pending_usage:
+                    yield _usage_chunk(cid, model, pending_usage)
+                    pending_usage = None
+                yield "data: [DONE]\n\n"
+                saw_done = True
+            elif event == "error":
+                code = data.get("code")
+                msg = data.get("message") or "upstream error"
+                yield (f'event: error\ndata: {json.dumps({"error": {"message": msg, "code": code}}, ensure_ascii=False)}\n\n')
+                yield "data: [DONE]\n\n"
+                saw_done = True
+    if not saw_done:
+        yield "data: [DONE]\n\n"
+
+
+def _inject_usage(chunk_text: str, usage: dict) -> str:
+    """把 usage 挂到当前 chunk（去掉 data: 前缀再序列化）。"""
+    try:
+        obj = json.loads(chunk_text[6:].strip())
+        obj["usage"] = usage
+        return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+    except (ValueError, TypeError):
+        return chunk_text
+
+
+def _usage_chunk(cid: str, model: str, usage: dict) -> str:
+    payload = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+               "model": model, "choices": [], "usage": usage}
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
+    """非流式：聚合 SOLO SSE 为单个 chat.completion。"""
+    payload = prepare_body(body)
+    uid = str(account.get("uid") or "")
+    headers = build_headers(access_token, uid, account.get("_cred"))
+    model = payload.get("config_name") or ""
+
+    content, reasoning = [], []
+    tool_calls: dict[int, dict] = {}
+    finish_reason = "stop"
+    usage = None
+
+    client = http.get_client()
+    async with client.stream("POST", CHAT_URL, json=payload, headers=headers,
+                             timeout=http.STREAM_TIMEOUT) as resp:
+        if resp.status_code >= 400:
+            raw = (await resp.aread()).decode("utf-8", errors="replace")
+            raise UpstreamError(resp.status_code, raw)
+        async for event, data in http.iter_sse(resp):
+            if not isinstance(data, dict):
+                continue
+            if event == "output":
+                if data.get("response"):
+                    content.append(data["response"])
+                if data.get("reasoning_content"):
+                    reasoning.append(data["reasoning_content"])
+                for call in _solose_tool_calls(data.get("tool_calls")) or []:
+                    _merge_tool_call(tool_calls, call)
+            elif event == "token_usage":
+                usage = data
+            elif event == "done":
+                finish_reason = data.get("finish_reason") or "stop"
+            elif event == "error":
+                raise UpstreamError(200, json.dumps(data, ensure_ascii=False))
+
+    message = {"role": "assistant", "content": "".join(content)}
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning)
+    if tool_calls:
+        message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
+    result = {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+    }
+    if usage:
+        result["usage"] = usage
+    return result
+
+
+def _merge_tool_call(store: dict, delta: dict) -> None:
+    idx = int(delta.get("index") or 0)
+    cur = store.get(idx)
+    if cur is None:
+        cur = {"index": idx, "id": delta.get("id", ""),
+               "type": delta.get("type") or "function",
+               "function": {"name": "", "arguments": ""}}
+        store[idx] = cur
+    if delta.get("id"):
+        cur["id"] = delta["id"]
+    if delta.get("type"):
+        cur["type"] = delta["type"]
+    fn = delta.get("function") or {}
+    if fn.get("name"):
+        cur["function"]["name"] = fn["name"]
+    if fn.get("arguments"):
+        cur["function"]["arguments"] += fn["arguments"]
+
+
+class UpstreamError(Exception):
+    def __init__(self, status: int, body: str):
+        self.status = status
+        self.body = body
+        super().__init__(f"upstream {status}: {body[:200]}")

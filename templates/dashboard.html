@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}控制台 - AI福利自动签到系统{% endblock %}
+{% block body %}
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-icon">{{ icon('brand-logo') }}</span> AI福利自动签到系统</div>
+    <nav class="nav">
+      <a href="/dashboard" class="nav-item {% if request.url.path == '/dashboard' %}active{% endif %}">{{ icon('folder') }} 账号管理</a>
+      <a href="/proxy-view" class="nav-item {% if request.url.path == '/proxy-view' %}active{% endif %}">{{ icon('server') }} API 反代</a>
+      <a href="/logs-view" class="nav-item {% if request.url.path == '/logs-view' %}active{% endif %}">{{ icon('list') }} 签到日志</a>
+      <a href="/settings-view" class="nav-item {% if request.url.path == '/settings-view' %}active{% endif %}">{{ icon('cog') }} 设置</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="me" title="{{ user['username'] }}">
+        <span class="me-name">{{ icon('user') }} {{ user['username'] }}</span>
+        <form method="post" action="/logout"><button class="logout-btn" type="submit" title="退出登录" aria-label="退出登录">{{ icon('logout') }}</button></form>
+      </div>
+    </div>
+  </aside>
+  <main class="main">{% block content %}
+<div class="page-head">
+  <h2>账号管理</h2>
+  <div class="page-actions">
+    <button class="btn btn-ghost" onclick="Tree.runAll(this)">{{ icon('play') }} 全部签到</button>
+    <button class="btn btn-primary" onclick="AddModal.open()">{{ icon('plus') }} 添加账号</button>
+  </div>
+</div>
+<!-- 额度总览（自动查询，无需手动触发） -->
+<div class="quota-summary" id="quota-summary"><div class="quota-stat"><div class="quota-stat-label">{{ icon('coins') }} 可用总积分</div><div class="quota-stat-value">加载中…</div></div></div>
+<div class="card" id="tree-card">
+  <div id="tree" class="tree">加载中…</div>
+</div>
+{% endblock %}</main>
+</div>
+
+<!-- 添加账号弹窗 -->
+<div class="modal-mask" id="modal-add" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="add-title">添加账号</h3>
+      <button class="modal-close" onclick="AddModal.close()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <div id="add-step1">
+        <label class="field-label">所属分组</label>
+        <select id="add-group" class="input"></select>
+        <label class="field-label">账号备注名（添加后可修改）</label>
+        <input id="add-name" class="input" placeholder="例如：主号 / 测试号">
+        <div class="add-actions">
+          <button class="btn btn-workbuddy" id="add-oauth-btn" onclick="AddModal.startOAuth()">{{ icon('plus') }} <span id="add-oauth-label">WorkBuddy 授权添加</span></button>
+        </div>
+      </div>
+      <div id="add-step2" hidden>
+        <div class="oauth-hint" id="oauth-hint"></div>
+        <div class="oauth-link-row">
+          <a id="oauth-link" class="oauth-link" target="_blank" rel="noopener">打开授权页面</a>
+          <button class="btn btn-ghost btn-sm" onclick="AddModal.copyLink()">{{ icon('copy') }} 复制链接</button>
+        </div>
+        <div class="oauth-status" id="oauth-status">
+          <span class="spinner"></span> <span id="oauth-status-text">等待你在授权页面完成登录…</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 重命名/移动弹窗 -->
+<div class="modal-mask" id="modal-rename" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head">
+      <h3 id="rename-title">重命名</h3>
+      <button class="modal-close" onclick="RenameModal.close()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <label class="field-label">名称</label>
+      <input id="rename-input" class="input">
+      <label class="field-label">移动到</label>
+      <select id="rename-target" class="input"></select>
+      <label class="field-label" id="rename-proxy-label" hidden>
+        <span class="checkbox-inline"><input type="checkbox" id="rename-proxy" checked> 参与 API 反代</span>
+      </label>
+      <button class="btn btn-primary" style="margin-top:14px;width:100%" onclick="RenameModal.save()">保存</button>
+    </div>
+  </div>
+</div>
+
+{% block extra_modals %}{% endblock %}
+
+<div id="toast-box"></div>
+{% endblock %}
+{% block scripts %}<script src="/static/app.js?v={{ static_ver('app.js') }}"></script>{% endblock %}

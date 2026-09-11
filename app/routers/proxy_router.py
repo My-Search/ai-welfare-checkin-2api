@@ -1,0 +1,85 @@
+"""OpenAI 兼容反代接口（``/v1/*``）。
+
+鉴权：``Authorization: Bearer sk-...``（或 ``x-api-key``），Key 存 api_keys 表。
+``PROXY_REQUIRE_KEY=false`` 时跳过校验（本机调试）。
+"""
+import json
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from .. import config, db
+from ..services.proxy import catalog, service as proxy_service
+
+router = APIRouter(prefix="/v1")
+# 兼容不同客户端的 URL 拼接习惯：部分工具 Base URL 不含 /v1（直接拼
+# /chat/completions），部分在「完整 URL」模式下会直接 POST 到 /v1。
+root_router = APIRouter()
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+def extract_api_key(authorization: str | None, x_api_key: str | None) -> str | None:
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    if x_api_key:
+        return x_api_key.strip()
+    return None
+
+
+async def require_api_key(authorization: str | None = Header(default=None),
+                          x_api_key: str | None = Header(default=None)):
+    """校验反代 API Key，返回 Key 记录（或 None 表示免鉴权模式）。"""
+    key = extract_api_key(authorization, x_api_key)
+    if not config.PROXY_REQUIRE_KEY:
+        record = db.find_api_key_by_value(key) if key else None
+        return record
+    if not key:
+        raise HTTPException(401, "缺少 API Key")
+    record = db.find_api_key_by_value(key)
+    if not record or not record["enabled"]:
+        raise HTTPException(401, "API Key 无效")
+    db.touch_api_key(record["id"])
+    return record
+
+
+def _error(message: str, status: int, code: str = "api_error") -> JSONResponse:
+    return JSONResponse(
+        {"error": {"message": message, "type": "api_error", "code": code}},
+        status_code=status,
+    )
+
+
+@router.get("/models")
+@root_router.get("/models")
+async def list_models(key=Depends(require_api_key)):
+    return {"object": "list", "data": catalog.openai_model_list()}
+
+
+@router.post("/chat/completions")
+@router.post("")          # 「完整 URL」模式只填到 /v1
+@router.post("/")
+@root_router.post("/chat/completions")
+@root_router.post("/")
+async def chat_completions(request: Request, key=Depends(require_api_key)):
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return _error("请求体不是合法 JSON", 400, "invalid_request")
+    if not isinstance(body, dict):
+        return _error("请求体应为 JSON 对象", 400, "invalid_request")
+
+    try:
+        outcome = await proxy_service.chat_completions(body, request.headers, key)
+    except proxy_service.ProxyError as e:
+        status = e.status if 400 <= e.status < 600 else 502
+        return _error(e.message, status, e.code)
+
+    if outcome.get("stream") is not None:
+        return StreamingResponse(outcome["stream"], media_type="text/event-stream",
+                                 headers=SSE_HEADERS)
+    return JSONResponse(outcome["result"])

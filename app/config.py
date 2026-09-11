@@ -1,0 +1,48 @@
+import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+# 数据文件
+DATA_DIR = Path(os.environ.get("DATA_DIR", BASE_DIR / "data"))
+AUTHS_DIR = Path(os.environ.get("AUTHS_DIR", BASE_DIR / "auths"))
+LOG_DIR = Path(os.environ.get("LOG_DIR", BASE_DIR / "logs"))
+for _d in (DATA_DIR, AUTHS_DIR, LOG_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+DB_PATH = Path(os.environ.get("DB_PATH", DATA_DIR / "checkin.db"))
+
+# 安全
+SECRET_KEY = os.environ.get("SECRET_KEY", "") or None   # None -> 自动生成并持久化
+SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "168"))  # 会话有效期，默认 7 天
+
+# 签到调度
+CHECKIN_SCHEDULE = os.environ.get("CHECKIN_SCHEDULE", "05 9 * * *")  # 默认每天 09:05
+TZ_NAME = os.environ.get("TZ", "Asia/Shanghai")
+
+# Token 临期刷新余量（秒）
+REFRESH_MARGIN = 24 * 3600
+
+# Trae OAuth 本地回调服务。
+# Trae 授权页校验回调地址，必须与官方客户端/auto-checkin-master 相同：
+# http://127.0.0.1:18080/authorize 。Docker 部署时 HOST 设 0.0.0.0 并映射端口。
+TRAE_CALLBACK_HOST = os.environ.get("TRAE_CALLBACK_HOST", "127.0.0.1")
+TRAE_CALLBACK_PORT = int(os.environ.get("TRAE_CALLBACK_PORT", "18080"))
+
+# ---------------------------------------------------------------------------
+# OpenAI 兼容反代
+# ---------------------------------------------------------------------------
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+# 是否启用 /v1 反代接口
+PROXY_ENABLED = _env_bool("PROXY_ENABLED", True)
+# 是否强制校验 API Key（关闭后任何请求都放行，仅建议本机调试）
+PROXY_REQUIRE_KEY = _env_bool("PROXY_REQUIRE_KEY", True)
+# 模型名未带平台前缀时的默认平台（workbuddy | trae）
+PROXY_DEFAULT_PLATFORM = os.environ.get("PROXY_DEFAULT_PLATFORM", "workbuddy").strip().lower()
+# 上游请求超时（秒）：短请求总超时；流式仅限制首字节
+PROXY_TIMEOUT = int(os.environ.get("PROXY_TIMEOUT", "120"))

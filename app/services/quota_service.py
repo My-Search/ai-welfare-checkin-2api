@@ -1,0 +1,230 @@
+"""额度刷新服务：查询并持久化各账号额度快照供前端可视化。
+
+流程：make_client → ensure_token → query_credits_detail → credit_parse → 落库。
+- 401 / token 失效：标记 ``expired``，**不伪造 0**。
+- 其它失败：记录 ok=false 与错误信息，保留旧快照。
+"""
+import json
+import threading
+import time
+
+from .. import db
+from ..clients import credit_parse
+from .checkin_service import make_client
+from ..clients.base import PlatformError
+
+# 账号刷新进度：account_id -> {"refreshing": bool, "ts": float}
+_states: dict[str, dict] = {}
+_state_lock = threading.Lock()
+_refresh_lock = threading.Lock()
+
+# 自动刷新防抖：避免每次打开页面都触发全量刷新
+_AUTO_MIN_INTERVAL = 1800     # 上次自动刷新后 30 分钟内不重复全量刷新
+_AUTO_MISSING_INTERVAL = 600  # 存在「从未查询」账号时，10 分钟重试一次
+_auto_lock = threading.Lock()
+_auto_last = {"ts": 0.0}
+
+
+def account_refreshing(account_id: str) -> bool:
+    with _state_lock:
+        st = _states.get(account_id)
+        return bool(st and st.get("refreshing"))
+
+
+def _set_state(account_id: str, refreshing: bool) -> None:
+    with _state_lock:
+        _states[account_id] = {"refreshing": refreshing, "ts": time.time()}
+
+
+def _is_auth_error(payload: dict) -> bool:
+    """判断响应是否为登录/鉴权失效（避免把 token 失效误当成 0 额度）。"""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("_status") in (401, 403):
+        return True
+    # 兼容 code 被 data/result 等包裹
+    code = payload.get("code")
+    if code is None:
+        from ..clients.credit_parse import dig
+        code = dig(payload, ["code"])
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = None
+    # Trae：1001 = 认证失败；WorkBuddy：12153 = 会话失效
+    if code in (1001, 12153):
+        return True
+    msg = str(payload.get("message") or payload.get("msg") or "")
+    if "Offline user session not found" in msg:
+        return True
+    return False
+
+
+def refresh_account_quota(account: dict) -> dict:
+    """刷新单个账号额度，落库并返回解析结果。"""
+    aid = account["id"]
+    _set_state(aid, True)
+    try:
+        try:
+            creds = json.loads(account.get("credentials") or "{}")
+            client = make_client(account)
+            if not client.ensure_token():
+                result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
+            else:
+                raw = client.query_credits_detail()
+                if _is_auth_error(raw):
+                    result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
+                else:
+                    enterprise = (account["platform"] == "workbuddy"
+                                  and bool(creds.get("enterpriseId")))
+                    result = credit_parse.parse(account["platform"], raw, enterprise=enterprise)
+                    if not result.get("ok") and _is_auth_error(raw):
+                        result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
+        except PlatformError as e:
+            result = credit_parse.error_result(f"网络请求失败: {e}")
+        except Exception as e:  # 防御：任何异常都不应中断刷新循环
+            result = credit_parse.error_result(f"查询异常: {e}")
+    finally:
+        _set_state(aid, False)
+
+    result["updated_at"] = db.now_ts()
+    try:
+        db.set_account_quota(aid, json.dumps(result, ensure_ascii=False),
+                             result["updated_at"])
+    except Exception:
+        pass
+    return result
+
+
+def refresh_all(account_ids: list[str] | None = None) -> list[dict]:
+    """串行刷新全部（或指定）启用账号。"""
+    if not _refresh_lock.acquire(blocking=False):
+        raise RuntimeError("已有额度刷新任务在执行中")
+    try:
+        out = []
+        for a in db.list_accounts():
+            if account_ids is not None and a["id"] not in account_ids:
+                continue
+            if not a["enabled"]:
+                continue
+            out.append({"id": a["id"], "name": a["name"],
+                        "platform": a["platform"],
+                        **refresh_account_quota(a)})
+            time.sleep(0.4)  # 账号间错峰，降低风控风险
+        return out
+    finally:
+        _refresh_lock.release()
+
+
+def refresh_all_async(account_ids: list[str] | None = None) -> None:
+    def _worker():
+        try:
+            refresh_all(account_ids)
+        except Exception as e:
+            print(f"[quota] 刷新失败: {e}", flush=True)
+    threading.Thread(target=_worker, daemon=True, name="quota-refresh").start()
+
+
+def refresh_account_async(account_id: str) -> None:
+    def _worker():
+        a = db.get_account(account_id)
+        if a:
+            refresh_account_quota(a)
+    threading.Thread(target=_worker, daemon=True, name="quota-refresh-one").start()
+
+
+def _parsed(account: dict) -> dict | None:
+    raw = account.get("quota_json")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def account_quota_view(account: dict) -> dict:
+    """账号的额度视图（含缓存数据与刷新状态）。"""
+    return {
+        "quota": _parsed(account),
+        "quota_updated_at": account.get("quota_updated_at"),
+        "refreshing": account_refreshing(account["id"]),
+    }
+
+
+def _needs_refresh(account: dict) -> bool:
+    """是否需要自动刷新：从未查询过，或快照已过期。"""
+    if not _parsed(account):
+        return True
+    ts = float(account.get("quota_updated_at") or 0)
+    return bool(ts and time.time() - ts > _AUTO_MIN_INTERVAL)
+
+
+def ensure_auto_refresh() -> bool:
+    """额度自动刷新（无手动触发）：有账号缺失或快照过期时，后台全量刷新一次。
+
+    带防抖限流：全量刷新最短间隔 30 分钟；存在从未查询的账号时 10 分钟可重试。
+    """
+    with _auto_lock:
+        accounts = [a for a in db.list_accounts() if a["enabled"]]
+        if not accounts:
+            return False
+        missing = [a for a in accounts if not _parsed(a)]
+        stale = [a for a in accounts if _needs_refresh(a)]
+        now = time.time()
+        if missing and now - _auto_last["ts"] < _AUTO_MISSING_INTERVAL:
+            return False
+        if not missing and now - _auto_last["ts"] < _AUTO_MIN_INTERVAL:
+            return False
+        if not (missing or stale):
+            _auto_last["ts"] = now  # 记录检查时间，避免反复扫描
+            return False
+        _auto_last["ts"] = now
+    refresh_all_async()
+    return True
+
+
+def summary() -> dict:
+    """聚合全部账号额度：总剩余、按平台、通用/Work 拆分、最近到期。"""
+    total = general = work = 0.0
+    by_platform: dict[str, float] = {"workbuddy": 0.0, "trae": 0.0}
+    earliest = None
+    unlimited_count = 0
+    expired_count = 0
+    missing = 0
+    for a in db.list_accounts():
+        data = _parsed(a)
+        if not data:
+            missing += 1
+            continue
+        if data.get("expired"):
+            expired_count += 1
+            continue
+        if data.get("unlimited"):
+            unlimited_count += 1
+            continue
+        if not data.get("ok"):
+            continue
+        remaining = float(data.get("remaining") or 0)
+        total += remaining
+        by_platform[a["platform"]] = by_platform.get(a["platform"], 0.0) + remaining
+        if data.get("general") is not None:
+            general += float(data.get("general") or 0)
+        if data.get("work") is not None:
+            work += float(data.get("work") or 0)
+        for seg in data.get("segments") or []:
+            exp = seg.get("expires_at")
+            if exp:
+                earliest = exp if earliest is None else min(earliest, exp)
+    return {
+        "total": round(total, 2),
+        "workbuddy": round(by_platform.get("workbuddy", 0.0), 2),
+        "trae": round(by_platform.get("trae", 0.0), 2),
+        "general": round(general, 2),
+        "work": round(work, 2),
+        "earliest_expire": earliest,
+        "unlimited_count": unlimited_count,
+        "expired_count": expired_count,
+        "missing": missing,
+    }

@@ -1,0 +1,25 @@
+{% extends "dashboard.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}签到日志 - AI福利自动签到系统{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>签到日志</h2>
+  <div class="page-actions">
+    <select id="log-filter-platform" class="input input-inline" onchange="Logs.load()">
+      <option value="">全部平台</option>
+      <option value="workbuddy">WorkBuddy</option>
+      <option value="trae">Trae</option>
+    </select>
+    <button class="btn btn-ghost" onclick="Logs.load()">{{ icon('refresh') }} 刷新</button>
+    <button class="btn btn-danger-ghost" onclick="Logs.clear()">{{ icon('trash') }} 清空日志</button>
+  </div>
+</div>
+<div class="card">
+  <table class="table" id="log-table">
+    <thead>
+      <tr><th>时间</th><th>账号</th><th>平台</th><th>状态</th><th>积分</th></tr>
+    </thead>
+    <tbody id="log-body"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+  </table>
+</div>
+{% endblock %}

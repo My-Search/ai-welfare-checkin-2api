@@ -1,0 +1,475 @@
+"""额度（积分）响应解析。
+
+统一把 WorkBuddy / Trae 两平台的额度接口响应解析成同一结构，供前端可视化：
+
+    {
+      "ok": bool,
+      "expired": bool,               # token 失效（不伪造 0）
+      "unlimited": bool,             # 企业不限量
+      "remaining": float,            # 剩余总量
+      "capacity": float,             # 总额（可为 0 表示未知）
+      "used": float,                 # 已用（可为 0 表示未知）
+      "general": float | None,       # Trae：通用积分
+      "work": float | None,          # Trae：Work 积分
+      "segments": [ {remaining,total,expires_at,source,kind,package_code} ],
+      "membership_expire": float|None,
+      "membership_next_billing": float|None,
+      "reset_at": float|None,        # 企业周期重置时间
+      "error": str
+    }
+
+`expires_at` / `reset_at` / `membership_*` 统一为 **Unix 秒**（float），None 表示长期有效/未知。
+
+解析全部采用「字段候选 + 宽容下钻」，官方字段漂移或响应包裹层级变化时降级而非崩溃。
+参考：WorkDaddy scripts/credit-segments.js、TraeWorkAssistant accounts.rs。
+"""
+import time
+
+# ---------------------------------------------------------------------------
+# 通用：宽容下钻
+# ---------------------------------------------------------------------------
+_ENVELOPE_KEYS = ("data", "result", "resp", "response", "info")
+_DIG_MAX_DEPTH = 8
+
+
+def dig(obj, keys, depth: int = 0):
+    """沿对象/数组递归查找首个命中的键（兼容 data/result 等包裹层级）。"""
+    if depth > _DIG_MAX_DEPTH:
+        return None
+    if isinstance(obj, dict):
+        for k in keys:
+            if k in obj and obj[k] is not None:
+                return obj[k]
+        for child in obj.values():
+            hit = dig(child, keys, depth + 1)
+            if hit is not None:
+                return hit
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            hit = dig(item, keys, depth + 1)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _num(value):
+    """把值安全转 float；不可转返回 None。"""
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n == n and abs(n) != float("inf") else None
+
+
+def _first_num(obj, fields):
+    for f in fields:
+        n = _num(obj.get(f) if isinstance(obj, dict) else None)
+        if n is not None:
+            return n
+    return None
+
+
+def parse_ts(value):
+    """解析时间戳为 Unix 秒。
+
+    支持：秒/毫秒数字或数字字符串、``YYYY-MM-DD HH:mm:ss`` / ISO-8601 字符串。
+    返回 float（秒）或 None。
+    """
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        n = float(value)
+    else:
+        s = str(value).strip()
+        if not s:
+            return None
+        # 纯数字（可能是秒或毫秒）
+        try:
+            n = float(s)
+        except ValueError:
+            # 日期字符串
+            s2 = s.replace("/", "-")
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
+                        "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    return time.mktime(time.strptime(s2[:len(fmt) + 4].strip(), fmt))
+                except (ValueError, OverflowError):
+                    continue
+            # 末位尝试 ISO（带毫秒/时区）
+            try:
+                from datetime import datetime
+                return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError):
+                return None
+    if n != n:
+        return None
+    # 毫秒（~1.7e12）与秒（~1.7e9）区分
+    return n / 1000.0 if abs(n) > 1e11 else n
+
+
+def _r2(v):
+    """保留 2 位小数；-0 归一为 0.0。"""
+    r = round(float(v or 0) * 100) / 100
+    return 0.0 if r == 0 else r
+
+
+def _base_result(**kw) -> dict:
+    out = {
+        "ok": True, "expired": False, "unlimited": False,
+        "remaining": 0.0, "capacity": 0.0, "used": 0.0,
+        "general": None, "work": None,
+        "segments": [],
+        "membership_expire": None, "membership_next_billing": None,
+        "reset_at": None, "error": "",
+    }
+    out.update(kw)
+    return out
+
+
+def error_result(msg: str, expired: bool = False) -> dict:
+    return _base_result(ok=False, expired=expired, error=str(msg))
+
+
+# ---------------------------------------------------------------------------
+# WorkBuddy（CodeBuddy 国内版）
+# ---------------------------------------------------------------------------
+# 官方字段名历史上多次漂移，按优先级探测。
+_REMAINING_FIELDS = (
+    "SlicePeriodCapacityRemainPrecise", "SlicePeriodCapacityRemain",
+    "CycleCapacityRemainPrecise", "CycleCapacityRemain",
+    "CapacityRemainPrecise", "CapacityRemain",
+    "RemainPrecise", "Remain", "Remaining", "Balance",
+)
+_TOTAL_FIELDS = (
+    "SlicePeriodCapacitySizePrecise", "SlicePeriodCapacitySize",
+    "CycleCapacitySizePrecise", "CycleCapacitySize",
+    "CycleCapacityPrecise", "CycleCapacity",
+    "CapacityPrecise", "Capacity",
+    "TotalCapacityPrecise", "TotalCapacity",
+    "PackageCapacity", "Quota", "Amount",
+)
+_EXPIRY_FIELDS = (
+    "DeductionEndTime", "ExpiredTime", "SlicePeriodEndTime", "PackageEndTime",
+    "EndTime", "CycleEndTime", "ExpireTime", "ExpirationTime",
+    "ValidEndTime", "ValidPeriodEndTime", "EndAt", "ExpireAt",
+)
+_LABEL_FIELDS = (
+    "PackageName", "PackageTypeName", "AccountName", "ProductName",
+    "Name", "RuleName", "Description",
+)
+
+# 求和时优先「周期剩余」：月度包用完时 CapacityRemainPrecise 仍显示满额。
+_SUM_REMAIN_FIELDS = (
+    "CycleCapacityRemainPrecise", "CycleCapacityRemain",
+    "CapacityRemainPrecise", "CapacityRemain",
+)
+
+
+def _first_text(obj, fields):
+    for f in fields:
+        v = obj.get(f) if isinstance(obj, dict) else None
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def _first_ts(obj, fields):
+    for f in fields:
+        ts = parse_ts(obj.get(f) if isinstance(obj, dict) else None)
+        if ts is not None:
+            return ts
+    return None
+
+
+def _extract_wb_segments(accounts, source=""):
+    """展开账号列表为额度分片（含 SlicePeriodUsageDetails 切片）。"""
+    segs = []
+    for acc in accounts or []:
+        if not isinstance(acc, dict):
+            continue
+        details = acc.get("SlicePeriodUsageDetails")
+        items = ([dict(acc, **d) for d in details if isinstance(d, dict)]
+                 if isinstance(details, list) and details else [acc])
+        for item in items:
+            remaining = _first_num(item, _REMAINING_FIELDS)
+            if remaining is None or remaining <= 0:
+                continue
+            total = _first_num(item, _TOTAL_FIELDS)
+            segs.append({
+                "remaining": _r2(remaining),
+                "total": _r2(max(total, remaining) if total is not None else remaining),
+                "expires_at": _first_ts(item, _EXPIRY_FIELDS),
+                "source": _first_text(item, _LABEL_FIELDS) or source or "积分",
+                "kind": "",
+                "package_code": str(item.get("PackageCode") or ""),
+            })
+    return segs
+
+
+def _sort_segments(segs):
+    """按到期时间升序；未知到期排最后。"""
+    def key(s):
+        exp = s.get("expires_at")
+        return (1, 0.0) if exp is None else (0, float(exp))
+    return sorted([s for s in segs if _num(s.get("remaining")) and s["remaining"] > 0], key=key)
+
+
+def merge_segments(segs):
+    """合并同一来源+到期的多笔记录（例如 10×500 → 5000 赠送包）。"""
+    merged: dict = {}
+    for s in segs or []:
+        if not s or (_num(s.get("remaining")) or 0) <= 0:
+            continue
+        key = (s.get("package_code") or s.get("source") or "积分",
+               s.get("expires_at") if s.get("expires_at") is not None else "unknown")
+        cur = merged.get(key)
+        if cur:
+            cur["remaining"] = _r2(cur["remaining"] + (_num(s.get("remaining")) or 0))
+            cur["total"] = _r2(cur["total"] + (_num(s.get("total")) or _num(s.get("remaining")) or 0))
+        else:
+            merged[key] = {
+                "remaining": _r2(s.get("remaining")),
+                "total": _r2(s.get("total") if s.get("total") is not None else s.get("remaining")),
+                "expires_at": s.get("expires_at"),
+                "source": str(s.get("source") or "积分"),
+                "kind": str(s.get("kind") or ""),
+                "package_code": str(s.get("package_code") or ""),
+            }
+    return _sort_segments(list(merged.values()))
+
+
+def _wb_accounts(payload) -> tuple[list, dict]:
+    """从 WorkBuddy 响应中取出 Accounts 列表与可能的 TotalDosage 所在 data。"""
+    for path in (("data", "Response", "Data"),
+                 ("data", "data", "Response", "Data")):
+        node = payload
+        ok = True
+        for k in path:
+            if isinstance(node, dict) and k in node:
+                node = node[k]
+            else:
+                ok = False
+                break
+        if ok and isinstance(node, dict) and isinstance(node.get("Accounts"), list):
+            return node["Accounts"], node
+    # 宽松兜底
+    accounts = dig(payload, ["Accounts"])
+    if isinstance(accounts, list):
+        return accounts, {}
+    accounts = dig(payload, ["accounts"])
+    if isinstance(accounts, list):
+        return accounts, {}
+    return [], {}
+
+
+def parse_workbuddy(payload) -> dict:
+    """解析个人版 ``get-user-resource`` 响应。"""
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("code") not in (0, None) and not dig(payload, ["Accounts", "accounts"]):
+        return error_result(payload.get("msg") or payload.get("message") or "额度接口返回错误")
+
+    accounts, node = _wb_accounts(payload)
+
+    credits = 0.0
+    for a in accounts:
+        if not isinstance(a, dict):
+            continue
+        v = _first_num(a, _SUM_REMAIN_FIELDS)
+        if v is not None:
+            credits += v
+    credits = _r2(credits)
+
+    segments = merge_segments(_extract_wb_segments(accounts, source="积分"))
+
+    # 兜底补差：数字与进度条保持一致
+    seg_sum = _r2(sum(s["remaining"] for s in segments))
+    if credits > seg_sum + 0.01:
+        segments.append({
+            "remaining": _r2(credits - seg_sum), "total": _r2(credits - seg_sum),
+            "expires_at": None, "source": "其他积分", "kind": "", "package_code": "",
+        })
+        segments = _sort_segments(segments)
+
+    total_dosage = _num(node.get("TotalDosage")) if isinstance(node, dict) else None
+    capacity = _r2(seg_sum + max(0.0, credits - seg_sum))
+    used = _r2(total_dosage - credits) if (total_dosage is not None and total_dosage >= credits) else 0.0
+
+    return _base_result(
+        remaining=credits,
+        capacity=capacity if capacity else _r2(sum(s["total"] for s in segments)),
+        used=used,
+        segments=segments,
+    )
+
+
+def parse_workbuddy_enterprise(payload) -> dict:
+    """解析企业版 ``get-enterprise-user-usage`` 响应。
+
+    ``limitNum == -1`` 表示不限量；否则剩余 = limitNum - credit。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    data = payload
+    if isinstance(payload.get("data"), dict):
+        if "limitNum" in payload["data"]:
+            data = payload["data"]
+        elif isinstance(payload["data"].get("data"), dict):
+            data = payload["data"]["data"]
+
+    # 宽松兜底：响应可能被 result/resp 等包裹，直接下钻取字段
+    limit = _num(data.get("limitNum"))
+    if limit is None:
+        limit = _num(dig(payload, ["limitNum"]))
+    if limit is None:
+        return error_result("企业额度响应缺少 limitNum")
+
+    reset = _first_ts(data, ("CycleResetTime", "cycleResetTime", "CycleResetTimeMs"))
+    if limit == -1:
+        return _base_result(unlimited=True, remaining=0.0, reset_at=reset)
+
+    credit = _num(data.get("credit"))
+    if credit is None:
+        credit = _num(dig(payload, ["credit"]))
+    credit = credit or 0.0
+    remaining = _r2(max(0.0, limit - credit))
+    segments = _sort_segments([{
+        "remaining": remaining, "total": _r2(limit), "expires_at": reset,
+        "source": "企业配额", "kind": "", "package_code": "",
+    }]) if remaining > 0 else []
+    return _base_result(
+        remaining=remaining, capacity=_r2(limit), used=_r2(credit),
+        segments=segments, reset_at=reset,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Trae
+# ---------------------------------------------------------------------------
+_LONG_TERM_SENTINEL = 4102444800.0  # 2100-01-01，无到期时间的包视为长期有效
+_TRAE_WORK_PRODUCT_ID = 209
+
+
+def _classify_trae_source(pack: dict) -> str:
+    """归一化积分包来源标签（优先级：付费 > 关键词 > 原名回退）。"""
+    base = pack.get("entitlement_base_info") or {}
+    charge = _num(base.get("charge_amount")) or 0
+    group_name = str(pack.get("group_name") or "")
+    display_desc = str(pack.get("display_desc") or "")
+    combined = f"{group_name}{display_desc}"
+    if charge > 0:
+        return "会员/购买"
+    if "签到" in combined:
+        return "每日签到"
+    if "登录" in combined:
+        return "每月登录"
+    if "兑换" in combined or "redeem" in combined.lower():
+        return "兑换"
+    return group_name or display_desc or "积分包"
+
+
+def parse_trae(payload) -> dict:
+    """解析 ``ide_user_ent_usage`` 响应（user_entitlement_pack_list）。
+
+    注意：``usage`` / ``expire_time`` / ``group_name`` / ``display_desc`` /
+    ``next_billing_time`` 均在 pack 顶层，不在 entitlement_base_info 内。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("code") not in (0, None):
+        code = payload.get("code")
+        return error_result(payload.get("message") or f"额度接口返回 code={code}")
+
+    packs = dig(payload, ["user_entitlement_pack_list"])
+    if not isinstance(packs, list):
+        return error_result("响应中缺少 user_entitlement_pack_list")
+
+    now = time.time()
+    total = general = work = 0.0
+    used_sum = 0.0
+    earliest_expire = None
+    membership_expire = None
+    membership_next = None
+    raw_segments = []
+
+    for pack in packs:
+        if not isinstance(pack, dict):
+            continue
+        base = pack.get("entitlement_base_info") or {}
+        group_name = str(pack.get("group_name") or "")
+        display_desc = str(pack.get("display_desc") or "")
+
+        # 会员套餐到期 / 下次续费（扫描所有权益包，不限积分包）
+        if "会员" in group_name or "会员" in display_desc:
+            end = _num(base.get("end_time"))
+            if end is None:
+                end = _num(pack.get("expire_time"))
+            if end is not None and (membership_expire is None or end > membership_expire):
+                membership_expire = end
+                nb = _num(pack.get("next_billing_time")) or 0
+                membership_next = nb if nb > 86400 else None
+
+        quota = base.get("quota") or {}
+        limit = _num(quota.get("credits_limit"))
+        if limit is None:
+            continue  # 仅统计带 credits_limit 的包
+
+        used = _num((pack.get("usage") or {}).get("credits_amount")) or 0.0
+        remaining = max(0.0, limit - used)
+        total += remaining
+        used_sum += used
+        product_id = _num(base.get("product_id")) or 0
+        if int(product_id) == _TRAE_WORK_PRODUCT_ID:
+            work += remaining
+            kind = "Work"
+        else:
+            general += remaining
+            kind = "通用"
+
+        expire = _num(pack.get("expire_time"))
+        if expire is not None and expire > now and remaining > 0:
+            earliest_expire = expire if earliest_expire is None else min(earliest_expire, expire)
+
+        # 明细：仅保留仍有剩余且未过期的包（无到期时间 → 长期有效哨兵）
+        if remaining > 0 and (expire is None or expire > now):
+            raw_segments.append({
+                "remaining": _r2(remaining),
+                "total": _r2(limit),
+                "expires_at": expire if expire is not None else _LONG_TERM_SENTINEL,
+                "source": _classify_trae_source(pack),
+                "kind": kind,
+                "package_code": str(pack.get("package_id") or pack.get("id") or ""),
+                "long_term": expire is None,
+            })
+
+    segments = _sort_segments(raw_segments)
+
+    # 兜底补差：若剩余总量大于明细之和（例如已过期但仍计入的包），补「其他积分」段
+    seg_sum = _r2(sum(s["remaining"] for s in segments))
+    if total > seg_sum + 0.01:
+        segments.append({
+            "remaining": _r2(total - seg_sum), "total": _r2(total - seg_sum),
+            "expires_at": None, "source": "其他积分", "kind": "", "package_code": "",
+        })
+        segments = _sort_segments(segments)
+
+    return _base_result(
+        remaining=_r2(total), capacity=_r2(total + used_sum), used=_r2(used_sum),
+        general=_r2(general), work=_r2(work),
+        segments=segments,
+        membership_expire=membership_expire,
+        membership_next_billing=membership_next,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 路由分发
+# ---------------------------------------------------------------------------
+def parse(platform: str, payload, enterprise: bool = False) -> dict:
+    if platform == "trae":
+        return parse_trae(payload)
+    if platform == "workbuddy":
+        return parse_workbuddy_enterprise(payload) if enterprise else parse_workbuddy(payload)
+    return error_result(f"未知平台: {platform}")

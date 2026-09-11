@@ -1,0 +1,139 @@
+"""应用入口：FastAPI 装配。"""
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from . import config, db
+from .core import auth
+from .core.security import hash_password
+from .routers import (accounts_router, apikey_router, auth_router, backup_router,
+                      checkin_router, oauth_router, proxy_router, quota_router,
+                      tree_router)
+from .routers.trae_callback_server import ensure_callback_server
+from .services import quota_service
+from .services.scheduler import start_scheduler
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+app = FastAPI(title="Web Auto Checkin", docs_url=None, redoc_url=None)
+
+from .templating import templates
+
+app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+
+app.include_router(auth_router.router)
+app.include_router(accounts_router.router)
+app.include_router(tree_router.router)
+app.include_router(oauth_router.router)
+app.include_router(checkin_router.router)
+app.include_router(quota_router.router)
+app.include_router(backup_router.router)
+app.include_router(apikey_router.router)
+app.include_router(proxy_router.router)
+app.include_router(proxy_router.root_router)
+
+
+@app.middleware("http")
+async def _normalize_double_v1(request: Request, call_next):
+    # 兼容客户端把含 /v1 的 Base URL 再拼一次 /v1/... 的情况
+    path = request.scope.get("path", "")
+    if path.startswith("/v1/v1/"):
+        normalized = path[3:]
+        request.scope["path"] = normalized
+        request.scope["raw_path"] = normalized.encode("ascii")
+    return await call_next(request)
+
+
+@app.exception_handler(auth.RedirException)
+async def _redir_handler(request: Request, exc: auth.RedirException):
+    return RedirectResponse("/login", status_code=302)
+
+
+@app.get("/")
+async def index():
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.get("/dashboard")
+async def dashboard(request: Request, user=Depends(auth.require_user)):
+    return templates.TemplateResponse(request, "dashboard.html", {"user": user})
+
+
+@app.get("/logs-view")
+async def logs_view(request: Request, user=Depends(auth.require_user)):
+    return templates.TemplateResponse(request, "logs.html", {"user": user})
+
+
+@app.get("/proxy-view")
+async def proxy_view(request: Request, user=Depends(auth.require_user)):
+    return templates.TemplateResponse(request, "proxy.html", {"user": user})
+
+
+@app.get("/v1/health")
+async def proxy_health():
+    return {"ok": True}
+
+
+@app.get("/settings-view")
+async def settings_view(request: Request, user=Depends(auth.require_user)):
+    return templates.TemplateResponse(request, "settings.html", {"user": user})
+
+
+def _read_req_password(path: Path) -> str:
+    """尽量容忍不同编码读取 req 文件内容（记事本可能保存为 GBK/带 BOM 的 UTF-8）。"""
+    for enc in ("utf-8-sig", "gbk"):
+        try:
+            return path.read_text(encoding=enc).strip()
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
+def apply_password_reset_request() -> None:
+    """启动时检查 data/need-reset-pwd.req：存在则用其中的明文密码重置管理员密码。
+
+    文件内容即新密码（自动去首尾空白）。重置成功后会删除该文件；
+    失败则保留文件并在控制台打印原因，方便用户修改后重启重试。
+    """
+    req = config.DATA_DIR / "need-reset-pwd.req"
+    if not req.is_file():
+        return
+    pwd = _read_req_password(req)
+    if not pwd:
+        print("[密码重置] 检测到 data/need-reset-pwd.req，但内容为空。"
+              "请在该文件中直接写入新密码后保存并重启服务。")
+        return
+    if len(pwd) < 6:
+        print("[密码重置] 检测到 data/need-reset-pwd.req，但密码长度不足 6 位。")
+        return
+    username = db.reset_first_admin_password(hash_password(pwd))
+    if username is None:
+        print("[密码重置] 系统中没有管理员账号，无法重置；请通过 /setup 初始化。")
+        return
+    req.unlink(missing_ok=True)
+    print(f"[密码重置] 已用 data/need-reset-pwd.req 中的密码重置管理员账号「{username}」的密码，文件已删除。")
+
+
+@app.on_event("startup")
+async def on_startup():
+    db.init_db()
+    # 兼容旧库：给已有库补建 oauth_flows / meta 等新表
+    with db.db() as conn:
+        conn.executescript(db.SCHEMA)
+    db.purge_expired_sessions()
+    apply_password_reset_request()
+    ensure_callback_server()   # Trae OAuth 本地回调（127.0.0.1:18080）
+    start_scheduler()
+    # 启动后自动刷新一次额度（若存在缺失/过期快照），无需手动触发
+    try:
+        quota_service.ensure_auto_refresh()
+    except Exception:
+        pass
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    pass

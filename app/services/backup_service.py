@@ -1,0 +1,606 @@
+"""数据导入/导出服务。
+
+导出格式与 [9router](https://github.com/) 的备份文件兼容：
+顶层的 ``providerConnections`` 数组可被 9router 直接识别，
+每个连接使用 ``provider`` / ``authType`` / ``accessToken`` / ``refreshToken`` /
+``expiresAt`` 等 9router 字段。
+
+同时为了本系统无损往返，额外写入 ``wcCheckin`` 扩展段（分组树、启停状态、
+签到结果、cron 设置）。9router 等其它工具会忽略未知字段。
+
+导入时按以下优先级解析：
+1. ``wcCheckin`` 原生段（本系统完整还原，含分组树）
+2. ``providerConnections`` 数组（9router 备份）
+3. 裸凭证对象 / 数组（兼容 auto-checkin-master 的 ``auths/*.json``）
+"""
+import base64
+import json
+import time
+from datetime import datetime, timezone
+
+from .. import config, db
+from ..clients.base import user_id_from_jwt
+
+# 平台 → 9router provider 名
+PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "trae": "trae"}
+PROVIDER_TO_PLATFORM = {
+    "codebuddy-cn": "workbuddy",
+    "codebuddy": "workbuddy",
+    "workbuddy": "workbuddy",
+    "codebuddy_cn": "workbuddy",
+    "trae": "trae",
+    "trae-cn": "trae",
+    "trae_cn": "trae",
+}
+PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "trae": "Trae"}
+
+EXPORT_VERSION = 1
+
+
+# ---------------------------------------------------------------------------
+# 通用工具
+# ---------------------------------------------------------------------------
+def _jwt_payload(token: str) -> dict:
+    if not token or token.count(".") < 2:
+        return {}
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(payload))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _to_epoch(value) -> float:
+    """把 ISO-8601 字符串 / 毫秒或秒级时间戳统一为秒级 float。"""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v / 1000.0 if v > 1e12 else v
+    s = str(value).strip()
+    if not s:
+        return 0.0
+    try:
+        return _to_epoch(float(s))
+    except ValueError:
+        pass
+    text = s.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _iso(ts) -> str | None:
+    ts = _to_epoch(ts)
+    if not ts:
+        return None
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def _platform_of(provider: str) -> str | None:
+    if not provider:
+        return None
+    return PROVIDER_TO_PLATFORM.get(str(provider).strip().lower())
+
+
+# ---------------------------------------------------------------------------
+# 导出
+# ---------------------------------------------------------------------------
+def _group_path(group_id: str, groups_by_id: dict) -> list[str]:
+    path, seen = [], set()
+    cur = group_id
+    while cur and not str(cur).startswith("root:") and cur in groups_by_id:
+        if cur in seen:  # 防御环
+            break
+        seen.add(cur)
+        path.append(groups_by_id[cur]["name"])
+        cur = groups_by_id[cur]["parent_id"]
+    return list(reversed(path))
+
+
+def _connection_from_account(acct: dict, group_path: list[str], index: int) -> dict:
+    cred = {}
+    try:
+        cred = json.loads(acct.get("credentials") or "{}")
+    except (TypeError, ValueError):
+        cred = {}
+    platform = acct["platform"]
+    exp = _to_epoch(cred.get("expiresAt"))
+    now = time.time()
+    uid = str(acct.get("uid") or cred.get("uid") or cred.get("userId") or "")
+
+    conn = {
+        "id": acct["id"],
+        "provider": PLATFORM_TO_PROVIDER.get(platform, platform),
+        "authType": "oauth",
+        "name": acct.get("name") or "",
+        "email": None,
+        "priority": index,
+        "isActive": bool(acct.get("enabled")),
+        "createdAt": _iso(acct.get("created_at")) or _iso(now),
+        "updatedAt": _iso(now),
+        "accessToken": cred.get("accessToken", ""),
+        "refreshToken": cred.get("refreshToken", ""),
+        "expiresAt": _iso(exp),
+        "expiresIn": max(0, int(exp - now)) if exp else 0,
+        "testStatus": "unknown" if not acct.get("last_status") else "active",
+        # 本系统扩展字段（9router 会忽略）
+        "wcPlatform": platform,
+        "wcUid": uid,
+        "wcGroupId": acct.get("group_id"),
+        "wcGroupPath": group_path,
+        "wcLastStatus": acct.get("last_status"),
+        "wcLastCredits": acct.get("last_credits"),
+        "wcLastCheckinAt": acct.get("last_checkin_at"),
+    }
+    if platform == "trae":
+        conn["userId"] = cred.get("userId") or uid
+        conn["deviceId"] = cred.get("deviceId", "")
+        conn["screenName"] = cred.get("screenName", "")
+        conn["providerSpecificData"] = {"deviceId": cred.get("deviceId", "")}
+    else:  # workbuddy
+        conn["uid"] = uid
+        conn["providerSpecificData"] = {
+            "domain": cred.get("domain", "codebuddy.cn"),
+        }
+    return conn
+
+
+def export_backup() -> dict:
+    """构造兼容 9router 的备份字典。"""
+    groups = db.list_groups()
+    groups_by_id = {g["id"]: g for g in groups}
+    accounts = db.list_accounts()
+
+    connections = []
+    for i, a in enumerate(accounts, start=1):
+        path = _group_path(a.get("group_id"), groups_by_id)
+        connections.append(_connection_from_account(a, path, i))
+
+    accounts_plain = []
+    for a in accounts:
+        accounts_plain.append({
+            "id": a["id"],
+            "platform": a["platform"],
+            "group_id": a["group_id"],
+            "name": a["name"],
+            "uid": a["uid"],
+            "enabled": int(a["enabled"]),
+            "proxy_enabled": int(a.get("proxy_enabled", 1)),
+            "created_at": a["created_at"],
+            "last_checkin_at": a["last_checkin_at"],
+            "last_status": a["last_status"],
+            "last_credits": a["last_credits"],
+            "credentials": json.loads(a.get("credentials") or "{}"),
+        })
+
+    now_iso = _iso(time.time())
+    return {
+        "settings": {
+            "providerThinking": {},
+            "providerStrategies": {},
+            "codexAutoPing": {"enabled": False, "connections": {}},
+        },
+        "providerConnections": connections,
+        "providerNodes": [],
+        "proxyPools": [],
+        "apiKeys": [],
+        "combos": [],
+        "modelAliases": {},
+        "customModels": [],
+        "mitmAlias": {},
+        "pricing": {},
+        # 本系统完整还原所需（其它工具忽略）
+        "wcCheckin": {
+            "version": EXPORT_VERSION,
+            "exportedAt": now_iso,
+            "settings": {
+                "schedule": db.meta_get("checkin_schedule", config.CHECKIN_SCHEDULE),
+            },
+            "groups": [
+                {
+                    "id": g["id"],
+                    "parent_id": g["parent_id"],
+                    "name": g["name"],
+                    "platform": g["platform"],
+                    "sort_order": g["sort_order"],
+                }
+                for g in groups
+            ],
+            "accounts": accounts_plain,
+        },
+    }
+
+
+def export_filename() -> str:
+    stamp = time.strftime("%Y-%m-%dT%H-%M-%S")
+    return f"checkin-backup-{stamp}.json"
+
+
+# ---------------------------------------------------------------------------
+# 导入
+# ---------------------------------------------------------------------------
+class _Report:
+    def __init__(self):
+        self.imported = 0
+        self.groups_created = 0
+        self.skipped: list[dict] = []
+        self.settings_applied = False
+
+    def skip(self, name: str, provider: str, reason: str) -> None:
+        self.skipped.append({
+            "name": name or "(未命名)",
+            "provider": provider or "(未知)",
+            "reason": reason,
+        })
+
+    def as_dict(self) -> dict:
+        return {
+            "imported": self.imported,
+            "groups_created": self.groups_created,
+            "skipped": self.skipped,
+            "settings_applied": self.settings_applied,
+        }
+
+
+def _existing_uids() -> set[tuple[str, str]]:
+    out = set()
+    for a in db.list_accounts():
+        if a.get("uid"):
+            out.add((a["platform"], str(a["uid"])))
+    return out
+
+
+class _Importer:
+    """单次导入会话：维护分组索引、去重集合与统计。"""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self.report = _Report()
+        self.groups = db.list_groups()
+        self.group_index: dict[tuple, str] = {
+            (g["parent_id"], g["name"]): g["id"] for g in self.groups
+        }
+        self.existing = _existing_uids()
+        self._wiped = False
+
+    # --- 分组 ---------------------------------------------------------------
+    def ensure_path(self, platform: str, path) -> str:
+        parent = f"root:{platform}"
+        for raw in path or []:
+            name = str(raw).strip()
+            if not name:
+                continue
+            key = (parent, name)
+            gid = self.group_index.get(key)
+            if not gid:
+                gid = db.create_group(name, parent, platform=platform)["id"]
+                self.group_index[key] = gid
+                self.report.groups_created += 1
+            parent = gid
+        return parent
+
+    def prepare(self) -> None:
+        if self.mode == "replace" and not self._wiped:
+            db.wipe_accounts_and_groups()
+            self.groups = []
+            self.group_index = {}
+            self.existing = set()
+            self._wiped = True
+
+    # --- 账号 ---------------------------------------------------------------
+    def add_account(self, platform: str, name: str, uid: str, credentials: dict,
+                    group_id: str | None, enabled: bool = True,
+                    created_at: float | None = None,
+                    source_name: str = "", provider: str = "",
+                    proxy_enabled: bool = True) -> bool:
+        if uid and (platform, str(uid)) in self.existing:
+            self.report.skip(source_name or name, provider, "账号已存在（UID 重复）")
+            return False
+        if not credentials.get("accessToken"):
+            self.report.skip(source_name or name, provider, "缺少 accessToken，无法签到")
+            return False
+        label = (name or "").strip() or f"{PLATFORM_LABEL[platform]}-{uid or '未命名'}"
+        aid = db.create_account(
+            platform, label, uid or "", credentials, group_id,
+            created_at=created_at, enabled=1 if enabled else 0,
+        )
+        if not proxy_enabled:
+            db.update_account(aid, proxy_enabled=0)
+        if uid:
+            self.existing.add((platform, str(uid)))
+        self.report.imported += 1
+        return True
+
+
+def _normalize_transfer(value) -> float:
+    return _to_epoch(value)
+
+
+def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
+    """从 9router 连接条目构造本系统凭证，返回 (credentials, uid)。"""
+    access = conn.get("accessToken") or conn.get("access_token") or ""
+    refresh = conn.get("refreshToken") or conn.get("refresh_token") or ""
+    exp = _normalize_transfer(conn.get("expiresAt") or conn.get("expires_at"))
+
+    if platform == "workbuddy":
+        uid = str(conn.get("wcUid") or conn.get("uid") or "")
+        if not uid:
+            pl = _jwt_payload(access)
+            uid = str(pl.get("preferred_username") or pl.get("sub") or "")
+        cred = {
+            "uid": uid,
+            "accessToken": access,
+            "refreshToken": refresh,
+            "expiresAt": exp,
+        }
+        domain = conn.get("domain")
+        if not domain and isinstance(conn.get("providerSpecificData"), dict):
+            domain = conn["providerSpecificData"].get("domain")
+        cred["domain"] = domain or "codebuddy.cn"
+        return cred, uid
+
+    # trae
+    uid = str(conn.get("wcUid") or conn.get("userId") or conn.get("uid") or "")
+    if not uid:
+        uid = user_id_from_jwt(access)
+    device = conn.get("deviceId") or ""
+    if not device and isinstance(conn.get("providerSpecificData"), dict):
+        device = conn["providerSpecificData"].get("deviceId") or ""
+    cred = {
+        "userId": uid,
+        "accessToken": access,
+        "refreshToken": refresh,
+        "expiresAt": exp,
+        "deviceId": device,
+        "screenName": conn.get("screenName") or "",
+    }
+    return cred, uid
+
+
+def _guess_platform(cred: dict, hint: str = "") -> str | None:
+    """识别裸凭证属于哪个平台（含文件名提示）。"""
+    # trae 凭证固定含 userId/screenName/deviceId 字段（即使值为空）
+    if "userId" in cred or "screenName" in cred or "deviceId" in cred:
+        return "trae"
+    # workbuddy 凭证固定含 uid/domain 字段
+    if "uid" in cred or "domain" in cred:
+        return "workbuddy"
+    token = cred.get("accessToken") or ""
+    payload = _jwt_payload(token)
+    if isinstance(payload.get("data"), dict):
+        return "trae"
+    iss = str(payload.get("iss") or "")
+    if "codebuddy" in iss or "copilot" in iss or payload.get("preferred_username"):
+        return "workbuddy"
+    if payload:
+        return "workbuddy"
+    # 最后回退到文件名提示
+    low = (hint or "").lower()
+    if "trae" in low:
+        return "trae"
+    if "workbuddy" in low or "codebuddy" in low:
+        return "workbuddy"
+    return None
+
+
+def _import_native(wc: dict, imp: _Importer) -> None:
+    imp.prepare()
+    groups = wc.get("groups") or []
+    accounts = wc.get("accounts") or []
+
+    # 覆盖模式下保留原 id；合并模式下重新生成 id 并重映射引用
+    if imp.mode == "replace":
+        id_map = {g["id"]: g["id"] for g in groups if g.get("id")}
+    else:
+        id_map = {g["id"]: db.new_id() for g in groups if g.get("id")}
+
+    pending = list(groups)
+    inserted: set[str] = set()
+    guard = 0
+    while pending and guard <= len(groups) + 1:
+        guard += 1
+        remaining = []
+        for g in pending:
+            parent = g.get("parent_id")
+            if not (parent in (None, "") or str(parent).startswith("root:")
+                    or parent in inserted):
+                remaining.append(g)
+                continue
+            new_parent = id_map.get(parent, parent)
+            name = (g.get("name") or "未命名").strip() or "未命名"
+            # 合并模式下若目标层级已有同名分组则复用，避免 UNIQUE(parent_id,name) 冲突
+            existing = imp.group_index.get((new_parent, name))
+            if existing:
+                id_map[g["id"]] = existing
+                inserted.add(g["id"])
+                continue
+            new_id = id_map.get(g["id"], db.new_id())
+            platform = g.get("platform")
+            if platform not in ("workbuddy", "trae"):
+                platform = ("trae" if str(new_parent).endswith("trae") else "workbuddy")
+            db.create_group(
+                name, new_parent, platform=platform,
+                gid=new_id, sort_order=int(g.get("sort_order") or 0),
+            )
+            imp.group_index[(new_parent, name)] = new_id
+            inserted.add(g["id"])
+            imp.report.groups_created += 1
+        pending = remaining
+
+    for a in accounts:
+        platform = a.get("platform")
+        if platform not in ("workbuddy", "trae"):
+            imp.report.skip(a.get("name"), platform, "不支持的平台")
+            continue
+        gid = a.get("group_id")
+        if gid in id_map:
+            gid = id_map[gid]
+        elif gid and not str(gid).startswith("root:"):
+            gid = f"root:{platform}"
+        cred = a.get("credentials") if isinstance(a.get("credentials"), dict) else {}
+        imp.add_account(
+            platform, a.get("name") or "", str(a.get("uid") or ""), cred, gid,
+            enabled=bool(a.get("enabled", 1)),
+            created_at=a.get("created_at"),
+            source_name=a.get("name") or "",
+            provider=PLATFORM_TO_PROVIDER.get(platform, platform),
+            proxy_enabled=bool(a.get("proxy_enabled", 1)),
+        )
+
+    sch = (wc.get("settings") or {}).get("schedule")
+    if sch:
+        db.meta_set("checkin_schedule", str(sch).strip())
+        imp.report.settings_applied = True
+
+
+def _import_connections(conns: list, imp: _Importer) -> None:
+    imp.prepare()
+    for conn in conns:
+        if not isinstance(conn, dict):
+            continue
+        provider = conn.get("provider")
+        auth = str(conn.get("authType") or "").lower()
+        platform = _platform_of(provider)
+        name = conn.get("name") or ""
+        if platform is None:
+            imp.report.skip(name, provider, "本系统不支持的平台（仅支持 WorkBuddy / Trae）")
+            continue
+        if auth and auth != "oauth":
+            imp.report.skip(name, provider, f"authType={auth}，非 OAuth 凭证无法签发到签到平台")
+            continue
+        cred, uid = _cred_from_connection(platform, conn)
+        path = conn.get("wcGroupPath") or []
+        if not isinstance(path, list):
+            path = [path] if path else []
+        gid = imp.ensure_path(platform, path)
+        imp.add_account(
+            platform, name, uid, cred, gid,
+            enabled=bool(conn.get("isActive", True)),
+            created_at=_to_epoch(conn.get("createdAt")) or None,
+            source_name=name, provider=provider,
+        )
+
+
+def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
+    imp.prepare()
+    for cred in items:
+        if not isinstance(cred, dict):
+            continue
+        if "providerConnections" in cred:
+            _import_connections(cred.get("providerConnections") or [], imp)
+            continue
+        # 形似 9router 连接条目（含 provider/authType）
+        if cred.get("provider") and (cred.get("authType") or cred.get("accessToken")):
+            _import_connections([cred], imp)
+            continue
+        platform = cred.get("_platform") or cred.get("platform") \
+            or _platform_of(cred.get("provider"))
+        if platform not in ("workbuddy", "trae"):
+            platform = _guess_platform(cred, hint)
+        if platform not in ("workbuddy", "trae"):
+            imp.report.skip(cred.get("name") or cred.get("uid") or cred.get("userId"),
+                            cred.get("provider"),
+                            "无法识别平台（请在文件名或内容中注明 workbuddy / trae）")
+            continue
+        if platform == "workbuddy":
+            uid = str(cred.get("uid") or "")
+            normalized = {
+                "uid": uid,
+                "accessToken": cred.get("accessToken", ""),
+                "refreshToken": cred.get("refreshToken", ""),
+                "expiresAt": _normalize_transfer(cred.get("expiresAt")),
+                "domain": cred.get("domain") or "codebuddy.cn",
+            }
+        else:
+            uid = str(cred.get("userId") or "")
+            normalized = {
+                "userId": uid,
+                "accessToken": cred.get("accessToken", ""),
+                "refreshToken": cred.get("refreshToken", ""),
+                "expiresAt": _normalize_transfer(cred.get("expiresAt")),
+                "deviceId": cred.get("deviceId", ""),
+                "screenName": cred.get("screenName", ""),
+            }
+        imp.add_account(
+            platform, cred.get("name") or "", uid, normalized,
+            f"root:{platform}",
+            enabled=bool(cred.get("enabled", 1)),
+            source_name=cred.get("name") or uid,
+            provider=PLATFORM_TO_PROVIDER.get(platform, platform),
+        )
+
+
+def _iter_payloads(files: list) -> list:
+    """把请求体归一为待解析的 JSON 对象列表。"""
+    out = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        content = f.get("content")
+        name = f.get("name") or ""
+        if isinstance(content, str):
+            try:
+                out.append((name, json.loads(content)))
+            except ValueError as e:
+                out.append((name, {"__error__": f"JSON 解析失败: {e}"}))
+        elif isinstance(content, (dict, list)):
+            out.append((name, content))
+        else:
+            out.append((name, {"__error__": "文件内容为空或格式不支持"}))
+    return out
+
+
+def import_payloads(files: list, mode: str = "merge") -> dict:
+    """导入一批文件内容。
+
+    ``files``: ``[{"name": str, "content": dict|list|str}, ...]``
+    ``mode``: ``merge``（追加）或 ``replace``（先清空全部账号与分组）
+    """
+    if mode not in ("merge", "replace"):
+        mode = "merge"
+    imp = _Importer(mode)
+    errors = []
+    low_name = ""
+
+    for name, payload in _iter_payloads(files):
+        if isinstance(payload, dict) and "__error__" in payload:
+            errors.append({"name": name, "error": payload["__error__"]})
+            continue
+        low_name = (name or "").lower()
+        try:
+            if isinstance(payload, dict) and isinstance(payload.get("wcCheckin"), dict):
+                _import_native(payload["wcCheckin"], imp)
+            elif isinstance(payload, dict) and "providerConnections" in payload:
+                _import_connections(payload.get("providerConnections") or [], imp)
+                wc = payload.get("wcCheckin")
+                if isinstance(wc, dict) and wc.get("settings", {}).get("schedule"):
+                    db.meta_set("checkin_schedule",
+                                str(wc["settings"]["schedule"]).strip())
+                    imp.report.settings_applied = True
+            elif isinstance(payload, list):
+                _import_bare(payload, imp, hint=low_name)
+            elif isinstance(payload, dict):
+                # 单条裸凭证；若字段形似 9router 连接也按连接处理
+                if payload.get("provider") or (payload.get("authType") and
+                                               payload.get("accessToken")):
+                    _import_connections([payload], imp)
+                else:
+                    _import_bare([payload], imp, hint=low_name)
+            else:
+                errors.append({"name": name, "error": "无法识别的文件格式"})
+        except Exception as e:  # 单文件失败不影响其余文件
+            errors.append({"name": name, "error": f"导入失败: {e}"})
+
+    result = imp.report.as_dict()
+    result["errors"] = errors
+    return result

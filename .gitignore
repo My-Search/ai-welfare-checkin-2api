@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+
+# 数据与凭证（敏感，勿上传）
+data/
+data-test/
+data-test2/
+auths/
+logs/
+*.db
+*.db-wal
+*.db-shm
+.env
+
+# 第三方参考项目离线副本（在线地址见 后续维护参考.md；内含敏感凭证如 auths/*.json）
+三方项目参考/
+
+# 本地验证 / 调试产物
+.verify/
+.verify_judge/
+.zcode/
+
+# Windows 设备名空文件（误生成的 "nul"）
+nul

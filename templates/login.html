@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}{{ '初始化系统 · 创建管理员账号' if first else '登录' }} - AI福利自动签到系统{% endblock %}
+{% block body %}
+<div class="auth-page">
+  <div class="auth-decor auth-decor-1"></div>
+  <div class="auth-decor auth-decor-2"></div>
+  <div class="auth-decor auth-decor-3"></div>
+
+  <div class="auth-card">
+    <div class="auth-brand">
+      <span class="auth-logo">{{ icon('brand-logo') }}</span>
+      <div class="auth-brand-text">
+        <h1>AI福利自动签到系统</h1>
+        <p class="auth-subtitle">{{ '首次使用 · 创建管理员账号' if first else '统一管理与定时签到' }}</p>
+      </div>
+    </div>
+
+    {% if error %}<div class="notice notice-error">{{ error }}</div>{% endif %}
+
+    {% if first %}
+    <div class="notice notice-info">
+      {{ icon('sparkle', 'notice-icon') }}
+      <span>系统中还没有任何账号，请创建管理员账号完成初始化。此后可在「设置 → 用户管理」中添加其他用户。</span>
+    </div>
+    {% endif %}
+
+    {% if first %}
+    <form method="post" action="/setup" class="auth-form">
+      <label class="auth-field">
+        <span class="auth-field-name">{{ icon('user') }}管理员用户名</span>
+        <input name="username" required autofocus maxlength="32" autocomplete="username" placeholder="请输入用户名">
+      </label>
+      <label class="auth-field">
+        <span class="auth-field-name">{{ icon('key') }}密码（至少 6 位）</span>
+        <input name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="请输入密码">
+      </label>
+      <label class="auth-field">
+        <span class="auth-field-name">{{ icon('lock') }}确认密码</span>
+        <input name="password2" type="password" required minlength="6" autocomplete="new-password" placeholder="请再次输入密码">
+      </label>
+      <button class="btn btn-primary btn-auth" type="submit">{{ icon('shield') }}创建管理员并进入系统</button>
+    </form>
+    {% else %}
+    <form method="post" action="/login" class="auth-form">
+      <label class="auth-field">
+        <span class="auth-field-name">{{ icon('user') }}用户名</span>
+        <input name="username" required autofocus autocomplete="username" placeholder="请输入用户名">
+      </label>
+      <label class="auth-field">
+        <span class="auth-field-name">{{ icon('lock') }}密码</span>
+        <input name="password" type="password" required autocomplete="current-password" placeholder="请输入密码">
+      </label>
+      <button class="btn btn-primary btn-auth" type="submit">{{ icon('logout') }}登 录</button>
+    </form>
+    <p class="auth-alt">
+      {{ icon('shield', 'alt-icon') }}
+      <span>本系统不开放注册，账号由管理员在系统内统一创建</span>
+    </p>
+    {% endif %}
+  </div>
+
+  <p class="auth-foot">AI福利自动签到系统 · 支持 WorkBuddy / Trae</p>
+</div>
+{% endblock %}

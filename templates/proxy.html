@@ -1,0 +1,84 @@
+{% extends "dashboard.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}API 反代 - AI福利自动签到系统{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>API 反代</h2>
+  <div class="page-actions">
+    <button class="btn btn-ghost" onclick="ProxyLogs.load()">{{ icon('refresh') }} 刷新</button>
+  </div>
+</div>
+
+<div class="card settings-card">
+  <h3>{{ icon('zap') }} 接入说明</h3>
+  <p class="muted">
+    将本系统账号反代为 <strong>OpenAI 兼容 API</strong>，可直接接入 Cline / Cursor / Continue 等工具。
+    模型名格式为 <code>平台/模型</code>，例如 <code>workbuddy/glm-5.2</code>、<code>trae/DeepSeek-V4-Pro</code>。
+  </p>
+  <div class="proxy-endpoint">
+    <div class="proxy-endpoint-row">
+      <span class="proxy-endpoint-label">Base URL</span>
+      <code id="proxy-base-url">{{ request.base_url }}v1</code>
+      <button class="btn btn-ghost btn-sm" onclick="ProxyLogs.copyBase()">{{ icon('copy') }} 复制</button>
+    </div>
+    <pre class="proxy-curl">curl <span class="hl" id="proxy-curl-url">{{ request.base_url }}v1/chat/completions</span> \
+  -H "Authorization: Bearer &lt;你的 API Key&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"workbuddy/glm-5.2","messages":[{"role":"user","content":"你好"}],"stream":true}'</pre>
+  </div>
+</div>
+
+<div class="card settings-card">
+  <div class="users-head">
+    <h3>{{ icon('key') }} API Key</h3>
+    <button class="btn btn-primary btn-sm" onclick="ApiKeys.openCreate()">{{ icon('plus') }} 新建 Key</button>
+  </div>
+  <p class="muted">调用方使用 <code>Authorization: Bearer sk-...</code> 鉴权。Key 仅在创建后展示完整值，可随时停用或删除。</p>
+  <table class="table">
+    <thead><tr><th>名称</th><th>Key</th><th>调用次数</th><th>最近使用</th><th>状态</th><th class="th-actions">操作</th></tr></thead>
+    <tbody id="apikey-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+  </table>
+</div>
+
+<div class="card settings-card">
+  <h3>{{ icon('server') }} 账号池状态</h3>
+  <p class="muted">仅启用且在账号管理中勾选参与反代的账号会被调度。冷却中的账号将暂时跳过。</p>
+  <div id="pool-status" class="pool-status"><span class="spinner spinner-sm"></span> 加载中…</div>
+</div>
+
+<div class="card settings-card">
+  <div class="users-head">
+    <h3>{{ icon('list') }} 最近调用</h3>
+    <button class="btn btn-danger-ghost btn-sm" onclick="ProxyLogs.clear()">{{ icon('trash') }} 清空</button>
+  </div>
+  <table class="table">
+    <thead><tr><th>时间</th><th>Key</th><th>模型</th><th>账号</th><th>模式</th><th>结果</th></tr></thead>
+    <tbody id="proxy-log-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+  </table>
+</div>
+
+<!-- 新建 Key 弹窗 -->
+<div class="modal-mask" id="modal-apikey" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head">
+      <h3 id="apikey-modal-title">新建 API Key</h3>
+      <button class="modal-close" onclick="ApiKeys.closeModal()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <label class="field-label">名称</label>
+      <input id="apikey-name" class="input" maxlength="64" placeholder="例如：Cline / 我的笔记本">
+      <div class="user-modal-hint">名称仅用于区分用途。</div>
+      <button class="btn btn-primary" style="margin-top:14px;width:100%" onclick="ApiKeys.save()">创建</button>
+      <div id="apikey-created" hidden>
+        <div class="notice notice-info" style="margin-top:14px">
+          {{ icon('key', 'notice-icon') }}<span>已创建，请立即复制保存（之后仅显示前缀）：</span>
+        </div>
+        <div class="apikey-value">
+          <code id="apikey-value-text"></code>
+          <button class="btn btn-ghost btn-sm" onclick="ApiKeys.copyCreated()">{{ icon('copy') }} 复制</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

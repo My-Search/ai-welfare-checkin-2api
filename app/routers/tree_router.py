@@ -1,0 +1,224 @@
+"""树状管理 API：平台根节点 → 分组树 → 账号节点。
+
+树结构：
+  WorkBuddy (平台根)
+    ├── 分组 A
+    │   ├── 子分组 B
+    │   └── 账号 1
+    └── 账号 2
+  Trae (平台根)
+    └── ...
+"""
+from fastapi import APIRouter, Depends, HTTPException
+
+from .. import db
+from ..core.auth import require_user
+from ..services import quota_service
+
+router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
+
+PLATFORMS = ("workbuddy", "trae")
+
+
+def _assert_platform(platform: str) -> None:
+    if platform not in PLATFORMS:
+        raise HTTPException(400, f"不支持的平台: {platform}（仅支持 workbuddy/trae）")
+
+
+def _group_children_map() -> dict:
+    children = {}
+    for g in db.list_groups():
+        children.setdefault(g["parent_id"], []).append(g)
+    return children
+
+
+def _accounts_by_group() -> dict:
+    by_group = {}
+    for a in db.list_accounts():
+        by_group.setdefault(a["group_id"], []).append(a)
+    return by_group
+
+
+def _account_view(a: dict) -> dict:
+    view = {
+        "type": "account",
+        "id": a["id"],
+        "platform": a["platform"],
+        "name": a["name"],
+        "uid": a["uid"],
+        "enabled": bool(a["enabled"]),
+        "proxy_enabled": bool(a.get("proxy_enabled", 1)),
+        "last_checkin_at": a["last_checkin_at"],
+        "last_status": a["last_status"],
+        "last_credits": a["last_credits"],
+    }
+    view.update(quota_service.account_quota_view(a))
+    return view
+
+
+def _build_platform_tree(platform: str) -> dict:
+    children_map = _group_children_map()
+    accounts_map = _accounts_by_group()
+
+    def build_group(g) -> dict:
+        node = {
+            "type": "group",
+            "id": g["id"],
+            "platform": platform,
+            "name": g["name"],
+            "children": [],
+        }
+        for child in children_map.get(g["id"], []):
+            node["children"].append(build_group(child))
+        for a in accounts_map.get(g["id"], []):
+            node["children"].append(_account_view(a))
+        return node
+
+    root_children = []
+    for g in children_map.get(None, []):
+        # platform 根分组：platform='group' 且 id 前缀为平台? 不 —— 分组挂在平台根下:
+        # 用 platform 字段区分：顶层分组的 parent_id 为 None 时挂在对应平台根
+        pass
+    # 顶层分组：parent_id 为 "platform:<p>"
+    root_children = []
+    for g in children_map.get(f"root:{platform}", []):
+        root_children.append(build_group(g))
+    for a in accounts_map.get(f"root:{platform}", []):
+        root_children.append(_account_view(a))
+
+    return {
+        "type": "platform",
+        "platform": platform,
+        "name": {"workbuddy": "WorkBuddy", "trae": "Trae"}[platform],
+        "id": f"root:{platform}",
+        "children": root_children,
+    }
+
+
+@router.get("")
+async def get_tree(user=Depends(require_user)):
+    # 额度自动刷新：无需手动触发（防抖限流在服务端）
+    try:
+        quota_service.ensure_auto_refresh()
+    except Exception:
+        pass
+    return {"platforms": [_build_platform_tree(p) for p in PLATFORMS]}
+
+
+# ---------------------------------------------------------------------------
+# 分组
+# ---------------------------------------------------------------------------
+@router.post("/group")
+async def create_group(body: dict, user=Depends(require_user)):
+    name = str(body.get("name", "")).strip()
+    parent = body.get("parent_id")
+    if not name:
+        raise HTTPException(400, "分组名称不能为空")
+    if len(name) > 64:
+        raise HTTPException(400, "分组名称过长")
+
+    if parent in (None, "", "root:workbuddy", "root:trae"):
+        platform = "workbuddy" if parent != "root:trae" else "trae"
+        parent_id = f"root:{platform}"
+        group = db.create_group(name, parent_id, platform=platform)
+    else:
+        pg = db.get_group(parent)
+        if not pg:
+            raise HTTPException(404, "父分组不存在")
+        parent_id = pg["id"]
+        group = db.create_group(name, parent_id, platform=pg["platform"])
+    return {"group": group}
+
+
+@router.patch("/group/{gid}")
+async def update_group(gid: str, body: dict, user=Depends(require_user)):
+    g = db.get_group(gid)
+    if not g:
+        raise HTTPException(404, "分组不存在")
+    if "name" in body:
+        name = str(body["name"]).strip()
+        if not name:
+            raise HTTPException(400, "分组名称不能为空")
+        db.rename_group(gid, name)
+    if "parent_id" in body:
+        parent = body["parent_id"]
+        if parent in (None, ""):
+            parent = f"root:{g['platform']}"
+        if parent == f"root:{g['platform']}" or parent.startswith("root:"):
+            if parent != f"root:{g['platform']}":
+                raise HTTPException(400, "不能移动到其他平台根")
+            parent = f"root:{g['platform']}"
+        else:
+            pg = db.get_group(parent)
+            if not pg:
+                raise HTTPException(404, "目标分组不存在")
+            # 防环：parent 不能是自己或自己的后代
+            if pg["id"] == gid:
+                raise HTTPException(400, "不能移动到自己下面")
+            seen = set()
+            cur = pg
+            while cur and cur["parent_id"]:
+                if cur["id"] in seen:
+                    break
+                seen.add(cur["id"])
+                if cur["id"] == gid:
+                    raise HTTPException(400, "不能移动到自己的子分组下")
+                cur = db.get_group(cur["parent_id"])
+            if pg["platform"] != g["platform"]:
+                raise HTTPException(400, "跨平台移动分组暂不支持")
+        db.move_group(gid, parent)
+    return {"group": db.get_group(gid)}
+
+
+@router.delete("/group/{gid}")
+async def remove_group(gid: str, user=Depends(require_user)):
+    g = db.get_group(gid)
+    if not g:
+        raise HTTPException(404, "分组不存在")
+    db.delete_group(gid)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 账号
+# ---------------------------------------------------------------------------
+@router.patch("/account/{aid}")
+async def update_account(aid: str, body: dict, user=Depends(require_user)):
+    a = db.get_account(aid)
+    if not a:
+        raise HTTPException(404, "账号不存在")
+    fields = {}
+    if "name" in body:
+        name = str(body["name"]).strip()
+        if not name:
+            raise HTTPException(400, "账号名称不能为空")
+        fields["name"] = name
+    if "enabled" in body:
+        fields["enabled"] = 1 if body["enabled"] else 0
+    if "proxy_enabled" in body:
+        fields["proxy_enabled"] = 1 if body["proxy_enabled"] else 0
+    if "group_id" in body:
+        gid = body["group_id"]
+        if gid in (None, "") or str(gid).startswith("root:"):
+            if str(gid).startswith("root:") and gid != f"root:{a['platform']}":
+                raise HTTPException(400, "不能移动到其他平台根")
+            fields["group_id"] = f"root:{a['platform']}"
+        else:
+            g = db.get_group(gid)
+            if not g:
+                raise HTTPException(404, "目标分组不存在")
+            if g["platform"] != a["platform"]:
+                raise HTTPException(400, "账号不能跨平台移动")
+            fields["group_id"] = gid
+    if fields:
+        db.update_account(aid, **fields)
+    return {"account": _account_view(db.get_account(aid))}
+
+
+@router.delete("/account/{aid}")
+async def remove_account(aid: str, user=Depends(require_user)):
+    a = db.get_account(aid)
+    if not a:
+        raise HTTPException(404, "账号不存在")
+    db.delete_account(aid)
+    return {"ok": True}

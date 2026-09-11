@@ -1,0 +1,201 @@
+"""WorkBuddy（腾讯 CodeBuddy 国内版）→ OpenAI 兼容反代。
+
+上游 ``POST https://copilot.tencent.com/v2/chat/completions`` 本身就是 OpenAI
+兼容格式（GLM/Kimi/MiniMax/DeepSeek 统一网关），因此只需：
+- **强制 stream=True**（上游拒绝非流式：HTTP 400 / code 11101），非流式由本地聚合；
+- 中性化 agent system prompt（腾讯内容过滤会拦截 "You are Claude Code..." 类提示）；
+- 推理参数：``none/off`` 删除，显式要求时补 ``reasoning_summary:"auto"``；
+- SSE 透传清洗（删除空 ``tool_calls: []``、补 ``object/created``、确保 ``[DONE]``）。
+
+参考：9router open-sse/executors/codebuddy-cn.js
+"""
+import json
+import re
+import time
+import uuid
+
+import httpx
+
+from . import http
+
+CHAT_URL = "https://copilot.tencent.com/v2/chat/completions"
+
+CHAT_HEADERS = {
+    "User-Agent": "CLI/2.108.1 CodeBuddy/2.108.1",
+    "X-Product": "SaaS",
+    "X-IDE-Type": "CLI",
+    "X-IDE-Name": "CLI",
+    "x-requested-with": "XMLHttpRequest",
+    "x-codebuddy-request": "1",
+    "Content-Type": "application/json",
+}
+
+NEUTRAL_PROMPT = "You are a helpful AI assistant that helps with software engineering tasks."
+# 9router 的 agent 特征正则（原样移植）：命中即替换为中性提示，规避内容过滤。
+_AGENT_PATTERN = re.compile(
+    r"you are claude code|claude.?code.+official.+cli|anthropic.+official.+cli"
+    r"|anxthxropic.+official.+cli|you are (?:cursor|windsurf|cline|aider|continue|copilot|cody)"
+    r"|you are an? (?:ai )?(?:coding |code )?agent|cc_entrypoint\s*=\s*(?:cli|vscode|jetbrains|gui)"
+    r"|claude.?code.+issues|give feedback.+claude.?code|you are .{0,30}(?:powerful )?ai agent"
+    r"|orchestration capabilities|OhMyOpenCode|<agent-identity>|<Role>|<Behavior_Instructions>",
+    re.IGNORECASE,
+)
+
+
+def _flatten(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
+
+
+def prepare_body(body: dict) -> dict:
+    """改写 OpenAI 请求体以适配 CodeBuddy 上游。"""
+    out = json.loads(json.dumps(body))  # 深拷贝，避免污染调用方
+    out["stream"] = True  # 上游仅接受流式
+
+    # 中性化 system 消息
+    messages = out.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "system":
+                continue
+            text = _flatten(msg.get("content"))
+            if not text:
+                continue
+            if len(text) > 2000 or _AGENT_PATTERN.search(text):
+                repl = ([{"type": "text", "text": NEUTRAL_PROMPT}]
+                        if isinstance(msg.get("content"), list) else NEUTRAL_PROMPT)
+                msg["content"] = repl
+
+    # 推理参数：仅当客户端显式要求时带 reasoning_effort + reasoning_summary
+    eff = out.get("reasoning_effort")
+    if eff in ("none", "off"):
+        out.pop("reasoning_effort", None)
+    elif eff:
+        out["reasoning_summary"] = "auto"
+    # 未要求时两者都不设，否则触发内容过滤
+
+    return out
+
+
+async def stream_chat(account: dict, body: dict, access_token: str):
+    """向上游发起流式请求，yield 已清洗的 OpenAI SSE 文本（含结尾 [DONE]）。"""
+    payload = prepare_body(body)
+    headers = dict(CHAT_HEADERS)
+    headers["Authorization"] = f"Bearer {access_token}"
+    headers["Accept"] = "text/event-stream"
+
+    client = http.get_client()
+    async with client.stream("POST", CHAT_URL, json=payload, headers=headers,
+                             timeout=http.STREAM_TIMEOUT) as resp:
+        if resp.status_code >= 400:
+            raw = (await resp.aread()).decode("utf-8", errors="replace")
+            raise UpstreamError(resp.status_code, raw)
+        saw_done = False
+        async for event, data in http.iter_sse(resp):
+            if data == "[DONE]":
+                saw_done = True
+                yield "data: [DONE]\n\n"
+                continue
+            if not isinstance(data, dict):
+                continue
+            _clean_chunk(data)
+            yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+        if not saw_done:
+            yield "data: [DONE]\n\n"
+
+
+def _clean_chunk(chunk: dict) -> None:
+    """就地清洗上游 chunk：补标准字段、删除空 tool_calls。"""
+    if chunk.get("choices") is not None and not chunk.get("object"):
+        chunk["object"] = "chat.completion.chunk"
+    if not chunk.get("created"):
+        chunk["created"] = int(time.time())
+    if not chunk.get("id"):
+        chunk["id"] = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    for choice in chunk.get("choices") or []:
+        delta = choice.get("delta") if isinstance(choice, dict) else None
+        if isinstance(delta, dict):
+            tc = delta.get("tool_calls")
+            # CodeBuddy 每个 delta 都带空 tool_calls，会误导下游判定推理结束
+            if isinstance(tc, list) and not tc:
+                delta.pop("tool_calls", None)
+
+
+async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
+    """非流式：聚合上游 SSE 为单个 chat.completion。"""
+    payload = prepare_body(body)
+    headers = dict(CHAT_HEADERS)
+    headers["Authorization"] = f"Bearer {access_token}"
+    headers["Accept"] = "text/event-stream"
+
+    client = http.get_client()
+    content: list[str] = []
+    reasoning: list[str] = []
+    tool_calls: dict[int, dict] = {}
+    finish_reason = "stop"
+    usage = None
+    model = payload.get("model") or ""
+    async with client.stream("POST", CHAT_URL, json=payload, headers=headers,
+                             timeout=http.STREAM_TIMEOUT) as resp:
+        if resp.status_code >= 400:
+            raw = (await resp.aread()).decode("utf-8", errors="replace")
+            raise UpstreamError(resp.status_code, raw)
+        async for _event, data in http.iter_sse(resp):
+            if not isinstance(data, dict):
+                continue
+            if data.get("usage"):
+                usage = data["usage"]
+            for choice in data.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    content.append(delta["content"])
+                if delta.get("reasoning_content"):
+                    reasoning.append(delta["reasoning_content"])
+                for tc in delta.get("tool_calls") or []:
+                    if isinstance(tc, dict):
+                        _merge_tool_call(tool_calls, tc)
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+
+    message = {"role": "assistant", "content": "".join(content)}
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning)
+    if tool_calls:
+        message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
+    result = {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+    }
+    if usage:
+        result["usage"] = usage
+    return result
+
+
+def _merge_tool_call(store: dict, delta: dict) -> None:
+    idx = int(delta.get("index") or 0)
+    cur = store.setdefault(idx, {"index": idx, "id": delta.get("id", ""),
+                                 "type": delta.get("type", "function"),
+                                 "function": {"name": "", "arguments": ""}})
+    if delta.get("id"):
+        cur["id"] = delta["id"]
+    if delta.get("type"):
+        cur["type"] = delta["type"]
+    fn = delta.get("function") or {}
+    if fn.get("name"):
+        cur["function"]["name"] = fn["name"]
+    if fn.get("arguments"):
+        cur["function"]["arguments"] += fn["arguments"]
+
+
+class UpstreamError(Exception):
+    def __init__(self, status: int, body: str):
+        self.status = status
+        self.body = body
+        super().__init__(f"upstream {status}: {body[:200]}")

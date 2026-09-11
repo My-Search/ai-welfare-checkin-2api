@@ -1,0 +1,33 @@
+services:
+  web-checkin:
+    build: .
+    container_name: web-checkin
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+      # Trae OAuth 回调固定使用 http://127.0.0.1:18080/authorize（与官方客户端一致），
+      # 部署在本机时必须映射；映射到其他宿主端口会导致使授权页报「网络错误」
+      - "18080:18080"
+    environment:
+      # 管理面板时区（同时影响每日签到 cron 的解释）
+      TZ: Asia/Shanghai
+      # 每日自动签到时间（cron：分 时 日 月 周），默认每天 09:05
+      CHECKIN_SCHEDULE: "05 9 * * *"
+      # 登录会话有效期（小时），默认 7 天
+      SESSION_TTL_HOURS: "168"
+      # 建议固定一个随机 SECRET_KEY（不设则自动生成并持久化到 data/）
+      # SECRET_KEY: "change-me-to-a-random-string"
+      # Trae 回调服务监听地址：容器内固定 0.0.0.0
+      TRAE_CALLBACK_HOST: "0.0.0.0"
+      # OpenAI 兼容反代（/v1/*）
+      PROXY_ENABLED: "true"
+      # 是否强制校验 sk- API Key（本机调试可设 false 直接放行）
+      PROXY_REQUIRE_KEY: "true"
+      # 模型未带平台前缀时的默认平台：workbuddy | trae
+      PROXY_DEFAULT_PLATFORM: "workbuddy"
+    volumes:
+      # SQLite 数据库、自动生成的 SECRET_KEY 都在这里，务必持久化
+      - ./data:/app/data
+      # 兼容 auto-checkin-master 的 auths 目录（可选）
+      - ./auths:/app/auths
+      - ./logs:/app/logs
