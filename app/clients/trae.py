@@ -4,19 +4,20 @@
 - 鉴权头 Authorization: Cloud-IDE-JWT + x-device-id + X-User-Region
 - 1001 认证失败自动刷新重试；9074 服务端限流自动重试
 
-设备号（x-device-id）优先级：
-  1. 本机 Trae 桌面客户端 storage.json 的 Aha 数字号（iCubeAuthInfo://icube-dc:，
-     15~16 位纯数字）。claim 会校验设备标识，hex/UUID 会被风控判为非客户端设备，
-     返回误导性 9074「当前参与用户太多」——实测 Aha 数字号 claim 直接成功。
-  2. 凭证中保存的 deviceId（OAuth 登录时绑定）
+设备号（x-device-id）：
+  签到按设备号去重（同一设备号每天只能领一次），因此**每个账号一个独立随机
+  设备号**，生成后写入凭证 ``deviceId`` 持久化。
+  ⚠️ 不要改回「读本机 Trae 客户端 Aha 号」/「按 uid 派生」：
+  前者会让所有账号共用一个设备号，第 2 个账号起必然返回
+  「今日已领取 (当前设备今日已经签到，请明日再来哦～)」；
+  后者会让「重置设备号」算回同一个值。详见 trae_device.py。
 """
-import re
 import time
 import uuid
 from pathlib import Path
 
 from .base import BaseClient, PlatformError, http_request, user_id_from_jwt
-from .trae_device import get_trae_device
+from .trae_device import get_trae_device, new_device_id
 
 BASE = "https://api.trae.cn"
 AUTH_BASE = "https://api.trae.com.cn"
@@ -31,28 +32,18 @@ QUOTA_APP_VERSION = "0.1.45"
 
 CLAIM_RETRIES = 3
 
-_aha_key_re = re.compile(r"iCubeAuthInfo://icube-dc:(\d{15,16})(?!\d)")
+# 历史遗留：旧版本会把本机 Trae 客户端的 Aha 设备号写进凭证，导致多账号共用。
+# 这些值在首次取用时会迁移为各自独立的随机设备号（见 TraeClient._resolve_device_id）。
+LEGACY_SHARED_DEVICE_IDS = {
+    "283013457438795",
+}
+
+# 本机 Trae 客户端 storage.json 目录（仅用于识别/迁移历史共用号，不再作为设备号来源）
 _storage_candidates = [
     Path.home() / "AppData" / "Roaming" / "TRAE SOLO CN",
     Path.home() / "AppData" / "Roaming" / "Trae CN",
     Path.home() / "AppData" / "Roaming" / "Trae",
 ]
-
-
-def resolve_aha_device_id(fallback: str = "") -> str:
-    """优先取本机 Trae 桌面客户端的 Aha 数字号；否则用 fallback。"""
-    for base in _storage_candidates:
-        storage = base / "User" / "globalStorage" / "storage.json"
-        try:
-            if not storage.is_file():
-                continue
-            m = _aha_key_re.search(storage.read_text(encoding="utf-8",
-                                                      errors="replace"))
-            if m:
-                return m.group(1)
-        except OSError:
-            continue
-    return fallback
 
 
 class TraeClient(BaseClient):
@@ -65,8 +56,32 @@ class TraeClient(BaseClient):
         if not self.user_id:
             self.user_id = user_id_from_jwt(self.cred.get("accessToken", ""))
         self.refresh_rejected = False
-        # 设备号：本机 Aha 数字号优先（风控关键），否则用登录绑定的 deviceId
-        self.device_id = resolve_aha_device_id(self.cred.get("deviceId", "") or "")
+        # 设备号：每账号独立随机（凭证已有则复用），不再读本机客户端 / 不按 uid 派生
+        self.device_id = self._resolve_device_id()
+
+    def _resolve_device_id(self) -> str:
+        """解析本账号的设备号，必要时迁移旧值并写回凭证。
+
+        规则：
+          1. 凭证已有非空 ``deviceId``：若为历史共用号（LEGACY_SHARED_DEVICE_IDS）
+             或格式非法，则重新随机生成，避免与其它账号撞号；
+          2. 凭证没有：随机生成一个 Aha 形态的 15 位数字设备号。
+        新设备号与 deviceFingerprint 一起写回 ``cred``（随 _persist 落库）。
+        """
+        current = str(self.cred.get("deviceId") or "").strip()
+        # 先判「历史共用号」：这些号本身是合法 15 位数字，必须排在格式校验之前
+        if current in LEGACY_SHARED_DEVICE_IDS:
+            current = ""
+        need_new = (
+            not current
+            or not (current.isdigit() and 14 <= len(current) <= 16)
+        )
+        if need_new:
+            current = new_device_id()
+        self.cred["deviceId"] = current
+        # 与指纹对齐（顺带迁移缺失/旧代次指纹），保证签到与额度同号
+        get_trae_device(self.cred)
+        return current
 
     # --- token 刷新 ---------------------------------------------------------
     def refresh(self) -> bool:
@@ -137,8 +152,8 @@ class TraeClient(BaseClient):
     def _quota_headers(self) -> dict:
         """额度/签到类接口所需的完整客户端指纹头。
 
-        api.trae.cn 会校验设备指纹，缺头会 401。设备三元组按 uid 确定性派生，
-        跨重启稳定（见 trae_device.get_trae_device）。
+        api.trae.cn 会校验设备指纹，缺头会 401。设备三元组为账号独立随机值，
+        首次生成后写入凭证并跨重启稳定（见 trae_device.get_trae_device）。
         """
         dev = get_trae_device(self.cred)
         at = self.cred.get("accessToken", "")
@@ -347,7 +362,7 @@ class TraeClient(BaseClient):
             "accessToken": self.cred.get("accessToken", ""),
             "refreshToken": self.cred.get("refreshToken", ""),
             "expiresAt": self.cred.get("expiresAt", 0),
-            # 保存解析后的设备号（Aha 号优先），Docker 等无本机客户端环境直接可用
+            # 本账号独立随机设备号（签到去重维度，跨重启稳定）
             "deviceId": self.device_id,
             "screenName": self.cred.get("screenName", ""),
         }

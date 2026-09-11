@@ -12,6 +12,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 
 from .. import db
+from ..clients.trae_device import device_id_of, mask_device_id
 from ..core.auth import require_user
 from ..services import quota_service
 
@@ -52,6 +53,9 @@ def _account_view(a: dict) -> dict:
         "last_status": a["last_status"],
         "last_credits": a["last_credits"],
     }
+    if a["platform"] == "trae":
+        # 仅返回脱敏值，完整 deviceId 仍只保存在服务端凭证中。
+        view["device_id_masked"] = mask_device_id(device_id_of(a))
     view.update(quota_service.account_quota_view(a))
     return view
 

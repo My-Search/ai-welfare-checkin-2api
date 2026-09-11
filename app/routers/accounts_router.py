@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from .. import db
 from ..clients.base import PlatformError
+from ..clients.trae_device import device_id_of, mask_device_id, reset_trae_device
 from ..core.auth import require_user
 from ..services import checkin_service, quota_service
 
@@ -153,4 +154,50 @@ async def reauth_check(aid: str, user=Depends(require_user)):
         "remaining": result.get("remaining"),
         "unlimited": bool(result.get("unlimited")),
         "error": result.get("error", ""),
+    }
+
+
+@router.post("/accounts/{aid}/reset-device")
+async def reset_device(aid: str, body: dict | None = None, user=Depends(require_user)):
+    """重置账号设备号：重新随机分配 x-device-id（等效换一台设备）。
+
+    Trae 签到按设备号去重，同一设备号当天只能领一次。当账号显示
+    「今日已领取 (当前设备今日已经签到，请明日再来哦～)」但实际未领到时，
+    重置设备号可绕开该去重限制。
+
+    可选 ``body.retry_checkin``（默认 true）：重置后立即后台重试一次签到。
+    """
+    a = db.get_account(aid)
+    if not a:
+        raise HTTPException(404, "账号不存在")
+    if a["platform"] != "trae":
+        raise HTTPException(400, "仅 Trae 账号支持重置设备号")
+
+    try:
+        cred = json.loads(a.get("credentials") or "{}")
+        if not isinstance(cred, dict):
+            cred = {}
+    except (ValueError, TypeError):
+        cred = {}
+
+    old_device = device_id_of(cred)
+    dev = reset_trae_device(cred)
+    db.update_account(aid, credentials=cred)
+
+    retry = True
+    if isinstance(body, dict) and "retry_checkin" in body:
+        retry = bool(body["retry_checkin"])
+    if retry:
+        # 后台重试：重置只改设备号，是否真能领到仍需向上游确认
+        checkin_service.run_account_async(aid)
+
+    db.add_log(aid, a["name"], a["platform"],
+               f"设备号已重置 {mask_device_id(old_device)} → "
+               f"{mask_device_id(dev['device_id'])}", "", True, detail="")
+
+    return {
+        "ok": True,
+        "device_id": dev["device_id"],
+        "device_id_masked": mask_device_id(dev["device_id"]),
+        "retry_checkin": retry,
     }

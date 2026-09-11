@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 from .. import config, db
 from ..clients.base import user_id_from_jwt
+from ..clients.trae_device import new_device_fingerprint
 
 # 平台 → 9router provider 名
 PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "trae": "trae"}
@@ -147,6 +148,9 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
         conn["deviceId"] = cred.get("deviceId", "")
         conn["screenName"] = cred.get("screenName", "")
         conn["providerSpecificData"] = {"deviceId": cred.get("deviceId", "")}
+        # 完整指纹一并导出，保证本系统内往返时设备号不丢（导入时仍会重新随机分配）
+        if isinstance(cred.get("deviceFingerprint"), dict):
+            conn["wcDeviceFingerprint"] = cred["deviceFingerprint"]
     else:  # workbuddy
         conn["uid"] = uid
         conn["providerSpecificData"] = {
@@ -309,6 +313,11 @@ class _Importer:
         if not credentials.get("accessToken"):
             self.report.skip(source_name or name, provider, "缺少 accessToken，无法签到")
             return False
+        # Trae 设备号必须每账号独立：导入的凭证可能没有 deviceId，
+        # 或带着导出方的设备号（多账号共用同一号 → 签到被判「当前设备今日已签到」）。
+        # 这里统一重新随机分配，保证导入后每个账号一台「设备」。
+        if platform == "trae":
+            _assign_fresh_device(credentials)
         label = (name or "").strip() or f"{PLATFORM_LABEL[platform]}-{uid or '未命名'}"
         aid = db.create_account(
             platform, label, uid or "", credentials, group_id,
@@ -324,6 +333,17 @@ class _Importer:
 
 def _normalize_transfer(value) -> float:
     return _to_epoch(value)
+
+
+def _assign_fresh_device(cred: dict) -> str:
+    """给 Trae 凭证分配一个全新的独立随机设备号（导入时调用）。
+
+    会就地写入 ``deviceId`` 与 ``deviceFingerprint``，返回新设备号。
+    """
+    dev = new_device_fingerprint()
+    cred["deviceId"] = dev["device_id"]
+    cred["deviceFingerprint"] = dev
+    return dev["device_id"]
 
 
 def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:

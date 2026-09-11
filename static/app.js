@@ -300,6 +300,7 @@ const Tree = {
           <span class="tree-name name-editable" data-rename="${a.id}" data-type="account"
                 title="点击重命名">${esc(a.name)}</span>
           ${a.uid ? `<span class="muted" style="font-size:12px">${esc(a.uid)}</span>` : ""}
+          ${a.platform === "trae" && a.device_id_masked ? `<span class="muted" style="font-size:11px" title="签到设备号（已脱敏）">设备 ${esc(a.device_id_masked)}</span>` : ""}
         </span>
         ${stHtml}
         <span class="account-quota">
@@ -310,6 +311,7 @@ const Tree = {
         <span class="account-time">${fmtTime(a.last_checkin_at)}</span>
         <span class="tree-actions">
           <button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>
+          ${a.platform === "trae" ? `<button class="icon-btn" title="重置设备号并重试签到" data-reset-device="${a.id}">${svgIcon("refresh")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
           <button class="icon-btn" title="${a.enabled ? "停用" : "启用"}" data-toggle-enable="${a.id}" data-enabled="${a.enabled}">${toggleIcon}</button>
           <button class="icon-btn danger" title="删除" data-delaccount="${a.id}">${svgIcon("trash")}</button>
@@ -389,6 +391,20 @@ const Tree = {
         if (!confirm("删除该分组？子分组与账号将移动到上一级。")) return;
         try { await api(`/api/tree/group/${el.dataset.delgroup}`, { method: "DELETE" }); toast("已删除", "ok"); this.load(); }
         catch (e) { toast(e.message, "err"); }
+      };
+    });
+    // Trae 设备号：每账号独立随机；遇到「当前设备今日已签到」可换设备后重试
+    root.querySelectorAll("[data-reset-device]").forEach((el) => {
+      el.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (!confirm("将为该 Trae 账号生成新的独立设备号，并立即重试签到，确定继续吗？")) return;
+        try {
+          const res = await api(`/api/accounts/${el.dataset.resetDevice}/reset-device`, {
+            method: "POST", body: { retry_checkin: true },
+          });
+          toast(`设备号已重置为 ${res.device_id_masked}，正在重试签到…`, "ok");
+          this.load();
+        } catch (e) { toast(e.message, "err"); }
       };
     });
     // 删除账号
