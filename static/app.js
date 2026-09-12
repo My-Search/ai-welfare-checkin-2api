@@ -1,11 +1,15 @@
 /* AI福利自动签到系统 前端逻辑 */
 const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae" };
 
-/* 平台 logo：复用统计块水印的官方字形（FILL_ICONS 的 stat-workbuddy / stat-trae），
-   账号列表与统计块保持同一套图形；未知平台回退到通用分组图标。 */
+/* 平台 logo：
+   - WorkBuddy：复用统计块水印同款官方字形（stat-workbuddy，品牌蓝实心渲染）；
+   - Trae：深色底官方 logo 文件（static/logos/trae.svg）。
+   未知平台回退到通用分组图标。 */
+const PLATFORM_LOGO = {
+  trae: "/static/logos/trae.svg",
+};
 const PLATFORM_GLYPH = {
   workbuddy: "stat-workbuddy",
-  trae: "stat-trae",
 };
 
 /* ---------- 内联 SVG 图标 ---------- */
@@ -76,10 +80,15 @@ function svgIcon(name, cls = "") {
   return `<svg class="icon ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
 }
 
-/** 平台 logo：统计块同款字形的品牌色实心版（未知平台回退到通用图标，避免空白） */
+/** 平台 logo：优先官方图片 logo（Trae 深色），其次统计块同款字形（WorkBuddy）；
+    未知平台回退到通用图标，避免空白 */
 function platformIcon(platform, cls = "") {
-  const glyph = PLATFORM_GLYPH[platform];
   const label = PLATFORM_LABEL[platform] || platform || "平台";
+  const src = PLATFORM_LOGO[platform];
+  if (src) {
+    return `<img class="platform-icon ${platform} ${cls}" src="${src}" alt="${esc(label)}" title="${esc(label)}" draggable="false">`;
+  }
+  const glyph = PLATFORM_GLYPH[platform];
   if (!glyph) {
     return `<span class="platform-icon group ${cls}">${svgIcon("folder")}</span>`;
   }
