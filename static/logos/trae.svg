@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Trae">
+  <rect width="48" height="48" rx="10" fill="#0a0b0d"/>
+  <g transform="translate(8 12.625) scale(0.25)">
+    <path fill="#32f08c" fill-rule="evenodd"
+          d="M0 0H128V91H18V73H0Z
+             M19 19H109V73H19Z
+             M38 45.5 50.5 33 63 45.5 50.5 58Z
+             M75 45.5 87.5 33 100 45.5 87.5 58Z"/>
+  </g>
+</svg>
