@@ -41,6 +41,28 @@
   </div>
 </div>
 
+<div class="card settings-card">
+  <h3>{{ icon('trash') }} 日志清理</h3>
+  <p class="muted">
+    自动清理超过保留期的<strong>签到日志</strong>与<strong>反代调用日志</strong>，后台每 30 分钟检查一次。
+    <strong>每个用户独立配置</strong>，仅清理本人日志；填 0 表示永不清理（仍受每类日志最多保留 500 条的限制）。
+  </p>
+  <div class="settings-row">
+    <input id="retention-input" class="input" type="number" min="0" step="1" placeholder="1" style="max-width:160px">
+    <span class="muted" style="align-self:center">天，超期日志将被自动删除</span>
+  </div>
+  <div class="preset-row">
+    <span class="muted">快速选择：</span>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetRetention(1)">保留 1 天</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetRetention(7)">保留 7 天</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetRetention(30)">保留 30 天</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetRetention(0)">永不清理</button>
+  </div>
+  <div class="settings-row" style="align-items:center">
+    <button class="btn btn-primary" onclick="Settings.saveRetention()">保存</button>
+  </div>
+</div>
+
 {% if user['is_admin'] %}
 <div class="card settings-card">
   <div class="users-head">

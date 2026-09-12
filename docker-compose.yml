@@ -17,6 +17,9 @@ services:
       CHECKIN_SCHEDULE_OFFSET: "-30"
       # 登录会话有效期（小时），默认 7 天
       SESSION_TTL_HOURS: "168"
+      # 日志保留天数默认值（未在网页设置过的用户）：后台每 30 分钟清理超期日志；
+      # 每个用户可在「设置 → 日志清理」独立覆盖，0 表示永不清理
+      LOG_RETENTION_DAYS: "1"
       # 建议固定一个随机 SECRET_KEY（不设则自动生成并持久化到 data/）
       # SECRET_KEY: "change-me-to-a-random-string"
       # Trae 回调服务监听地址：容器内固定 0.0.0.0

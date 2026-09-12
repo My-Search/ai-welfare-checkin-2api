@@ -99,6 +99,7 @@ docker compose up -d --build
 | `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`） |
 | `PROXY_TIMEOUT` | `120` | 反代上游短请求超时（秒） |
 | `TOKEN_KEEPALIVE_HOURS` | `6` | Token 保活巡检间隔（小时）：遍历**全部账号（含禁用）**，accessToken 临期（24h 内）才用 refreshToken 换新并落库；`0` 关闭巡检 |
+| `LOG_RETENTION_DAYS` | `1` | 日志保留天数默认值：超过保留期的签到日志与反代调用日志由后台每 30 分钟自动清理。仅是**未在网页设置过的用户**的默认值，每个用户可在「设置 → 日志清理」独立修改；`0` 永不清理 |
 
 ### 数据持久化
 
@@ -136,7 +137,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | POST/GET | `/api/oauth/trae/start` `/poll` | 回调流程（回调由内嵌 127.0.0.1:18080 服务接收） |
 | POST | `/api/checkin/run` `/api/checkin/run/{id}` | 全部/单账号签到 |
 | GET/DELETE | `/api/logs` | 日志查询/清空 |
-| GET/POST | `/api/settings` | **当前用户**的签到 cron / 随机偏移设置 |
+| GET/POST | `/api/settings` | **当前用户**的签到 cron / 随机偏移 / 日志保留期设置 |
 | GET | `/api/quota` | 本人全部账号额度缓存 + 汇总（`?refresh=1` 触发后台刷新） |
 | POST | `/api/quota/refresh` `/api/quota/refresh/{id}` | 刷新全部 / 单账号额度 |
 | POST | `/api/quota/refresh-missing` | 只补齐「无额度快照」的账号（导入后免防抖立即刷新） |
@@ -307,4 +308,4 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 | [TraeWorkAssistant](https://github.com/smart-open/TraeWorkAssistant) | Trae 额度查询参考 |
 | [auto-checkin](https://github.com/iicookies/auto-checkin) | WorkBuddy / Trae 签到参考 |
 
-常见坑位速查：模型名必须为 `平台/模型` 格式；反代 Base URL 用动态 `{{ request.base_url }}v1`（勿硬编码端口）；路由需兼容 `/v1` 前缀变体；`proxy_logs` / `checkin_logs` 只存元数据不存请求体，日志自动保留最近 500 条。
+常见坑位速查：模型名必须为 `平台/模型` 格式；反代 Base URL 用动态 `{{ request.base_url }}v1`（勿硬编码端口）；路由需兼容 `/v1` 前缀变体；`proxy_logs` / `checkin_logs` 只存元数据不存请求体，日志按各用户保留期自动清理（默认 1 天，「设置 → 日志清理」可改，`0` 永不清理），另有每用户每类日志最多 500 条的兜底上限；反代调用日志落库即记账号名（`proxy_logs.account_name`），「最近调用」账号列显示 `平台 + 账号名`。

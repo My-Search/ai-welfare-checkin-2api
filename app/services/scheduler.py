@@ -8,6 +8,9 @@
 
 另含 Token 保活线程（keepalive_loop）：定期遍历全部账号（含禁用），
 accessToken 临期即用 refreshToken 换新，保证禁用账号重新启用时登录仍有效。
+
+调度线程每半小时顺带按各用户的日志保留期清理过期的签到/反代日志
+（purge_expired_logs；保留期在「设置 → 日志清理」按用户配置，默认 1 天）。
 """
 import hashlib
 import json
@@ -155,6 +158,42 @@ def validate_offset(value) -> str | None:
     if abs(v) > MAX_OFFSET_MINUTES:
         return f"随机偏移超出范围（±{MAX_OFFSET_MINUTES} 分钟以内）"
     return None
+
+
+MAX_RETENTION_DAYS = 3650
+
+
+def parse_retention_days(value, default: int | None = None) -> int:
+    """把日志保留期设置解析为整数天。
+
+    None/空串/非法值回退 default（未传 default 则用环境变量配置），
+    超界值夹取到 [0, MAX_RETENTION_DAYS]，0 表示永不清理。
+    """
+    if default is None:
+        default = config.LOG_RETENTION_DAYS
+    s = str(value if value is not None else "").strip()
+    try:
+        v = int(s)
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(MAX_RETENTION_DAYS, v))
+
+
+def validate_retention_days(value) -> str | None:
+    """校验日志保留期输入（空串视为回退默认值）。合法返回 None。"""
+    s = str(value if value is not None else "").strip()
+    if s == "":
+        return None
+    if not s.isdigit():
+        return "日志保留期应为非负整数天，0 表示永不清理"
+    if int(s) > MAX_RETENTION_DAYS:
+        return f"日志保留期不能超过 {MAX_RETENTION_DAYS} 天"
+    return None
+
+
+def purge_expired_logs() -> int:
+    """按每用户保留期清理过期日志；返回删除行数（供调度线程打印）。"""
+    return db.purge_expired_logs(config.LOG_RETENTION_DAYS)
 
 
 def first_hit_of_day(expr: str, day: date) -> datetime | None:
@@ -416,11 +455,14 @@ def scheduler_loop() -> None:
     while True:
         try:
             run_due_checkin(datetime.now())
-            # 每半小时清理一次过期会话与 OAuth 流程
+            # 每半小时清理一次过期会话、OAuth 流程与过期日志（按各用户保留期）
             if time.time() - last_purge >= 1800:
                 last_purge = time.time()
                 db.purge_expired_sessions()
                 db.purge_expired_flows()
+                removed = purge_expired_logs()
+                if removed:
+                    print(f"[scheduler] 已清理过期日志 {removed} 条", flush=True)
         except Exception as e:
             print(f"[scheduler] 调度异常: {e}", flush=True)
         time.sleep(20)

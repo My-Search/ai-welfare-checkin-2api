@@ -77,7 +77,7 @@ def _schedule_parts(user_row) -> tuple[str, int]:
 
 
 def _settings_payload(user_row) -> dict:
-    """设置页数据：cron、随机偏移、下次执行预览（带启用账号信息，避免误导）。"""
+    """设置页数据：cron、随机偏移、日志保留期、下次执行预览（带启用账号信息）。"""
     expr, offset = _schedule_parts(user_row)
     accounts = db.list_accounts(user_row["id"])
     ran_today = (user_row["last_auto_checkin_date"] or "") == scheduler.today_key()
@@ -85,6 +85,9 @@ def _settings_payload(user_row) -> dict:
         "schedule": expr,
         "offset": offset,
         "max_offset": scheduler.MAX_OFFSET_MINUTES,
+        "log_retention_days": scheduler.parse_retention_days(
+            user_row["log_retention_days"]),
+        "max_retention_days": scheduler.MAX_RETENTION_DAYS,
         "tz": config.TZ_NAME,
         "has_accounts": len(accounts) > 0,
         "has_enabled_accounts": any(a["enabled"] for a in accounts),
@@ -115,5 +118,11 @@ async def save_settings(body: dict, user=Depends(require_user)):
             raise HTTPException(400, err)
         off = scheduler.parse_offset(body["offset"])
         db.set_user_schedule(uid, offset=str(off))
+    if "log_retention_days" in body:
+        err = scheduler.validate_retention_days(body["log_retention_days"])
+        if err:
+            raise HTTPException(400, err)
+        db.set_user_log_retention(
+            uid, scheduler.parse_retention_days(body["log_retention_days"]))
     # 返回保存后的完整状态（含下次执行预览），前端可直接刷新提示
     return {"ok": True, **_settings_payload(db.get_user(uid))}

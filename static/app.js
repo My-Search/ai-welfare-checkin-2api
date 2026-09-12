@@ -1291,11 +1291,13 @@ const Settings = {
       const res = await api("/api/settings");
       document.getElementById("schedule-input").value = res.schedule;
       document.getElementById("offset-input").value = res.offset || 0;
+      document.getElementById("retention-input").value = res.log_retention_days ?? 1;
       this.renderPreview(res);
     } catch (e) {}
   },
   preset(expr) { document.getElementById("schedule-input").value = expr; },
   presetOffset(min) { document.getElementById("offset-input").value = min; },
+  presetRetention(days) { document.getElementById("retention-input").value = days; },
   /** 展示「下次执行」提示；带随机偏移时同时显示随机到的偏移量。 */
   renderPreview(res) {
     const el = document.getElementById("settings-preview");
@@ -1334,6 +1336,15 @@ const Settings = {
       });
       toast("已保存，下次将按新时间执行", "ok");
       this.renderPreview(res);
+    } catch (e) { toast(e.message, "err"); }
+  },
+  async saveRetention() {
+    const raw = document.getElementById("retention-input").value.trim();
+    try {
+      await api("/api/settings", {
+        method: "POST", body: { log_retention_days: raw },
+      });
+      toast(raw === "0" ? "已保存：日志不再自动清理" : `已保存：日志将保留 ${raw || 1} 天`, "ok");
     } catch (e) { toast(e.message, "err"); }
   },
 };
@@ -1742,17 +1753,19 @@ _logPage: 1,
 	        if (pag) pag.innerHTML = "";
 	        return;
 	      }
-	      body.innerHTML = res.logs.map((l) => `
-	        <tr>
-	          <td class="muted">${fmtTime(l.created_at)}</td>
-	          <td>${esc(l.key_name || "—")}</td>
-	          <td>${esc(l.model || "—")}</td>
-	          <td>${esc(l.platform ? (PLATFORM_LABEL[l.platform] || l.platform) : "—")}</td>
-	          <td>${l.stream ? "流式" : "非流式"}</td>
-	          <td>${l.status === "ok"
-	            ? `<span class="tag ok">成功${l.completion_tokens != null ? ` · ${l.completion_tokens} tok` : ""}</span>`
-	            : `<span class="tag fail tag-reason" title="${esc(l.error || "")}">失败${l.error ? ` · ${esc(shortText(l.error))}` : ""}</span>`}</td>
-	        </tr>`).join("");
+      body.innerHTML = res.logs.map((l) => `
+        <tr>
+          <td class="muted">${fmtTime(l.created_at)}</td>
+          <td>${esc(l.key_name || "—")}</td>
+          <td>${esc(l.model || "—")}</td>
+          <td>${l.platform
+            ? `<span class="tag ${l.platform}">${PLATFORM_LABEL[l.platform] || l.platform}</span>${l.account_name ? ` <span class="muted" title="${esc(l.account_name)}">${esc(shortText(l.account_name, 16))}</span>` : ""}`
+            : "—"}</td>
+          <td>${l.stream ? "流式" : "非流式"}</td>
+          <td>${l.status === "ok"
+            ? `<span class="tag ok">成功${l.completion_tokens != null ? ` · ${l.completion_tokens} tok` : ""}</span>`
+            : `<span class="tag fail tag-reason" title="${esc(l.error || "")}">失败${l.error ? ` · ${esc(shortText(l.error))}` : ""}</span>`}</td>
+        </tr>`).join("");
 	      const totalPages = Math.ceil(res.total / res.page_size) || 1;
 	      if (pag) this._renderPagination(pag, res.page, totalPages);
 	    } catch (e) { body.innerHTML = `<tr><td colspan="6" class="empty">${esc(e.message)}</td></tr>`; }

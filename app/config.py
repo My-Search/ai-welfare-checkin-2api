@@ -35,6 +35,13 @@ REFRESH_MARGIN = 24 * 3600
 # 重新启用时登录仍有效。设为 0 关闭巡检。
 TOKEN_KEEPALIVE_HOURS = int(os.environ.get("TOKEN_KEEPALIVE_HOURS", "6"))
 
+# 日志保留天数（默认值）：超过保留期的签到日志与反代调用日志由后台定时任务
+# 清理。用户可在「设置 → 日志清理」中按用户覆盖；0 表示永不清理。
+try:
+    LOG_RETENTION_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "1"))
+except ValueError:
+    LOG_RETENTION_DAYS = 1
+
 # 额度全量刷新的并发数。串行刷新在账号多时（如刚导入几十个）耗时过长，
 # 前端会误以为"额度刷不出来"；提高到 4 并发可在不触发平台风控的前提下大幅缩短耗时。
 QUOTA_REFRESH_WORKERS = int(os.environ.get("QUOTA_REFRESH_WORKERS", "4"))

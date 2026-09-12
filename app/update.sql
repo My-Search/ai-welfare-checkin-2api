@@ -208,3 +208,12 @@ UPDATE users SET
     last_auto_checkin_date = (SELECT value FROM meta WHERE key='last_auto_checkin_date')
 WHERE id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
     AND (last_auto_checkin_date IS NULL OR last_auto_checkin_date='');
+
+-- ========================================
+-- VERSION:v1.0.2
+-- 日志保留期：users 加 log_retention_days（NULL=未设置，回退环境变量默认，
+-- 0=永不清理）；proxy_logs 加 account_name 落账号名（历史行读时用账号表现名补齐）。
+-- ========================================
+
+ALTER TABLE users ADD COLUMN log_retention_days INTEGER;
+ALTER TABLE proxy_logs ADD COLUMN account_name TEXT;

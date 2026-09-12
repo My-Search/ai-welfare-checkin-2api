@@ -227,6 +227,7 @@ def _log(user_id, key_id, key_name, account, model, status, stream, outcome):
         db.add_proxy_log(
             user_id, key_id, key_name,
             account["id"] if account else "",
+            account["name"] if account else "",
             account["platform"] if account else "",
             model, status, stream,
             usage.get("prompt_tokens"), usage.get("completion_tokens"),

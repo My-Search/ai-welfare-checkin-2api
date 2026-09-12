@@ -241,11 +241,11 @@ def purge_expired_sessions() -> None:
 
 
 def list_users() -> list:
-    """全部用户（含各自签到设置；调度器按用户分派用）。"""
+    """全部用户（含各自签到/日志设置；调度器按用户分派用）。"""
     with db() as conn:
         rows = conn.execute(
             "SELECT id, username, is_admin, created_at, checkin_schedule, "
-            "checkin_schedule_offset, last_auto_checkin_date "
+            "checkin_schedule_offset, last_auto_checkin_date, log_retention_days "
             "FROM users ORDER BY created_at"
         ).fetchall()
         return [dict(r) for r in rows]
@@ -286,6 +286,11 @@ def set_user_last_run(uid: str, date_str: str) -> None:
     with db() as conn:
         conn.execute("UPDATE users SET last_auto_checkin_date=? WHERE id=?",
                      (date_str, uid))
+
+
+def set_user_log_retention(uid: str, days: int) -> None:
+    with db() as conn:
+        conn.execute("UPDATE users SET log_retention_days=? WHERE id=?", (days, uid))
 
 
 def reset_first_admin_password(password_hash: str) -> str | None:
@@ -554,23 +559,41 @@ def touch_api_key(kid: str) -> None:
 
 
 def add_proxy_log(user_id: str, api_key_id: str, key_name: str, account_id: str,
-                  platform: str, model: str, status: str, stream: bool,
+                  account_name: str, platform: str, model: str, status: str,
+                  stream: bool,
                   prompt_tokens: int | None = None,
                   completion_tokens: int | None = None,
                   error: str = "") -> None:
     with db() as conn:
         conn.execute(
             "INSERT INTO proxy_logs(user_id, api_key_id, key_name, account_id, "
-            "platform, model, status, stream, prompt_tokens, completion_tokens, "
-            "error, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (user_id, api_key_id, key_name, account_id, platform, model, status,
-             1 if stream else 0, prompt_tokens, completion_tokens, error, now_ts()),
+            "account_name, platform, model, status, stream, prompt_tokens, "
+            "completion_tokens, error, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (user_id, api_key_id, key_name, account_id, account_name, platform,
+             model, status, 1 if stream else 0, prompt_tokens, completion_tokens,
+             error, now_ts()),
         )
-        # 每个用户只保留最近 500 条，避免无限增长
+        # 每个用户只保留最近 500 条，避免无限增长（按天清理见 purge_expired_logs）
         conn.execute(
             "DELETE FROM proxy_logs WHERE user_id=? AND id NOT IN "
             "(SELECT id FROM proxy_logs WHERE user_id=? "
             "ORDER BY created_at DESC LIMIT 500)", (user_id, user_id))
+
+
+def _fill_proxy_log_names(rows: list[dict]) -> list[dict]:
+    """旧日志没有 account_name 列值，读时用账号表现名补齐（账号已删则留空）。"""
+    missing = {r["account_id"] for r in rows
+               if not (r.get("account_name") or "") and r.get("account_id")}
+    if missing:
+        with db() as conn:
+            marks = ",".join("?" * len(missing))
+            names = {r["id"]: r["name"] for r in conn.execute(
+                f"SELECT id, name FROM accounts WHERE id IN ({marks})",
+                tuple(missing)).fetchall()}
+        for r in rows:
+            if not (r.get("account_name") or ""):
+                r["account_name"] = names.get(r["account_id"]) or ""
+    return rows
 
 
 def list_proxy_logs(user_id: str, limit: int = 100) -> list:
@@ -580,7 +603,7 @@ def list_proxy_logs(user_id: str, limit: int = 100) -> list:
             "ORDER BY created_at DESC LIMIT ?",
             (user_id, max(1, min(limit, 500))),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return _fill_proxy_log_names([dict(r) for r in rows])
 
 
 def count_proxy_logs(user_id: str) -> int:
@@ -596,12 +619,42 @@ def list_proxy_logs_page(user_id: str, page: int, page_size: int) -> list:
             "ORDER BY created_at DESC LIMIT ? OFFSET ?",
             (user_id, page_size, (page - 1) * page_size),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return _fill_proxy_log_names([dict(r) for r in rows])
 
 
 def clear_proxy_logs(user_id: str) -> None:
     with db() as conn:
         conn.execute("DELETE FROM proxy_logs WHERE user_id=?", (user_id,))
+
+
+def purge_expired_logs(default_days: int) -> int:
+    """按每用户的日志保留期删除过期日志（签到日志 + 反代调用日志）。
+
+    保留期 NULL/未设置回退 default_days（环境变量，默认 1 天）；0 表示永不清理。
+    返回删除的总行数。
+    """
+    deleted = 0
+    cutoff_base = now_ts()
+    for user in list_users():
+        days = default_days if user["log_retention_days"] is None \
+            else user["log_retention_days"]
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            days = default_days
+        if days <= 0:
+            continue
+        cutoff = cutoff_base - days * 86400
+        with db() as conn:
+            cur = conn.execute(
+                "DELETE FROM checkin_logs WHERE user_id=? AND created_at < ?",
+                (user["id"], cutoff))
+            deleted += cur.rowcount
+            cur = conn.execute(
+                "DELETE FROM proxy_logs WHERE user_id=? AND created_at < ?",
+                (user["id"], cutoff))
+            deleted += cur.rowcount
+    return deleted
 
 
 # ---------------------------------------------------------------------------
