@@ -120,9 +120,6 @@ def apply_password_reset_request() -> None:
 @app.on_event("startup")
 async def on_startup():
     db.init_db()
-    # 兼容旧库：给已有库补建 oauth_flows / meta 等新表
-    with db.db() as conn:
-        conn.executescript(db.SCHEMA)
     db.purge_expired_sessions()
     apply_password_reset_request()
     ensure_callback_server()   # Trae OAuth 本地回调（127.0.0.1:18080）

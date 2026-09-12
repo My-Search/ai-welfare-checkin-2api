@@ -47,7 +47,8 @@ WorkBuddy（腾讯 CodeBuddy 国内版）和 Trae（字节 Trae Work 国内版�
 web-checkin/
 ├── app/
 │   ├── config.py              # 环境变量配置
-│   ├── db.py                  # SQLite 建表 + 访问函数（含额度/API Key/反代日志）
+│   ├── db.py                  # SQLite 访问函数 + 版本账本迁移（init_db 执行 update.sql）
+│   ├── update.sql             # 数据库结构变更账本（-- VERSION:x.y.z 分块，改表只加块）
 │   ├── main.py                # FastAPI 装配
 │   ├── core/                  # 密码哈希/会话/SECRET_KEY
 │   ├── clients/               # WorkBuddy/Trae 客户端（签到/刷新/额度/设备指纹）

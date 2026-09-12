@@ -1,4 +1,7 @@
-"""SQLite 数据层：建表 + 轻量访问函数（sqlite3 标准库，线程安全模式）。
+"""SQLite 数据层：版本账本建表迁移 + 轻量访问函数（sqlite3 标准库，线程安全模式）。
+
+表结构变更统一走 app/update.sql 账本（``-- VERSION:x.y.z`` 分块，启动时按
+版本号升序应用，见 init_db）；改表结构只追加账本块，不改本文件的建表逻辑。
 
 多用户隔离：账号 / 分组 / 签到日志 / API Key / 反代日志 / OAuth 流程全部按
 ``user_id`` 归属；除鉴权（find_api_key_by_value）与调度（list_users）所需的
@@ -10,6 +13,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 
 from . import config
 
@@ -47,224 +51,121 @@ def new_id() -> str:
     return uuid.uuid4().hex
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
-    id          TEXT PRIMARY KEY,
-    username    TEXT UNIQUE NOT NULL,
-    password_hash TEXT NOT NULL,
-    is_admin    INTEGER NOT NULL DEFAULT 0,
-    created_at  REAL NOT NULL,
-    checkin_schedule TEXT,              -- 每用户签到 cron；NULL 用环境变量默认
-    checkin_schedule_offset TEXT,       -- 每用户随机偏移（分钟）
-    last_auto_checkin_date TEXT         -- 当日自动签到已执行标记（每用户）
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-    token       TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL,
-    created_at  REAL NOT NULL,
-    expires_at  REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS groups_ (
-    id          TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
-    parent_id   TEXT,
-    name        TEXT NOT NULL,
-    platform    TEXT NOT NULL DEFAULT 'group',  -- group | workbuddy | trae
-    sort_order  INTEGER NOT NULL DEFAULT 0,
-    created_at  REAL NOT NULL,
-    UNIQUE(user_id, parent_id, name)
-);
-
-CREATE TABLE IF NOT EXISTS accounts (
-    id          TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
-    platform    TEXT NOT NULL,              -- workbuddy | trae
-    group_id    TEXT,                       -- 所属分组（树节点），NULL 表示根
-    name        TEXT NOT NULL,              -- 用户自定义命名/标记
-    uid         TEXT,                       -- 平台用户标识（展示用）
-    credentials TEXT NOT NULL,              -- JSON: accessToken/refreshToken/expiresAt/...
-    created_at  REAL NOT NULL,
-    last_checkin_at REAL,
-    last_status TEXT,
-    last_credits TEXT,
-    enabled     INTEGER NOT NULL DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS checkin_logs (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
-    account_id  TEXT,
-    account_name TEXT,
-    platform    TEXT,
-    status      TEXT,
-    credits     TEXT,
-    ok          INTEGER,
-    detail      TEXT,
-    created_at  REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS oauth_flows (
-    state       TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL,          -- 发起授权的用户（隔离维度）
-    platform    TEXT NOT NULL,
-    flow_id     TEXT NOT NULL,
-    status      TEXT NOT NULL DEFAULT 'pending',  -- pending | done | failed | expired
-    result      TEXT,
-    device_id   TEXT,
-    machine_id  TEXT,
-    created_at  REAL NOT NULL,
-    expires_at  REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT
-);
-
-CREATE TABLE IF NOT EXISTS api_keys (
-    id          TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL,          -- Key 归属用户：反代只用该用户的账号
-    name        TEXT NOT NULL,
-    key         TEXT UNIQUE NOT NULL,
-    enabled     INTEGER NOT NULL DEFAULT 1,
-    created_at  REAL NOT NULL,
-    last_used_at REAL,
-    request_count INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS proxy_logs (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
-    api_key_id  TEXT,
-    key_name    TEXT,
-    account_id  TEXT,
-    platform    TEXT,
-    model       TEXT,
-    status      TEXT,
-    stream      INTEGER NOT NULL DEFAULT 0,
-    prompt_tokens INTEGER,
-    completion_tokens INTEGER,
-    error       TEXT,
-    created_at  REAL NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_accounts_group ON accounts(group_id);
-CREATE INDEX IF NOT EXISTS idx_groups_parent ON groups_(parent_id);
-CREATE INDEX IF NOT EXISTS idx_logs_created ON checkin_logs(created_at);
-CREATE INDEX IF NOT EXISTS idx_logs_account ON checkin_logs(account_id);
-CREATE INDEX IF NOT EXISTS idx_proxy_logs_created ON proxy_logs(created_at);
-"""
+# ---------------------------------------------------------------------------
+# 结构变更账本（app/update.sql）
+# ---------------------------------------------------------------------------
+LEDGER_PATH = Path(__file__).with_name("update.sql")
+_BASELINE_VERSION = "v1.0.0"    # 基线块（全 IF NOT EXISTS，账本完整性校验用）
+_VERSION_MARKER = "-- VERSION:"
 
 
-def _migrate_user_isolation() -> None:
-    """旧库一次性迁移：补 user_id 列、重建 groups_ 唯一约束、存量数据归第一个管理员。
+def _version_key(version: str) -> tuple:
+    try:
+        return tuple(int(p) for p in version.lstrip("vV").split("."))
+    except ValueError:
+        raise RuntimeError(f"update.sql 版本号格式非法：{version!r}") from None
 
-    自本版本起不再兼容旧结构：存量行（user_id 为 NULL）统一回填给创建最早的
-    管理员；无管理员时保持 NULL（对任何人不可见，fail-closed）。可安全重复执行。
+
+def _parse_ledger() -> list[dict]:
+    """解析账本 → [{'version', 'description', 'sql'}]，按版本号升序。
+
+    版本号排序而不是按文件位置执行：块之间有依赖（先加列、后建索引）时，
+    追加顺序写错也不至于在全新库上炸。
     """
-    with db() as conn:
-        # 1) 补列（含更早版本缺的账号额度列）
-        migrations = {
-            "accounts": {
-                "quota_json": "TEXT",
-                "quota_updated_at": "REAL",
-                "proxy_enabled": "INTEGER NOT NULL DEFAULT 1",
-                "user_id": "TEXT",
-            },
-            "checkin_logs": {"user_id": "TEXT"},
-            "api_keys": {"user_id": "TEXT"},
-            "proxy_logs": {"user_id": "TEXT"},
-            "oauth_flows": {"user_id": "TEXT"},
-            "users": {
-                "checkin_schedule": "TEXT",
-                "checkin_schedule_offset": "TEXT",
-                "last_auto_checkin_date": "TEXT",
-            },
-        }
-        for table, columns in migrations.items():
-            existing = {r["name"] for r in
-                        conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            if not existing:
-                continue
-            for name, decl in columns.items():
-                if name not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    if not LEDGER_PATH.exists():
+        raise RuntimeError(f"找不到结构变更账本：{LEDGER_PATH}")
+    blocks: list[dict] = []
+    cur: dict | None = None
+    for raw in LEDGER_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line.startswith(_VERSION_MARKER):
+            if cur:
+                blocks.append(cur)
+            cur = {"version": line[len(_VERSION_MARKER):].strip(),
+                   "description": "", "sql": []}
+        elif cur is None:
+            continue                                # 文件头说明
+        elif line.startswith("--"):
+            desc = line[2:].strip()
+            if desc and set(desc) != {"="} and not cur["description"]:
+                cur["description"] = desc           # VERSION 后第一条非分隔线注释
+        elif line:
+            cur["sql"].append(raw)
+    if cur:
+        blocks.append(cur)
+    versions = [b["version"] for b in blocks]
+    if not versions:
+        raise RuntimeError("update.sql 中没有任何 VERSION 块")
+    if len(set(versions)) != len(versions):
+        dupes = sorted({v for v in versions if versions.count(v) > 1})
+        raise RuntimeError(f"update.sql 存在重复版本块：{dupes}")
+    if _BASELINE_VERSION not in versions:
+        raise RuntimeError(f"update.sql 缺少基线块 {_BASELINE_VERSION}")
+    blocks.sort(key=lambda b: _version_key(b["version"]))
+    for b in blocks:
+        b["sql"] = "\n".join(b["sql"])
+    return blocks
 
-        # 2) groups_ 唯一约束重建（保留原行；旧库为 UNIQUE(parent_id, name)）
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(groups_)").fetchall()}
-        if cols and "user_id" not in cols:
-            conn.execute("ALTER TABLE groups_ RENAME TO groups_legacy")
-            conn.execute("""
-                CREATE TABLE groups_ (
-                    id          TEXT PRIMARY KEY,
-                    user_id     TEXT,
-                    parent_id   TEXT,
-                    name        TEXT NOT NULL,
-                    platform    TEXT NOT NULL DEFAULT 'group',
-                    sort_order  INTEGER NOT NULL DEFAULT 0,
-                    created_at  REAL NOT NULL,
-                    UNIQUE(user_id, parent_id, name)
-                )""")
-            conn.execute(
-                "INSERT INTO groups_(id, user_id, parent_id, name, platform, "
-                "sort_order, created_at) "
-                "SELECT id, NULL, parent_id, name, platform, sort_order, created_at "
-                "FROM groups_legacy")
-            conn.execute("DROP TABLE groups_legacy")
 
-        # 3) 归属索引（放在补列之后，旧库执行时才不会因缺列报错）
-        for stmt in (
-            "CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(user_id)",
-            "CREATE INDEX IF NOT EXISTS idx_groups_user ON groups_(user_id)",
-            "CREATE INDEX IF NOT EXISTS idx_groups_parent ON groups_(parent_id)",
-            "CREATE INDEX IF NOT EXISTS idx_logs_user ON checkin_logs(user_id)",
-            "CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id)",
-            "CREATE INDEX IF NOT EXISTS idx_proxy_logs_user ON proxy_logs(user_id)",
-        ):
+def _split_statements(sql: str) -> list[str]:
+    """按分号切分语句，跳过纯注释/空白片段（块尾注释会切进独立片段）。"""
+    out = []
+    for piece in sql.split(";"):
+        if any(l.strip() and not l.strip().startswith("--")
+               for l in piece.splitlines()):
+            out.append(piece.strip())
+    return out
+
+
+def _apply_block(conn: sqlite3.Connection, block: dict) -> None:
+    """在一个显式事务里执行整个版本块；真失败带语句上下文抛出，由调用方回滚。
+
+    ADD COLUMN / CREATE 命中已存在结构（旧库重放、新库从基线整本回放）属于
+    预期，按 duplicate column / already exists 容忍跳过；其余错误中断启动。
+    """
+    conn.commit()                       # 收掉残留的隐式事务，保证从干净状态 BEGIN
+    conn.execute("BEGIN")
+    for stmt in _split_statements(block["sql"]):
+        try:
             conn.execute(stmt)
-
-        # 4) 存量数据归第一个管理员
-        admin = conn.execute(
-            "SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1"
-        ).fetchone()
-        if not admin:
-            return
-        uid = admin["id"]
-        for table in ("accounts", "groups_", "checkin_logs", "api_keys",
-                      "proxy_logs", "oauth_flows"):
-            conn.execute(
-                f"UPDATE {table} SET user_id=? WHERE user_id IS NULL OR user_id=''",
-                (uid,))
-        # 旧全局签到设置（meta）一次性搬给该管理员：不搬时间会静默变回默认值，
-        # 不搬「当天已跑」标记则升级当天会对已签过的账号补跑一次
-        row = conn.execute(
-            "SELECT checkin_schedule, last_auto_checkin_date FROM users WHERE id=?",
-            (uid,)).fetchone()
-        if row:
-            def _meta(key: str):
-                r = conn.execute("SELECT value FROM meta WHERE key=?",
-                                 (key,)).fetchone()
-                return r["value"] if r else None
-            if not row["checkin_schedule"]:
-                sch, off = _meta("checkin_schedule"), _meta("checkin_schedule_offset")
-                if sch or off:
-                    conn.execute(
-                        "UPDATE users SET checkin_schedule=?, checkin_schedule_offset=? "
-                        "WHERE id=?", (sch or None, off or None, uid))
-            if not row["last_auto_checkin_date"]:
-                last = _meta("last_auto_checkin_date")
-                if last:
-                    conn.execute(
-                        "UPDATE users SET last_auto_checkin_date=? WHERE id=?",
-                        (last, uid))
+        except sqlite3.OperationalError as e:
+            if "duplicate column name" in str(e).lower() or "already exists" in str(e).lower():
+                continue
+            raise RuntimeError(
+                f"迁移块 {block['version']} 语句失败：{e}\n语句：{stmt[:200]}") from e
+    conn.commit()
 
 
 def init_db() -> None:
+    """建库/迁移入口：解析账本 → 按版本号升序应用未应用块。
+
+    已应用块记录在 db_schema_version，自动跳过；每块单独提交，失败只回滚
+    该块且不记版本，下次启动重试。存量旧库（含账本启用前的任何版本）与
+    新库一样整本回放：基线块全 IF NOT EXISTS 等价旧版 executescript(SCHEMA)，
+    v1.0.1 幂等重放等价旧版 _migrate_user_isolation，最终收敛到同一结构。
+    """
+    blocks = _parse_ledger()
     with db() as conn:
-        conn.executescript(SCHEMA)
-    _migrate_user_isolation()
+        # 版本表是 runner 自管的基础设施（类比 Alembic 的 alembic_version），不进账本
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS db_schema_version ("
+            "version TEXT PRIMARY KEY, applied_at REAL NOT NULL, description TEXT)")
+        applied = {r["version"] for r in
+                   conn.execute("SELECT version FROM db_schema_version")}
+        for b in blocks:
+            if b["version"] in applied:
+                continue
+            try:
+                _apply_block(conn, b)
+                conn.execute(
+                    "INSERT OR IGNORE INTO db_schema_version(version, applied_at, description) "
+                    "VALUES(?,?,?)", (b["version"], now_ts(), b["description"]))
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                raise RuntimeError(f"迁移块 {b['version']} 失败，已回滚：{e}") from e
+            print(f"[数据库] 已应用迁移块 {b['version']}"
+                  + (f"（{b['description']}）" if b["description"] else ""))
 
 
 # ---------------------------------------------------------------------------

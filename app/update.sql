@@ -1,0 +1,210 @@
+-- ============================================================================
+-- 数据库结构变更账本（app/update.sql）
+--
+-- 启动时由 app/db.py 的 init_db() 解析本文件：每个 `-- VERSION:x.y.z` 开启
+-- 一个版本块，按版本号升序应用；已应用的块记录在 db_schema_version 表，
+-- 自动跳过。每块在一个事务里执行，失败整体回滚且不记版本，下次启动重试。
+--
+-- 追加新迁移的规则（改表结构只动这个文件，不动 db.py）：
+--   * 新增表/索引：写 CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS。
+--   * 已有表加列：写 ALTER TABLE ... ADD COLUMN；执行器只容忍
+--     duplicate column / already exists 两类错误（重放旧库时命中已存在结构
+--     属于预期），其余错误会中断启动。
+--   * 改约束/删列等 SQLite 不直接支持的变更：在块内用「改名 → 重建 → 搬
+--     数据 → 删旧表」写法（参考 v1.0.1 的 groups_），必须对已应用过的库
+--     重放安全（新库会从 v1.0.0 开始整本回放）。
+--   * 版本块之间若有依赖（先加列、后建索引），靠版本号排序保证顺序，与
+--     在文件中的先后位置无关，但请保持追加有序。
+--   * 一次性数据回填直接写 UPDATE/INSERT OR IGNORE，版本门控保证只跑一次。
+--   * 基线块 v1.0.0 必须保持全部 IF NOT EXISTS：任何存量旧库（缺表缺列）
+--     都会整本回放账本，基线块负责补建缺失的表和非 user 类索引；依赖
+--     v1.0.1 补列才能建的 user 类索引只出现在 v1.0.1。
+--   * 本文件保持 UTF-8 编码；语句用分号分隔，语句内部不要出现分号。
+-- ============================================================================
+
+-- ========================================
+-- VERSION:v1.0.0
+-- 基线：现势全量结构（自旧版 SCHEMA 平移），全部 IF NOT EXISTS，对存量库重放安全
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS users (
+    id          TEXT PRIMARY KEY,
+    username    TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    is_admin    INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL,
+    checkin_schedule TEXT,              -- 每用户签到 cron；NULL 用环境变量默认
+    checkin_schedule_offset TEXT,       -- 每用户随机偏移（分钟）
+    last_auto_checkin_date TEXT         -- 当日自动签到已执行标记（每用户）
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token       TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    expires_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS groups_ (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
+    parent_id   TEXT,
+    name        TEXT NOT NULL,
+    platform    TEXT NOT NULL DEFAULT 'group',  -- group | workbuddy | trae
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL,
+    UNIQUE(user_id, parent_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
+    platform    TEXT NOT NULL,              -- workbuddy | trae
+    group_id    TEXT,                       -- 所属分组（树节点），NULL 表示根
+    name        TEXT NOT NULL,              -- 用户自定义命名/标记
+    uid         TEXT,                       -- 平台用户标识（展示用）
+    credentials TEXT NOT NULL,              -- JSON: accessToken/refreshToken/expiresAt/...
+    created_at  REAL NOT NULL,
+    last_checkin_at REAL,
+    last_status TEXT,
+    last_credits TEXT,
+    enabled     INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS checkin_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
+    account_id  TEXT,
+    account_name TEXT,
+    platform    TEXT,
+    status      TEXT,
+    credits     TEXT,
+    ok          INTEGER,
+    detail      TEXT,
+    created_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_flows (
+    state       TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,          -- 发起授权的用户（隔离维度）
+    platform    TEXT NOT NULL,
+    flow_id     TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending',  -- pending | done | failed | expired
+    result      TEXT,
+    device_id   TEXT,
+    machine_id  TEXT,
+    created_at  REAL NOT NULL,
+    expires_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,          -- Key 归属用户：反代只用该用户的账号
+    name        TEXT NOT NULL,
+    key         TEXT UNIQUE NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  REAL NOT NULL,
+    last_used_at REAL,
+    request_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS proxy_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
+    api_key_id  TEXT,
+    key_name    TEXT,
+    account_id  TEXT,
+    platform    TEXT,
+    model       TEXT,
+    status      TEXT,
+    stream      INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    error       TEXT,
+    created_at  REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_accounts_group ON accounts(group_id);
+CREATE INDEX IF NOT EXISTS idx_groups_parent ON groups_(parent_id);
+CREATE INDEX IF NOT EXISTS idx_logs_created ON checkin_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_logs_account ON checkin_logs(account_id);
+CREATE INDEX IF NOT EXISTS idx_proxy_logs_created ON proxy_logs(created_at);
+-- 归属索引（idx_*_user）依赖 v1.0.1 补列后才能建，放在 v1.0.1，勿移到这里
+
+-- ========================================
+-- VERSION:v1.0.1
+-- 旧库一次性升级（自旧版 _migrate_user_isolation 平移）：补 user_id/额度列、
+-- 重建 groups_ 唯一约束为 (user_id, parent_id, name)、存量行归创建最早的
+-- 管理员、旧全局 meta 签到设置搬给该管理员。
+-- ========================================
+
+-- 1) 补列（重放/新库时命中已存在列，由执行器按 duplicate column 容忍）
+ALTER TABLE accounts ADD COLUMN quota_json TEXT;
+ALTER TABLE accounts ADD COLUMN quota_updated_at REAL;
+ALTER TABLE accounts ADD COLUMN proxy_enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE accounts ADD COLUMN user_id TEXT;
+ALTER TABLE checkin_logs ADD COLUMN user_id TEXT;
+ALTER TABLE api_keys ADD COLUMN user_id TEXT;
+ALTER TABLE proxy_logs ADD COLUMN user_id TEXT;
+ALTER TABLE oauth_flows ADD COLUMN user_id TEXT;
+ALTER TABLE users ADD COLUMN checkin_schedule TEXT;
+ALTER TABLE users ADD COLUMN checkin_schedule_offset TEXT;
+ALTER TABLE users ADD COLUMN last_auto_checkin_date TEXT;
+ALTER TABLE groups_ ADD COLUMN user_id TEXT;
+
+-- 2) groups_ 唯一约束重建（SQLite 改不了约束；对已是新结构的库重放安全，
+--    只是原样重建一遍）
+ALTER TABLE groups_ RENAME TO groups_legacy;
+CREATE TABLE groups_ (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT,
+    parent_id   TEXT,
+    name        TEXT NOT NULL,
+    platform    TEXT NOT NULL DEFAULT 'group',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL,
+    UNIQUE(user_id, parent_id, name)
+);
+INSERT INTO groups_(id, user_id, parent_id, name, platform, sort_order, created_at)
+    SELECT id, user_id, parent_id, name, platform, sort_order, created_at
+    FROM groups_legacy;
+DROP TABLE groups_legacy;
+
+-- 3) 归属索引（放在补列之后，旧库执行时才不会因缺列报错）
+CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(user_id);
+CREATE INDEX IF NOT EXISTS idx_groups_user ON groups_(user_id);
+CREATE INDEX IF NOT EXISTS idx_groups_parent ON groups_(parent_id);
+CREATE INDEX IF NOT EXISTS idx_logs_user ON checkin_logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_proxy_logs_user ON proxy_logs(user_id);
+
+-- 4) 存量数据归创建最早的管理员（无管理员时保持 NULL，fail-closed）
+UPDATE accounts SET user_id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
+    WHERE user_id IS NULL OR user_id='';
+UPDATE groups_ SET user_id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
+    WHERE user_id IS NULL OR user_id='';
+UPDATE checkin_logs SET user_id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
+    WHERE user_id IS NULL OR user_id='';
+UPDATE api_keys SET user_id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
+    WHERE user_id IS NULL OR user_id='';
+UPDATE proxy_logs SET user_id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
+    WHERE user_id IS NULL OR user_id='';
+UPDATE oauth_flows SET user_id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
+    WHERE user_id IS NULL OR user_id='';
+
+-- 5) 旧全局签到设置（meta）一次性搬给该管理员：不搬时间会静默变回默认值，
+--    不搬「当天已跑」标记则升级当天会对已签过的账号补跑一次
+UPDATE users SET
+    checkin_schedule = (SELECT value FROM meta WHERE key='checkin_schedule'),
+    checkin_schedule_offset = (SELECT value FROM meta WHERE key='checkin_schedule_offset')
+WHERE id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
+    AND (checkin_schedule IS NULL OR checkin_schedule='');
+UPDATE users SET
+    last_auto_checkin_date = (SELECT value FROM meta WHERE key='last_auto_checkin_date')
+WHERE id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
+    AND (last_auto_checkin_date IS NULL OR last_auto_checkin_date='');
