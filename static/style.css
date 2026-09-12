@@ -780,12 +780,22 @@ a { color: var(--primary); text-decoration: none; }
   .auth-foot { font-size: 11px; }
 }
 
-/* ===== 触屏/窄屏：行内签到状态与 UID 收纳进展开面板 =====
-   行内徽章/UID 隐藏，避免挤占账号名；完整信息展示在展开面板对应行。 */
+/* ===== 极窄屏（≤360px）：行内元素压缩，保住行内反代徽章不溢出 ===== */
+@media (max-width: 360px) {
+  .tree-row { gap: 2px; }
+  .account-proxy { padding: 0 4px; }
+  .tree-label { min-width: 32px; }
+  .tree-children { margin-left: 6px; padding-left: 3px; }
+  .tree-row .tree-actions .icon-btn { padding: 2px 1px; }
+  .tree-row .tree-actions .icon-btn .icon { width: 12px; height: 12px; }
+  .account-quota { gap: 4px; }
+}
+
+/* ===== 触屏/窄屏：反代状态保留行内（"这个账号能否拿来反代"是移动端最关心的信息），
+   签到状态与 UID 收纳进展开面板；行内反代徽章的完整原因/冷却剩余在悬浮提示与展开面板。 */
 .account-meta-status, .account-meta-uid { display: none; }   /* 桌面端行内已展示，避免重复 */
 @media (max-width: 720px), (hover: none) {
   .account-status { display: none; }
-  .account-proxy { display: none; }
   .tree-uid { display: none; }
   .account-meta-status, .account-meta-uid { display: flex; }
 }
