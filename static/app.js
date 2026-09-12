@@ -1759,7 +1759,7 @@ _logPage: 1,
           <td>${esc(l.key_name || "—")}</td>
           <td>${esc(l.model || "—")}</td>
           <td>${l.platform
-            ? `<span class="tag ${l.platform}">${PLATFORM_LABEL[l.platform] || l.platform}</span>${l.account_name ? ` <span class="muted" title="${esc(l.account_name)}">${esc(shortText(l.account_name, 16))}</span>` : ""}`
+            ? `<span class="tag ${l.platform}">${PLATFORM_LABEL[l.platform] || l.platform}</span>${l.account_name ? ` <span class="proxy-account-name muted">${esc(l.account_name)}</span>` : ""}`
             : "—"}</td>
           <td>${l.stream ? "流式" : "非流式"}</td>
           <td>${l.status === "ok"

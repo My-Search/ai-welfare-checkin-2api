@@ -388,6 +388,8 @@ a { color: var(--primary); text-decoration: none; }
 .tag.fail { background: #fdecec; color: var(--err); }
 /* 最近调用：失败原因直接拼在标签里，超长时省略号截断，完整原因看悬停提示 */
 .tag-reason { display: inline-block; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+/* 最近调用：账号列完整显示账号名（不截断），过长时换行避免撑破表格 */
+.proxy-account-name { word-break: break-all; }
 .empty { text-align: center; color: var(--muted); padding: 26px 0 !important; }
 
 /* ---- pagination ---- */
