@@ -1,12 +1,18 @@
 /* AI福利自动签到系统 前端逻辑 */
 const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae" };
 
+/** 静态资源 URL 带版本号破缓存（window.STATIC_VER 由模板注入；缺省则原样返回） */
+function logoUrl(path, key) {
+  const ver = (window.STATIC_VER || {})[key];
+  return ver ? `${path}?v=${ver}` : path;
+}
+
 /* 平台 logo：
    - WorkBuddy：复用统计块水印同款官方字形（stat-workbuddy，品牌蓝实心渲染）；
-   - Trae：深色底官方 logo 文件（static/logos/trae.svg）。
+   - Trae：深色底官方 logo 文件（static/logos/trae.svg，带版本号破 CDN 缓存）。
    未知平台回退到通用分组图标。 */
 const PLATFORM_LOGO = {
-  trae: "/static/logos/trae.svg",
+  trae: logoUrl("/static/logos/trae.svg", "trae"),
 };
 const PLATFORM_GLYPH = {
   workbuddy: "stat-workbuddy",
