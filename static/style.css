@@ -386,7 +386,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .table tr:last-child td { border-bottom: none; }
 .tag { border-radius: 10px; padding: 2px 9px; font-size: 12px; }
 .tag.workbuddy { background: #e8f0ff; color: var(--workbuddy); }
-.tag.trae { background: #efebff; color: #7a5cf0; }  /* 平台标签用紫色调，避免红色与“失败”状态混淆 */
+.tag.trae { background: #f3e8ff; color: #9333ea; }  /* 偏品红的深紫，与 WorkBuddy 蓝拉开色相距离，也避开红/绿/黄状态色 */
 .tag.ok { background: #e5f7eb; color: var(--ok); }
 .tag.fail { background: #fdecec; color: var(--err); }
 /* 最近调用：失败原因直接拼在标签里，超长时省略号截断，完整原因看悬停提示 */
