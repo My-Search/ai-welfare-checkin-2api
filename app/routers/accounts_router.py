@@ -5,6 +5,7 @@
 import json
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 
 from .. import db
 from ..clients.base import PlatformError
@@ -149,8 +150,9 @@ async def reauth_check(aid: str, user=Depends(require_user)):
     a = db.get_account(aid, user["id"])
     if not a:
         raise HTTPException(404, "账号不存在")
+    # 同步网络调用（额度接口）：放线程池，避免阻塞事件循环
     try:
-        result = quota_service.refresh_account_quota(a)
+        result = await run_in_threadpool(quota_service.refresh_account_quota, a)
     except PlatformError as e:
         raise HTTPException(502, f"校验失败: {e}")
 

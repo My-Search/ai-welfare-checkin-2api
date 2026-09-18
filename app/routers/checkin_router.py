@@ -2,6 +2,7 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 
 from .. import config, db
 from ..core.auth import require_user
@@ -16,8 +17,11 @@ async def run_checkin(body: dict | None = None, user=Depends(require_user)):
     account_ids = body.get("account_ids")
     if account_ids is not None and not isinstance(account_ids, list):
         raise HTTPException(400, "account_ids 应为列表")
+    # 签到是同步网络 I/O（每账号一个 urllib 请求 + 账号间错峰 sleep），
+    # 放线程池执行，避免独占事件循环把整个服务的请求全部卡住。
     try:
-        results = checkin_service.run_checkin_all(account_ids, user["id"])
+        results = await run_in_threadpool(
+            checkin_service.run_checkin_all, account_ids, user["id"])
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return {"results": results}

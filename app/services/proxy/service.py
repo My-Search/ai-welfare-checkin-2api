@@ -2,6 +2,8 @@
 import json
 import time
 
+from fastapi.concurrency import run_in_threadpool
+
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
@@ -48,7 +50,9 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool):
     """
     module = MODULES[platform]
     try:
-        client, token = _prepare_account(account)
+        # _prepare_account 里 ensure_token 可能触发同步 token 刷新（urllib，
+        # 上游超时长）：放线程池，避免阻塞事件循环影响其它所有请求。
+        client, token = await run_in_threadpool(_prepare_account, account)
     except ProxyError as e:
         pool.note_error(account["id"], pool.ERR_SESSION_DEAD)
         return {"ok": False, "kind": pool.ERR_SESSION_DEAD, "error": e.message,

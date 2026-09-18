@@ -94,12 +94,16 @@ async def proxy_status(refresh_models: bool = Query(False), user=Depends(require
     if refresh_models:
         # 主动刷新两个平台的动态模型；同步网络 IO 放线程池
         await run_in_threadpool(catalog.refresh_all, uid)
+    # 模型目录/清单会触发动态拉取（同步网络 IO）：一律放线程池，
+    # 否则打开反代页时事件循环被占住，整个服务的请求一起卡住。
+    models, snapshot = await run_in_threadpool(
+        lambda: (catalog.openai_model_list(uid), catalog.catalog_snapshot(uid)))
     return {
         "accounts": accounts,
         "healthy": sum(1 for a in accounts if a["healthy"]),
         "total": len(accounts),
-        "models": catalog.openai_model_list(uid),
-        "catalog": catalog.catalog_snapshot(uid),
+        "models": models,
+        "catalog": snapshot,
     }
 
 

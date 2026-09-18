@@ -19,6 +19,8 @@ import json
 import time
 import uuid
 
+import httpx
+
 from ...clients.trae_device import derive_device
 from . import http
 
@@ -188,13 +190,17 @@ MODELS_BODY = {
 
 
 async def fetch_models(account: dict, access_token: str) -> list[dict]:
-    """拉取账号真实可用模型表（get_detail_param）。
+    """拉取账号真实可用模型表（get_detail_param）——异步版本。
 
     返回 ``[{"id", "name"}, ...]``（id 即上游 config_name，可直接作为
     ``trae/<id>`` 使用；name 为展示名，可能为空）。
 
     上游任何异常（网络 / 非 200 / 空列表）都抛 UpstreamError，由调用方
     决定是否回退静态表。参考 trae2api internal/upstream/client.go FetchModels。
+
+    ⚠️ 这是同步模型清单场景下的**异步**实现；catalog 在同步上下文里调用的是
+    ``fetch_models_sync``（同一套解析，走同步客户端），避免为它临时新建事件循环
+    复用全局异步连接池（跨循环复用会 502/挂起）。
     """
     uid = str(account.get("uid") or "")
     headers = build_headers(access_token, uid, account.get("_cred"), stream=False)
@@ -208,6 +214,35 @@ async def fetch_models(account: dict, access_token: str) -> list[dict]:
         data = resp.json()
     except ValueError as e:
         raise UpstreamError(200, f"models parse: {e}") from e
+    return _parse_models(data)
+
+
+def fetch_models_sync(account: dict, access_token: str) -> list[dict]:
+    """拉取账号真实可用模型表（get_detail_param）——同步版本。
+
+    与 ``fetch_models`` 共用请求头与解析逻辑，但走 ``http.get_sync_client()``
+    （模块级同步客户端，无事件循环归属），供 catalog 等同步上下文直接调用。
+    """
+    uid = str(account.get("uid") or "")
+    headers = build_headers(access_token, uid, account.get("_cred"), stream=False)
+    client = http.get_sync_client()
+    try:
+        resp = client.post(MODELS_URL, json=MODELS_BODY, headers=headers,
+                           timeout=http.SHORT_TIMEOUT)
+    except httpx.HTTPError as e:
+        raise UpstreamError(502, f"网络请求失败: {e}") from e
+    if resp.status_code >= 400:
+        raise UpstreamError(resp.status_code, resp.text)
+
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise UpstreamError(200, f"models parse: {e}") from e
+    return _parse_models(data)
+
+
+def _parse_models(data) -> list[dict]:
+    """解析 get_detail_param 响应 → [{"id","name"}, ...]。异常抛 UpstreamError。"""
     if not isinstance(data, dict):
         raise UpstreamError(200, "models: unexpected payload")
 

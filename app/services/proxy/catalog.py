@@ -104,12 +104,17 @@ def _in_fail_cooldown(key: tuple[str, str], now: float) -> bool:
 
 
 def _fetch_from_account(platform: str, account: dict, client) -> list[dict]:
-    """按平台调用对应上游接口，返回 ``[{"id","name",...}, ...]``。"""
+    """按平台调用对应上游接口，返回 ``[{"id","name",...}, ...]``。
+
+    全程同步：Trae 走 ``fetch_models_sync``（同步 HTTP 客户端），不再为它临时
+    新建事件循环 —— 那种做法会让全局异步客户端被两个事件循环共用（连接池/
+    锁归属混乱），表现为反代请求偶发 502 "Event loop is closed" 或挂起。
+    """
     if platform == TRAE:
         from . import trae_solo as _ts
         token = client.cred.get("accessToken", "")
         account["_cred"] = client.cred
-        return _run_async(_ts.fetch_models(account, token))
+        return _ts.fetch_models_sync(account, token)
     return client.fetch_models()
 
 
@@ -148,19 +153,6 @@ def _fetch_dynamic(platform: str, user_id: str) -> tuple[list[dict], str]:
         # 没有候选账号（未启用/都在冷却）
         last_error = "没有可用的账号参与反代"
     return [], last_error
-
-
-def _run_async(coro):
-    """在同步上下文中执行协程（Trae 上游接口是异步的）。"""
-    import asyncio
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    # 已在事件循环内（FastAPI 异步路由）：在线程池中跑独立循环，避免嵌套
-    import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-        return ex.submit(lambda: asyncio.run(coro)).result()
 
 
 def dynamic_models(user_id: str, platform: str, force: bool = False) -> list[dict]:

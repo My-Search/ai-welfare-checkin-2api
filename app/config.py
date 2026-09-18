@@ -69,3 +69,11 @@ PROXY_REQUIRE_KEY = _env_bool("PROXY_REQUIRE_KEY", True)
 PROXY_DEFAULT_PLATFORM = os.environ.get("PROXY_DEFAULT_PLATFORM", "workbuddy").strip().lower()
 # 上游请求超时（秒）：短请求总超时；流式仅限制首字节
 PROXY_TIMEOUT = int(os.environ.get("PROXY_TIMEOUT", "120"))
+# 流式请求的「空闲读超时」（秒）：不限制整条流的时长（长回答可以跑很久），
+# 只限制两个数据块之间的等待。上游返回 200 后静默（网关黑洞 / 内容过滤挂起）
+# 时按此超时中断，避免请求永久挂起（表现为页面卡死、只能重启服务）。
+# 0 表示关闭（回到旧行为：一直等）。
+try:
+    PROXY_STREAM_IDLE_TIMEOUT = int(os.environ.get("PROXY_STREAM_IDLE_TIMEOUT", "180"))
+except ValueError:
+    PROXY_STREAM_IDLE_TIMEOUT = 180

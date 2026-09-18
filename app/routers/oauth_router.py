@@ -23,6 +23,7 @@ import time
 import urllib.parse
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 
 from .. import db
 from ..clients.base import http_request
@@ -75,9 +76,11 @@ async def workbuddy_start(body: dict | None = None, user=Depends(require_user)):
     _assert_platform_match(account, "workbuddy")
 
     try:
-        resp = http_request(
+        # http_request 是同步网络调用：放线程池，避免阻塞事件循环
+        resp = await run_in_threadpool(
+            http_request,
             "POST", f"{WORKBUDDY_AUTH_BASE}/v2/plugin/auth/state?platform=CLI",
-            {"User-Agent": WORKBUDDY_UA, "Content-Type": "application/json"}, body={})
+            {"User-Agent": WORKBUDDY_UA, "Content-Type": "application/json"}, {})
     except Exception as e:
         raise HTTPException(502, f"请求授权失败: {e}")
 
@@ -104,9 +107,10 @@ async def workbuddy_poll(flow_id: str, user=Depends(require_user)):
         db.finish_oauth_flow(flow["state"], "expired", "")
         return {"status": "expired"}
 
-    # 用 state 向平台轮询 token
+    # 用 state 向平台轮询 token（同步网络调用：放线程池）
     try:
-        token_resp = http_request(
+        token_resp = await run_in_threadpool(
+            http_request,
             "GET", f"{WORKBUDDY_AUTH_BASE}/v2/plugin/auth/token?state={flow['state']}",
             {"User-Agent": WORKBUDDY_UA})
     except Exception:
@@ -196,8 +200,10 @@ async def trae_poll(flow_id: str, user=Depends(require_user)):
     if not query:
         return {"status": "pending"}
 
-    processed = trae_callback_server.process_callback(
-        query, fallback_device_id=flow["device_id"] or "")
+    # process_callback 内部会同步调用 ExchangeToken 换 accessToken：放线程池
+    processed = await run_in_threadpool(
+        trae_callback_server.process_callback,
+        query, flow["device_id"] or "")
     if not processed.get("ok"):
         db.finish_oauth_flow(flow["state"], "failed",
                              json.dumps({"error": processed.get("error", "处理失败")},
@@ -231,8 +237,10 @@ async def trae_manual_callback(body: dict, user=Depends(require_user)):
     if not flow or flow["platform"] != "trae":
         raise HTTPException(404, "流程不存在")
 
-    processed = trae_callback_server.process_callback(
-        query, fallback_device_id=flow["device_id"] or "")
+    # process_callback 内部会同步调用 ExchangeToken 换 accessToken：放线程池
+    processed = await run_in_threadpool(
+        trae_callback_server.process_callback,
+        query, flow["device_id"] or "")
     if not processed.get("ok"):
         error = processed.get("error", "处理失败")
         db.finish_oauth_flow(flow["state"], "failed",

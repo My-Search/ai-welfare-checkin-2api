@@ -30,6 +30,9 @@ services:
       PROXY_REQUIRE_KEY: "true"
       # 模型未带平台前缀时的默认平台：workbuddy | trae
       PROXY_DEFAULT_PLATFORM: "workbuddy"
+      # 流式请求空闲读超时（秒）：只限制两个数据块之间的等待，不限制整条流时长；
+      # 上游返回 200 后静默时按此中断，避免请求永久挂起（0 表示不限制）
+      PROXY_STREAM_IDLE_TIMEOUT: "180"
     volumes:
       # SQLite 数据库、自动生成的 SECRET_KEY 都在这里，务必持久化
       - ./data:/app/data

@@ -669,11 +669,13 @@ const AuthFlow = {
   start(ctx) {
     this.ctx = ctx;
     this.timer = null;
+    this.stopped = true;   // 尚未开始轮询：stop() 尽早调用也不会漏掉定时器
     if (ctx.platform === "workbuddy") return this.startWorkbuddy();
     return this.startTrae();
   },
   stop() {
-    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    this.stopped = true;
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
   },
   async startWorkbuddy() {
     const { platform, accountId } = this.ctx;
@@ -707,21 +709,38 @@ const AuthFlow = {
     this.poll(`/api/oauth/trae/poll?flow_id=${res.flow_id}`, 2000, "trae");
   },
   poll(url, interval, kind) {
-    this.timer = setInterval(async () => {
+    // 串行轮询：上一次请求返回后才排下一次（不再用 setInterval）。
+    // setInterval 在上一次没返回时会继续堆叠新请求，服务端慢/卡时会把
+    // 服务端压得更死、页面越来越卡；串行 + 连续失败指数退避可避免堆积。
+    this.stopped = false;
+    let fails = 0;
+    const tick = async () => {
+      if (this.stopped) return;
       try {
         const res = await api(url);
+        fails = 0;
         if (res.status === "done") {
           this.stop();
           await this.ctx.onGranted(this.ctx.platform, res.uid || res.user_id || "", res.credentials);
+          return;
         } else if (res.status === "failed") {
           this.stop();
           this.ctx.onFailed?.(res.error || "未知错误");
+          return;
         } else if (res.status === "expired") {
           this.stop();
           this.ctx.onFailed?.("授权已超时，请关闭后重试。");
+          return;
         }
-      } catch (e) { /* 网络抖动忽略 */ }
-    }, interval);
+      } catch (e) {
+        fails += 1;   // 网络抖动 / 服务端忙：忽略，但退避后再试
+      }
+      if (this.stopped) return;
+      const delay = fails ? Math.min(interval * Math.pow(2, fails - 1), 15000)
+                          : interval;
+      this.timer = setTimeout(tick, delay);
+    };
+    this.timer = setTimeout(tick, interval);
   },
 };
 

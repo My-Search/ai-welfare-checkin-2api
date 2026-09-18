@@ -65,10 +65,16 @@ async def list_models(key=Depends(require_api_key)):
                       "invalid_api_key")
     uid = key["user_id"]
     # 两个平台都走动态拉取（带 1h 缓存 / 5min 负缓存，失败回退静态表）；
-    # 动态拉取涉及同步网络 IO，放线程池避免阻塞事件循环。
+    # 动态拉取与清单组装都涉及同步网络 IO，一律放线程池避免阻塞事件循环
+    #（缓存未命中时 openai_model_list 内部还会再拉一次）。
+    return {"object": "list",
+            "data": await run_in_threadpool(_model_list, uid)}
+
+
+def _model_list(uid: str) -> list[dict]:
     for platform in (catalog.WORKBUDDY, catalog.TRAE):
-        await run_in_threadpool(catalog.dynamic_models, uid, platform)
-    return {"object": "list", "data": catalog.openai_model_list(uid)}
+        catalog.dynamic_models(uid, platform)
+    return catalog.openai_model_list(uid)
 
 
 @router.post("/chat/completions")
