@@ -55,6 +55,11 @@ TRAE_DEFAULT_MODEL = "glm-5.2"
 
 MODEL_CREATED = 1753600000
 
+# /v1/models 暴露的默认上下文窗口（token）。WorkBuddy 优先透传上游
+# maxInputTokens；Trae SOLO 无可解析来源、且上游未给窗口时统一按 1M 开放，
+# 让下游客户端直接用满渠道上下文。
+DEFAULT_CONTEXT_LENGTH = 1_000_000
+
 # 动态模型缓存 TTL（对齐 trae2api：成功 1h / 失败 5min 负缓存）
 DYNAMIC_TTL = 3600
 FAIL_COOLDOWN = 300
@@ -179,14 +184,6 @@ def dynamic_models(user_id: str, platform: str, force: bool = False) -> list[dic
         return list(models)
 
 
-def models_for(user_id: str, platform: str) -> list[str]:
-    """该用户该平台可用模型 id 列表：优先动态结果，失败回退静态表。"""
-    models = dynamic_models(user_id, platform)
-    if models:
-        return [m["id"] for m in models]
-    return [m["id"] for m in _static_models(platform)]
-
-
 def model_entries(user_id: str, platform: str) -> dict:
     """供管理页展示：``{source, models, fetched_at, error}``。
 
@@ -209,17 +206,38 @@ def model_entries(user_id: str, platform: str) -> dict:
             "fetched_at": None, "error": ""}
 
 
+def _context_length_for(platform: str, model: dict) -> int:
+    """取模型上下文窗口（token）。
+
+    - WorkBuddy：优先透传上游 ``maxInputTokens``（动态拉取已解析）；拿不到回默认。
+    - Trae：SOLO 通道无可解析来源，统一回默认（1M 上下文）。
+    """
+    if platform == WORKBUDDY:
+        val = model.get("max_input_tokens") or model.get("maxInputTokens")
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    return DEFAULT_CONTEXT_LENGTH
+
+
 def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
-    """构造 OpenAI ``/v1/models`` 的 data 数组（带 platform 前缀）。"""
+    """构造 OpenAI ``/v1/models`` 的 data 数组（带 platform 前缀）。
+
+    每个模型带 ``context_length``，让下游客户端（Trae/Cline 等）按窗口控制
+    上下文长度——默认即渠道模型最大上下文。
+    """
     platforms = [platform] if platform else [WORKBUDDY, TRAE]
     out = []
     for pf in platforms:
-        for mid in models_for(user_id, pf):
+        model_dicts = dynamic_models(user_id, pf)
+        if not model_dicts:
+            model_dicts = _static_models(pf)
+        for m in model_dicts:
             out.append({
-                "id": f"{pf}/{mid}",
+                "id": f"{pf}/{m['id']}",
                 "object": "model",
                 "created": MODEL_CREATED,
                 "owned_by": PLATFORM_LABELS.get(pf, pf),
+                "context_length": _context_length_for(pf, m),
             })
     return out
 

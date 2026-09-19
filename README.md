@@ -184,6 +184,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 规范化：剔除图片生成等非对话模型（`text-to-image` tag），并去掉客户端思考变体后缀
 （`kimi-k3-1` → `kimi-k3`，后端只按基础 ID 路由）。
 
+每个模型都带 `context_length`（上下文窗口 token 数），下游客户端直接按此窗口使用
+即可获得渠道最大上下文：WorkBuddy 透传上游 `maxInputTokens`，Trae（及上游未给窗口
+的模型）统一按 1M 开放。
+
 「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae 分区展示，标注来源：
 
 | 标识 | 含义 |
