@@ -59,7 +59,7 @@ web-checkin/
 │       ├── checkin_service.py # 签到执行
 │       ├── quota_service.py   # 额度刷新与汇总
 │       ├── scheduler.py       # cron 调度线程 + token 保活巡检（含禁用账号）
-│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo）
+│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work）
 ├── templates/                 # 登录/仪表盘/额度/反代/日志/设置
 ├── static/                    # style.css / app.js
 ├── data/                      # SQLite 数据库 + SECRET_KEY（挂载卷）
@@ -224,15 +224,17 @@ curl http://localhost:8765/v1/chat/completions \
 ### 调度与容错
 
 - 仅 **启用** 且账号设置中勾选「参与 API 反代」的账号加入调度（账号管理 → 编辑账号可切换）
-- 多账号轮转：请求失败自动换号重试（最多 3 个），并按剩余额度/闲置时间加权选号
-- 冷却状态机：`401/403` → 账号登录失效（需重新授权）；`1005/4008`（Trae）、`14018`（WorkBuddy）→ 权益/额度不足冷却 12h；`4011`/`429` → 限流 60s；连续错误 → 冷却 10min
+- 多账号轮转：请求失败自动换号重试（最多 6 次尝试），并按剩余额度/闲置时间加权选号
+- **Trae 双积分透明消耗**：Trae 账号的「通用积分」与「Work 积分」分属两个上游通道（SOLO `llm_utils_chat` 消耗通用、`create_agent_task` 消耗 Work）。调度时按额度快照自动选通道：有通用积分先走 SOLO，通用耗尽或 SOLO 冷却时同账号自动切换到 Work 通道，**work 积分与通用积分一样被反代透明消耗**（对外模型名/用法不变）。冷却按 (账号, 通道) 独立，一侧失败不拖累另一侧
+- 冷却状态机：`401/403` → 账号登录失效（需重新授权）；`1005/4008`（Trae）、`14018`（WorkBuddy）→ 权益/额度不足（快照仍有余额 1min 快速重试 / 已用尽 6h）；`4011`/`429` → 限流 60s；连续错误 → 冷却 10min
 - 上游用 **HTTP 200 + 流内错误**（Trae SOLO `event: error`、WorkBuddy SSE 错误帧）下发业务错误的场景已覆盖：未输出内容前抛错换号并冷却；已输出内容后透传错误事件并记为失败日志
 - 会话粘性：同一 `X-Session-ID` 的请求优先复用同一账号（提升上游缓存命中）
 
 ### 平台实现要点
 
 - **WorkBuddy**：上游 `copilot.tencent.com/v2/chat/completions` 本身是 OpenAI 兼容格式。强制流式（上游拒绝非流式）；自动中性化 agent 类 system prompt 以规避腾讯内容过滤；非流式请求由本地聚合。
-- **Trae**：上游 `trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 为自定义 SOLO 协议，服务端做请求改写与 SSE 事件（`output`/`token_usage`/`done`/`error`）到 OpenAI 的转换。请求携带完整客户端指纹头，设备 ID 按账号 uid 确定性派生（跨重启稳定）。模型表走同主机的 `/api/ide/v1/get_detail_param` 动态拉取（见上）。
+- **Trae SOLO**：上游 `trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 为自定义 SOLO 协议，服务端做请求改写与 SSE 事件（`output`/`token_usage`/`done`/`error`）到 OpenAI 的转换。请求携带完整客户端指纹头，设备 ID 按账号 uid 确定性派生（跨重启稳定）。模型表走同主机的 `/api/ide/v1/get_detail_param` 动态拉取（见上）。
+- **Trae Work**（Work 积分通道）：上游 `api5-normal.mchost.guru/api/agent/v3/create_agent_task` 为 Trae Work 任务原生协议，消耗 **work_credits**。请求体只接受单条用户输入（本地把对话拍平为文本），下行事件 `plan_item`/`output`/`token_usage`/`done`/`error` 转换为 OpenAI 格式（`output` 为累计式文本，本地做增量去重）。使用 Work 专属 AppID/版本与设备指纹头。**对下游透明**：普通模型请求在通用积分耗尽时自动走此通道（内部替换为 Work 默认模型），响应仍回显请求的模型名。
 - **额度查询**同样遵循上述指纹要求：Trae 额度接口（`api.trae.cn/trae/api/v2/pay/ide_user_ent_usage`）对新签发 JWT 会校验设备指纹，缺少完整指纹头会 401。
 
 > 反代为本地进程内实现，凭证只在本机内存/数据库中流转；请勿将 8765 端口直接暴露到公网。

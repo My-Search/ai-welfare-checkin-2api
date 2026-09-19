@@ -1,4 +1,10 @@
-"""反代编排：令牌准备、账号轮转、错误分类、日志记录。"""
+"""反代编排：令牌准备、账号轮转、错误分类、日志记录。
+
+**Trae 双通道**：``trae_solo``（通用积分）与 ``trae_work``（Work 积分）由
+``pool.pick`` 返回的 ``account["_channel"]`` 决定——solo 失败/冷却时同一请求
+可继续尝试该账号的 work 通道，对外表现为 work 积分与通用积分一样被透明消耗。
+显式请求 Work 模型（``*-Official`` / 含 ``work``）时优先调度到 work 通道。
+"""
 import json
 import time
 
@@ -7,7 +13,11 @@ from fastapi.concurrency import run_in_threadpool
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
-from . import catalog, codebuddy, pool, trae_solo
+from . import catalog, codebuddy, pool, trae_solo, trae_work
+
+# 单次请求的最大尝试次数（双通道下同一账号可各试一次 solo/work，
+# 3 个账号 × 最多 2 通道也兜得住）
+MAX_ATTEMPTS = 6
 
 
 class ProxyError(Exception):
@@ -19,6 +29,23 @@ class ProxyError(Exception):
 
 
 MODULES = {"workbuddy": codebuddy, "trae": trae_solo}
+
+
+def _module_for(account: dict):
+    """按平台 + 通道选上游模块；trae 的 work 通道走 trae_work。"""
+    if account.get("platform") == "trae" and account.get("_channel") == pool.CH_WORK:
+        return trae_work
+    return MODULES[account["platform"]]
+
+
+def _channel_of(account: dict) -> str:
+    return account.get("_channel") or pool.CH_SOLO
+
+
+def _is_work_model(model: str) -> bool:
+    """是否 Work 专属模型（对齐 trae2api isWorkModel）：含 ``work`` 或 ``Flash-Official``。"""
+    m = (model or "").lower()
+    return "work" in m or "flash-official" in m
 
 
 def _session_key(headers) -> str:
@@ -46,19 +73,20 @@ def _prepare_account(account: dict):
 async def _run_once(platform: str, account: dict, body: dict, stream: bool):
     """对单个账号执行一次请求。返回 (成功?, 结果或上游异常信息)。
 
-    流式时返回异步生成器；非流式返回 dict。
+    流式时返回异步生成器；非流式返回 dict。失败时按账号所在通道写入冷却。
     """
-    module = MODULES[platform]
+    module = _module_for(account)
+    channel = _channel_of(account)
     try:
         # _prepare_account 里 ensure_token 可能触发同步 token 刷新（urllib，
         # 上游超时长）：放线程池，避免阻塞事件循环影响其它所有请求。
         client, token = await run_in_threadpool(_prepare_account, account)
     except ProxyError as e:
-        pool.note_error(account["id"], pool.ERR_SESSION_DEAD)
+        pool.note_error(account["id"], pool.ERR_SESSION_DEAD, channel=channel)
         return {"ok": False, "kind": pool.ERR_SESSION_DEAD, "error": e.message,
                 "status": 401}
 
-    # 供 trae_solo 读取稳定设备指纹
+    # 供 trae_solo / trae_work 读取稳定设备指纹
     account["_cred"] = client.cred
 
     try:
@@ -73,14 +101,14 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool):
         return {"ok": True, "stream": _empty_stream()}
     except module.UpstreamError as e:
         kind = pool.classify(e.status, e.body)
-        pool.note_error(account["id"], kind)
+        pool.note_error(account["id"], kind, channel=channel)
         return {"ok": False, "kind": kind, "error": _short(e.body),
                 "status": e.status if e.status >= 400 else 502}
     except PlatformError as e:
-        pool.note_error(account["id"], pool.ERR_SERVER)
+        pool.note_error(account["id"], pool.ERR_SERVER, channel=channel)
         return {"ok": False, "kind": pool.ERR_SERVER, "error": str(e), "status": 502}
     except Exception as e:  # 防御
-        pool.note_error(account["id"], pool.ERR_SERVER)
+        pool.note_error(account["id"], pool.ERR_SERVER, channel=channel)
         return {"ok": False, "kind": pool.ERR_SERVER, "error": str(e), "status": 502}
 
 
@@ -131,6 +159,30 @@ def _short(text: str, n: int = 300) -> str:
     return text[:n]
 
 
+def _attempt_key(platform: str, account: dict) -> str | tuple:
+    """本次尝试的排除键：Trae 按 (账号, 通道) 粒度（另一通道仍可尝试）。"""
+    if platform == "trae":
+        return (account["id"], _channel_of(account))
+    return account["id"]
+
+
+def _apply_work_model_policy(body: dict, platform: str, model: str) -> tuple[str, str]:
+    """显式 Work 模型的调度策略（对齐 trae2api handler）。
+
+    - 无 tools：优先 Work 通道（返回 prefer_channel=work）；
+    - 带 tools：Work 通道无法消费外部工具，把 ``-Official`` 对齐回裸模型，
+      交由支持 function calling 的 SOLO 通道处理。
+    返回 (model, prefer_channel)。
+    """
+    if platform != "trae" or not _is_work_model(model):
+        return model, ""
+    if body.get("tools"):
+        if model.endswith("-Official"):
+            model = model[: -len("-Official")]
+        return model, ""
+    return model, pool.CH_WORK
+
+
 async def chat_completions(raw_body: dict, headers, api_key: dict | None = None):
     """反代主入口。
 
@@ -149,30 +201,33 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
     body = dict(raw_body or {})
     stream = bool(body.get("stream"))
     platform, model = catalog.resolve_model(str(body.get("model") or ""))
+    model, prefer = _apply_work_model_policy(body, platform, model)
     body["model"] = model
 
     session_key = _session_key(headers)
-    tried: set[str] = set()
+    tried: set = set()
     last_error = None
     last_account = None
     key_id = api_key["id"] if api_key else None
     key_name = api_key["name"] if api_key else ""
 
-    for _ in range(3):
-        account = pool.pick(platform, session_key, user_id=user_id, exclude=tried)
+    for _ in range(MAX_ATTEMPTS):
+        account = pool.pick(platform, session_key, user_id=user_id,
+                            exclude=tried, prefer_channel=prefer)
         if not account:
             break
-        tried.add(account["id"])
+        channel = _channel_of(account)
+        tried.add(_attempt_key(platform, account))
         last_account = account
-        pool.acquire(account["id"])
+        pool.acquire(account["id"], channel)
         started = time.time()
         try:
             outcome = await _run_once(platform, account, body, stream)
         finally:
-            pool.release(account["id"])
+            pool.release(account["id"], channel)
 
         if outcome.get("ok"):
-            pool.note_success(account["id"])
+            pool.note_success(account["id"], channel)
             if outcome.get("stream"):
                 # 流式：日志推迟到流结束再写。若中途出现业务错误（已输出内容后
                 # 无法换号），模块会设置 account["_stream_error"]，据此记 error。
@@ -182,13 +237,10 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
             return {"result": outcome["result"]}
 
         last_error = outcome
-        # session_dead 不再重试该账号；其余也换号重试
-        if outcome.get("kind") == pool.ERR_PLAN_LIMIT:
-            # 权益不足：换号继续
-            continue
+        # 请求本身被上游拒绝（如 4001 参数/模型名错误）：换号也不会好，直接返回
         if outcome.get("kind") in (pool.ERR_CLIENT, pool.ERR_NOT_FOUND):
-            # 请求本身被上游拒绝（如 4001 参数/模型名错误）：换号也不会好，直接返回
             break
+        # 其余（含权益不足）：换号/换通道继续
         continue
 
     reason = (last_error or {}).get("error") or "没有可用账号"
