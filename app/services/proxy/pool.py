@@ -2,8 +2,10 @@
 
 - 候选账号来自 ``accounts`` 表（enabled=1 且 proxy_enabled=1）。
 - 按额度剩余（quota_json）降序、其次最久未用，做加权选择。
-- 错误分类驱动冷却：401→硬禁用；4008/14018/1005→12h；4011/429→60s；连续错误→10min。
+- 错误分类驱动冷却：401→硬禁用；4008/14018/1005→1min（快照仍有额度）/6h（无额度快照或额度为 0）；4011/429→60s；连续错误→10min。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
+- ``reset(aid)`` 手动清除某账号的冷却/禁用状态（页面「手动恢复」按钮）；
+  状态在内存中，服务重启即全部复位。
 
 注意：**流内业务错误**（HTTP 200 + ``event: error`` / 错误 JSON）也走
 ``classify(200, body)`` 判定，Trae 的 4008、WorkBuddy 的 14018 必须能识别，
@@ -25,7 +27,8 @@ ERR_NOT_FOUND = "not_found"        # 404
 ERR_SERVER = "server"              # 5xx
 ERR_CLIENT = "client"              # 其它 4xx
 
-PLAN_COOLDOWN = 12 * 3600
+PLAN_COOLDOWN_SHORT = 60        # 权益不足但额度快照仍有余额：短冷却，尽快自动重试
+PLAN_COOLDOWN_LONG = 6 * 3600   # 权益不足且额度用尽/无快照：长冷却，避免反复空打上游
 SOFT_COOLDOWN = 60
 ERR_THRESHOLD = 3
 ERR_COOLDOWN = 10 * 60
@@ -160,10 +163,18 @@ def note_error(aid: str, kind: str) -> None:
 
     ``ERR_NONE``（未知业务码/无状态信息）不计入：多半是请求本身的问题，
     不该让账号背锅被冷却。
+
+    权益不足（``ERR_PLAN_LIMIT``）时按额度快照分支：仍有余额→短冷却
+    （``PLAN_COOLDOWN_SHORT``，尽快自动重试）；余额为 0 或无快照→长冷却
+    （``PLAN_COOLDOWN_LONG``），避免反复空打上游。
     """
     if not kind or kind == ERR_NONE:
         return
     now = time.time()
+    if kind == ERR_PLAN_LIMIT:
+        # 锁外读库（db 有自己的锁），快照判断是否仍有额度
+        acct = db.get_account_by_id(aid)
+        has_balance = acct is not None and _remaining(acct) > 0
     with _lock:
         e = _entry(aid)
         e["err"] += 1
@@ -173,8 +184,12 @@ def note_error(aid: str, kind: str) -> None:
             e["reason"] = "登录已失效"
             return
         if kind == ERR_PLAN_LIMIT:
-            e["until"] = now + PLAN_COOLDOWN
-            e["reason"] = "权益不足"
+            if has_balance:
+                e["until"] = now + PLAN_COOLDOWN_SHORT
+                e["reason"] = "权益不足（额度快照仍有余额，短冷却重试）"
+            else:
+                e["until"] = now + PLAN_COOLDOWN_LONG
+                e["reason"] = "权益不足（额度已用尽）"
             return
         if kind == ERR_SOFT_RATE:
             e["until"] = now + SOFT_COOLDOWN
@@ -190,6 +205,28 @@ def note_error(aid: str, kind: str) -> None:
             e["until"] = now + ERR_COOLDOWN
             e["reason"] = "连续错误"
             e["err_count"] = 0
+
+
+def reset(aid: str) -> bool:
+    """手动恢复：清除该账号的反代异常态（冷却期 / 登录失效标记）。
+
+    由页面「手动恢复」按钮调用。返回是否确实清除了异常状态。
+    注意：登录失效清标后，若凭证真的已过期，下次上游 401 会再次禁用——
+    应在使用者重新授权后或确信是误判时再恢复。累计的 success/err 统计
+    保留不动（仅供选号评分）。
+    """
+    now = time.time()
+    with _lock:
+        e = _entries.get(aid)
+        if e is None:
+            return False
+        abnormal = e["disabled"] or e["until"] > now
+        e["until"] = 0.0
+        e["reason"] = ""
+        e["kind"] = ""
+        e["disabled"] = False
+        e["err_count"] = 0
+        return abnormal
 
 
 def blocking_reason(platform: str, user_id: str,

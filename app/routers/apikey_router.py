@@ -107,6 +107,19 @@ async def proxy_status(refresh_models: bool = Query(False), user=Depends(require
     }
 
 
+@router.post("/proxy/reset/{aid}")
+async def proxy_reset_account(aid: str, user=Depends(require_user)):
+    """手动恢复账号反代状态：清除冷却期与登录失效标记（重新调度立即生效）。
+
+    登录失效的账号应在重新授权后调用；若凭证确实已过期，恢复后
+    下次上游 401 会再次禁用。
+    """
+    if not db.get_account(aid, user["id"]):
+        raise HTTPException(404, "账号不存在")
+    changed = pool.reset(aid)
+    return {"ok": True, "changed": changed}
+
+
 @router.get("/proxy/logs")
 async def proxy_logs(limit: int = Query(100, ge=1, le=500),
                      page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=200),

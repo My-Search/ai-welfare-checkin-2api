@@ -414,7 +414,13 @@ const Tree = {
     // 次要信息统一收纳进账号行展开面板；移动端 UID/签到状态也放这里（行内不再显示）
     const metaRows = [];
     metaRows.push(`<div class="account-meta-row account-meta-status" title="签到状态"><span class="account-meta-label">签到状态</span><span class="account-meta-value meta-status ${stCls}">${esc(stText)}</span></div>`);
-    metaRows.push(`<div class="account-meta-row account-meta-proxy" title="API 反代状态"><span class="account-meta-label">反代状态</span><span class="account-meta-value meta-status ${ps.cls}">${esc(ps.long)}</span></div>`);
+    // 反代异常（冷却中/登录失效）时在异常提示旁提供「手动恢复」，立即清除池状态重新参与调度
+    const pxNow = a.proxy || {};
+    const canRestoreProxy = a.enabled && a.proxy_enabled !== false && (pxNow.cooling || pxNow.disabled);
+    const proxyRestoreBtn = canRestoreProxy
+      ? `<button class="icon-btn meta-proxy-reset" title="${pxNow.disabled ? "手动恢复：清除登录失效标记（若凭证仍失效会被再次禁用；建议先重新授权）" : "手动恢复：清除冷却，立即重新参与反代调度"}" data-proxy-reset="${a.id}">${svgIcon("refresh")}</button>`
+      : "";
+    metaRows.push(`<div class="account-meta-row account-meta-proxy" title="API 反代状态"><span class="account-meta-label">反代状态</span><span class="account-meta-value meta-status ${ps.cls}">${esc(ps.long)}</span>${proxyRestoreBtn}</div>`);
     if (a.uid) {
       metaRows.push(`<div class="account-meta-row account-meta-uid" title="账号 UID"><span class="account-meta-label">UID</span><code>${esc(a.uid)}</code></div>`);
     }
@@ -478,6 +484,19 @@ const Tree = {
           await api(`/api/quota/refresh/${aid}`, { method: "POST" });
           toast("正在刷新额度…");
           this.pollQuota(aid);
+        } catch (e) { toast(e.message, "err"); }
+      };
+    });
+
+    // 手动恢复反代异常状态（冷却中/登录失效）：清除账号池标记后立即重新参与调度
+    root.querySelectorAll("[data-proxy-reset]").forEach((el) => {
+      el.onclick = async (ev) => {
+        ev.stopPropagation();
+        const aid = el.dataset.proxyReset;
+        try {
+          const res = await api(`/api/proxy/reset/${aid}`, { method: "POST" });
+          toast(res.changed ? "已恢复为正常状态" : "该账号当前已是正常状态", "ok");
+          this.load();
         } catch (e) { toast(e.message, "err"); }
       };
     });

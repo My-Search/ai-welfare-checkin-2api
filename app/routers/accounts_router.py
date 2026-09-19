@@ -12,6 +12,7 @@ from ..clients.base import PlatformError
 from ..clients.trae_device import device_id_of, mask_device_id, reset_trae_device
 from ..core.auth import require_user
 from ..services import checkin_service, quota_service
+from ..services.proxy import pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
@@ -136,6 +137,10 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
         db.set_account_quota(aid, "", db.now_ts())
     except Exception:
         pass
+
+    # 新凭证已落库：清除反代池里的「登录失效/冷却」标记（池状态在内存中，
+    # 不重置的话该账号要等服务重启才会重新参与反代调度）
+    pool.reset(aid)
 
     # 后台立即刷新额度并触发一次签到（失败不影响授权结果）
     quota_service.refresh_account_async(aid, uid)

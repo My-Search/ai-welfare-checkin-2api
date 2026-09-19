@@ -415,6 +415,16 @@ def get_account(aid: str, user_id: str):
         return dict(r) if r else None
 
 
+def get_account_by_id(aid: str):
+    """按全局唯一 id 取账号行（不按 user_id 作用域）。
+
+    供反代账号池在冷却判定等内部路径读账号（如余额快照），不做跨用户暴露。
+    """
+    with db() as conn:
+        r = conn.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
+        return dict(r) if r else None
+
+
 def find_account_by_uid(platform: str, uid: str, user_id: str):
     """按 平台+用户ID 查**该用户**已有账号（用于 OAuth 重复添加去重）。"""
     with db() as conn:
