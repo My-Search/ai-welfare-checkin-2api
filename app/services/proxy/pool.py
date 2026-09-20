@@ -415,6 +415,7 @@ def classify(status: int, body: str = "") -> str:
 
     业务码对齐上游：Trae ``1005/4008`` 权益不足、``4011`` 限流、``1001`` 认证失败；
     WorkBuddy ``14018`` 额度用尽（可能包在 ``error.data.code``）、``12153`` 会话失效。
+    Qoder 不返回业务码，靠 HTTP 状态（429 限流 / 401 失效）加额度类文案判定。
     """
     lower = (body or "").lower()
     # 1) 业务码优先（可能嵌在 error.data.code 等任意层级，用正则宽松提取所有 code 值）
@@ -430,7 +431,11 @@ def classify(status: int, body: str = "") -> str:
     if '"code":1005' in body or '"code": 1005' in body or ("1005" in body and "plan" in lower):
         return ERR_PLAN_LIMIT
     # 2) 文本兜底：额度类文案
-    if "exceeded the quota" in lower or "额度已用尽" in body or "额度不足" in body:
+    #    Qoder 不回业务码，额度帧表述为 quota exceeded / isQuotaExceeded / insufficient
+    if ("quota" in lower and "exceed" in lower
+            or "isquotaexceeded" in lower
+            or "insufficient" in lower
+            or "额度已用尽" in body or "额度不足" in body):
         return ERR_PLAN_LIMIT
     if status in (401, 403):
         return ERR_SESSION_DEAD

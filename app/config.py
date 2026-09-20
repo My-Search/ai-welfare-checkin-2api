@@ -65,7 +65,7 @@ def _env_bool(name: str, default: bool) -> bool:
 PROXY_ENABLED = _env_bool("PROXY_ENABLED", True)
 # 是否强制校验 API Key（关闭后任何请求都放行，仅建议本机调试）
 PROXY_REQUIRE_KEY = _env_bool("PROXY_REQUIRE_KEY", True)
-# 模型名未带平台前缀时的默认平台（workbuddy | trae）
+# 模型名未带平台前缀时的默认平台（workbuddy | trae | qoder）
 PROXY_DEFAULT_PLATFORM = os.environ.get("PROXY_DEFAULT_PLATFORM", "workbuddy").strip().lower()
 # 上游请求超时（秒）：短请求总超时；流式仅限制首字节
 PROXY_TIMEOUT = int(os.environ.get("PROXY_TIMEOUT", "120"))

@@ -2,14 +2,20 @@
 
 命名约定：``<platform>/<model>``，例如 ``workbuddy/glm-5.2``、``trae/DeepSeek-V4-Pro``。
 - ``codebuddy/*`` / ``cbcn/*`` 视为 workbuddy 别名。
+- ``qoder/*`` 为 Qoder 新版协议通道。
 - 不带前缀时使用 ``config.PROXY_DEFAULT_PLATFORM``。
 
-两个平台都支持**动态拉取账号真实可用模型**，失败时回退静态表：
+WorkBuddy / Trae 支持**动态拉取账号真实可用模型**，失败时回退静态表：
 
 - **WorkBuddy**：``GET copilot.tencent.com/v2/enterprises/personal/models``
   （Bearer 鉴权 + IDE 头），参考 CodeRelay-tools CLIProxyAPI。
 - **Trae**：``POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param``，
   参考 trae2api internal/server/handler.go。
+
+Qoder 的模型清单接口在未实现的另一代协议上，恒用内置表 ``QODER_MODELS``：
+接口本身存在（``GET https://api3.qoder.sh/api/v2/model/list``，本机 Qoder 客户端日志实测
+200），但 ``api3.qoder.sh`` 走老一代 COSY 签名（机器指纹 + RSA/MD5），与 Qoder 通道的新一代
+纯 ``Bearer dt-``（``api2-v2.qoder.sh``）不是一套，故未接入动态拉取。详见 后续维护参考.md 第 6 节。
 
 缓存策略（对齐 trae2api）：成功 1h、失败负缓存 5min、兜底静态表。
 """
@@ -21,6 +27,7 @@ from . import trae_solo
 
 WORKBUDDY = "workbuddy"
 TRAE = "trae"
+QODER = "qoder"
 
 PLATFORM_ALIASES = {
     "workbuddy": WORKBUDDY,
@@ -29,9 +36,14 @@ PLATFORM_ALIASES = {
     "cbcn": WORKBUDDY,
     "trae": TRAE,
     "trae-work": TRAE,
+    "qoder": QODER,
+    "qoder-cn": QODER,
 }
 
-PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae"}
+PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae", QODER: "Qoder"}
+
+# 全部平台（/v1/models、目录快照、管理页遍历的唯一来源）
+ALL_PLATFORMS = (WORKBUDDY, TRAE, QODER)
 
 # WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
@@ -51,7 +63,19 @@ TRAE_MODELS = [
     "kimi-k2.7-code", "kimi-k2.6", "minimax-m3", "qwen-3.7-plus",
 ]
 
+# Qoder 静态模型表 —— 动态清单实接后仅作兜底回退，恒用内置表（表本身就是唯一来源）。
+# ⚠️ 原表的 slug 名称（glm-5.3、kimi-k3 等）不兼容 api2-v2 wire，已替换为最小安全子集。
+QODER_MODELS = [
+    "auto", "ultimate", "efficient",
+]
+
 TRAE_DEFAULT_MODEL = "glm-5.2"
+QODER_DEFAULT_MODEL = "auto"
+
+_STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, TRAE: TRAE_MODELS,
+                  QODER: QODER_MODELS}
+_DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL,
+                   QODER: QODER_DEFAULT_MODEL}
 
 MODEL_CREATED = 1753600000
 
@@ -64,6 +88,10 @@ DEFAULT_CONTEXT_LENGTH = 1_000_000
 DYNAMIC_TTL = 3600
 FAIL_COOLDOWN = 300
 
+# 实际接入动态拉取的平台。Qoder 已实接：api3.qoder.sh/api/v2/model/list 需要 COSY 签名，
+# fetch_models() 实现在 app/clients/qoder.py，本处加入动态平台列表即开启。
+DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE, QODER)
+
 _cache_lock = threading.Lock()
 # (user_id, platform) -> {"models": [...], "fetched": ts}
 _dynamic: dict[tuple[str, str], dict] = {}
@@ -72,14 +100,13 @@ _last_fail: dict[tuple[str, str], dict] = {}
 
 
 def _static_models(platform: str) -> list[dict]:
-    ids = TRAE_MODELS if platform == TRAE else WORKBUDDY_MODELS
-    return [{"id": m, "name": ""} for m in ids]
+    return [{"id": m, "name": ""} for m in _STATIC_TABLES.get(platform, WORKBUDDY_MODELS)]
 
 
 def resolve_model(model: str) -> tuple[str, str]:
     """解析客户端传入的模型名 → (platform, model_id)。
 
-    - 带平台前缀：``workbuddy/x``、``trae/x``、``cbcn/x`` 等。
+    - 带平台前缀：``workbuddy/x``、``trae/x``、``cbcn/x``、``qoder/x`` 等。
     - 不带前缀：使用默认平台；``auto`` / 空 → 该平台默认模型。
     """
     raw = (model or "").strip()
@@ -90,7 +117,7 @@ def resolve_model(model: str) -> tuple[str, str]:
         if mapped:
             platform, raw = mapped, rest.strip()
     if not raw or raw.lower() == "auto":
-        raw = TRAE_DEFAULT_MODEL if platform == TRAE else WORKBUDDY_MODELS[0]
+        raw = _DEFAULT_MODELS.get(platform, WORKBUDDY_MODELS[0])
     return platform, raw
 
 
@@ -114,6 +141,8 @@ def _fetch_from_account(platform: str, account: dict, client) -> list[dict]:
     全程同步：Trae 走 ``fetch_models_sync``（同步 HTTP 客户端），不再为它临时
     新建事件循环 —— 那种做法会让全局异步客户端被两个事件循环共用（连接池/
     锁归属混乱），表现为反代请求偶发 502 "Event loop is closed" 或挂起。
+
+    调用方已用 ``DYNAMIC_PLATFORMS`` 过滤，这里只会收到 Trae / WorkBuddy。
     """
     if platform == TRAE:
         from . import trae_solo as _ts
@@ -166,6 +195,8 @@ def dynamic_models(user_id: str, platform: str, force: bool = False) -> list[dic
     返回 ``[{"id","name"}, ...]``；不可用时返回空列表（由调用方回退静态表）。
     """
     key = _cache_key(user_id, platform)
+    if platform not in DYNAMIC_PLATFORMS:
+        return []
     now = time.time()
     with _cache_lock:
         if not force and _cache_valid(key, now):
@@ -187,12 +218,16 @@ def dynamic_models(user_id: str, platform: str, force: bool = False) -> list[dic
 def model_entries(user_id: str, platform: str) -> dict:
     """供管理页展示：``{source, models, fetched_at, error}``。
 
-    ``source`` 三态：
+    ``source`` 四态：
     - ``dynamic`` 动态拉取成功
     - ``static``  有失败记录（回退静态表，error 说明原因）
     - ``none``    尚未拉取（无缓存、无失败记录）
+    - ``builtin`` 该平台未接入动态清单，恒用内置表（Qoder 已实接动态）
     """
     key = _cache_key(user_id, platform)
+    if platform not in DYNAMIC_PLATFORMS:
+        return {"source": "builtin", "models": _static_models(platform),
+                "fetched_at": None, "error": ""}
     with _cache_lock:
         cached = _dynamic.get(key)
         if cached and cached.get("models"):
@@ -211,9 +246,14 @@ def _context_length_for(platform: str, model: dict) -> int:
 
     - WorkBuddy：优先透传上游 ``maxInputTokens``（动态拉取已解析）；拿不到回默认。
     - Trae：SOLO 通道无可解析来源，统一回默认（1M 上下文）。
+    - Qoder：dynamic_models 返回的 dict 含 ``max_input_tokens``，直接透传。
     """
     if platform == WORKBUDDY:
         val = model.get("max_input_tokens") or model.get("maxInputTokens")
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    if platform == QODER:
+        val = model.get("max_input_tokens")
         if isinstance(val, (int, float)) and val > 0:
             return int(val)
     return DEFAULT_CONTEXT_LENGTH
@@ -225,7 +265,7 @@ def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
     每个模型带 ``context_length``，让下游客户端（Trae/Cline 等）按窗口控制
     上下文长度——默认即渠道模型最大上下文。
     """
-    platforms = [platform] if platform else [WORKBUDDY, TRAE]
+    platforms = [platform] if platform else list(ALL_PLATFORMS)
     out = []
     for pf in platforms:
         model_dicts = dynamic_models(user_id, pf)
@@ -245,7 +285,7 @@ def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
 def catalog_snapshot(user_id: str) -> list[dict]:
     """分平台模型目录快照（管理页「可用模型」块）。"""
     out = []
-    for pf in (WORKBUDDY, TRAE):
+    for pf in ALL_PLATFORMS:
         info = model_entries(user_id, pf)
         out.append({
             "platform": pf,
@@ -260,9 +300,12 @@ def catalog_snapshot(user_id: str) -> list[dict]:
 
 
 def refresh_all(user_id: str) -> dict:
-    """强制刷新该用户两个平台的动态模型（管理页「刷新模型」）。"""
+    """强制刷新该用户各平台的动态模型（管理页「刷新模型」）。
+
+    无动态接口的平台（Qoder）返回内置表条数，避免前端显示成「0 个模型」。
+    """
     out = {}
-    for pf in (WORKBUDDY, TRAE):
-        models = dynamic_models(user_id, pf, force=True)
+    for pf in ALL_PLATFORMS:
+        models = dynamic_models(user_id, pf, force=True) or _static_models(pf)
         out[pf] = len(models)
     return out

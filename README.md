@@ -1,7 +1,7 @@
-# Web Auto Checkin — WorkBuddy / Trae 自动签到平台
+# Web Auto Checkin — WorkBuddy / Trae / Qoder 自动签到平台
 
 参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**：在网页上完成
-WorkBuddy（腾讯 CodeBuddy 国内版）和 Trae（字节 Trae Work 国内版）的 OAuth 授权添加、
+WorkBuddy（腾讯 CodeBuddy 国内版）、Trae（字节 Trae Work 国内版）和 Qoder（阿里 Qoder）的 OAuth 授权添加、
 树状分组管理、手动/定时自动签到。
 
 > ⚠️ 第三方逆向接口，与官方无关，可能违反服务条款，接口随时可能失效。请自行评估风险。
@@ -15,7 +15,8 @@ WorkBuddy（腾讯 CodeBuddy 国内版）和 Trae（字节 Trae Work 国内版�
 - **OAuth 添加账号**：
   - WorkBuddy：设备授权流程（服务端轮询腾讯 SSO 授权状态）
   - Trae：浏览器回调流程（trae.cn 登录后跳转回本服务，自动 ExchangeToken）
-- **树状管理**：平台根（WorkBuddy / Trae）→ 任意层级分组 → 账号
+  - Qoder：PKCE 设备码流程（qoder.com 授权页登录后，服务端轮询取回 `dt-` token）
+- **树状管理**：平台根（WorkBuddy / Trae / Qoder）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除
 - **签到执行**：手动单号/全部签到；内置每日定时调度（cron，默认每天 09:05，随机偏移
@@ -25,6 +26,7 @@ WorkBuddy（腾讯 CodeBuddy 国内版）和 Trae（字节 Trae Work 国内版�
   标记「登录已失效，请重新授权」，重新授权后自动恢复保活
 - **额度可视化**：账号树内联「剩余 + 到期分布条」，独立「额度」页汇总总积分/通用·Work 拆分/分片明细。
   WorkBuddy 与 Trae 的额度包按剩余量与到期紧迫度分色展示（越淡越紧迫），悬浮显示来源/金额/到期时间。
+  Qoder 为单一额度（无通用/Work 拆分），按 `userQuota.remaining/total` + `nextResetAt` 展示。
 - **OpenAI 兼容反代**：把已授权账号反代为标准 `/v1/chat/completions` + `/v1/models`，支持流式与非流式，
   可直接接入 Cline / Cursor / Continue 等工具；sk- API Key 鉴权 + 多账号轮转/冷却。
   **每个 Key 只能调度创建者自己的账号**。详见下文。
@@ -51,15 +53,15 @@ web-checkin/
 │   ├── update.sql             # 数据库结构变更账本（-- VERSION:x.y.z 分块，改表只加块）
 │   ├── main.py                # FastAPI 装配
 │   ├── core/                  # 密码哈希/会话/SECRET_KEY
-│   ├── clients/               # WorkBuddy/Trae 客户端（签到/刷新/额度/设备指纹）
-│   │   ├── credit_parse.py    # 额度响应解析（WorkBuddy / Trae 统一结构）
+│   ├── clients/               # WorkBuddy/Trae/Qoder 客户端（签到/刷新/额度/设备指纹/PKCE）
+│   │   ├── credit_parse.py    # 额度响应解析（WorkBuddy / Trae / Qoder 统一结构）
 │   │   └── trae_device.py     # Trae 设备指纹确定性派生
 │   ├── routers/               # auth/tree/accounts/oauth/checkin/quota/apikey/proxy 路由
 │   └── services/
 │       ├── checkin_service.py # 签到执行
 │       ├── quota_service.py   # 额度刷新与汇总
 │       ├── scheduler.py       # cron 调度线程 + token 保活巡检（含禁用账号）
-│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work）
+│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work/qoder_chat）
 ├── templates/                 # 登录/仪表盘/额度/反代/日志/设置
 ├── static/                    # style.css / app.js
 ├── data/                      # SQLite 数据库 + SECRET_KEY（挂载卷）
@@ -80,7 +82,7 @@ docker compose up -d --build
 1. 首次访问显示「创建管理员账号」，设置用户名密码
 2. 管理员在「设置 → 用户管理」添加普通账号（系统不开放自主注册）
 3. 进入「账号管理」→「＋ 添加账号」
-4. 选择所属分组、填备注名，点击 **WorkBuddy 授权添加** 或 **Trae 授权添加**
+4. 选择所属分组、填备注名，点击 **WorkBuddy 授权添加** / **Trae 授权添加** / **Qoder 授权添加**
 5. 在弹出的新窗口完成平台登录；授权成功后账号自动落入所选分组
 6. 点「▶ 全部签到」立即签到，或在「设置」里调整每日自动签到时间（每人独立）
 
@@ -96,7 +98,7 @@ docker compose up -d --build
 | `DB_PATH` | `/app/data/checkin.db` | SQLite 路径 |
 | `PROXY_ENABLED` | `true` | 是否启用 `/v1` 反代接口 |
 | `PROXY_REQUIRE_KEY` | `true` | 是否强制校验 sk- API Key（本机调试可设 `false`，但请求仍需带 Key 以确定账号归属） |
-| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`） |
+| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`/`qoder`） |
 | `PROXY_TIMEOUT` | `120` | 反代上游短请求超时（秒） |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `180` | 流式请求的**空闲读超时**（秒）：不限制整条流的时长，只限制两个数据块之间的等待；上游返回 200 后静默（网关黑洞/内容过滤挂起）时按此中断，避免请求永久挂起。`0` 表示不限制 |
 | `TOKEN_KEEPALIVE_HOURS` | `6` | Token 保活巡检间隔（小时）：遍历**全部账号（含禁用）**，accessToken 临期（24h 内）才用 refreshToken 换新并落库；`0` 关闭巡检 |
@@ -120,6 +122,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 - **WorkBuddy**：`POST copilot.tencent.com/v2/plugin/auth/state` 发起 → 浏览器腾讯 SSO 登录 → 服务端轮询 `/v2/plugin/auth/token`；签到 `POST www.codebuddy.cn/v2/billing/meter/daily-checkin`（Bearer 鉴权）；刷新 `/v2/plugin/auth/token/refresh`
 - **Trae**：Trae 授权页会校验 `auth_callback_url`，**必须**使用官方回调 `http://127.0.0.1:18080/authorize`（自定义回调地址会让授权页报「网络错误」）。应用内嵌了与 `login.py` 一致的 18080 回调服务：用户登录成功 → 平台跳转本机 18080 → 服务端捕获参数并用 `ExchangeToken` 换 accessToken → 前端轮询完成添加。**Docker 部署必须映射 `18080:18080`**，且用户浏览器要能访问宿主机的 18080（本机/局域网部署默认满足）
 - 签到 `POST api.trae.cn/trae/api/v2/ug/checkin_credits/claim`（Cloud-IDE-JWT + `x-device-id` 设备去重，服务端限流 9074 自动重试 3 次）
+- **Qoder**：标准 OAuth PKCE 设备码流程，**不需要回调端口**（与 Trae 的 18080 不同，Docker 无需额外映射）。
+  `POST /api/oauth/qoder/start` 本地生成 verifier/challenge/nonce → 浏览器打开
+  `qoder.com/device/selectAccounts?challenge=…&challenge_method=S256&nonce=…` 登录并选账号 →
+  服务端轮询 `openapi.qoder.sh/api/v1/deviceToken/poll?nonce=&verifier=`（**404 表示「用户尚未授权」，继续轮询，不是错误**）→
+  200 返回 `{token: dt-…, refresh_token: drt-…, user_id, expires_at}`。
+  verifier 是兑换凭证的一部分，只存服务端，授权 URL 上只出现 challenge。
+  - **没有「每日签到」动作**：定时任务退化为**保活**——`GET /api/v2/quota/usage` 查额度，临期才用
+    `drt-` 调 `/api/v1/deviceToken/refresh`（PAT 兑换出的 `jrt-` 走 `/api/v1/jobToken/refresh`）。日志里显示「保活正常」。
+  - accessToken（`dt-`）约 30 天有效。域名走国际版 `*.qoder.sh`（国内版对应 `*.com.cn`）。
 - Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加
 
 ## API 一览（均需登录，Cookie 会话；数据按用户隔离）
@@ -136,6 +147,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | GET | `/api/accounts/{id}/reauth-check` | 重新授权可用性校验（真实请求一次额度接口） |
 | POST | `/api/oauth/workbuddy/start` `/poll` | 设备授权流程（`start` 可带 `account_id` 走重新授权） |
 | POST/GET | `/api/oauth/trae/start` `/poll` | 回调流程（回调由内嵌 127.0.0.1:18080 服务接收） |
+| POST/GET | `/api/oauth/qoder/start` `/poll` | PKCE 设备码流程（`start` 可带 `account_id` 走重新授权） |
 | POST | `/api/checkin/run` `/api/checkin/run/{id}` | 全部/单账号签到 |
 | GET/DELETE | `/api/logs` | 日志查询/清空 |
 | GET/POST | `/api/settings` | **当前用户**的签到 cron / 随机偏移 / 日志保留期设置 |
@@ -146,7 +158,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | GET/POST | `/api/apikeys` | 反代 API Key 列表/创建（仅本人 Key；创建时 `key` 可选，留空自动生成） |
 | PATCH/DELETE | `/api/apikeys/{id}` | Key 启停/改名/删除 |
 | GET/DELETE | `/api/proxy/logs` | 反代调用日志查询/清空 |
-| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新 Trae 动态模型） |
+| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新动态模型，仅 WorkBuddy/Trae） |
 | GET | `/api/backup/export` | 导出 JSON 备份（仅本人数据，兼容 9router 格式） |
 | POST | `/api/backup/import` | 导入 JSON 备份（写入本人名下） |
 
@@ -165,13 +177,23 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 
 ### 模型列表（`/v1/models`）
 
-模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`workbuddy/deepseek-v4-pro`）。**两个平台都支持动态拉取**
-账号真实可用模型，失败时回退内置默认表：
+模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`qoder/auto`）。**WorkBuddy 与 Trae 支持动态拉取**
+账号真实可用模型，失败时回退内置默认表；**Qoder 的清单接口在另一代协议上，暂未接**，用内置表：
 
 | 平台 | 动态来源 | 说明 |
 |---|---|---|
 | WorkBuddy | `GET copilot.tencent.com/v2/enterprises/personal/models` | Bearer 鉴权 + IDE 头，返回含 `supportsImages` / `maxInputTokens` 等能力字段 |
 | Trae | `POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param` | 解析 `config_info_list[].config_name` |
+| Qoder | 无（内置表） | 清单接口在老一代 COSY 协议上（`api3.qoder.sh/api/v2/model/list`），与本通道（纯 Bearer）不同代，未接；模型名透传 |
+
+> ⚠️ **两点诚实声明**：
+> ① 内置表是**抄来的**，来源链 `qodercli --list-models` → `qoder-proxy` 的 `clean/models.js`
+> （其文件头自述手抄）→ 本仓库，我们**没有一手校验过任何一个模型名**，可能整体过期。
+> ② 模型清单接口**存在**（`GET https://api3.qoder.sh/api/v2/model/list`，从本机 Qoder 客户端
+> 日志实测到 200），但它挂在**老一代 COSY 签名协议**上（需机器指纹 + RSA/MD5 签名链），和
+> 本通道的新一代纯 `Bearer dt-`（`api2-v2.qoder.sh`）不是一套，所以暂未接。
+> 缓解：模型名是**透传**的（不校验白名单），上游改名或上新模型，不改表也能直接调用。
+> 端点、鉴权代价与误判复盘见 `后续维护参考.md` 第 6 节。
 
 **缓存策略**（对齐 trae2api）：
 
@@ -185,21 +207,23 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 （`kimi-k3-1` → `kimi-k3`，后端只按基础 ID 路由）。
 
 每个模型都带 `context_length`（上下文窗口 token 数），下游客户端直接按此窗口使用
-即可获得渠道最大上下文：WorkBuddy 透传上游 `maxInputTokens`，Trae（及上游未给窗口
+即可获得渠道最大上下文：WorkBuddy 透传上游 `maxInputTokens`，Trae / Qoder（及上游未给窗口
 的模型）统一按 1M 开放。
 
-「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae 分区展示，标注来源：
+「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae / Qoder 分区展示，标注来源：
 
 | 标识 | 含义 |
 |---|---|
 | `实时拉取` | 成功从账号动态获取，显示更新时间 |
 | `拉取失败` | 拉取失败已回退默认表，并显示失败原因 |
 | `默认列表` | 尚未拉取，点「刷新模型」即可获取 |
+| `内置列表` | 该平台未接动态清单（Qoder：接口在 COSY 代协议上），恒用内置表；模型名透传，未列出的同样可调用 |
 
-点击任一模型名即可复制。点「刷新模型」强制重新拉取两个平台。
+点击任一模型名即可复制。点「刷新模型」强制重新拉取动态平台。
 
 > ⚠️ 模型列表与账号额度相互独立：即使额度已用尽，仍能拉到该账号的模型清单；
-> 实际调用时才由上游按额度返回 `14018 额度已用尽`（WorkBuddy）或 `4008`（Trae）。
+> 实际调用时才由上游按额度返回 `14018 额度已用尽`（WorkBuddy）、`4008`（Trae）
+> 或流内的 `You have exceeded the quota` 文案（Qoder）。
 
 ## OpenAI 兼容反代
 
@@ -212,6 +236,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 3. 模型名格式为 `平台/模型`：
    - `workbuddy/glm-5.2`、`workbuddy/glm-5.3`、`workbuddy/deepseek-v4-pro` 等
    - `trae/DeepSeek-V4-Pro`、`trae/glm-5.2` 等（Trae 模型名透传，未列出的也可尝试）
+   - `qoder/auto`、`qoder/ultimate`、`qoder/qwen3.8-max`、`qoder/glm-5.3` 等
+     （Qoder 未接动态清单，模型名一样透传，未列出的也可尝试；`qoder-cn/*` 为别名）
    - `codebuddy/*`、`cbcn/*` 为 WorkBuddy 别名；不带前缀时用 `PROXY_DEFAULT_PLATFORM`
 
 ```bash
@@ -226,7 +252,7 @@ curl http://localhost:8765/v1/chat/completions \
 - 仅 **启用** 且账号设置中勾选「参与 API 反代」的账号加入调度（账号管理 → 编辑账号可切换）
 - 多账号轮转：请求失败自动换号重试（最多 6 次尝试），并按剩余额度/闲置时间加权选号
 - **Trae 双积分透明消耗**：Trae 账号的「通用积分」与「Work 积分」分属两个上游通道（SOLO `llm_utils_chat` 消耗通用、`create_agent_task` 消耗 Work）。调度时按额度快照自动选通道：有通用积分先走 SOLO，通用耗尽或 SOLO 冷却时同账号自动切换到 Work 通道，**work 积分与通用积分一样被反代透明消耗**（对外模型名/用法不变）。冷却按 (账号, 通道) 独立，一侧失败不拖累另一侧
-- 冷却状态机：`401/403` → 账号登录失效（需重新授权）；`1005/4008`（Trae）、`14018`（WorkBuddy）→ 权益/额度不足（快照仍有余额 1min 快速重试 / 已用尽 6h）；`4011`/`429` → 限流 60s；连续错误 → 冷却 10min
+- 冷却状态机：`401/403` → 账号登录失效（需重新授权）；`1005/4008`（Trae）、`14018`（WorkBuddy）→ 权益/额度不足（快照仍有余额 1min 快速重试 / 已用尽 6h）；`4011`/`429` → 限流 60s；连续错误 → 冷却 10min。Qoder 不回业务码，按 HTTP 状态 + 额度类文案（`quota … exceed` / `isQuotaExceeded` / `insufficient`）判定
 - 上游用 **HTTP 200 + 流内错误**（Trae SOLO `event: error`、WorkBuddy SSE 错误帧）下发业务错误的场景已覆盖：未输出内容前抛错换号并冷却；已输出内容后透传错误事件并记为失败日志
 - 会话粘性：同一 `X-Session-ID` 的请求优先复用同一账号（提升上游缓存命中）
 
@@ -236,6 +262,7 @@ curl http://localhost:8765/v1/chat/completions \
 - **Trae SOLO**：上游 `trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 为自定义 SOLO 协议，服务端做请求改写与 SSE 事件（`output`/`token_usage`/`done`/`error`）到 OpenAI 的转换。请求携带完整客户端指纹头，设备 ID 按账号 uid 确定性派生（跨重启稳定）。模型表走同主机的 `/api/ide/v1/get_detail_param` 动态拉取（见上）。
 - **Trae Work**（Work 积分通道）：上游 `api5-normal.mchost.guru/api/agent/v3/create_agent_task` 为 Trae Work 任务原生协议，消耗 **work_credits**。请求体只接受单条用户输入（本地把对话拍平为文本），下行事件 `plan_item`/`output`/`token_usage`/`done`/`error` 转换为 OpenAI 格式（`output` 为累计式文本，本地做增量去重）。使用 Work 专属 AppID/版本与设备指纹头。**对下游透明**：普通模型请求在通用积分耗尽时自动走此通道（内部替换为 Work 默认模型），响应仍回显请求的模型名。
 - **额度查询**同样遵循上述指纹要求：Trae 额度接口（`api.trae.cn/trae/api/v2/pay/ide_user_ent_usage`）对新签发 JWT 会校验设备指纹，缺少完整指纹头会 401。
+- **Qoder**：上游 `api2-v2.qoder.sh/model/v1/chat/completions` **本身就是 OpenAI 兼容接口**，`Bearer <dt->` 直鉴、下行是标准 `chat.completion.chunk`，所以通道是三条里最薄的——只做请求补全（强制流式 + `stream_options.include_usage` + 注入上游必需的 `metadata.context`：`request_id`/`session_id`/`task_id`/`client_type`）、响应清洗（补 `id`/`object`/`created`，把 `raw_usage` 归一为 `usage`，删空 `tool_calls`，兜底 `[DONE]`）与错误分流；`tools`/`temperature`/`max_tokens`/`reasoning_effort` 原样透传，非流式请求由本地聚合。**未实现老版协议**（`api3.qoder.sh` + COSY 签名 + 自定义 base64 + RSA/AES 会话）：与新版等价但更重。额度接口为 `openapi.qoder.sh/api/v2/quota/usage`，返回 `userQuota.remaining/total` + `isQuotaExceeded`，只有单额度、无 Work 通道概念（调度上仅 `solo` 一条通道）。
 
 > 反代为本地进程内实现，凭证只在本机内存/数据库中流转；请勿将 8765 端口直接暴露到公网。
 
@@ -254,7 +281,7 @@ curl http://localhost:8765/v1/chat/completions \
   "settings": { ... },            // 9router 兼容占位
   "providerConnections": [        // 每个账号一条，9router 可直接识别
     {
-      "provider": "codebuddy-cn", // workbuddy → codebuddy-cn；trae → trae
+      "provider": "codebuddy-cn", // workbuddy → codebuddy-cn；trae → trae；qoder → qoder
       "authType": "oauth",
       "name": "主号",
       "isActive": true,
@@ -272,7 +299,8 @@ curl http://localhost:8765/v1/chat/completions \
 }
 ```
 
-- **平台映射**：WorkBuddy ↔ `codebuddy-cn`，Trae ↔ `trae`；`expiresAt` 统一为 ISO-8601。
+- **平台映射**：WorkBuddy ↔ `codebuddy-cn`，Trae ↔ `trae`，Qoder ↔ `qoder`（`qoder-cn` 亦可）；`expiresAt` 统一为 ISO-8601。
+  Qoder 的展示名/邮箱落在 `providerSpecificData.displayName/email`。
 - 分组树、启停状态、签到时间等 9router 无对应概念的字段放在 `wcCheckin` 与 `wc*` 扩展字段里。
 - `wcCheckin.settings.schedule / scheduleOffset` 为该用户自己的签到设置。
 
@@ -281,11 +309,11 @@ curl http://localhost:8765/v1/chat/completions \
 支持三种来源，可一次选择多个文件：
 
 1. **本系统备份**（含 `wcCheckin` 段）：完整还原分组树、账号、启停状态与签到 cron 设置。
-2. **9router 备份**（`providerConnections` 数组）：导入 `codebuddy-cn`（WorkBuddy）与
-   `trae` 的 OAuth 连接；其它 provider（codex、gemini-cli、commandcode 等）与
+2. **9router 备份**（`providerConnections` 数组）：导入 `codebuddy-cn`（WorkBuddy）、
+   `trae`（Trae）与 `qoder` / `qoder-cn`（Qoder）的 OAuth 连接；其它 provider（codex、gemini-cli、commandcode 等）与
    `authType=apikey` 会跳过并在结果中说明原因。
-3. **裸凭证**（`auths/*.json` 单条或数组）：按字段自动识别平台，也可用文件名
-   （含 `trae` / `workbuddy`）辅助判断。
+3. **裸凭证**（`auths/*.json` 单条或数组）：按字段自动识别平台（`dt-` 前缀 / `email` → Qoder），也可用文件名
+   （含 `trae` / `workbuddy` / `qoder`）辅助判断。
 
 导入选项：
 
@@ -314,5 +342,7 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 | [WorkDaddy](https://github.com/babygoton/WorkDaddy) | WorkBuddy 额度可视化参考 |
 | [TraeWorkAssistant](https://github.com/smart-open/TraeWorkAssistant) | Trae 额度查询参考 |
 | [auto-checkin](https://github.com/iicookies/auto-checkin) | WorkBuddy / Trae 签到参考 |
+| [QoderGateway](https://github.com/bzym2/QoderGateway) | Qoder 反代参考（新版协议、PKCE 设备码、token 刷新与额度接口，见其 `docs/qoder-protocol-research.md`；其 `src/qoder2api/auth.py` 是 COSY 老一代签名的可用实现，接 `api3.qoder.sh` 的模型清单接口时要用它） |
+| [qoder-proxy](https://github.com/avaritiachaos/qoder-proxy) | Qoder 模型清单参考（其架构为本机 CLI 子进程，不适用于本项目的多账号服务端池化，仅取模型表；表本身是从 `qodercli --list-models` 手抄，未经一手校验） |
 
 常见坑位速查：模型名必须为 `平台/模型` 格式；反代 Base URL 用动态 `{{ request.base_url }}v1`（勿硬编码端口）；路由需兼容 `/v1` 前缀变体；`proxy_logs` / `checkin_logs` 只存元数据不存请求体，日志按各用户保留期自动清理（默认 1 天，「设置 → 日志清理」可改，`0` 永不清理），另有每用户每类日志最多 500 条的兜底上限；反代调用日志落库即记账号名（`proxy_logs.account_name`），「最近调用」账号列显示 `平台 + 账号名`。

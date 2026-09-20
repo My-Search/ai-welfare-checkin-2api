@@ -1,6 +1,6 @@
 """额度（积分）响应解析。
 
-统一把 WorkBuddy / Trae 两平台的额度接口响应解析成同一结构，供前端可视化：
+统一把 WorkBuddy / Trae / Qoder 各平台的额度接口响应解析成同一结构，供前端可视化：
 
     {
       "ok": bool,
@@ -465,6 +465,64 @@ def parse_trae(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Qoder：GET openapi.qoder.sh/api/v2/quota/usage
+# ---------------------------------------------------------------------------
+_QODER_REMAIN_FIELDS = ("remaining", "remain", "left", "available", "balance")
+_QODER_TOTAL_FIELDS = ("total", "quota", "limit", "monthlyLimit", "monthly_limit")
+_QODER_USED_FIELDS = ("used", "usage", "consumed", "usedQuota")
+_QODER_RESET_FIELDS = ("nextResetAt", "next_reset_at", "resetAt", "reset_at")
+
+
+def parse_qoder(payload) -> dict:
+    """解析 ``quota/usage`` 响应为统一额度结构。
+
+    形如 ``{"isQuotaExceeded": bool, "userQuota": {"remaining","total","used"},
+    "nextResetAt": ...}``。上游没有「积分包」概念，故固定一个分片。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+
+    node = dig(payload, ["userQuota", "user_quota"])
+    if not isinstance(node, dict):
+        node = payload
+
+    remaining = _first_num(node, _QODER_REMAIN_FIELDS)
+    total = _first_num(node, _QODER_TOTAL_FIELDS)
+    used = _first_num(node, _QODER_USED_FIELDS)
+    if remaining is None and total is not None and used is not None:
+        remaining = total - used
+    if remaining is None:
+        remaining = _first_num(payload, _QODER_REMAIN_FIELDS)
+    if remaining is None:
+        return error_result("额度字段未识别: "
+                            + str(payload.get("message") or payload.get("error")
+                                  or "缺少 remaining/total")[:160])
+
+    remaining = _r2(remaining)
+    if dig(payload, ["isQuotaExceeded", "quotaExceeded", "is_quota_exceeded"]) is True:
+        remaining = 0.0
+
+    capacity = _r2(total) if total is not None else _r2(remaining + (used or 0.0))
+    reset = _first_ts(payload, _QODER_RESET_FIELDS)
+    plan = _first_text(payload, ("plan", "userType", "user_type", "level"))
+    segments = []
+    if remaining > 0:
+        segments.append({
+            "remaining": remaining,
+            "total": max(capacity, remaining),
+            "expires_at": reset,
+            "source": plan or "Qoder 额度",
+            "kind": "", "package_code": "",
+        })
+
+    return _base_result(
+        remaining=remaining, capacity=capacity,
+        used=_r2(used) if used is not None else _r2(max(0.0, capacity - remaining)),
+        segments=segments, reset_at=reset,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 路由分发
 # ---------------------------------------------------------------------------
 def parse(platform: str, payload, enterprise: bool = False) -> dict:
@@ -472,4 +530,6 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_trae(payload)
     if platform == "workbuddy":
         return parse_workbuddy_enterprise(payload) if enterprise else parse_workbuddy(payload)
+    if platform == "qoder":
+        return parse_qoder(payload)
     return error_result(f"未知平台: {platform}")

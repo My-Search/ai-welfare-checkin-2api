@@ -13,7 +13,7 @@ from fastapi.concurrency import run_in_threadpool
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
-from . import catalog, codebuddy, pool, trae_solo, trae_work
+from . import catalog, codebuddy, pool, qoder_chat, trae_solo, trae_work
 
 # 单次请求的最大尝试次数（双通道下同一账号可各试一次 solo/work，
 # 3 个账号 × 最多 2 通道也兜得住）
@@ -28,7 +28,7 @@ class ProxyError(Exception):
         super().__init__(message)
 
 
-MODULES = {"workbuddy": codebuddy, "trae": trae_solo}
+MODULES = {"workbuddy": codebuddy, "trae": trae_solo, "qoder": qoder_chat}
 
 
 def _module_for(account: dict):

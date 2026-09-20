@@ -12,6 +12,7 @@
   --err: #dc2626;
   --workbuddy: #0f6bff;
   --trae: #c93c3c;
+  --qoder: #0d9488;
   --radius: 12px;
   --shadow: 0 4px 18px rgba(20, 30, 60, .06);
 }
@@ -136,9 +137,10 @@ a { color: var(--primary); text-decoration: none; }
 .btn-danger-ghost { background: #fdecec; color: var(--err); }
 .btn-danger-ghost:hover { background: #fbdcdc; }
 .btn-sm { padding: 5px 10px; font-size: 12.5px; }
-.btn-workbuddy, .btn-trae { color: #fff; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.btn-workbuddy, .btn-trae, .btn-qoder { color: #fff; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .btn-workbuddy { background: var(--workbuddy); }
 .btn-trae { background: var(--trae); }
+.btn-qoder { background: var(--qoder); }
 .btn .icon { width: 14px; height: 14px; }
 
 /* ---- tree ---- */
@@ -184,6 +186,7 @@ img.platform-icon { display: block; object-fit: cover; }
 /* 字形型平台 logo（WorkBuddy 统计块同款字形）：品牌蓝实心渲染，铺满整块 */
 .platform-icon .icon { width: 100%; height: 100%; }
 .platform-icon.workbuddy { color: var(--workbuddy); }
+.platform-icon.qoder { color: var(--qoder); }
 .platform-icon.group { background: #8b93a7; color: #fff; }
 .platform-icon.group .icon { width: 13px; height: 13px; }
 .group-count { font-size: 11px; color: var(--muted); background: #f0f2f8; border-radius: 10px; padding: 1px 8px; }
@@ -270,6 +273,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .stat-total .stat-bg { color: var(--warn); }
 .stat-workbuddy .stat-bg { color: var(--workbuddy); }
 .stat-trae .stat-bg { color: #2ccf7a; }  /* Trae 图标原色（品牌绿） */
+.stat-qoder .stat-bg { color: var(--qoder); }
 .stat-trae .quota-stat-label .icon { color: #2ccf7a; }  /* Trae 实心 logo 用品牌绿，避免默认主题蓝走样 */
 .stat-expire .stat-bg { color: var(--primary); }  /* 最近到期：沿用默认主题蓝 */
 .quota-stat-label { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
@@ -390,6 +394,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .tag { border-radius: 10px; padding: 2px 9px; font-size: 12px; }
 .tag.workbuddy { background: #e8f0ff; color: var(--workbuddy); }
 .tag.trae { background: #f3e8ff; color: #9333ea; }  /* 偏品红的深紫，与 WorkBuddy 蓝拉开色相距离，也避开红/绿/黄状态色 */
+.tag.qoder { background: #e0f5f1; color: var(--qoder); }
 .tag.ok { background: #e5f7eb; color: var(--ok); }
 .tag.fail { background: #fdecec; color: var(--err); }
 /* 最近调用：失败原因直接拼在标签里，超长时省略号截断，完整原因看悬停提示 */

@@ -12,6 +12,12 @@ Trae（本地回调流程，与 auto-checkin-master/login.py 一致）：
   2. 用户在 trae.cn 登录 → 平台跳转 127.0.0.1:18080/authorize → 回调服务捕获参数
   3. 前端轮询 /trae/poll 时，服务端取走回调参数、ExchangeToken 换 accessToken
 
+Qoder（PKCE device flow，服务端轮询）：
+  1. /qoder/start 生成 verifier/challenge(S256)+nonce，返回 qoder.com 授权 URL
+  2. 用户在浏览器登录并选择账号 → 服务端把 challenge↔nonce↔用户 绑定
+  3. 前端轮询 GET /api/oauth/qoder/poll → 服务端带 verifier 调 deviceToken/poll
+     取凭据（**上游用 404 表示「还没授权」**，200 才返回 dt-/drt- token）
+
 **重新授权**：start 接口可带 ``account_id``（已存在的待重新授权账号），启动时校验
 平台一致并写入 flow，前端授权完成后改调 /api/accounts/{id}/reauth 覆盖凭证，
 不再新建账号（详见 accounts_router.reauth_account）。
@@ -26,6 +32,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 
 from .. import db
+from ..clients import qoder
 from ..clients.base import http_request
 from ..core.auth import require_user
 from . import trae_callback_server
@@ -251,3 +258,59 @@ async def trae_manual_callback(body: dict, user=Depends(require_user)):
               "credentials": processed["credentials"]}
     db.finish_oauth_flow(flow["state"], "done", json.dumps(result, ensure_ascii=False))
     return {"status": "done", **result}
+
+
+# ---------------------------------------------------------------------------
+# Qoder（PKCE device flow）
+# ---------------------------------------------------------------------------
+@router.post("/qoder/start")
+async def qoder_start(body: dict | None = None, user=Depends(require_user)):
+    """发起 Qoder 设备授权，返回授权 URL + flow_id。
+
+    ``body.account_id`` 非空时表示「重新授权已有账号」，流程结束后前端改调
+    /api/accounts/{id}/reauth 覆盖凭证。
+    """
+    account = _reauth_account((body or {}).get("account_id"), user["id"])
+    _assert_platform_match(account, "qoder")
+
+    verifier, challenge, nonce = qoder.new_pkce()
+    flow_id = _new_flow_id()
+    # state 存 nonce（上游据此回传授权结果，且天然唯一）；verifier 是 poll 时
+    # 才提交的秘密，借 device_id 列存放——challenge 可由 verifier 推出，无需入库。
+    db.create_oauth_flow(user["id"], "qoder", nonce, flow_id,
+                         device_id=verifier, ttl_seconds=FLOW_TTL)
+    return {"flow_id": flow_id,
+            "auth_url": qoder.build_authorize_url(challenge, nonce)}
+
+
+@router.get("/qoder/poll")
+async def qoder_poll(flow_id: str, user=Depends(require_user)):
+    flow = db.get_oauth_flow_by_flow_id(flow_id, user["id"])
+    if not flow or flow["platform"] != "qoder":
+        raise HTTPException(404, "流程不存在")
+    if flow["status"] == "done":
+        result = json.loads(flow["result"] or "{}")
+        return {"status": "done", **result}
+    if flow["status"] == "failed":
+        result = json.loads(flow["result"] or "{}")
+        return {"status": "failed", "error": result.get("error", "未知错误")}
+    if flow["expires_at"] < db.now_ts():
+        db.finish_oauth_flow(flow["state"], "expired", "")
+        return {"status": "expired"}
+
+    # 上游用 404 表达「用户还没授权」，poll_device_token 已归一为 pending
+    result = await run_in_threadpool(
+        qoder.poll_device_token, flow["device_id"] or "", flow["state"])
+    status = result.get("status")
+    if status == "pending":
+        return {"status": "pending"}
+    if status != "done":
+        error = result.get("error", "授权失败")
+        db.finish_oauth_flow(flow["state"], "failed",
+                             json.dumps({"error": error}, ensure_ascii=False))
+        return {"status": "failed", "error": error}
+
+    payload = {"uid": result["uid"], "credentials": result["credentials"],
+               "screen_name": result.get("name", "")}
+    db.finish_oauth_flow(flow["state"], "done", json.dumps(payload, ensure_ascii=False))
+    return {"status": "done", **payload}

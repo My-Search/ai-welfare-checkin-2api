@@ -6,7 +6,7 @@
     │   ├── 子分组 B
     │   └── 账号 1
     └── 账号 2
-  Trae (平台根)
+  Trae / Qoder (平台根)
     └── ...
 
 每个用户看到的是自己的分组与账号；所有 {gid}/{aid} 操作都按 user_id 校验归属，
@@ -18,16 +18,16 @@ from .. import db
 from ..clients.trae_device import device_id_of, mask_device_id
 from ..core.auth import require_user
 from ..services import quota_service
-from ..services.proxy import pool as proxy_pool
+from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "trae")
+PLATFORMS = ("workbuddy", "trae", "qoder")
 
 
 def _assert_platform(platform: str) -> None:
     if platform not in PLATFORMS:
-        raise HTTPException(400, f"不支持的平台: {platform}（仅支持 workbuddy/trae）")
+        raise HTTPException(400, f"不支持的平台: {platform}（仅支持 workbuddy/trae/qoder）")
 
 
 def _group_children_map(user_id: str) -> dict:
@@ -96,7 +96,7 @@ def _build_platform_tree(user_id: str, platform: str) -> dict:
     return {
         "type": "platform",
         "platform": platform,
-        "name": {"workbuddy": "WorkBuddy", "trae": "Trae"}[platform],
+        "name": catalog.PLATFORM_LABELS.get(platform, platform),
         "id": f"root:{platform}",
         "children": root_children,
     }
@@ -125,8 +125,11 @@ async def create_group(body: dict, user=Depends(require_user)):
     if len(name) > 64:
         raise HTTPException(400, "分组名称过长")
 
-    if parent in (None, "", "root:workbuddy", "root:trae"):
-        platform = "workbuddy" if parent != "root:trae" else "trae"
+    root = str(parent or "")
+    if parent in (None, "") or root.startswith("root:"):
+        # 顶层分组：parent 为 root:<platform>（留空回退历史默认 workbuddy）
+        platform = root.split(":", 1)[1] if root.startswith("root:") else "workbuddy"
+        _assert_platform(platform)
         parent_id = f"root:{platform}"
         group = db.create_group(uid, name, parent_id, platform=platform)
     else:

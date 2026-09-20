@@ -72,7 +72,7 @@ async def list_models(key=Depends(require_api_key)):
 
 
 def _model_list(uid: str) -> list[dict]:
-    for platform in (catalog.WORKBUDDY, catalog.TRAE):
+    for platform in catalog.DYNAMIC_PLATFORMS:
         catalog.dynamic_models(uid, platform)
     return catalog.openai_model_list(uid)
 

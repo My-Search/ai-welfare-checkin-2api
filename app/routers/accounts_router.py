@@ -16,11 +16,15 @@ from ..services.proxy import pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "trae")
+PLATFORMS = ("workbuddy", "trae", "qoder")
+
+# 历史脏数据里 uid 列被写成平台名本身（当年没有真实用户 ID），这类值不参与去重判定
+PLACEHOLDER_UIDS = ("workbuddy", "trae", "qoder")
 
 # 凭证中一定属于「本次授权结果」的字段：重新授权时整体替换这些键，
 # 其余历史字段（如企业 ID、设备指纹等）保留，避免授权后丢信息。
-AUTH_CREDENTIAL_KEYS = ("accessToken", "refreshToken", "expiresAt", "domain", "uid")
+AUTH_CREDENTIAL_KEYS = ("accessToken", "refreshToken", "expiresAt", "domain",
+                        "uid", "name", "email")
 
 
 def _pick_uid(credentials: dict, uid: str = "") -> str:
@@ -58,7 +62,7 @@ async def create_account(body: dict, user=Depends(require_user)):
     acc_uid = _pick_uid(credentials, str(body.get("uid") or ""))
 
     # 同一用户同平台下已存在相同用户 ID 则拒绝，避免 OAuth 重复添加（手动回调/重复提交场景）
-    if acc_uid and acc_uid.strip().lower() not in ("workbuddy", "trae") \
+    if acc_uid and acc_uid.strip().lower() not in PLACEHOLDER_UIDS \
             and len(acc_uid.strip()) >= 4:
         existed = _conflict_with_other_account(platform, acc_uid.strip(), "", uid)
         if existed:
@@ -105,7 +109,7 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
 
     # 同一用户下 uid 已被别的账号占用：说明这次授权登的是另一个号，
     # 直接覆盖会造成两个账号指向同一用户，故拒绝并提示。
-    if acc_uid and acc_uid.lower() not in ("workbuddy", "trae") and len(acc_uid) >= 4:
+    if acc_uid and acc_uid.lower() not in PLACEHOLDER_UIDS and len(acc_uid) >= 4:
         conflict = _conflict_with_other_account(a["platform"], acc_uid, aid, uid)
         if conflict:
             raise HTTPException(
