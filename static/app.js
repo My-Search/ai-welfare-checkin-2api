@@ -1630,7 +1630,7 @@ const Quota = {
       <div class="quota-stat stat-qoder">
         <div class="stat-bg">${svgIcon("stat-qoder")}</div>
         <div class="quota-stat-label">${svgIcon("stat-qoder")} Qoder</div>
-        <div class="quota-stat-value">${fmtCredits(s.qoder)}</div>
+        <div class="quota-stat-value">${fmtCredits(s.qoder ?? 0)}</div>
       </div>
       <div class="quota-stat stat-expire">
         <div class="stat-bg">${svgIcon("stat-expire")}</div>

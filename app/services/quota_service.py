@@ -286,6 +286,7 @@ def summary(user_id: str) -> dict:
         "total": round(total, 2),
         "workbuddy": round(by_platform.get("workbuddy", 0.0), 2),
         "trae": round(by_platform.get("trae", 0.0), 2),
+        "qoder": round(by_platform.get("qoder", 0.0), 2),
         "general": round(general, 2),
         "work": round(work, 2),
         "earliest_expire": earliest,
