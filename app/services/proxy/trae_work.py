@@ -12,7 +12,12 @@
 - **请求改写**：``create_agent_task`` 只接受单条用户输入 ``user_input.query``
   （JSON 文本切片数组），不做多轮 messages 透传——本服务把完整对话拍平成
   一段文本（与上游 Work 客户端行为一致），``model_name`` 追加内部后缀
-  ``__dev``（上游配置名要求），``config_name`` 用裸模型名。
+  ``__dev``（上游配置名要求），``config_name`` 用裸模型名。请求体必须带账号
+  维度字段 ``user_id`` / ``device_id``（缺任一上游报 4001
+  ``binding: expr_path=user_id, cause=missing required parameter``）。
+  关键：必须带 ``agent_version="v3"``——服务端按它选择 prompt 模板渲染
+  路径，v1/v2 报 summary config / user input prompt template 错误，
+  v3 跳过模板校验、直接把 Work 模型（DeepSeek-V4-Flash-Official）接入编排。
 - **Header 矩阵**：Work 专属 AppID ``931506`` + IDE 版本 ``0.1.63`` +
   设备指纹（``X-Device-Id`` / ``X-Machine-Id``），JWT 鉴权无需额外签名。
 - **响应转换**：下行 SSE 事件 ``plan_item`` / ``output`` / ``token_usage`` /
@@ -28,6 +33,7 @@ import json
 import time
 import uuid
 
+from ...clients.base import user_id_from_jwt
 from ...clients.trae_device import derive_device
 from . import http
 
@@ -35,11 +41,18 @@ from . import http
 WORK_BASE = "https://api5-normal.mchost.guru"
 CHAT_URL = f"{WORK_BASE}/api/agent/v3/create_agent_task"
 
-# Work 专属客户端标识（docs/work-crypto-algorithm.md §三 实测矩阵）
-APP_ID = "931506"
+# Work 客户端标识。create_agent_task 实测（2026-09）：「931506」是 Work 专属
+# AppID 但仅对 SOLO Coder 类 edit agent 有效；通用 Work 对话 agent
+# （solo_work_lite）要求 chat 通道 AppID + X-App-Version=default，否则报
+# config item is empty / param is invalid。故此处沿用 chat AppID。
+APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
+APP_VERSION = "default"
 IDE_VERSION = "0.1.63"
 IDE_VERSION_CODE = "20260901"
 AGENT_TYPE = "solo_work_lite"
+# agent_version 决定服务端用哪套 prompt 模板渲染：v1/v2 报 summary config /
+# user input prompt template 错误，v3 是跳过模板校验、直接路由到 Work 模型的版本。
+AGENT_VERSION = "v3"
 DEFAULT_MODEL = "DeepSeek-V4-Flash-Official"
 UA = f"Trae/{IDE_VERSION}"
 
@@ -96,18 +109,30 @@ def _normalize_model(model: str) -> str:
     return DEFAULT_MODEL
 
 
-def prepare_body(body: dict) -> dict:
-    """OpenAI 请求体 → create_agent_task 原生请求体。"""
+def prepare_body(body: dict, uid: str = "", device_id: str = "",
+                 cred: dict | None = None) -> dict:
+    """OpenAI 请求体 → create_agent_task 原生请求体。
+
+    ``uid`` / ``device_id`` 为**账号维度**身份字段（对齐 trae2api
+    ``BuildNativeTaskPayload``）：上游 Go 服务端
+    （``ideagent.CreateAgentTaskRequest``）按结构体绑定强制校验，缺任一报 4001
+    （``binding: expr_path=user_id, cause=missing required parameter``）。
+    设备号取自账号凭证指纹（``_device``），与请求头同源。
+    """
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
     model = _normalize_model(str(body.get("model") or ""))
     prompt = _transcript(messages)
 
     query = json.dumps([{"type": "text", "data": {"content": prompt}}],
                        ensure_ascii=False)
+    dev = _device(str(uid or ""), cred)
     return {
         "conversation_id": str(uuid.uuid4()),
         "session_id": str(uuid.uuid4()),
+        "user_id": str(uid or ""),
+        "device_id": str(device_id or "") or dev["device_id"],
         "agent_type": AGENT_TYPE,
+        "agent_version": AGENT_VERSION,
         # 上游按 model_name 路由，配置名要求带 __dev 内部后缀
         "model_name": model + "__dev",
         "config_name": model,
@@ -124,15 +149,21 @@ def prepare_body(body: dict) -> dict:
     }
 
 
-def build_headers(access_token: str, uid: str = "", cred: dict | None = None,
-                  stream: bool = True) -> dict:
-    """构造 Work 通道请求头矩阵（设备指纹复用账号凭证，缺省随机派生）。"""
+def _device(uid: str, cred: dict | None) -> dict:
+    """账号设备指纹：凭证已有则复用，否则按 uid 派生（与头矩阵同源）。"""
     dev = derive_device(uid or "trae")
     if isinstance(cred, dict):
         fp = cred.get("deviceFingerprint")
         if isinstance(fp, dict) and fp.get("device_id"):
             dev = {"device_id": fp.get("device_id") or dev["device_id"],
                    "machine_id": fp.get("machine_id") or dev["machine_id"]}
+    return dev
+
+
+def build_headers(access_token: str, uid: str = "", cred: dict | None = None,
+                  stream: bool = True) -> dict:
+    """构造 Work 通道请求头矩阵（设备指纹复用账号凭证，缺省随机派生）。"""
+    dev = _device(uid, cred)
     return {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json" if stream else "application/json",
@@ -141,6 +172,7 @@ def build_headers(access_token: str, uid: str = "", cred: dict | None = None,
         "X-Cloudide-Token": access_token,
         "X-Ide-Token": access_token,
         "X-App-Id": APP_ID,
+        "X-App-Version": APP_VERSION,
         "X-Ide-Version": IDE_VERSION,
         "X-Ide-Version-Code": IDE_VERSION_CODE,
         "X-App-Version-Code": IDE_VERSION_CODE,
@@ -164,9 +196,10 @@ async def _post_stream(account: dict, body: dict, access_token: str):
 
     上游可能先回 HTTP 非 2xx（网关鉴权/限流），由调用方读取错误体。
     """
-    payload = prepare_body(body)
-    uid = str(account.get("uid") or "")
-    headers = build_headers(access_token, uid, account.get("_cred"))
+    uid = str(account.get("uid") or "") or user_id_from_jwt(access_token)
+    cred = account.get("_cred")
+    payload = prepare_body(body, uid=uid, cred=cred)
+    headers = build_headers(access_token, uid, cred)
     client = http.get_client()
     return payload, client, client.stream("POST", CHAT_URL, json=payload,
                                           headers=headers, timeout=http.STREAM_TIMEOUT)
@@ -329,6 +362,22 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                     if piece:
                         emitted = True
                         yield _chunk(cid, model, {"content": piece})
+            elif ev == "thought":
+                # v3（agent_version="v3"）走 thought 事件：reasoning_content /
+                # thought 均为增量切片，字段与 plan_item 一致。
+                item = _ev_payload(data)
+                value = item.get("reasoning_content")
+                if isinstance(value, str) and value:
+                    piece = delta_reason.feed(value)
+                    if piece:
+                        emitted = True
+                        yield _chunk(cid, model, {"reasoning_content": piece})
+                value = item.get("thought")
+                if isinstance(value, str) and value:
+                    piece = delta_body.feed(value)
+                    if piece:
+                        emitted = True
+                        yield _chunk(cid, model, {"content": piece})
             elif ev == "output":
                 out = _ev_payload(data)
                 for choice in out.get("choices") or []:
@@ -342,7 +391,7 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                 usage = _ev_payload(data)
                 pending_usage = usage if isinstance(usage, dict) else None
                 account["_stream_usage"] = pending_usage or {}
-            elif ev == "done":
+            elif ev in ("done", "turn_completion"):
                 tail = _done_text(data)
                 if tail and not emitted:
                     piece = delta_body.feed(tail)
@@ -420,6 +469,19 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                     piece = delta_body.feed(value)
                     if piece:
                         content.append(piece)
+            elif ev == "thought":
+                # v3 走 thought 事件（字段同 plan_item，增量切片）
+                item = _ev_payload(data)
+                value = item.get("reasoning_content")
+                if isinstance(value, str) and value:
+                    piece = delta_reason.feed(value)
+                    if piece:
+                        reasoning.append(piece)
+                value = item.get("thought")
+                if isinstance(value, str) and value:
+                    piece = delta_body.feed(value)
+                    if piece:
+                        content.append(piece)
             elif ev == "output":
                 out = _ev_payload(data)
                 for choice in out.get("choices") or []:
@@ -429,7 +491,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                             content.append(piece)
             elif ev == "token_usage":
                 usage = _ev_payload(data)
-            elif ev == "done":
+            elif ev in ("done", "turn_completion"):
                 tail = _done_text(data)
                 if tail and not content:
                     piece = delta_body.feed(tail)
