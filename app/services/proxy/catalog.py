@@ -2,7 +2,6 @@
 
 命名约定：``<platform>/<model>``，例如 ``workbuddy/glm-5.2``、``trae/DeepSeek-V4-Pro``。
 - ``codebuddy/*`` / ``cbcn/*`` 视为 workbuddy 别名。
-- ``qoder/*`` 为 Qoder 新版协议通道。
 - 不带前缀时使用 ``config.PROXY_DEFAULT_PLATFORM``。
 
 WorkBuddy / Trae 支持**动态拉取账号真实可用模型**，失败时回退静态表：
@@ -11,11 +10,6 @@ WorkBuddy / Trae 支持**动态拉取账号真实可用模型**，失败时回�
   （Bearer 鉴权 + IDE 头），参考 CodeRelay-tools CLIProxyAPI。
 - **Trae**：``POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param``，
   参考 trae2api internal/server/handler.go。
-
-Qoder 的模型清单接口在未实现的另一代协议上，恒用内置表 ``QODER_MODELS``：
-接口本身存在（``GET https://api3.qoder.sh/api/v2/model/list``，本机 Qoder 客户端日志实测
-200），但 ``api3.qoder.sh`` 走老一代 COSY 签名（机器指纹 + RSA/MD5），与 Qoder 通道的新一代
-纯 ``Bearer dt-``（``api2-v2.qoder.sh``）不是一套，故未接入动态拉取。详见 后续维护参考.md 第 6 节。
 
 缓存策略（对齐 trae2api）：成功 1h、失败负缓存 5min、兜底静态表。
 """
@@ -27,7 +21,6 @@ from . import trae_solo
 
 WORKBUDDY = "workbuddy"
 TRAE = "trae"
-QODER = "qoder"
 
 PLATFORM_ALIASES = {
     "workbuddy": WORKBUDDY,
@@ -36,14 +29,12 @@ PLATFORM_ALIASES = {
     "cbcn": WORKBUDDY,
     "trae": TRAE,
     "trae-work": TRAE,
-    "qoder": QODER,
-    "qoder-cn": QODER,
 }
 
-PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae", QODER: "Qoder"}
+PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae"}
 
 # 全部平台（/v1/models、目录快照、管理页遍历的唯一来源）
-ALL_PLATFORMS = (WORKBUDDY, TRAE, QODER)
+ALL_PLATFORMS = (WORKBUDDY, TRAE)
 
 # WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
@@ -63,19 +54,10 @@ TRAE_MODELS = [
     "kimi-k2.7-code", "kimi-k2.6", "minimax-m3", "qwen-3.7-plus",
 ]
 
-# Qoder 静态模型表 —— 动态清单实接后仅作兜底回退，恒用内置表（表本身就是唯一来源）。
-# ⚠️ 原表的 slug 名称（glm-5.3、kimi-k3 等）不兼容 api2-v2 wire，已替换为最小安全子集。
-QODER_MODELS = [
-    "auto", "ultimate", "efficient",
-]
-
 TRAE_DEFAULT_MODEL = "glm-5.2"
-QODER_DEFAULT_MODEL = "auto"
 
-_STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, TRAE: TRAE_MODELS,
-                  QODER: QODER_MODELS}
-_DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL,
-                   QODER: QODER_DEFAULT_MODEL}
+_STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, TRAE: TRAE_MODELS}
+_DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL}
 
 MODEL_CREATED = 1753600000
 
@@ -88,9 +70,8 @@ DEFAULT_CONTEXT_LENGTH = 1_000_000
 DYNAMIC_TTL = 3600
 FAIL_COOLDOWN = 300
 
-# 实际接入动态拉取的平台。Qoder 已实接：api3.qoder.sh/api/v2/model/list 需要 COSY 签名，
-# fetch_models() 实现在 app/clients/qoder.py，本处加入动态平台列表即开启。
-DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE, QODER)
+# 实际接入动态拉取的平台。
+DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE)
 
 _cache_lock = threading.Lock()
 # (user_id, platform) -> {"models": [...], "fetched": ts}
@@ -106,7 +87,7 @@ def _static_models(platform: str) -> list[dict]:
 def resolve_model(model: str) -> tuple[str, str]:
     """解析客户端传入的模型名 → (platform, model_id)。
 
-    - 带平台前缀：``workbuddy/x``、``trae/x``、``cbcn/x``、``qoder/x`` 等。
+    - 带平台前缀：``workbuddy/x``、``trae/x``、``cbcn/x`` 等。
     - 不带前缀：使用默认平台；``auto`` / 空 → 该平台默认模型。
     """
     raw = (model or "").strip()
@@ -222,7 +203,7 @@ def model_entries(user_id: str, platform: str) -> dict:
     - ``dynamic`` 动态拉取成功
     - ``static``  有失败记录（回退静态表，error 说明原因）
     - ``none``    尚未拉取（无缓存、无失败记录）
-    - ``builtin`` 该平台未接入动态清单，恒用内置表（Qoder 已实接动态）
+    - ``builtin`` 该平台未接入动态清单，恒用内置表
     """
     key = _cache_key(user_id, platform)
     if platform not in DYNAMIC_PLATFORMS:
@@ -252,8 +233,6 @@ def _context_length_for(platform: str, model: dict) -> int:
       模型的 dev 窗口一致，勿再压回 128K：那会让下游客户端无谓截断）。
     - WorkBuddy：优先透传上游 ``maxInputTokens``（动态拉取已解析）；拿不到
       回 ``config.PROXY_WORKBUDDY_CONTEXT_LENGTH``（>0时），否则默认值。
-    - Qoder：dynamic_models 返回的 dict 含 ``max_input_tokens``，直接透传；
-      拿不到回 ``config.PROXY_QODER_CONTEXT_LENGTH``（>0时），否则默认值。
     """
     if platform == WORKBUDDY:
         val = model.get("max_input_tokens") or model.get("maxInputTokens")
@@ -269,12 +248,6 @@ def _context_length_for(platform: str, model: dict) -> int:
                 return val
         if config.PROXY_TRAE_CONTEXT_LENGTH > 0:
             return config.PROXY_TRAE_CONTEXT_LENGTH
-    elif platform == QODER:
-        val = model.get("max_input_tokens")
-        if isinstance(val, (int, float)) and val > 0:
-            return int(val)
-        if config.PROXY_QODER_CONTEXT_LENGTH > 0:
-            return config.PROXY_QODER_CONTEXT_LENGTH
     return DEFAULT_CONTEXT_LENGTH
 
 
@@ -354,7 +327,7 @@ def catalog_snapshot(user_id: str) -> list[dict]:
 def refresh_all(user_id: str) -> dict:
     """强制刷新该用户各平台的动态模型（管理页「刷新模型」）。
 
-    无动态接口的平台（Qoder）返回内置表条数，避免前端显示成「0 个模型」。
+    拉取失败时回退静态表，避免前端显示成「0 个模型」。
     """
     out = {}
     for pf in ALL_PLATFORMS:

@@ -5,7 +5,6 @@ import time
 
 from .. import db
 from ..clients.base import BaseClient
-from ..clients.qoder import QoderClient
 from ..clients.trae import TraeClient
 from ..clients.workbuddy import WorkBuddyClient
 
@@ -17,7 +16,7 @@ _lock = threading.Lock()
 _account_states: dict[str, dict] = {}
 _state_lock = threading.Lock()
 
-CLIENTS = {"workbuddy": WorkBuddyClient, "trae": TraeClient, "qoder": QoderClient}
+CLIENTS = {"workbuddy": WorkBuddyClient, "trae": TraeClient}
 
 
 def account_checking(account_id: str) -> bool:

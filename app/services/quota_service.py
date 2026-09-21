@@ -253,7 +253,7 @@ def ensure_auto_refresh(user_id: str, force_missing: bool = False) -> bool:
 def summary(user_id: str) -> dict:
     """聚合**该用户**账号额度：总剩余、按平台、通用/Work 拆分、最近到期。"""
     total = general = work = 0.0
-    by_platform: dict[str, float] = {"workbuddy": 0.0, "trae": 0.0, "qoder": 0.0}
+    by_platform: dict[str, float] = {"workbuddy": 0.0, "trae": 0.0}
     earliest = None
     unlimited_count = 0
     expired_count = 0
@@ -286,7 +286,6 @@ def summary(user_id: str) -> dict:
         "total": round(total, 2),
         "workbuddy": round(by_platform.get("workbuddy", 0.0), 2),
         "trae": round(by_platform.get("trae", 0.0), 2),
-        "qoder": round(by_platform.get("qoder", 0.0), 2),
         "general": round(general, 2),
         "work": round(work, 2),
         "earliest_expire": earliest,

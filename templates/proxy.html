@@ -13,7 +13,7 @@
   <h3>{{ icon('zap') }} 接入说明</h3>
   <p class="muted">
     将本系统账号反代为 <strong>OpenAI 兼容 API</strong>，可直接接入 Cline / Cursor / Continue 等工具。
-    模型名格式为 <code>平台/模型</code>，例如 <code>workbuddy/glm-5.2</code>、<code>trae/DeepSeek-V4-Pro</code>、<code>qoder/auto</code>。
+    模型名格式为 <code>平台/模型</code>，例如 <code>workbuddy/glm-5.2</code>、<code>trae/DeepSeek-V4-Pro</code>。
   </p>
   <div class="proxy-endpoint">
     <div class="proxy-endpoint-row">
@@ -49,8 +49,7 @@
   </div>
   <p class="muted">
     反代模型名格式为 <code>平台/模型</code>，可直接填入客户端。
-    WorkBuddy / Trae <strong>从账号实时拉取</strong>可用模型，拉取失败或尚未拉取时回退默认列表；
-    Qoder 未接入动态清单（接口在另一代签名协议上），恒用内置表（模型名同样透传）。
+    WorkBuddy / Trae <strong>从账号实时拉取</strong>可用模型，拉取失败或尚未拉取时回退默认列表。
   </p>
   <div id="model-catalog" class="model-catalog">
     <div class="muted"><span class="spinner spinner-sm"></span> 加载中…</div>

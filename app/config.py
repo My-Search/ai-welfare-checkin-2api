@@ -65,7 +65,7 @@ def _env_bool(name: str, default: bool) -> bool:
 PROXY_ENABLED = _env_bool("PROXY_ENABLED", True)
 # 是否强制校验 API Key（关闭后任何请求都放行，仅建议本机调试）
 PROXY_REQUIRE_KEY = _env_bool("PROXY_REQUIRE_KEY", True)
-# 模型名未带平台前缀时的默认平台（workbuddy | trae | qoder）
+# 模型名未带平台前缀时的默认平台（workbuddy | trae）
 PROXY_DEFAULT_PLATFORM = os.environ.get("PROXY_DEFAULT_PLATFORM", "workbuddy").strip().lower()
 # 上游请求超时（秒）：短请求总超时；流式仅限制首字节
 PROXY_TIMEOUT = int(os.environ.get("PROXY_TIMEOUT", "120"))
@@ -83,11 +83,10 @@ except ValueError:
 # Trae：上游 get_detail_param 会下发真实窗口（官方模型 dev=200000 左右，
 # custom_model_1M 系为 1000000），catalog 优先用它；这里只是**上游没给时**
 # 的兜底值（默认 200000，与官方模型 dev 窗口一致）。
-# WorkBuddy：透传上游 maxInputTokens；Qoder：从 max_input_tokens 取值。
+# WorkBuddy：透传上游 maxInputTokens。
 # 设为 0 表示使用该平台的默认值（catalog.py 内的硬编码兜底）。
 PROXY_TRAE_CONTEXT_LENGTH = int(os.environ.get("PROXY_TRAE_CONTEXT_LENGTH", "200000"))
 PROXY_WORKBUDDY_CONTEXT_LENGTH = int(os.environ.get("PROXY_WORKBUDDY_CONTEXT_LENGTH", "0"))
-PROXY_QODER_CONTEXT_LENGTH = int(os.environ.get("PROXY_QODER_CONTEXT_LENGTH", "0"))
 
 # Trae MAX（长上下文）模式：模型支持时向上游声明，按「长上下文」能力计费，
 # 上下文窗口按模型 MAX 窗口（如 936000）而非 dev 窗口（200000）使用。

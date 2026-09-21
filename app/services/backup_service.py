@@ -23,8 +23,7 @@ from ..clients.base import user_id_from_jwt
 from ..clients.trae_device import new_device_fingerprint
 
 # 平台 → 9router provider 名
-PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "trae": "trae",
-                        "qoder": "qoder"}
+PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "trae": "trae"}
 PROVIDER_TO_PLATFORM = {
     "codebuddy-cn": "workbuddy",
     "codebuddy": "workbuddy",
@@ -33,13 +32,11 @@ PROVIDER_TO_PLATFORM = {
     "trae": "trae",
     "trae-cn": "trae",
     "trae_cn": "trae",
-    "qoder": "qoder",
-    "qoder-cn": "qoder",
 }
-PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "trae": "Trae", "qoder": "Qoder"}
+PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "trae": "Trae"}
 
-# 导入/导出支持的全部平台（Qoder 不是 9router provider，靠 wcPlatform 往返）
-SUPPORTED_PLATFORMS = ("workbuddy", "trae", "qoder")
+# 导入/导出支持的全部平台
+SUPPORTED_PLATFORMS = ("workbuddy", "trae")
 
 EXPORT_VERSION = 1
 
@@ -157,13 +154,6 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
         # 完整指纹一并导出，保证本系统内往返时设备号不丢（导入时仍会重新随机分配）
         if isinstance(cred.get("deviceFingerprint"), dict):
             conn["wcDeviceFingerprint"] = cred["deviceFingerprint"]
-    elif platform == "qoder":
-        conn["uid"] = uid
-        conn["name"] = acct.get("name") or ""
-        conn["providerSpecificData"] = {
-            "displayName": cred.get("name", ""),
-            "email": cred.get("email", ""),
-        }
     else:  # workbuddy
         conn["uid"] = uid
         conn["providerSpecificData"] = {
@@ -392,20 +382,6 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
         cred["domain"] = domain or "codebuddy.cn"
         return cred, uid
 
-    if platform == "qoder":
-        uid = str(conn.get("wcUid") or conn.get("uid") or "")
-        extra = conn.get("providerSpecificData")
-        extra = extra if isinstance(extra, dict) else {}
-        cred = {
-            "uid": uid,
-            "accessToken": access,
-            "refreshToken": refresh,
-            "expiresAt": exp,
-            "name": str(conn.get("name") or extra.get("displayName") or ""),
-            "email": str(conn.get("email") or extra.get("email") or ""),
-        }
-        return cred, uid
-
     # trae
     uid = str(conn.get("wcUid") or conn.get("userId") or conn.get("uid") or "")
     if not uid:
@@ -427,9 +403,6 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
 def _guess_platform(cred: dict, hint: str = "") -> str | None:
     """识别裸凭证属于哪个平台（含文件名提示）。"""
     token = cred.get("accessToken") or ""
-    # qoder 的 dt- 前缀是最强信号，且其凭证也带 uid，必须排在 workbuddy 判定前
-    if token.startswith("dt-") or cred.get("email"):
-        return "qoder"
     # trae 凭证固定含 userId/screenName/deviceId 字段（即使值为空）
     if "userId" in cred or "screenName" in cred or "deviceId" in cred:
         return "trae"
@@ -446,8 +419,6 @@ def _guess_platform(cred: dict, hint: str = "") -> str | None:
         return "workbuddy"
     # 最后回退到文件名提示
     low = (hint or "").lower()
-    if "qoder" in low:
-        return "qoder"
     if "trae" in low:
         return "trae"
     if "workbuddy" in low or "codebuddy" in low:
@@ -490,8 +461,7 @@ def _import_native(wc: dict, imp: _Importer) -> None:
             platform = g.get("platform")
             if platform not in SUPPORTED_PLATFORMS:
                 parent = str(new_parent)
-                platform = next((p for p in ("qoder", "trae") if parent.endswith(p)),
-                                "workbuddy")
+                platform = "trae" if parent.endswith("trae") else "workbuddy"
             db.create_group(
                 imp.user_id, name, new_parent, platform=platform,
                 gid=new_id, sort_order=int(g.get("sort_order") or 0),
@@ -581,7 +551,7 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
         if platform not in SUPPORTED_PLATFORMS:
             imp.report.skip(cred.get("name") or cred.get("uid") or cred.get("userId"),
                             cred.get("provider"),
-                            "无法识别平台（请在文件名或内容中注明 workbuddy / trae / qoder）")
+                            "无法识别平台（请在文件名或内容中注明 workbuddy / trae）")
             continue
         if platform == "workbuddy":
             uid = str(cred.get("uid") or "")
@@ -591,16 +561,6 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
                 "refreshToken": cred.get("refreshToken", ""),
                 "expiresAt": _normalize_transfer(cred.get("expiresAt")),
                 "domain": cred.get("domain") or "codebuddy.cn",
-            }
-        elif platform == "qoder":
-            uid = str(cred.get("uid") or "")
-            normalized = {
-                "uid": uid,
-                "accessToken": cred.get("accessToken", ""),
-                "refreshToken": cred.get("refreshToken", ""),
-                "expiresAt": _normalize_transfer(cred.get("expiresAt")),
-                "name": cred.get("name", ""),
-                "email": cred.get("email", ""),
             }
         else:
             uid = str(cred.get("userId") or "")

@@ -6,7 +6,7 @@
     │   ├── 子分组 B
     │   └── 账号 1
     └── 账号 2
-  Trae / Qoder (平台根)
+  Trae (平台根)
     └── ...
 
 每个用户看到的是自己的分组与账号；所有 {gid}/{aid} 操作都按 user_id 校验归属，
@@ -22,12 +22,12 @@ from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "trae", "qoder")
+PLATFORMS = ("workbuddy", "trae")
 
 
 def _assert_platform(platform: str) -> None:
     if platform not in PLATFORMS:
-        raise HTTPException(400, f"不支持的平台: {platform}（仅支持 workbuddy/trae/qoder）")
+        raise HTTPException(400, f"不支持的平台: {platform}（仅支持 workbuddy/trae）")
 
 
 def _group_children_map(user_id: str) -> dict:
