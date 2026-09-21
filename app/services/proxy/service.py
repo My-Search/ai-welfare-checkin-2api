@@ -70,10 +70,12 @@ def _prepare_account(account: dict):
     return client, token
 
 
-async def _run_once(platform: str, account: dict, body: dict, stream: bool):
+async def _run_once(platform: str, account: dict, body: dict, stream: bool,
+                    model_meta: dict | None = None):
     """对单个账号执行一次请求。返回 (成功?, 结果或上游异常信息)。
 
     流式时返回异步生成器；非流式返回 dict。失败时按账号所在通道写入冷却。
+    ``model_meta`` 为该模型在目录缓存里的元信息（Trae MAX 模式判定用）。
     """
     module = _module_for(account)
     channel = _channel_of(account)
@@ -90,12 +92,14 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool):
     account["_cred"] = client.cred
 
     try:
+        # 仅 trae_solo 接受 model_meta（MAX 模式参数依赖它）；其余模块签名不变
+        extra = {"model_meta": model_meta} if module is trae_solo else {}
         if stream:
-            gen = module.stream_chat(account, body, token)
+            gen = module.stream_chat(account, body, token, **extra)
             # 触发首个 chunk，以尽早捕获上游 HTTP 错误（如 401/内容过滤）
             first = await gen.__anext__()
             return {"ok": True, "stream": _chain(first, gen)}
-        result = await module.collect_chat(account, body, token)
+        result = await module.collect_chat(account, body, token, **extra)
         return {"ok": True, "result": result}
     except StopAsyncIteration:
         return {"ok": True, "stream": _empty_stream()}
@@ -204,6 +208,12 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
     model, prefer = _apply_work_model_policy(body, platform, model)
     body["model"] = model
 
+    # 模型元信息（含上游下发的上下文窗口 / MAX 能力）：**只读缓存**，不打网络。
+    # 请求路径绝不能触发同步拉取（会阻塞事件循环）；冷缓存时返回 {}，
+    # Trae 退化为不带 MAX 参数的 dev 模式请求，行为与改动前一致。
+    model_meta = (catalog.cached_model_meta(user_id, platform, model)
+                  if platform == "trae" else {})
+
     session_key = _session_key(headers)
     tried: set = set()
     last_error = None
@@ -222,7 +232,7 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
         pool.acquire(account["id"], channel)
         started = time.time()
         try:
-            outcome = await _run_once(platform, account, body, stream)
+            outcome = await _run_once(platform, account, body, stream, model_meta)
         finally:
             pool.release(account["id"], channel)
 

@@ -21,6 +21,7 @@ import uuid
 
 import httpx
 
+from ... import config
 from ...clients.trae_device import derive_device
 from . import http
 
@@ -89,8 +90,97 @@ def _normalize_tools(obj: dict) -> None:
         obj.pop("tools", None)
 
 
-def prepare_body(body: dict) -> dict:
-    """OpenAI 请求体 → SOLO llm_utils_chat 请求体。"""
+def _estimate_prompt_tokens(obj: dict) -> int:
+    """粗略估算请求 token 数（用于 auto 模式判断是否超过 dev 窗口）。
+
+    不引入 tokenizer 依赖：按字符数折算（英文约 4 字符/token，中文约 1.5 字符
+    /token，混合场景取折中 3 字符/token）。只用于「是否开启 MAX」的量级判断，
+    不追求精确——真实 token 数由上游 token_usage 回报。
+    """
+    chars = 0
+    for m in obj.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            chars += len(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    chars += len(block["text"])
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict):
+                    chars += len(str(fn.get("arguments") or ""))
+    tools = obj.get("tools")
+    if isinstance(tools, list):
+        chars += len(json.dumps(tools, ensure_ascii=False))
+    return max(1, chars // 3)
+
+
+def _max_mode_params(model: str, meta: dict, obj: dict) -> dict | None:
+    """构造 Trae MAX（长上下文）模式参数；不启用时返回 None。
+
+    字段对齐 Trae 客户端的真实请求（本机 IDE 实测 + 客户端 bundle 逻辑）：
+    - ``is_max_mode: 1`` / ``chat_model_mode: 2``（VY.Max = 2）——模式标记；
+    - ``custom_model`` 对象带上 ``prompt_max_tokens`` / ``context_window_size``
+      —— 客户端声明的输入上限与窗口，上游据此走长上下文处理路径。
+
+    ``config.PROXY_TRAE_MAX_MODE``：``all`` 一律开（模型支持时）、``auto`` 仅在
+    估算 token 超过 dev 窗口的 ``PROXY_TRAE_MAX_MODE_RATIO`` 倍时开、``off`` 关闭。
+
+    ⚠️ 仅对**确知支持 MAX** 的模型启用（``meta.max_mode`` 为真，或上游窗口
+    提供 ``max`` 键）。对不支持的模型（如 glm 系官方模型）强加 MAX 参数会被
+    上游以 4023/4001 拒绝（实测）。
+    """
+    mode = config.PROXY_TRAE_MAX_MODE
+    if mode == "off":
+        return None
+    cw = meta.get("context_window_tokens") if isinstance(meta, dict) else None
+    if not isinstance(cw, dict):
+        cw = {}
+    supports = bool(meta.get("max_mode")) or "max" in cw
+    if not supports:
+        return None
+    dev = cw.get("dev") if isinstance(cw.get("dev"), (int, float)) else 0
+    if mode == "auto" and dev > 0:
+        est = _estimate_prompt_tokens(obj)
+        if est < dev * config.PROXY_TRAE_MAX_MODE_RATIO:
+            return None
+
+    max_win = cw.get("max") if isinstance(cw.get("max"), (int, float)) else 0
+    win = int(max_win or dev or config.PROXY_TRAE_CONTEXT_LENGTH)
+    # prompt 上限：优先上游下发的 prompt_max_tokens（模型真实输入上限），
+    # 否则按窗口留出输出预留（客户端做法：窗口 - max_tokens）。
+    max_tokens = meta.get("max_tokens") if isinstance(meta, dict) else None
+    prompt_max = meta.get("prompt_max_tokens") if isinstance(meta, dict) else None
+    if not (isinstance(prompt_max, (int, float)) and prompt_max > 0):
+        reserve = max_tokens if isinstance(max_tokens, (int, float)) and max_tokens > 0 else 32000
+        prompt_max = max(1, win - int(reserve))
+
+    params = {"is_max_mode": 1, "chat_model_mode": 2}
+    params["custom_model"] = {
+        "config_name": model,
+        "display_model_name": model,
+        "use_remote_service": True,
+        "prompt_max_tokens": int(prompt_max),
+        "context_window_size": win,
+        "max_tokens": int(max_tokens) if isinstance(max_tokens, (int, float)) and max_tokens > 0 else 32000,
+        "max_turn": 500,
+    }
+    return params
+
+
+def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
+    """OpenAI 请求体 → SOLO llm_utils_chat 请求体。
+
+    ``model_meta`` 为该模型在模型目录缓存里的元信息（``catalog.cached_model_meta``
+    读取，含 ``prompt_max_tokens`` / ``context_window_tokens`` / ``max_mode``）。
+    传入且模型支持 MAX 模式时，按 ``config.PROXY_TRAE_MAX_MODE`` 策略附加
+    MAX 模式参数（长上下文）；不传则退回纯 dev 模式请求（旧行为）。
+    """
     obj = json.loads(json.dumps(body))
     obj["stream"] = True
     obj["function"] = FUNCTION
@@ -133,6 +223,14 @@ def prepare_body(body: dict) -> dict:
 
     _normalize_tool_choice(obj)
     _normalize_tools(obj)
+
+    # MAX（长上下文）模式参数：模型支持时按策略附加（默认 all）。
+    # 已在 body 里显式指定的 MAX 字段不覆盖（下游客户端可自行控制）。
+    meta = model_meta if isinstance(model_meta, dict) else {}
+    if "is_max_mode" not in obj and "chat_model_mode" not in obj:
+        params = _max_mode_params(model, meta, obj)
+        if params:
+            obj.update(params)
     return obj
 
 
@@ -242,7 +340,19 @@ def fetch_models_sync(account: dict, access_token: str) -> list[dict]:
 
 
 def _parse_models(data) -> list[dict]:
-    """解析 get_detail_param 响应 → [{"id","name"}, ...]。异常抛 UpstreamError。"""
+    """解析 get_detail_param 响应 → [{"id","name",...}, ...]。异常抛 UpstreamError。
+
+    除 ``id`` / ``name`` 外，保留上游下发的窗口与模式能力字段，供
+    ``catalog._context_length_for`` 向下游客户端如实上报上下文窗口
+    （这些字段此前被丢弃，导致 Trae 窗口只能用硬编码兜底值）：
+
+    - ``context_window_tokens``：``{"dev": N}`` / ``{"dev": N, "max": M}``
+      按模式分键的上下文窗口；有 ``max`` 键说明该模型支持 MAX（长上下文）模式。
+    - ``prompt_max_tokens``：``model_detail_list[0]`` 里的实际 prompt 上限
+      （比 context_window 小，留给输出/工具调用；无 MAX 参数时的有效上限）。
+    - ``max_mode``：``display_config.max_mode``，模型是否支持 MAX 模式
+      （客户端据此显示 MAX 开关；开启后按 ``context_window_tokens.max`` 使用）。
+    """
     if not isinstance(data, dict):
         raise UpstreamError(200, "models: unexpected payload")
 
@@ -258,7 +368,27 @@ def _parse_models(data) -> list[dict]:
         name = ""
         if isinstance(display, dict):
             name = str(display.get("display_name") or "").strip()
-        out.append({"id": cid, "name": name})
+
+        entry = {"id": cid, "name": name}
+
+        cw = cfg.get("context_window_tokens")
+        if isinstance(cw, dict):
+            entry["context_window_tokens"] = cw
+        if isinstance(display, dict) and display.get("max_mode") is not None:
+            entry["max_mode"] = bool(display.get("max_mode"))
+
+        details = cfg.get("model_detail_list")
+        if isinstance(details, list) and details:
+            first = details[0]
+            if isinstance(first, dict):
+                pmt = first.get("prompt_max_tokens")
+                if isinstance(pmt, (int, float)) and pmt > 0:
+                    entry["prompt_max_tokens"] = int(pmt)
+                mt = first.get("max_tokens")
+                if isinstance(mt, (int, float)) and mt > 0:
+                    entry["max_tokens"] = int(mt)
+
+        out.append(entry)
     if not out:
         raise UpstreamError(200, "models api returned empty list")
     return out
@@ -296,15 +426,18 @@ def _solose_tool_calls(raw) -> list | None:
     return out or None
 
 
-async def stream_chat(account: dict, body: dict, access_token: str):
+async def stream_chat(account: dict, body: dict, access_token: str,
+                      model_meta: dict | None = None):
     """向上游发起流式请求，yield OpenAI SSE 文本（含结尾 [DONE]）。
+
+    ``model_meta`` 为模型目录缓存里的元信息（可选，用于 MAX 模式参数）。
 
     流内 ``event: error``（额度 4008 / 权益 1005 / 限流 4011 等）的处理：
     - 未输出任何内容前：抛 ``UpstreamError``，由 service 换号重试 + 冷却记日志；
     - 已输出内容后：HTTP 200 已发给下游无法改状态，注入错误事件 + [DONE] 收尾，
       并顺带把账号标记为对应错误（能冷却就冷却，避免继续被选中）。
     """
-    payload = prepare_body(body)
+    payload = prepare_body(body, model_meta)
     uid = str(account.get("uid") or "")
     headers = build_headers(access_token, uid, account.get("_cred"))
 
@@ -395,9 +528,10 @@ def _usage_chunk(cid: str, model: str, usage: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
-    """非流式：聚合 SOLO SSE 为单个 chat.completion。"""
-    payload = prepare_body(body)
+async def collect_chat(account: dict, body: dict, access_token: str,
+                       model_meta: dict | None = None) -> dict:
+    """非流式：聚合 SOLO SSE 为单个 chat.completion（``model_meta`` 同流式）。"""
+    payload = prepare_body(body, model_meta)
     uid = str(account.get("uid") or "")
     headers = build_headers(access_token, uid, account.get("_cred"))
     model = payload.get("config_name") or ""

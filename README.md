@@ -206,9 +206,19 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 规范化：剔除图片生成等非对话模型（`text-to-image` tag），并去掉客户端思考变体后缀
 （`kimi-k3-1` → `kimi-k3`，后端只按基础 ID 路由）。
 
-每个模型都带 `context_length`（上下文窗口 token 数），下游客户端直接按此窗口使用
-即可获得渠道最大上下文：WorkBuddy 透传上游 `maxInputTokens`，Trae / Qoder（及上游未给窗口
-的模型）统一按 1M 开放。
+每个模型都带 `context_length`（上下文窗口 token 数），下游客户端按此窗口使用：
+WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param` 下发的
+`context_window_tokens`**（官方模型 dev 窗口多为 200000、custom_model_1M 系为
+1000000），上游未给时回退 `PROXY_TRAE_CONTEXT_LENGTH`（默认 200000）；
+Qoder 透传上游 `max_input_tokens`，未给窗口时按 1M 开放。
+
+**Trae MAX（长上下文）模式** 默认开启（`PROXY_TRAE_MAX_MODE=all`）：对上游声明
+支持 `max_mode` 的模型，请求会附带 `is_max_mode` / `chat_model_mode` /
+`custom_model` 参数，让上游按长上下文路径处理（上游日志实测声明
+`prompt_max_tokens=936000`）。三个取值：`all`（默认，支持即开）、
+`auto`（仅当估算上下文超过 dev 窗口 ×`PROXY_TRAE_MAX_MODE_RATIO` 时才开，省积分）、
+`off`（关闭，退回 dev 模式）。模型是否支持以模型目录里上游下发的 `max_mode`
+或窗口含 `max` 键为准——对不支持的模型强加该参数会被上游以 4023/4001 拒绝。
 
 「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae / Qoder 分区展示，标注来源：
 

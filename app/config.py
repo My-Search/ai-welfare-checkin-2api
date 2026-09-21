@@ -77,3 +77,32 @@ try:
     PROXY_STREAM_IDLE_TIMEOUT = int(os.environ.get("PROXY_STREAM_IDLE_TIMEOUT", "180"))
 except ValueError:
     PROXY_STREAM_IDLE_TIMEOUT = 180
+
+# 各平台上下文窗口大小（token），下游客户端通过 /v1/models 的 context_length
+# 字段读取此值并按窗口使用上下文。
+# Trae：上游 get_detail_param 会下发真实窗口（官方模型 dev=200000 左右，
+# custom_model_1M 系为 1000000），catalog 优先用它；这里只是**上游没给时**
+# 的兜底值（默认 200000，与官方模型 dev 窗口一致）。
+# WorkBuddy：透传上游 maxInputTokens；Qoder：从 max_input_tokens 取值。
+# 设为 0 表示使用该平台的默认值（catalog.py 内的硬编码兜底）。
+PROXY_TRAE_CONTEXT_LENGTH = int(os.environ.get("PROXY_TRAE_CONTEXT_LENGTH", "200000"))
+PROXY_WORKBUDDY_CONTEXT_LENGTH = int(os.environ.get("PROXY_WORKBUDDY_CONTEXT_LENGTH", "0"))
+PROXY_QODER_CONTEXT_LENGTH = int(os.environ.get("PROXY_QODER_CONTEXT_LENGTH", "0"))
+
+# Trae MAX（长上下文）模式：模型支持时向上游声明，按「长上下文」能力计费，
+# 上下文窗口按模型 MAX 窗口（如 936000）而非 dev 窗口（200000）使用。
+# 实测（2026-09）：携带 MAX 参数的 525K tokens 请求正常返回，裸请求同尺寸
+# 超时/空答，说明该参数确实改变上游的上下文处理路径。
+# all  = 所有支持 MAX 的模型都开（默认；模型自身 max_mode 未声明时不加参数）
+# auto = 仅当请求上下文已超过 dev 窗口时才开（省积分，超长会话才走 MAX）
+# off  = 一律不加 MAX 参数
+PROXY_TRAE_MAX_MODE = os.environ.get("PROXY_TRAE_MAX_MODE", "all").strip().lower()
+if PROXY_TRAE_MAX_MODE not in ("all", "auto", "off"):
+    PROXY_TRAE_MAX_MODE = "all"
+# 判定「已超过 dev 窗口」的阈值系数（auto 模式）：估算 token 数超过
+# dev_window * 该系数 时启用 MAX。低于 1.0 留出估算误差余量。
+try:
+    PROXY_TRAE_MAX_MODE_RATIO = float(
+        os.environ.get("PROXY_TRAE_MAX_MODE_RATIO", "0.9"))
+except ValueError:
+    PROXY_TRAE_MAX_MODE_RATIO = 0.9

@@ -80,8 +80,8 @@ _DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL,
 MODEL_CREATED = 1753600000
 
 # /v1/models 暴露的默认上下文窗口（token）。WorkBuddy 优先透传上游
-# maxInputTokens；Trae SOLO 无可解析来源、且上游未给窗口时统一按 1M 开放，
-# 让下游客户端直接用满渠道上下文。
+# maxInputTokens；Trae SOLO 无可解析来源、且上游未给窗口时按配置值（默认 128K）
+# 开放。超过上游实际能力（～168K）会导致请求被上游拒绝，故不可盲目设大。
 DEFAULT_CONTEXT_LENGTH = 1_000_000
 
 # 动态模型缓存 TTL（对齐 trae2api：成功 1h / 失败 5min 负缓存）
@@ -244,19 +244,71 @@ def model_entries(user_id: str, platform: str) -> dict:
 def _context_length_for(platform: str, model: dict) -> int:
     """取模型上下文窗口（token）。
 
-    - WorkBuddy：优先透传上游 ``maxInputTokens``（动态拉取已解析）；拿不到回默认。
-    - Trae：SOLO 通道无可解析来源，统一回默认（1M 上下文）。
-    - Qoder：dynamic_models 返回的 dict 含 ``max_input_tokens``，直接透传。
+    - Trae：优先用上游 ``get_detail_param`` 下发的 ``context_window_tokens``
+      （``{"dev": N}`` 或 ``{"dev": N, "max": M}``；官方模型实测 dev 多为
+      200000、custom_model_1M 系为 1000000）。有 ``max`` 键且模型被判定支持
+      MAX 模式时取 ``max``（长上下文），否则取 ``dev``。上游没给（静态兜底表）
+      才回 ``config.PROXY_TRAE_CONTEXT_LENGTH``（默认 200000 —— 与上游官方
+      模型的 dev 窗口一致，勿再压回 128K：那会让下游客户端无谓截断）。
+    - WorkBuddy：优先透传上游 ``maxInputTokens``（动态拉取已解析）；拿不到
+      回 ``config.PROXY_WORKBUDDY_CONTEXT_LENGTH``（>0时），否则默认值。
+    - Qoder：dynamic_models 返回的 dict 含 ``max_input_tokens``，直接透传；
+      拿不到回 ``config.PROXY_QODER_CONTEXT_LENGTH``（>0时），否则默认值。
     """
     if platform == WORKBUDDY:
         val = model.get("max_input_tokens") or model.get("maxInputTokens")
         if isinstance(val, (int, float)) and val > 0:
             return int(val)
-    if platform == QODER:
+        if config.PROXY_WORKBUDDY_CONTEXT_LENGTH > 0:
+            return config.PROXY_WORKBUDDY_CONTEXT_LENGTH
+    elif platform == TRAE:
+        cw = model.get("context_window_tokens")
+        if isinstance(cw, dict):
+            val = _pick_trae_window(cw, model)
+            if val > 0:
+                return val
+        if config.PROXY_TRAE_CONTEXT_LENGTH > 0:
+            return config.PROXY_TRAE_CONTEXT_LENGTH
+    elif platform == QODER:
         val = model.get("max_input_tokens")
         if isinstance(val, (int, float)) and val > 0:
             return int(val)
+        if config.PROXY_QODER_CONTEXT_LENGTH > 0:
+            return config.PROXY_QODER_CONTEXT_LENGTH
     return DEFAULT_CONTEXT_LENGTH
+
+
+def _pick_trae_window(cw: dict, model: dict | None = None) -> int:
+    """从 ``context_window_tokens`` 里选窗口：优先 MAX（支持时），否则 dev。
+
+    字段语义对齐 Trae 客户端：开关打开且模型支持 MAX 时用 ``max`` 键，
+    否则用 ``dev`` 键。缺少所选键时回退另一个键上的有效数值。
+    """
+    supports_max = bool((model or {}).get("max_mode")) or "max" in cw
+    order = ("max", "dev") if supports_max else ("dev", "max")
+    for key in order:
+        val = cw.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    return 0
+
+
+def cached_model_meta(user_id: str, platform: str, model_id: str) -> dict:
+    """读取缓存里的模型元信息（**不打网络**，冷缓存返回 {}）。
+
+    供请求路径使用：``prepare_body`` 需要模型的 ``prompt_max_tokens`` /
+    窗口信息来拼 MAX 模式参数。动态拉取是同步阻塞的，绝不能在事件循环里
+    为它触发网络请求，故这里只读缓存。
+    """
+    key = _cache_key(user_id, platform)
+    with _cache_lock:
+        cached = _dynamic.get(key)
+        if not cached:
+            return {}
+        for m in cached.get("models") or []:
+            if str(m.get("id")) == model_id:
+                return dict(m)
+    return {}
 
 
 def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
