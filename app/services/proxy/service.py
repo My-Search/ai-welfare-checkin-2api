@@ -13,7 +13,7 @@ from fastapi.concurrency import run_in_threadpool
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
-from . import catalog, codebuddy, pool, trae_solo, trae_work
+from . import catalog, codebuddy, pool, trae_solo, trae_work, zen_chat
 
 # 单次请求的最大尝试次数（双通道下同一账号可各试一次 solo/work，
 # 3 个账号 × 最多 2 通道也兜得住）
@@ -28,7 +28,8 @@ class ProxyError(Exception):
         super().__init__(message)
 
 
-MODULES = {"workbuddy": codebuddy, "trae": trae_solo}
+MODULES = {"workbuddy": codebuddy, "trae": trae_solo,
+           "opencode-zen": zen_chat}
 
 
 def _module_for(account: dict):
@@ -79,17 +80,23 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
     """
     module = _module_for(account)
     channel = _channel_of(account)
-    try:
-        # _prepare_account 里 ensure_token 可能触发同步 token 刷新（urllib，
-        # 上游超时长）：放线程池，避免阻塞事件循环影响其它所有请求。
-        client, token = await run_in_threadpool(_prepare_account, account)
-    except ProxyError as e:
-        pool.note_error(account["id"], pool.ERR_SESSION_DEAD, channel=channel)
-        return {"ok": False, "kind": pool.ERR_SESSION_DEAD, "error": e.message,
-                "status": 401}
+    if account.get("_virtual"):
+        # 无账号平台（OpenCode Zen）：无凭证可备，zen_chat 自行注入指纹，
+        # 跳过 _prepare_account（make_client 会因 CLIENTS 无该平台而炸）。
+        client, token = None, ""
+    else:
+        try:
+            # _prepare_account 里 ensure_token 可能触发同步 token 刷新（urllib，
+            # 上游超时长）：放线程池，避免阻塞事件循环影响其它所有请求。
+            client, token = await run_in_threadpool(_prepare_account, account)
+        except ProxyError as e:
+            pool.note_error(account["id"], pool.ERR_SESSION_DEAD, channel=channel)
+            return {"ok": False, "kind": pool.ERR_SESSION_DEAD, "error": e.message,
+                    "status": 401}
 
     # 供 trae_solo / trae_work 读取稳定设备指纹
-    account["_cred"] = client.cred
+    if client is not None:
+        account["_cred"] = client.cred
 
     try:
         # 仅 trae_solo 接受 model_meta（MAX 模式参数依赖它）；其余模块签名不变
@@ -105,6 +112,10 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         return {"ok": True, "stream": _empty_stream()}
     except module.UpstreamError as e:
         kind = pool.classify(e.status, e.body)
+        if account.get("_virtual") and kind == pool.ERR_SESSION_DEAD:
+            # 无账号平台无登录态：403 是指纹校验失败（上游策略变化），
+            # 按限流短冷却重试；对客户端报 429 而非 account_expired。
+            kind = pool.ERR_SOFT_RATE
         pool.note_error(account["id"], kind, channel=channel)
         return {"ok": False, "kind": kind, "error": _short(e.body),
                 "status": e.status if e.status >= 400 else 502}

@@ -21,6 +21,7 @@ from . import trae_solo
 
 WORKBUDDY = "workbuddy"
 TRAE = "trae"
+ZEN = "opencode-zen"   # 无账号平台：免费层按客户端指纹校验，不走账号池（见 pool.VIRTUAL_ACCOUNTS）
 
 PLATFORM_ALIASES = {
     "workbuddy": WORKBUDDY,
@@ -29,12 +30,16 @@ PLATFORM_ALIASES = {
     "cbcn": WORKBUDDY,
     "trae": TRAE,
     "trae-work": TRAE,
+    "opencode-zen": ZEN,
+    "zen": ZEN,
+    "opencode": ZEN,
 }
 
-PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae"}
+PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae",
+                   ZEN: "OpenCode Zen"}
 
 # 全部平台（/v1/models、目录快照、管理页遍历的唯一来源）
-ALL_PLATFORMS = (WORKBUDDY, TRAE)
+ALL_PLATFORMS = (WORKBUDDY, TRAE, ZEN)
 
 # WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
@@ -56,8 +61,22 @@ TRAE_MODELS = [
 
 TRAE_DEFAULT_MODEL = "glm-5.2"
 
-_STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, TRAE: TRAE_MODELS}
-_DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL}
+# OpenCode Zen 静态兜底表（动态拉取失败时的回退）。来源：2026-09 实测
+# GET https://opencode.ai/zen/v1/models 的 ``*-free`` 子集（全表 76 个模型，
+# 免费层只放行这 9 个）。模型名透传，上游上新不改表也能直接调用。
+ZEN_MODELS = [
+    "mimo-v2.6-flash-free", "mimo-v2.5-free", "deepseek-v4-flash-free",
+    "jev-1.13-free", "ling-3.0-flash-fin-free", "nemotron-3-ultra-free",
+    "nemotron-3.5-lightning-free", "muse-spark-1.2-contributor-free",
+    "muse-spark-1.3-contributor-free",
+]
+
+ZEN_DEFAULT_MODEL = "mimo-v2.6-flash-free"
+
+_STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, TRAE: TRAE_MODELS,
+                  ZEN: ZEN_MODELS}
+_DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL,
+                   ZEN: ZEN_DEFAULT_MODEL}
 
 MODEL_CREATED = 1753600000
 
@@ -71,7 +90,9 @@ DYNAMIC_TTL = 3600
 FAIL_COOLDOWN = 300
 
 # 实际接入动态拉取的平台。
-DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE)
+# OpenCode Zen 无需账号：`_fetch_dynamic` 对它特判直调 zen_chat.fetch_models()
+# （GET /zen/v1/models 只需 UA），不走 pool.pick 选号。
+DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE, ZEN)
 
 _cache_lock = threading.Lock()
 # (user_id, platform) -> {"models": [...], "fetched": ts}
@@ -138,7 +159,18 @@ def _fetch_dynamic(platform: str, user_id: str) -> tuple[list[dict], str]:
 
     返回 ``(models, error)``：成功时 error 为空；全部失败时返回
     ``([], 原因)``，原因用于在管理页展示（区分「未拉取」与「拉取失败」）。
+
+    OpenCode Zen 特判：无账号平台，不选号，直调 zen_chat.fetch_models()
+    （同步 HTTP，放线程池的约定由调用方 catalog.dynamic_models 的调用链保证）。
     """
+    if platform == ZEN:
+        from . import zen_chat
+        try:
+            models = zen_chat.fetch_models()
+            return (models, "") if models else ([], "上游未返回免费模型")
+        except Exception as e:
+            return [], f"{type(e).__name__}: {str(e)[:160]}"
+
     from . import pool       # 延迟导入，避免与 pool 的循环依赖
     from ..checkin_service import make_client
 
@@ -233,6 +265,9 @@ def _context_length_for(platform: str, model: dict) -> int:
       模型的 dev 窗口一致，勿再压回 128K：那会让下游客户端无谓截断）。
     - WorkBuddy：优先透传上游 ``maxInputTokens``（动态拉取已解析）；拿不到
       回 ``config.PROXY_WORKBUDDY_CONTEXT_LENGTH``（>0时），否则默认值。
+    - OpenCode Zen：上游清单无窗口字段，回 ``config.PROXY_ZEN_CONTEXT_LENGTH``
+      （默认 131072 保守值：低估只让下游提前截断，虚高会被上游拒），
+      设 0 才退回 ``DEFAULT_CONTEXT_LENGTH``。
     """
     if platform == WORKBUDDY:
         val = model.get("max_input_tokens") or model.get("maxInputTokens")
@@ -248,6 +283,10 @@ def _context_length_for(platform: str, model: dict) -> int:
                 return val
         if config.PROXY_TRAE_CONTEXT_LENGTH > 0:
             return config.PROXY_TRAE_CONTEXT_LENGTH
+    elif platform == ZEN:
+        # 上游清单无窗口字段：保守配置值（默认 128K），0 才退回 DEFAULT
+        if config.PROXY_ZEN_CONTEXT_LENGTH > 0:
+            return config.PROXY_ZEN_CONTEXT_LENGTH
     return DEFAULT_CONTEXT_LENGTH
 
 

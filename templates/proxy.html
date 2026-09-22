@@ -13,7 +13,7 @@
   <h3>{{ icon('zap') }} 接入说明</h3>
   <p class="muted">
     将本系统账号反代为 <strong>OpenAI 兼容 API</strong>，可直接接入 Cline / Cursor / Continue 等工具。
-    模型名格式为 <code>平台/模型</code>，例如 <code>workbuddy/glm-5.2</code>、<code>trae/DeepSeek-V4-Pro</code>。
+    模型名格式为 <code>平台/模型</code>，例如 <code>workbuddy/glm-5.2</code>、<code>trae/DeepSeek-V4-Pro</code>、<code>opencode-zen/mimo-v2.6-flash-free</code>。
   </p>
   <div class="proxy-endpoint">
     <div class="proxy-endpoint-row">
@@ -49,7 +49,9 @@
   </div>
   <p class="muted">
     反代模型名格式为 <code>平台/模型</code>，可直接填入客户端。
-    WorkBuddy / Trae <strong>从账号实时拉取</strong>可用模型，拉取失败或尚未拉取时回退默认列表。
+    WorkBuddy / Trae <strong>从账号实时拉取</strong>可用模型，拉取失败或尚未拉取时回退默认列表；
+    OpenCode Zen <strong>无需添加账号</strong>（免费层按客户端指纹校验，由本系统代为注入），
+    清单实时拉取上游 <code>*-free</code> 模型，失败回退默认表。
   </p>
   <div id="model-catalog" class="model-catalog">
     <div class="muted"><span class="spinner spinner-sm"></span> 加载中…</div>

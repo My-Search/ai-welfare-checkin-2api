@@ -146,7 +146,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | GET/POST | `/api/apikeys` | 反代 API Key 列表/创建（仅本人 Key；创建时 `key` 可选，留空自动生成） |
 | PATCH/DELETE | `/api/apikeys/{id}` | Key 启停/改名/删除 |
 | GET/DELETE | `/api/proxy/logs` | 反代调用日志查询/清空 |
-| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新动态模型，仅 WorkBuddy/Trae） |
+| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新动态模型，WorkBuddy/Trae/OpenCode Zen） |
 | GET | `/api/backup/export` | 导出 JSON 备份（仅本人数据，兼容 9router 格式） |
 | POST | `/api/backup/import` | 导入 JSON 备份（写入本人名下） |
 
@@ -165,12 +165,19 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 
 ### 模型列表（`/v1/models`）
 
-模型名统一为 `平台/模型`（如 `trae/glm-5.2`）。**WorkBuddy 与 Trae 支持动态拉取**账号真实可用模型，失败时回退内置默认表：
+模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`opencode-zen/mimo-v2.6-flash-free`）。
+**WorkBuddy、Trae、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
 
 | 平台 | 动态来源 | 说明 |
 |---|---|---|
 | WorkBuddy | `GET copilot.tencent.com/v2/enterprises/personal/models` | Bearer 鉴权 + IDE 头，返回含 `supportsImages` / `maxInputTokens` 等能力字段 |
 | Trae | `POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param` | 解析 `config_info_list[].config_name` |
+| OpenCode Zen | `GET opencode.ai/zen/v1/models` | **无需账号**，实时拉取上游全部模型后只保留 `*-free`（免费层仅放行这些）；无 `context_length` 字段，按 `PROXY_ZEN_CONTEXT_LENGTH`（默认 128K 保守值）公告窗口 |
+
+> **OpenCode Zen 是无账号平台**：不走账号池（`pool.VIRTUAL_ACCOUNTS` 虚拟账号）、
+> 不出现在账号树/签到/额度/备份，调用时自行注入免费层指纹（UA/`x-opencode-session`/
+> 强制流式/`tools` 四件套），缺一即 403 `FreeTierError`。校验条件与收紧风险见
+> `后续维护参考.md` 第 6 节。
 
 **缓存策略**（对齐 trae2api）：
 

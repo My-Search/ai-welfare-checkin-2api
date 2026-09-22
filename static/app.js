@@ -1,6 +1,8 @@
 /* AI福利自动签到系统 前端逻辑 */
-const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae" };
-/* 分组根目录 / 额度统计等处的平台展示顺序 */
+const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae", "opencode-zen": "OpenCode Zen" };
+/* 分组根目录 / 额度统计等处的平台展示顺序。
+   opencode-zen 是无账号平台（免费层按指纹校验，不能添加账号），
+   故刻意不进本列表——避免出现「OpenCode Zen 根目录」和添加账号入口。 */
 const PLATFORM_ORDER = ["workbuddy", "trae"];
 
 /** 静态资源 URL 带版本号破缓存（window.STATIC_VER 由模板注入；缺省则原样返回） */
@@ -11,10 +13,12 @@ function logoUrl(path, key) {
 
 /* 平台 logo：
    - WorkBuddy：复用统计块水印同款官方字形（stat-workbuddy，品牌蓝实心渲染）；
-   - Trae：深色底官方 logo 文件（static/logos/trae.svg，带版本号破 CDN 缓存）。
+   - Trae：深色底官方 logo 文件（static/logos/trae.svg，带版本号破 CDN 缓存）；
+   - OpenCode Zen：深框浅芯 logo 文件（static/logos/opencode.svg，同带版本号）。
    未知平台回退到通用分组图标。 */
 const PLATFORM_LOGO = {
   trae: logoUrl("/static/logos/trae.svg", "trae"),
+  "opencode-zen": logoUrl("/static/logos/opencode.svg", "opencode-zen"),
 };
 const PLATFORM_GLYPH = {
   workbuddy: "stat-workbuddy",

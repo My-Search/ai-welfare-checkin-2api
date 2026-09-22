@@ -87,6 +87,10 @@ except ValueError:
 # 设为 0 表示使用该平台的默认值（catalog.py 内的硬编码兜底）。
 PROXY_TRAE_CONTEXT_LENGTH = int(os.environ.get("PROXY_TRAE_CONTEXT_LENGTH", "200000"))
 PROXY_WORKBUDDY_CONTEXT_LENGTH = int(os.environ.get("PROXY_WORKBUDDY_CONTEXT_LENGTH", "0"))
+# OpenCode Zen：上游清单不下发窗口字段，按保守值公告（128K）——低估只让下游
+# 提前截断，虚高会让客户端塞爆被上游拒。确认真实窗口后用环境变量覆盖；
+# 设 0 退回 catalog.DEFAULT_CONTEXT_LENGTH（1M，不推荐）。
+PROXY_ZEN_CONTEXT_LENGTH = int(os.environ.get("PROXY_ZEN_CONTEXT_LENGTH", "131072"))
 
 # Trae MAX（长上下文）模式：模型支持时向上游声明，按「长上下文」能力计费，
 # 上下文窗口按模型 MAX 窗口（如 936000）而非 dev 窗口（200000）使用。

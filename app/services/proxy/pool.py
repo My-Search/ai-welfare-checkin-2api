@@ -50,6 +50,25 @@ CH_SOLO = "solo"
 CH_WORK = "work"
 _CHANNELS = (CH_SOLO, CH_WORK)
 
+# 无账号平台（OpenCode Zen）：上游按客户端指纹校验放行免费模型，不需要也不
+# 允许添加账号（accounts_router 不收该平台）。选号时返回这里的虚拟模板，冷却
+# 状态仍按虚拟 id 记录在 _entries，与普通账号同一套状态机。
+# id 前缀 ``virtual:`` 是「非真实账号」的判据：note_error 对它禁用登录失效
+# （403 指纹变化会被 classify 成 session_dead，禁用会永久卡死唯一通道）。
+VIRTUAL_ACCOUNTS: dict[str, dict] = {
+    "opencode-zen": {
+        "id": "virtual:opencode-zen",
+        "platform": "opencode-zen",
+        "name": "OpenCode Zen",
+        "enabled": 1,
+        "proxy_enabled": 1,
+        "credentials": "{}",
+        "quota_json": "",
+        "_virtual": True,
+        "_channel": CH_SOLO,
+    },
+}
+
 _lock = threading.Lock()
 _entries: dict[str, dict] = {}        # 默认通道（solo / WorkBuddy）状态
 _work_entries: dict[str, dict] = {}   # Trae Work 通道状态（仅 work 通道用过才有）
@@ -186,6 +205,26 @@ def _candidates(platform: str, user_id: str) -> list[dict]:
     return out
 
 
+def _virtual_pick(platform: str, user_id: str, exclude: set,
+                  ignore_cooldown: bool) -> dict | None:
+    """无账号平台的「选号」：返回虚拟账号模板（冷却态仍生效）。"""
+    tmpl = VIRTUAL_ACCOUNTS[platform]
+    if tmpl["id"] in exclude:
+        return None
+    now = time.time()
+    with _lock:
+        e = _entry(tmpl["id"], CH_SOLO)
+        if ignore_cooldown:
+            if e["disabled"]:
+                return None
+        elif not _healthy(e, now):
+            return None
+        e["last_used"] = now
+    acc = dict(tmpl)
+    acc["user_id"] = user_id
+    return acc
+
+
 def pick(platform: str, session_key: str = "", user_id: str = "",
          exclude: set | None = None, ignore_cooldown: bool = False,
          prefer_channel: str = "") -> dict | None:
@@ -202,6 +241,9 @@ def pick(platform: str, session_key: str = "", user_id: str = "",
     if not user_id:
         return None
     exclude = exclude or set()
+    if platform in VIRTUAL_ACCOUNTS:
+        # 无账号平台：不查库，直接返回虚拟账号（仍尊重 exclude/冷却）
+        return _virtual_pick(platform, user_id, exclude, ignore_cooldown)
     now = time.time()
     with _lock:
         cands = []
@@ -304,6 +346,16 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO) -> None:
     """
     if not kind or kind == ERR_NONE:
         return
+    if aid.startswith("virtual:"):
+        # 无账号平台（虚拟账号）特判：全站共享唯一通道，冷却打击面是整个平台。
+        if kind == ERR_SESSION_DEAD:
+            # 没有登录态可失效：403 是上游指纹/校验策略变化，
+            # 禁用会永久卡死唯一通道，降级为短冷却等上游策略恢复。
+            kind = ERR_SOFT_RATE
+        elif kind in (ERR_NOT_FOUND, ERR_CLIENT):
+            # 请求本身的问题（模型名拼错/参数错误）：换「账号」无意义，
+            # 真实账号这里冷却单个账号，虚拟账号会误伤全站，直接不冷却。
+            return
     if kind == ERR_SESSION_DEAD:
         with _lock:
             e = _entry(aid, channel)
@@ -312,9 +364,14 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO) -> None:
         note_session_dead(aid)
         return
     if kind == ERR_PLAN_LIMIT:
-        # 锁外读库（db 有自己的锁），按通道判断快照是否仍有余额
-        acct = db.get_account_by_id(aid)
-        has_balance = acct is not None and balance_for(acct, channel) > 0
+        if aid.startswith("virtual:"):
+            # 虚拟账号不在 accounts 表、无快照可查：按「仍有余额」走短冷却，
+            # 否则会落到 6h 长冷却、把全站唯一通道冻结一整个下午。
+            has_balance = True
+        else:
+            # 锁外读库（db 有自己的锁），按通道判断快照是否仍有余额
+            acct = db.get_account_by_id(aid)
+            has_balance = acct is not None and balance_for(acct, channel) > 0
     now = time.time()
     with _lock:
         e = _entry(aid, channel)
@@ -379,8 +436,23 @@ def blocking_reason(platform: str, user_id: str,
     - 所有候选都在冷却：取优先级最高的类别（权益不足 > 限流 > 连续错误），
       让「额度用尽」返回 429 而不是笼统的 502。类别从 solo / work 两通道合并。
     - 无候选（未启用/未勾选反代）或全部登录失效：返回 ``""``（由调用方给通用错误）。
+    - 无账号平台（VIRTUAL_ACCOUNTS）：候选不在库里，直接读虚拟账号的状态条目。
     """
     exclude = exclude or set()
+    if platform in VIRTUAL_ACCOUNTS:
+        with _lock:
+            e = _entries.get(VIRTUAL_ACCOUNTS[platform]["id"])
+            if e is None:
+                return ""
+            # 按 kind 判定（与下方真实账号分支同语义）：连续错误等其它冷却
+            # 返回 ERR_NONE → 调用方给通用 502，不要一律误报成限流 429。
+            if e.get("kind") == ERR_PLAN_LIMIT:
+                return ERR_PLAN_LIMIT
+            if e.get("kind") == ERR_SOFT_RATE:
+                return ERR_SOFT_RATE
+            if e.get("disabled"):
+                return ERR_SESSION_DEAD
+            return ERR_NONE if e.get("kind") else ""
     with _lock:
         cands = [a for a in _candidates(platform, user_id) if a["id"] not in exclude]
         if not cands:

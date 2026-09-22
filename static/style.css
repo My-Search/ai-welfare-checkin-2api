@@ -390,6 +390,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .tag { border-radius: 10px; padding: 2px 9px; font-size: 12px; }
 .tag.workbuddy { background: #e8f0ff; color: var(--workbuddy); }
 .tag.trae { background: #f3e8ff; color: #9333ea; }  /* 偏品红的深紫，与 WorkBuddy 蓝拉开色相距离，也避开红/绿/黄状态色 */
+.tag.opencode-zen { background: #eceff2; color: #3d4650; }  /* OpenCode Zen：中性深灰，避开三平台色与状态色 */
 .tag.ok { background: #e5f7eb; color: var(--ok); }
 .tag.fail { background: #fdecec; color: var(--err); }
 /* 最近调用：失败原因直接拼在标签里，超长时省略号截断，完整原因看悬停提示 */

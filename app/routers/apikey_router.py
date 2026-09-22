@@ -113,8 +113,12 @@ async def proxy_reset_account(aid: str, user=Depends(require_user)):
 
     登录失效的账号应在重新授权后调用；若凭证确实已过期，恢复后
     下次上游 401 会再次禁用。
+
+    无账号平台的虚拟账号（``virtual:*``，如 opencode-zen）不在 accounts 表里、
+    冷却状态全站共享：放行其 id，否则文档承诺的 429 兜底恢复入口会 404。
     """
-    if not db.get_account(aid, user["id"]):
+    is_virtual = any(v["id"] == aid for v in pool.VIRTUAL_ACCOUNTS.values())
+    if not is_virtual and not db.get_account(aid, user["id"]):
         raise HTTPException(404, "账号不存在")
     changed = pool.reset(aid)
     return {"ok": True, "changed": changed}
