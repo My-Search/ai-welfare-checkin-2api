@@ -5,8 +5,9 @@ SSE，但免费层（``*-free`` 模型）有**客户端指纹校验**，缺任�
 ``FreeTierError``。校验条件（参考 OpenCode-Zen-free-api 的 zen_relay/zen_check
 消融实测，2026-09 复测仍有效）：
 
-1. ``User-Agent: opencode/1.18.13``（必须 opencode 且 ≥1.18，**大小写不敏感**
-   ——ablate 实测 ``OpenCode/1.18.13`` 放行；1.17 → 426 而非 403）；
+1. ``User-Agent`` 必须 ``opencode`` 且版本 **≥1.18**（**大小写不敏感**
+   ——ablate 实测 ``OpenCode/1.18.13`` 放行；1.17 → 426 而非 403；带
+   ``ai-sdk``/``runtime`` 后缀的完整官方 UA 同样放行）；
 2. ``x-opencode-session: ses_<12hex><14hex>``（必须 ``ses_`` + 26 位，UUID 格式被拒）；
 3. 请求体 ``stream: true``（false 被 403）；
 4. 请求体 ``tools`` 必须含 ``bash/glob/grep/read`` 四件套（缺一即 403）。
@@ -26,7 +27,9 @@ from . import http
 
 CHAT_URL = "https://opencode.ai/zen/v1/chat/completions"
 MODELS_URL = "https://opencode.ai/zen/v1/models"
-UA = "opencode/1.18.13"  # 必须 ≥1.18；改版本号前先跑 .verify/zen 确认上游未收紧
+UA = "opencode/1.18.18 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"
+# 完整官方 UA（对齐 dsh-opencode-zen 实测 429 更少）；版本必须 ≥1.18，
+# 改版本号前先跑 .verify/zen 确认上游未收紧
 
 # 免费层强制要求的四件套（参数名逐个对齐 zen_relay，缺一即 403）
 FOUR_TOOLS = [
