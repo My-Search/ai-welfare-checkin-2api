@@ -13,7 +13,7 @@ from fastapi.concurrency import run_in_threadpool
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
-from . import catalog, codebuddy, pool, trae_solo, trae_work, zen_chat
+from . import catalog, codebuddy, pool, qoder_chat, trae_solo, trae_work, zen_chat
 
 # 单次请求的最大尝试次数（双通道下同一账号可各试一次 solo/work，
 # 3 个账号 × 最多 2 通道也兜得住）
@@ -29,7 +29,7 @@ class ProxyError(Exception):
 
 
 MODULES = {"workbuddy": codebuddy, "trae": trae_solo,
-           "opencode-zen": zen_chat}
+           "qoder": qoder_chat, "opencode-zen": zen_chat}
 
 
 def _module_for(account: dict):
@@ -61,13 +61,16 @@ def _prepare_account(account: dict):
     """构造客户端并确保 token 可用，返回 (client, access_token)。
 
     失败抛 ProxyError（session_dead）。
+
+    ``access_token`` 取 ``client.primary_token()``：多数平台为 accessToken，
+    Qoder 则为 deviceToken（由各自客户端实现返回）。
     """
     client = make_client(account)
     if not client.ensure_token():
         raise ProxyError("账号登录已失效", status=401, code="account_expired")
-    token = client.cred.get("accessToken", "")
+    token = client.primary_token()
     if not token:
-        raise ProxyError("账号缺少 accessToken", status=401, code="account_expired")
+        raise ProxyError("账号缺少鉴权 token", status=401, code="account_expired")
     return client, token
 
 

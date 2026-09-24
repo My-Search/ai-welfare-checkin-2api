@@ -507,6 +507,10 @@ def classify(status: int, body: str = "") -> str:
             or "insufficient" in lower
             or "额度已用尽" in body or "额度不足" in body):
         return ERR_PLAN_LIMIT
+    # Qoder 业务侧额度不足（cosy 信封 body 内的文案）
+    if ("credit" in lower and ("insufficient" in lower or "not enough" in lower)
+            or "积分不足" in body or "余额不足" in body):
+        return ERR_PLAN_LIMIT
     if status in (401, 403):
         return ERR_SESSION_DEAD
     if status == 429:

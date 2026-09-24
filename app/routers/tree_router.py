@@ -22,12 +22,22 @@ from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "trae")
+PLATFORMS = ("workbuddy", "trae", "qoder")
 
 
 def _assert_platform(platform: str) -> None:
     if platform not in PLATFORMS:
-        raise HTTPException(400, f"不支持的平台: {platform}（仅支持 workbuddy/trae）")
+        raise HTTPException(400, f"不支持的平台: {platform}（仅支持 {'/'.join(PLATFORMS)}）")
+
+
+def _cred_of(account: dict) -> dict:
+    """解析账号 credentials JSON；异常返回空 dict。"""
+    import json
+    try:
+        cred = json.loads(account.get("credentials") or "{}")
+        return cred if isinstance(cred, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 def _group_children_map(user_id: str) -> dict:
@@ -62,6 +72,10 @@ def _account_view(a: dict) -> dict:
         full_id = device_id_of(a)
         view["device_id"] = full_id
         view["device_id_masked"] = mask_device_id(full_id)
+    elif a["platform"] == "qoder":
+        # Qoder 无设备号概念：展示 device token 掩码，便于识别凭证状态
+        from ..clients.qoder_client import device_token_of, mask_token
+        view["token_masked"] = mask_token(device_token_of(_cred_of(a)))
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
     view["proxy"] = proxy_pool.account_state(a["id"])
     view.update(quota_service.account_quota_view(a))

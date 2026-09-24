@@ -1,8 +1,8 @@
-# Web Auto Checkin — WorkBuddy / Trae 自动签到平台
+# Web Auto Checkin — WorkBuddy / Trae / Qoder 自动签到平台
 
 参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**：在网页上完成
-WorkBuddy（腾讯 CodeBuddy 国内版）、Trae（字节 Trae Work 国内版）的 OAuth 授权添加、
-树状分组管理、手动/定时自动签到。
+WorkBuddy（腾讯 CodeBuddy 国内版）、Trae（字节 Trae Work 国内版）、Qoder（qoder.com.cn 国内版）
+的 OAuth 授权添加、树状分组管理、手动/定时自动签到。
 
 > ⚠️ 第三方逆向接口，与官方无关，可能违反服务条款，接口随时可能失效。请自行评估风险。
 
@@ -15,7 +15,8 @@ WorkBuddy（腾讯 CodeBuddy 国内版）、Trae（字节 Trae Work 国内版）
 - **OAuth 添加账号**：
   - WorkBuddy：设备授权流程（服务端轮询腾讯 SSO 授权状态）
   - Trae：浏览器回调流程（trae.cn 登录后跳转回本服务，自动 ExchangeToken）
-- **树状管理**：平台根（WorkBuddy / Trae）→ 任意层级分组 → 账号
+  - Qoder：设备授权流程（PKCE，服务端轮询 `deviceToken/poll`），也支持直接粘贴 PAT
+- **树状管理**：平台根（WorkBuddy / Trae / Qoder）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除
 - **签到执行**：手动单号/全部签到；内置每日定时调度（cron，默认每天 09:05，随机偏移
@@ -51,15 +52,16 @@ web-checkin/
 │   ├── update.sql             # 数据库结构变更账本（-- VERSION:x.y.z 分块，改表只加块）
 │   ├── main.py                # FastAPI 装配
 │   ├── core/                  # 密码哈希/会话/SECRET_KEY
-│   ├── clients/               # WorkBuddy/Trae 客户端（签到/刷新/额度/设备指纹/PKCE）
-│   │   ├── credit_parse.py    # 额度响应解析（WorkBuddy / Trae 统一结构）
-│   │   └── trae_device.py     # Trae 设备指纹确定性派生
-│   ├── routers/               # auth/tree/accounts/oauth/checkin/quota/apikey/proxy 路由
+│   ├── clients/               # WorkBuddy/Trae/Qoder 客户端（签到/刷新/额度/设备指纹/PKCE）
+│   │   ├── credit_parse.py    # 额度响应解析（WorkBuddy / Trae / Qoder 统一结构）
+│   │   ├── trae_device.py     # Trae 设备指纹确定性派生
+│   │   └── qoder/             # Qoder cosy 签名协议（cosy/transport/fingerprint/oauth/region + baseprompt.json）
+│   ├── routers/               # auth/tree/accounts/oauth/qoder_oauth/checkin/quota/apikey/proxy 路由
 │   └── services/
 │       ├── checkin_service.py # 签到执行
 │       ├── quota_service.py   # 额度刷新与汇总
 │       ├── scheduler.py       # cron 调度线程 + token 保活巡检（含禁用账号）
-│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work）
+│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work/qoder_chat）
 ├── templates/                 # 登录/仪表盘/额度/反代/日志/设置
 ├── static/                    # style.css / app.js
 ├── data/                      # SQLite 数据库 + SECRET_KEY（挂载卷）
@@ -96,9 +98,10 @@ docker compose up -d --build
 | `DB_PATH` | `/app/data/checkin.db` | SQLite 路径 |
 | `PROXY_ENABLED` | `true` | 是否启用 `/v1` 反代接口 |
 | `PROXY_REQUIRE_KEY` | `true` | 是否强制校验 sk- API Key（本机调试可设 `false`，但请求仍需带 Key 以确定账号归属） |
-| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`） |
+| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`/`qoder`） |
 | `PROXY_TIMEOUT` | `120` | 反代上游短请求超时（秒） |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `180` | 流式请求的**空闲读超时**（秒）：不限制整条流的时长，只限制两个数据块之间的等待；上游返回 200 后静默（网关黑洞/内容过滤挂起）时按此中断，避免请求永久挂起。`0` 表示不限制 |
+| `PROXY_QODER_CONTEXT_LENGTH` | `200000` | Qoder 上游未下发 `context_config.token_count` 时的兜底上下文窗口（token）；动态拉取优先用上游真实值 |
 | `TOKEN_KEEPALIVE_HOURS` | `6` | Token 保活巡检间隔（小时）：遍历**全部账号（含禁用）**，accessToken 临期（24h 内）才用 refreshToken 换新并落库；`0` 关闭巡检 |
 | `LOG_RETENTION_DAYS` | `1` | 日志保留天数默认值：超过保留期的签到日志与反代调用日志由后台每 30 分钟自动清理。仅是**未在网页设置过的用户**的默认值，每个用户可在「设置 → 日志清理」独立修改；`0` 永不清理 |
 
@@ -120,6 +123,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 - **WorkBuddy**：`POST copilot.tencent.com/v2/plugin/auth/state` 发起 → 浏览器腾讯 SSO 登录 → 服务端轮询 `/v2/plugin/auth/token`；签到 `POST www.codebuddy.cn/v2/billing/meter/daily-checkin`（Bearer 鉴权）；刷新 `/v2/plugin/auth/token/refresh`
 - **Trae**：Trae 授权页会校验 `auth_callback_url`，**必须**使用官方回调 `http://127.0.0.1:18080/authorize`（自定义回调地址会让授权页报「网络错误」）。应用内嵌了与 `login.py` 一致的 18080 回调服务：用户登录成功 → 平台跳转本机 18080 → 服务端捕获参数并用 `ExchangeToken` 换 accessToken → 前端轮询完成添加。**Docker 部署必须映射 `18080:18080`**，且用户浏览器要能访问宿主机的 18080（本机/局域网部署默认满足）
 - 签到 `POST api.trae.cn/trae/api/v2/ug/checkin_credits/claim`（Cloud-IDE-JWT + `x-device-id` 设备去重，服务端限流 9074 自动重试 3 次）
+- **Qoder**（qoder.com.cn 国内版）：OAuth 设备授权（PKCE，`challenge_method=S256`）→ 服务端轮询 `openapi.qoder.com.cn/api/v1/deviceToken/poll` 拿 device token → `/api/v1/userinfo` 补 uid/name，也支持直接粘贴 PAT（`POST /algo/api/v3/user/jobToken` 交换）。签到走 `GET /sash/api/v1/me/campaigns` → `POST .../campaigns/{id}/claim`（仅需 device token + `cosy-clienttype: 10`，无需签名），每日 100 Credits。**额度**走普通 Bearer `GET openapi.qoder.com.cn/api/v2/quota/usage`（+ `/api/v2/user/plan`）；**模型清单/反代**走 **cosy 签名协议**（RSA+AES 会话密钥，`Authorization: Bearer COSY.<payload>.<md5sig>`，自定义 base64 编码），设备指纹按 uid 稳定派生。反代为**强制流式 SSE 信封**（`{body, statusCodeValue}`），请求体基于 `clients/qoder/baseprompt.json` 模板（含 Qoder 系统提示与工具定义）动态填充
+  - ⚠️ **两条鉴权链路务必区分**（实测 2026-09）：`openapi.qoder.com.cn` 下的 userinfo / plan / quota 与签到 `/sash/*` 只认**普通 `Authorization: Bearer <deviceToken>`**；`gateway.qoder.com.cn/algo` 下的模型清单 / 聊天 / jobToken 必须用 **cosy 签名**。给前者加 cosy 签名会 `401 TOKEN_INVALID`，给后者用普通 Bearer 会 `403 Signature invalid`
+  - Qoder device token **无刷新端点、有效期至 9999 年**（`drt-` refreshToken 提交 jobToken 交换会 `personal token is invalid`），故本系统不对其做定时刷新，仅存档 refreshToken；失效需重新授权
 - Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加
 
 ## API 一览（均需登录，Cookie 会话；数据按用户隔离）
@@ -136,6 +142,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | GET | `/api/accounts/{id}/reauth-check` | 重新授权可用性校验（真实请求一次额度接口） |
 | POST | `/api/oauth/workbuddy/start` `/poll` | 设备授权流程（`start` 可带 `account_id` 走重新授权） |
 | POST/GET | `/api/oauth/trae/start` `/poll` | 回调流程（回调由内嵌 127.0.0.1:18080 服务接收） |
+| POST/GET | `/api/oauth/qoder/start` `/poll` | Qoder 设备授权流程（PKCE，服务端轮询 `deviceToken/poll`） |
+| POST | `/api/oauth/qoder/pat` | 用 PAT（个人访问令牌）添加 Qoder 账号 |
 | POST | `/api/checkin/run` `/api/checkin/run/{id}` | 全部/单账号签到 |
 | GET/DELETE | `/api/logs` | 日志查询/清空 |
 | GET/POST | `/api/settings` | **当前用户**的签到 cron / 随机偏移 / 日志保留期设置 |
@@ -146,7 +154,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | GET/POST | `/api/apikeys` | 反代 API Key 列表/创建（仅本人 Key；创建时 `key` 可选，留空自动生成） |
 | PATCH/DELETE | `/api/apikeys/{id}` | Key 启停/改名/删除 |
 | GET/DELETE | `/api/proxy/logs` | 反代调用日志查询/清空 |
-| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新动态模型，WorkBuddy/Trae/OpenCode Zen） |
+| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新动态模型，WorkBuddy/Trae/Qoder/OpenCode Zen） |
 | GET | `/api/backup/export` | 导出 JSON 备份（仅本人数据，兼容 9router 格式） |
 | POST | `/api/backup/import` | 导入 JSON 备份（写入本人名下） |
 
@@ -165,13 +173,14 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 
 ### 模型列表（`/v1/models`）
 
-模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`opencode-zen/mimo-v2.6-flash-free`）。
-**WorkBuddy、Trae、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
+模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`qoder/auto`、`opencode-zen/mimo-v2.6-flash-free`）。
+**WorkBuddy、Trae、Qoder、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
 
 | 平台 | 动态来源 | 说明 |
 |---|---|---|
 | WorkBuddy | `GET copilot.tencent.com/v2/enterprises/personal/models` | Bearer 鉴权 + IDE 头，返回含 `supportsImages` / `maxInputTokens` 等能力字段 |
 | Trae | `POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param` | 解析 `config_info_list[].config_name` |
+| Qoder | `GET gateway.qoder.com.cn/algo/api/v2/model/list?Encode=1` | cosy 签名鉴权，取 `assistant` 类目 `enable=true`，透传 `context_config.token_count` 为窗口 |
 | OpenCode Zen | `GET opencode.ai/zen/v1/models` | **无需账号**，实时拉取上游全部模型后只保留 `*-free`（免费层仅放行这些）；无 `context_length` 字段，按 `PROXY_ZEN_CONTEXT_LENGTH`（默认 128K 保守值）公告窗口 |
 
 > **OpenCode Zen 是无账号平台**：不走账号池（`pool.VIRTUAL_ACCOUNTS` 虚拟账号）、
@@ -203,7 +212,7 @@ WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param`
 `off`（关闭，退回 dev 模式）。模型是否支持以模型目录里上游下发的 `max_mode`
 或窗口含 `max` 键为准——对不支持的模型强加该参数会被上游以 4023/4001 拒绝。
 
-「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae 分区展示，标注来源：
+「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae / Qoder 分区展示，标注来源：
 
 | 标识 | 含义 |
 |---|---|
@@ -329,5 +338,6 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 | [WorkDaddy](https://github.com/babygoton/WorkDaddy) | WorkBuddy 额度可视化参考 |
 | [TraeWorkAssistant](https://github.com/smart-open/TraeWorkAssistant) | Trae 额度查询参考 |
 | [auto-checkin](https://github.com/iicookies/auto-checkin) | WorkBuddy / Trae 签到参考 |
+| [qoder2api](https://github.com/Zhengyuuuui/qoder2api) | Qoder 签到 / 额度 / 反代 / OAuth（cosy 签名协议、SSE 信封、`baseprompt.json`）参考 |
 
 常见坑位速查：模型名必须为 `平台/模型` 格式；反代 Base URL 用动态 `{{ request.base_url }}v1`（勿硬编码端口）；路由需兼容 `/v1` 前缀变体；`proxy_logs` / `checkin_logs` 只存元数据不存请求体，日志按各用户保留期自动清理（默认 1 天，「设置 → 日志清理」可改，`0` 永不清理），另有每用户每类日志最多 500 条的兜底上限；反代调用日志落库即记账号名（`proxy_logs.account_name`），「最近调用」账号列显示 `平台 + 账号名`。

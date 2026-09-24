@@ -46,7 +46,7 @@
         <label class="field-label">所属分组</label>
         <select id="add-group" class="input"></select>
         <label class="field-label">账号备注名（添加后可修改，仅留前缀则自动补账号 ID）</label>
-        <input id="add-name" class="input" placeholder="例如：WorkBuddy-主号 / Trae-测试号">
+        <input id="add-name" class="input" placeholder="例如：WorkBuddy-主号 / Trae-测试号 / Qoder-主号">
         <div class="add-actions">
           <button class="btn btn-workbuddy" id="add-oauth-btn" onclick="AddModal.startOAuth()">{{ icon('plus') }} <span id="add-oauth-label">WorkBuddy 授权添加</span></button>
         </div>
@@ -147,6 +147,8 @@
 {% block scripts %}<script>window.STATIC_VER = {
   workbuddy: "{{ static_ver('logos/workbuddy.svg') }}",
   trae: "{{ static_ver('logos/trae.svg') }}",
+  qoder: "{{ static_ver('logos/qoder.svg') }}",
+  "qoder-light": "{{ static_ver('logos/qoder-light.svg') }}",
   "opencode-zen": "{{ static_ver('logos/opencode.svg') }}",
 };</script>
 <script src="/static/app.js?v={{ static_ver('app.js') }}"></script>{% endblock %}

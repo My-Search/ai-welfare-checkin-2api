@@ -16,15 +16,24 @@ from ..services.proxy import pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "trae")
+PLATFORMS = ("workbuddy", "trae", "qoder")
 
 # 历史脏数据里 uid 列被写成平台名本身（当年没有真实用户 ID），这类值不参与去重判定
-PLACEHOLDER_UIDS = ("workbuddy", "trae")
+PLACEHOLDER_UIDS = ("workbuddy", "trae", "qoder")
 
 # 凭证中一定属于「本次授权结果」的字段：重新授权时整体替换这些键，
 # 其余历史字段（如企业 ID、设备指纹等）保留，避免授权后丢信息。
 AUTH_CREDENTIAL_KEYS = ("accessToken", "refreshToken", "expiresAt", "domain",
                         "uid", "name", "email")
+
+# 各平台的主鉴权字段（校验凭证是否可用）：多数为 accessToken，Qoder 为 deviceToken。
+_TOKEN_FIELD = {"workbuddy": "accessToken", "trae": "accessToken",
+                "qoder": "deviceToken"}
+
+
+def _has_primary_token(platform: str, credentials: dict) -> bool:
+    field = _TOKEN_FIELD.get(platform, "accessToken")
+    return bool((credentials or {}).get(field))
 
 
 def _pick_uid(credentials: dict, uid: str = "") -> str:
@@ -56,8 +65,8 @@ async def create_account(body: dict, user=Depends(require_user)):
     if len(name) > 64:
         raise HTTPException(400, "账号名称过长")
     credentials = body.get("credentials") or {}
-    if not credentials.get("accessToken"):
-        raise HTTPException(400, "凭证缺少 accessToken")
+    if not _has_primary_token(platform, credentials):
+        raise HTTPException(400, f"凭证缺少{_TOKEN_FIELD.get(platform, 'accessToken')}")
 
     acc_uid = _pick_uid(credentials, str(body.get("uid") or ""))
 
@@ -102,8 +111,8 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
         raise HTTPException(404, "账号不存在")
 
     credentials = body.get("credentials") or {}
-    if not credentials.get("accessToken"):
-        raise HTTPException(400, "凭证缺少 accessToken")
+    if not _has_primary_token(a["platform"], credentials):
+        raise HTTPException(400, f"凭证缺少{_TOKEN_FIELD.get(a['platform'], 'accessToken')}")
 
     acc_uid = _pick_uid(credentials, str(body.get("uid") or "")).strip()
 

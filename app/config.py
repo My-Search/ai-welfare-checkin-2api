@@ -92,6 +92,11 @@ PROXY_WORKBUDDY_CONTEXT_LENGTH = int(os.environ.get("PROXY_WORKBUDDY_CONTEXT_LEN
 # 设 0 退回 catalog.DEFAULT_CONTEXT_LENGTH（1M，不推荐）。
 PROXY_ZEN_CONTEXT_LENGTH = int(os.environ.get("PROXY_ZEN_CONTEXT_LENGTH", "131072"))
 
+# Qoder：上游 /model/list 的 context_config.token_count 会下发真实窗口，
+# catalog 优先用它；此处为**上游没给时**的兜底值（模板 max_input_tokens 为
+# 180000，取相近的 200000 与 Trae 官方模型一致）。
+PROXY_QODER_CONTEXT_LENGTH = int(os.environ.get("PROXY_QODER_CONTEXT_LENGTH", "200000"))
+
 # Trae MAX（长上下文）模式：模型支持时向上游声明，按「长上下文」能力计费，
 # 上下文窗口按模型 MAX 窗口（如 936000）而非 dev 窗口（200000）使用。
 # 实测（2026-09）：携带 MAX 参数的 525K tokens 请求正常返回，裸请求同尺寸

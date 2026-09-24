@@ -1,9 +1,9 @@
 /* AI福利自动签到系统 前端逻辑 */
-const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae", "opencode-zen": "OpenCode Zen" };
+const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae", qoder: "Qoder", "opencode-zen": "OpenCode Zen" };
 /* 分组根目录 / 额度统计等处的平台展示顺序。
    opencode-zen 是无账号平台（免费层按指纹校验，不能添加账号），
    故刻意不进本列表——避免出现「OpenCode Zen 根目录」和添加账号入口。 */
-const PLATFORM_ORDER = ["workbuddy", "trae"];
+const PLATFORM_ORDER = ["workbuddy", "trae", "qoder"];
 
 /** 静态资源 URL 带版本号破缓存（window.STATIC_VER 由模板注入；缺省则原样返回） */
 function logoUrl(path, key) {
@@ -14,11 +14,18 @@ function logoUrl(path, key) {
 /* 平台 logo：
    - WorkBuddy：复用统计块水印同款官方字形（stat-workbuddy，品牌蓝实心渲染）；
    - Trae：深色底官方 logo 文件（static/logos/trae.svg，带版本号破 CDN 缓存）；
+   - Qoder：深色底官方 logo 文件（static/logos/qoder.svg，同带版本号）；
    - OpenCode Zen：深框浅芯 logo 文件（static/logos/opencode.svg，同带版本号）。
    未知平台回退到通用分组图标。 */
 const PLATFORM_LOGO = {
   trae: logoUrl("/static/logos/trae.svg", "trae"),
+  qoder: logoUrl("/static/logos/qoder.svg", "qoder"),
   "opencode-zen": logoUrl("/static/logos/opencode.svg", "opencode-zen"),
+};
+/* 统计块内的平台 logo：白底卡片需要浅色版字形（Qoder 同一字形、去底色换品牌绿），
+   避免深底方块在白卡片上过于突兀；未列出的平台沿用 PLATFORM_LOGO。 */
+const STAT_LOGO = {
+  qoder: logoUrl("/static/logos/qoder-light.svg", "qoder-light"),
 };
 const PLATFORM_GLYPH = {
   workbuddy: "stat-workbuddy",
@@ -436,6 +443,8 @@ const Tree = {
         ? `<code>${esc(a.device_id)}</code>`
         : `<span class="account-meta-value muted">未生成</span>`;
       metaRows.push(`<div class="account-meta-row" title="签到设备号"><span class="account-meta-label">设备号</span>${dev}<button class="icon-btn meta-device-reset" title="重置设备号并重试签到" data-reset-device="${a.id}">${svgIcon("refresh")}</button></div>`);
+    } else if (a.platform === "qoder" && a.token_masked) {
+      metaRows.push(`<div class="account-meta-row" title="Qoder 凭证 Token（脱敏）"><span class="account-meta-label">Token</span><code>${esc(a.token_masked)}</code></div>`);
     }
     metaRows.push(`<div class="account-meta-row" title="账号添加时间"><span class="account-meta-label">添加时间</span><span class="account-meta-value">${a.created_at ? fmtDateTime(a.created_at) : "—"}</span></div>`);
     metaRows.push(`<div class="account-meta-row" title="最近签到时间"><span class="account-meta-label">最近签到</span><span class="account-meta-value" data-last-checkin>${a.last_checkin_at ? fmtDateTime(a.last_checkin_at) : "从未签到"}</span></div>`);
@@ -696,6 +705,7 @@ const AuthFlow = {
     this.timer = null;
     this.stopped = true;   // 尚未开始轮询：stop() 尽早调用也不会漏掉定时器
     if (ctx.platform === "workbuddy") return this.startWorkbuddy();
+    if (ctx.platform === "qoder") return this.startQoder();
     return this.startTrae();
   },
   stop() {
@@ -715,6 +725,22 @@ const AuthFlow = {
       flowId: res.flow_id,
     });
     this.poll(`/api/oauth/workbuddy/poll?flow_id=${res.flow_id}`, 3000);
+  },
+  async startQoder() {
+    const { accountId } = this.ctx;
+    const res = await api("/api/oauth/qoder/start", {
+      method: "POST", body: { account_id: accountId || "" },
+    });
+    window.open(res.login_url, "_blank");
+    this.ctx.onStarted?.({
+      authUrl: res.login_url,
+      manual: false,
+      flowId: res.flow_id,
+      hint: "1. 已在新窗口打开 Qoder 登录页（若被拦截，点击下方链接）。<br>"
+        + "2. 用手机号/邮箱完成登录并授权，本窗口会自动检测并保存凭证。<br>"
+        + "3. <b>无浏览器可授权时</b>，也可直接粘贴 PAT（个人访问令牌）添加。",
+    });
+    this.poll(`/api/oauth/qoder/poll?flow_id=${res.flow_id}`, 3000, "qoder");
   },
   async startTrae() {
     const { accountId } = this.ctx;
@@ -857,6 +883,7 @@ const AddModal = {
     if (platform) this.syncNamePrefix(platform);
     btn.classList.toggle("btn-workbuddy", !platform || platform === "workbuddy");
     btn.classList.toggle("btn-trae", platform === "trae");
+    btn.classList.toggle("btn-qoder", platform === "qoder");
     label.textContent = `${PLATFORM_LABEL[platform] || ""} 授权添加`;
   },
   async startOAuth() {
@@ -995,6 +1022,8 @@ const ReauthModal = {
     const tip = document.getElementById("reauth-tip");
     tip.innerHTML = a.platform === "trae"
       ? "将打开 Trae 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
+      : a.platform === "qoder"
+      ? "将打开 Qoder 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
       : "将打开腾讯授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。";
     tip.hidden = false;
     document.getElementById("reauth-link-row").hidden = true;
@@ -1603,6 +1632,11 @@ const Quota = {
         <div class="quota-stat-label">${svgIcon("stat-trae")} Trae</div>
         <div class="quota-stat-value">${fmtCredits(s.trae)}</div>
         ${traeSplit}
+      </div>
+      <div class="quota-stat stat-qoder">
+        <div class="stat-bg"><img src="${STAT_LOGO.qoder}" alt=""></div>
+        <div class="quota-stat-label"><img class="stat-logo" src="${STAT_LOGO.qoder}" alt=""> Qoder</div>
+        <div class="quota-stat-value">${fmtCredits(s.qoder)}</div>
       </div>
       <div class="quota-stat stat-expire">
         <div class="stat-bg">${svgIcon("stat-expire")}</div>

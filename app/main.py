@@ -10,8 +10,8 @@ from . import config, db
 from .core import auth
 from .core.security import hash_password
 from .routers import (accounts_router, apikey_router, auth_router, backup_router,
-                      checkin_router, oauth_router, proxy_router, quota_router,
-                      tree_router)
+                      checkin_router, oauth_router, proxy_router,
+                      qoder_oauth_router, quota_router, tree_router)
 from .routers.trae_callback_server import ensure_callback_server
 from .services import quota_service
 from .services.scheduler import start_scheduler
@@ -28,6 +28,7 @@ app.include_router(auth_router.router)
 app.include_router(accounts_router.router)
 app.include_router(tree_router.router)
 app.include_router(oauth_router.router)
+app.include_router(qoder_oauth_router.router)
 app.include_router(checkin_router.router)
 app.include_router(quota_router.router)
 app.include_router(backup_router.router)

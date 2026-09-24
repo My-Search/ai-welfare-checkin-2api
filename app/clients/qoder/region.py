@@ -1,0 +1,38 @@
+"""Qoder 端点配置（仅 CN 国内站）。
+
+对齐 qoder2api（https://github.com/Zhengyuuuui/qoder2api）的 ``account/region.go``
+endpointsCN。本项目按用户选择
+只接 **CN 国内站（qoder.com.cn）**；如后续要接 Global，在此补一套端点即可。
+"""
+
+# 签到域名（抓包确认 openapi.qoder.com.cn）
+CHECKIN_HOST = "openapi.qoder.com.cn"
+
+# 桌面端签到请求头
+CHECKIN_USER_AGENT = "Qoder"
+CHECKIN_CLIENT_TYPE = "10"
+
+# cosy 签名接口所需头
+COSY_CLIENT_TYPE = "5"
+
+# 聊天（反代）+ 模型清单 + jobToken 统一走 gateway.qoder.com.cn/algo
+CHAT_STREAM_URL = ("https://gateway.qoder.com.cn/algo/api/v2/service/pro/"
+                   "sse/agent_chat_generation?FetchKeys=llm_model_result"
+                   "&AgentId=agent_common&Encode=1")
+MODEL_LIST_URL = "https://gateway.qoder.com.cn/algo/api/v2/model/list?Encode=1"
+JOB_TOKEN_URL = "https://gateway.qoder.com.cn/algo/api/v3/user/jobToken?Encode=1"
+
+# 账号信息 / 套餐 / 额度（openapi.qoder.com.cn，Bearer deviceToken）
+USERINFO_BASE = "https://openapi.qoder.com.cn/api/v1/userinfo"
+PLAN_URL = "https://openapi.qoder.com.cn/api/v2/user/plan"
+QUOTA_URL = "https://openapi.qoder.com.cn/api/v2/quota/usage"
+
+# OAuth 设备授权（PKCE）
+DEVICE_LOGIN_BASE = "https://qoder.com.cn/device/selectAccounts"
+POLL_ENDPOINT = "https://openapi.qoder.com.cn/api/v1/deviceToken/poll"
+
+# OAuth 客户端 ID（与官方桌面端一致）
+OAUTH_CLIENT_ID = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
+
+# 签到（campaigns）接口前缀
+SASH_BASE = f"https://{CHECKIN_HOST}/sash/api/v1/me"

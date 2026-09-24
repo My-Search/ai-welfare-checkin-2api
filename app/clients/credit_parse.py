@@ -465,6 +465,88 @@ def parse_trae(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Qoder
+# ---------------------------------------------------------------------------
+# 注意大小写：上游（及 qoder2api account/oauth.go）下发的是 ``addOnQuota``（大写 O），
+# 小写 ``addonQuota`` 仅为兼容旧抓包样本；两种都收，避免拓展包额度被漏算。
+_QODER_BUCKETS = (
+    ("userQuota", "套餐额度"),
+    ("addOnQuota", "拓展包"),
+    ("addonQuota", "拓展包"),
+)
+# Qoder 对「长期有效/免费」账号的会员到期下发 9999 年（253402214400000 ms），
+# 超过此阈值即视为长期有效（展示为「长期」而非一个荒谬的远期日期）。
+_QODER_LONG_TERM_SENTINEL = 4102444800.0  # 2100-01-01
+
+
+def _qoder_bucket(obj) -> dict | None:
+    """解析 Qoder 额度桶 ``{used,total,remaining,resetTime}``。"""
+    if not isinstance(obj, dict):
+        return None
+    used = _num(obj.get("used"))
+    total = _num(obj.get("total"))
+    remaining = _num(obj.get("remaining"))
+    if used is None and total is None and remaining is None:
+        return None
+    total = total or 0.0
+    used = used or 0.0
+    if remaining is None:
+        remaining = max(0.0, total - used)
+    return {"used": used, "total": total, "remaining": remaining,
+            "reset": parse_ts(obj.get("resetTime") or obj.get("reset_time"))}
+
+
+def parse_qoder(payload) -> dict:
+    """解析 Qoder ``/api/v2/quota/usage`` 响应。
+
+    结构（参考 qoder2api account.QuotaInfo）：``{isQuotaExceeded, expiresAt,
+    userQuota:{used,total,remaining,resetTime}, addonQuota:{...}}``。
+    可能被 data/result 包裹，故用宽松下钻兜底。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效", expired=True)
+
+    remaining = capacity = used = 0.0
+    segments = []
+    found = False
+    for key, label in _QODER_BUCKETS:
+        raw = payload.get(key)
+        if raw is None:
+            raw = dig(payload, [key])
+        bucket = _qoder_bucket(raw)
+        if bucket is None:
+            continue
+        found = True
+        capacity += bucket["total"]
+        used += bucket["used"]
+        remaining += bucket["remaining"]
+        if bucket["remaining"] > 0:
+            segments.append({
+                "remaining": _r2(bucket["remaining"]),
+                "total": _r2(bucket["total"] or bucket["remaining"]),
+                "expires_at": bucket["reset"],
+                "source": label, "kind": "", "package_code": "",
+            })
+
+    if not found:
+        return error_result("额度响应缺少 userQuota/addOnQuota")
+
+    # 会员到期：Qoder 对 Free/长期有效账号下发 9999 年（ms），归一为 None（长期）。
+    expires = parse_ts(payload.get("expiresAt"))
+    if expires is not None and expires > _QODER_LONG_TERM_SENTINEL:
+        expires = None
+    return _base_result(
+        remaining=_r2(remaining),
+        capacity=_r2(capacity) if capacity else _r2(remaining),
+        used=_r2(used),
+        segments=_sort_segments(segments),
+        membership_expire=expires,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 路由分发
 # ---------------------------------------------------------------------------
 def parse(platform: str, payload, enterprise: bool = False) -> dict:
@@ -472,4 +554,6 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_trae(payload)
     if platform == "workbuddy":
         return parse_workbuddy_enterprise(payload) if enterprise else parse_workbuddy(payload)
+    if platform == "qoder":
+        return parse_qoder(payload)
     return error_result(f"未知平台: {platform}")

@@ -59,11 +59,11 @@ CREATE TABLE IF NOT EXISTS groups_ (
 CREATE TABLE IF NOT EXISTS accounts (
     id          TEXT PRIMARY KEY,
     user_id     TEXT NOT NULL,          -- 归属用户（隔离维度）
-    platform    TEXT NOT NULL,              -- workbuddy | trae
+    platform    TEXT NOT NULL,              -- workbuddy | trae | qoder
     group_id    TEXT,                       -- 所属分组（树节点），NULL 表示根
     name        TEXT NOT NULL,              -- 用户自定义命名/标记
     uid         TEXT,                       -- 平台用户标识（展示用）
-    credentials TEXT NOT NULL,              -- JSON: accessToken/refreshToken/expiresAt/...
+    credentials TEXT NOT NULL,              -- JSON: accessToken/refreshToken/expiresAt/...（qoder: deviceToken/refreshToken）
     created_at  REAL NOT NULL,
     last_checkin_at REAL,
     last_status TEXT,

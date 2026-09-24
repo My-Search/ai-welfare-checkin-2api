@@ -109,6 +109,13 @@ class BaseClient:
     def query_credits_only(self) -> str:
         return ""
 
+    def primary_token(self) -> str:
+        """反代/需鉴权场景用的主 token。
+
+        默认取 ``accessToken``；各平台可覆盖（如 Qoder 用 deviceToken）。
+        """
+        return str(self.cred.get("accessToken") or "")
+
     # 公共 -------------------------------------------------------------------
     @property
     def expires_at(self) -> float:

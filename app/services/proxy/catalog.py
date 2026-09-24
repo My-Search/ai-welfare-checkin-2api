@@ -21,6 +21,7 @@ from . import trae_solo
 
 WORKBUDDY = "workbuddy"
 TRAE = "trae"
+QODER = "qoder"
 ZEN = "opencode-zen"   # 无账号平台：免费层按客户端指纹校验，不走账号池（见 pool.VIRTUAL_ACCOUNTS）
 
 PLATFORM_ALIASES = {
@@ -30,16 +31,19 @@ PLATFORM_ALIASES = {
     "cbcn": WORKBUDDY,
     "trae": TRAE,
     "trae-work": TRAE,
+    "qoder": QODER,
+    "qoder-cn": QODER,
+    "qd": QODER,
     "opencode-zen": ZEN,
     "zen": ZEN,
     "opencode": ZEN,
 }
 
-PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae",
+PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae", QODER: "Qoder",
                    ZEN: "OpenCode Zen"}
 
 # 全部平台（/v1/models、目录快照、管理页遍历的唯一来源）
-ALL_PLATFORMS = (WORKBUDDY, TRAE, ZEN)
+ALL_PLATFORMS = (WORKBUDDY, TRAE, QODER, ZEN)
 
 # WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
@@ -61,6 +65,17 @@ TRAE_MODELS = [
 
 TRAE_DEFAULT_MODEL = "glm-5.2"
 
+# Qoder 静态兜底表（动态拉取 /model/list 失败时回退）。
+# 来源：qoder2api bridge.defaultModelMapping 与 UI 推荐模型（qoder2api README）。
+# key 为上游合法 SKU；auto 为官方推荐默认档。
+QODER_MODELS = [
+    "auto", "ultimate", "performance", "efficient",
+    "qmodel_38max", "qmodel_38pro", "qmodel_latest",
+    "gmodel", "dmodel", "kmodel_latest", "qfmodel",
+]
+
+QODER_DEFAULT_MODEL = "auto"
+
 # OpenCode Zen 静态兜底表（动态拉取失败时的回退）。来源：2026-09 实测
 # GET https://opencode.ai/zen/v1/models 的 ``*-free`` 子集（全表 76 个模型，
 # 免费层只放行这 9 个）。模型名透传，上游上新不改表也能直接调用。
@@ -74,9 +89,9 @@ ZEN_MODELS = [
 ZEN_DEFAULT_MODEL = "mimo-v2.6-flash-free"
 
 _STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, TRAE: TRAE_MODELS,
-                  ZEN: ZEN_MODELS}
+                  QODER: QODER_MODELS, ZEN: ZEN_MODELS}
 _DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL,
-                   ZEN: ZEN_DEFAULT_MODEL}
+                   QODER: QODER_DEFAULT_MODEL, ZEN: ZEN_DEFAULT_MODEL}
 
 MODEL_CREATED = 1753600000
 
@@ -92,7 +107,8 @@ FAIL_COOLDOWN = 300
 # 实际接入动态拉取的平台。
 # OpenCode Zen 无需账号：`_fetch_dynamic` 对它特判直调 zen_chat.fetch_models()
 # （GET /zen/v1/models 只需 UA），不走 pool.pick 选号。
-DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE, ZEN)
+# Qoder 走账号池（cosy 签名 GET /model/list）。
+DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE, QODER, ZEN)
 
 _cache_lock = threading.Lock()
 # (user_id, platform) -> {"models": [...], "fetched": ts}
@@ -144,13 +160,19 @@ def _fetch_from_account(platform: str, account: dict, client) -> list[dict]:
     新建事件循环 —— 那种做法会让全局异步客户端被两个事件循环共用（连接池/
     锁归属混乱），表现为反代请求偶发 502 "Event loop is closed" 或挂起。
 
-    调用方已用 ``DYNAMIC_PLATFORMS`` 过滤，这里只会收到 Trae / WorkBuddy。
+    调用方已用 ``DYNAMIC_PLATFORMS`` 过滤，这里只会收到 Trae / WorkBuddy /
+    Qoder。
     """
     if platform == TRAE:
         from . import trae_solo as _ts
         token = client.cred.get("accessToken", "")
         account["_cred"] = client.cred
         return _ts.fetch_models_sync(account, token)
+    if platform == QODER:
+        from . import qoder_chat as _qc
+        token = client.cred.get("deviceToken", "")
+        account["_cred"] = client.cred
+        return _qc.fetch_models_sync(account, token)
     return client.fetch_models()
 
 
@@ -268,6 +290,8 @@ def _context_length_for(platform: str, model: dict) -> int:
     - OpenCode Zen：上游清单无窗口字段，回 ``config.PROXY_ZEN_CONTEXT_LENGTH``
       （默认 131072 保守值：低估只让下游提前截断，虚高会被上游拒），
       设 0 才退回 ``DEFAULT_CONTEXT_LENGTH``。
+    - Qoder：优先用 ``context_config.token_count`` / ``max_input_tokens``
+      （动态拉取已解析），否则回 ``config.PROXY_QODER_CONTEXT_LENGTH``。
     """
     if platform == WORKBUDDY:
         val = model.get("max_input_tokens") or model.get("maxInputTokens")
@@ -283,6 +307,12 @@ def _context_length_for(platform: str, model: dict) -> int:
                 return val
         if config.PROXY_TRAE_CONTEXT_LENGTH > 0:
             return config.PROXY_TRAE_CONTEXT_LENGTH
+    elif platform == QODER:
+        val = model.get("context_window") or model.get("max_input_tokens")
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+        if config.PROXY_QODER_CONTEXT_LENGTH > 0:
+            return config.PROXY_QODER_CONTEXT_LENGTH
     elif platform == ZEN:
         # 上游清单无窗口字段：保守配置值（默认 128K），0 才退回 DEFAULT
         if config.PROXY_ZEN_CONTEXT_LENGTH > 0:
