@@ -1560,6 +1560,65 @@ const Backup = {
     tip.remove();
     await Tree.load();
   },
+  /** 清理孤儿账号：平台已不受支持、因而不在账号管理树下的历史账号。 */
+  async cleanOrphans(btn) {
+    const panel = document.getElementById("backup-result");
+    // 先预览：让用户在确认前看到到底会删掉什么
+    let preview;
+    try {
+      preview = await api("/api/backup/orphans");
+    } catch (e) {
+      panel.hidden = false;
+      panel.innerHTML = `<div class="notice notice-error">${svgIcon("x-circle", "notice-icon")}<span>${esc(e.message)}</span></div>`;
+      return;
+    }
+    if (!preview.count) {
+      panel.hidden = false;
+      panel.innerHTML = `<div class="notice notice-info">${svgIcon("check-circle", "notice-icon")}<span>没有孤儿账号，无需清理。</span></div>`;
+      toast("没有孤儿账号", "ok");
+      return;
+    }
+
+    const detail = preview.platforms.map((p) =>
+      `· ${p.platform}：${p.count} 个`).join("\n");
+    const names = preview.platforms.flatMap((p) => p.names).slice(0, 10).join("、");
+    if (!confirm(`⚠️ 将删除 ${preview.count} 个孤儿账号（所属平台已不受支持，不在账号管理树里）：\n\n${detail}\n${names}${preview.count > 10 ? " 等" : ""}\n\n这些账号的凭证与签到记录会一并删除，操作不可恢复。确定继续？`)) {
+      return;
+    }
+
+    const old = btn ? btn.innerHTML : "";
+    if (btn) { btn.disabled = true; btn.innerHTML = `${svgIcon("refresh")} 清理中…`; }
+    panel.hidden = false;
+    panel.innerHTML = `<div class="backup-loading"><span class="spinner spinner-sm"></span> 正在清理孤儿账号…</div>`;
+    try {
+      const res = await api("/api/backup/orphans/cleanup", {
+        method: "POST", body: { confirm: true },
+      });
+      this.showOrphanResult(res);
+      Tree.load();
+      Quota.load();
+      toast(`已清理 ${res.removed} 个孤儿账号`, "ok");
+    } catch (e) {
+      panel.innerHTML = `<div class="notice notice-error">${svgIcon("x-circle", "notice-icon")}<span>${esc(e.message)}</span></div>`;
+    } finally {
+      if (btn) { btn.disabled = false; btn.innerHTML = old; }
+    }
+  },
+  showOrphanResult(res) {
+    const panel = document.getElementById("backup-result");
+    panel.hidden = false;
+    if (!res.removed) {
+      panel.innerHTML = `<div class="notice notice-info">${svgIcon("check-circle", "notice-icon")}<span>没有孤儿账号，无需清理。</span></div>`;
+      return;
+    }
+    let html = `<div class="notice notice-info">${svgIcon("check-circle", "notice-icon")}<span>已清理 <strong>${res.removed}</strong> 个孤儿账号</span></div>`;
+    html += `<div class="backup-skipped-title">清理明细（按平台）：</div>
+      <ul class="backup-skipped">${res.platforms.map((p) => `
+        <li><span class="backup-skip-name">${esc(p.platform)}</span>
+          <span class="tag">${p.count} 个</span>
+          <span class="muted">${esc(p.names.slice(0, 5).join("、"))}${p.names.length > 5 ? " 等" : ""}</span></li>`).join("")}</ul>`;
+    panel.innerHTML = html;
+  },
   showResult(res) {
     const panel = document.getElementById("backup-result");
     panel.hidden = false;

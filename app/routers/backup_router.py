@@ -2,6 +2,8 @@
 
 - GET  /api/backup/export  → 下载兼容 9router 的 JSON 备份（仅本人账号与分组）
 - POST /api/backup/import  → 导入 JSON（本系统 / 9router / 裸凭证），写入本人名下
+- GET  /api/backup/orphans → 预览本人名下的「孤儿账号」（平台已不受支持、不在账号树里）
+- POST /api/backup/orphans/cleanup → 清理这些孤儿账号（危险操作，需 confirm）
 
 权限说明：本系统登录即可操作账号（增删签到、反代 Key 等），导入/导出同样
 对所有登录用户开放；仅「用户管理」保留管理员限制。备份文件含账号凭证，
@@ -69,3 +71,20 @@ async def import_data(body: dict, user=Depends(require_user)):
 
     result = backup_service.import_payloads(files, mode=mode, user_id=user["id"])
     return result
+
+
+@router.get("/orphans")
+async def list_orphans(user=Depends(require_user)):
+    """预览「孤儿账号」：平台不在当前支持列表，因而不显示在账号管理树里。"""
+    return backup_service.list_orphans(user["id"])
+
+
+@router.post("/orphans/cleanup")
+async def cleanup_orphans(body: dict | None = None, user=Depends(require_user)):
+    """清理本人名下的全部孤儿账号（凭证与签到记录一并删除）。
+
+    属不可逆操作，必须显式 ``confirm=true``，避免误触。
+    """
+    if not (body or {}).get("confirm"):
+        raise HTTPException(400, "清理孤儿账号需要确认（confirm=true）")
+    return backup_service.cleanup_orphans(user["id"])

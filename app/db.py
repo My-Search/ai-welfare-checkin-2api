@@ -481,6 +481,79 @@ def delete_account(aid: str, user_id: str) -> None:
                      (aid, user_id))
 
 
+def list_orphan_accounts(user_id: str, supported: tuple[str, ...]) -> list:
+    """该用户下「不会出现在账号管理树里」的账号（孤儿账号）。
+
+    账号管理树只渲染 ``supported`` 这些平台，并且只从每个平台根
+    （``root:<platform>``）出发、沿已有分组的 parent 链向下遍历。因此一个账号
+    只要满足下面任一条件，就永远不可见、用户也无法在界面上删除它：
+
+    1. 所属 ``platform`` 不在 ``supported`` 里 —— 例如平台下线后残留的行
+       （``workbuddy-intl`` 这类历史平台）。这类行通常挂在
+       ``root:workbuddy-intl`` 这样已不存在的平台根下，树根本不会读取该根。
+    2. ``group_id`` 指向的分组已被删除（悬空引用），使得账号不可达。
+
+    这里逐条判断可达性，判定规则与 ``tree_router._build_platform_tree`` 保持一致，
+    避免数据库层重复维护一份会与树漂移的规则。
+    """
+    if not supported:
+        return []
+    supported = tuple(supported)
+    groups = {g["id"]: g for g in list_groups(user_id)}
+
+    def reachable(acct: dict) -> bool:
+        platform = acct.get("platform")
+        if platform not in supported:
+            return False
+        gid = acct.get("group_id")
+        if gid in (None, ""):
+            return False
+        # 顶层账号必须挂在「受支持平台」的虚拟根下
+        if str(gid).startswith("root:"):
+            return gid == f"root:{platform}"
+        # 分组账号：沿 parent 链上溯，必须能走到 root:<platform>
+        seen = set()
+        cur = gid
+        while True:
+            if cur in seen:      # 分组数据有环 → 不可达
+                return False
+            seen.add(cur)
+            g = groups.get(cur)
+            if not g:
+                return False     # 分组已被删除 → 悬空引用
+            parent = g.get("parent_id")
+            if parent in (None, ""):
+                return False
+            if str(parent).startswith("root:"):
+                return parent == f"root:{platform}"
+            cur = parent
+
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM accounts WHERE user_id=? ORDER BY platform, created_at",
+            (user_id,),
+        ).fetchall()
+    return [dict(r) for r in rows if not reachable(dict(r))]
+
+
+def delete_orphan_accounts(user_id: str, supported: tuple[str, ...]) -> list[dict]:
+    """删除该用户下的全部孤儿账号（含签到日志），返回被删账号的行。
+
+    与 ``delete_account`` 一致：账号行与其签到日志一并清除；分组不动。
+    """
+    orphans = list_orphan_accounts(user_id, supported)
+    if not orphans:
+        return []
+    ids = [a["id"] for a in orphans]
+    marks = ",".join("?" * len(ids))
+    with db() as conn:
+        conn.execute(f"DELETE FROM checkin_logs WHERE user_id=? AND account_id IN ({marks})",
+                     (user_id, *ids))
+        conn.execute(f"DELETE FROM accounts WHERE user_id=? AND id IN ({marks})",
+                     (user_id, *ids))
+    return orphans
+
+
 def set_account_result(aid: str, ok: bool, status: str, credits: str) -> None:
     with db() as conn:
         conn.execute(

@@ -96,6 +96,13 @@
       <input type="checkbox" id="backup-replace"> 覆盖导入（清空我的账号/分组）
     </label>
   </div>
+  <div class="settings-row" style="flex-wrap:wrap">
+    <button class="btn btn-ghost" onclick="Backup.cleanOrphans(this)">{{ icon('trash') }} 清理孤儿账号</button>
+    <span class="muted" style="font-size:13px">
+      孤儿账号 = 所属平台已不受支持、因此不会出现在「账号管理」树下的账号（含历史遗留脏数据）。
+      清理会连同其签到记录一并删除，操作不可恢复。
+    </span>
+  </div>
   <div id="backup-result" class="backup-result" hidden></div>
 </div>
 

@@ -552,7 +552,11 @@ def _import_connections(conns: list, imp: _Importer) -> None:
         platform = _platform_of(provider)
         name = conn.get("name") or ""
         if platform is None:
-            imp.report.skip(name, provider, "本系统不支持的平台（仅支持 WorkBuddy / Trae）")
+            imp.report.skip(
+                name, provider,
+                "本系统不支持的平台（仅支持 "
+                + " / ".join(PLATFORM_LABEL.get(p, p) for p in SUPPORTED_PLATFORMS)
+                + "）")
             continue
         if auth and auth != "oauth":
             imp.report.skip(name, provider, f"authType={auth}，非 OAuth 凭证无法签发到签到平台")
@@ -712,3 +716,44 @@ def _missing_account_ids(user_id: str) -> list[str]:
     from . import quota_service
     return [a["id"] for a in db.list_accounts(user_id)
             if a["enabled"] and not quota_service.has_quota(a)]
+
+
+# ---------------------------------------------------------------------------
+# 孤儿账号（平台已不受支持 → 不在账号管理树里，用户看不见也删不掉）
+# ---------------------------------------------------------------------------
+def _orphan_summary(orphans: list) -> dict:
+    """把孤儿账号聚合成「按平台分组」的预览结构（供前端确认弹窗展示）。"""
+    by_platform: dict[str, list] = {}
+    for a in orphans:
+        by_platform.setdefault(a.get("platform") or "(空)", []).append(a)
+    return {
+        "count": len(orphans),
+        "platforms": [
+            {
+                "platform": pf,
+                "label": pf,  # 不受支持的平台没有正式展示名，直接用原始标识
+                "count": len(items),
+                "names": [it.get("name") or it.get("uid") or "(未命名)" for it in items],
+            }
+            for pf, items in sorted(by_platform.items())
+        ],
+        "supported": list(SUPPORTED_PLATFORMS),
+        "supported_labels": [PLATFORM_LABEL.get(p, p) for p in SUPPORTED_PLATFORMS],
+    }
+
+
+def list_orphans(user_id: str) -> dict:
+    """预览该用户名下的孤儿账号（不修改数据）。"""
+    if not user_id:
+        raise ValueError("缺少用户上下文")
+    return _orphan_summary(db.list_orphan_accounts(user_id, SUPPORTED_PLATFORMS))
+
+
+def cleanup_orphans(user_id: str) -> dict:
+    """删除该用户名下全部孤儿账号（凭证与签到记录一并清除），返回清理结果。"""
+    if not user_id:
+        raise ValueError("缺少用户上下文")
+    removed = db.delete_orphan_accounts(user_id, SUPPORTED_PLATFORMS)
+    result = _orphan_summary(removed)
+    result["removed"] = len(removed)
+    return result
