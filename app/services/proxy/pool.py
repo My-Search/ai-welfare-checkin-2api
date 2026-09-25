@@ -2,9 +2,17 @@
 
 - 候选账号来自 ``accounts`` 表（enabled=1 且 proxy_enabled=1）。
 - 按额度剩余（quota_json）降序、其次最久未用，做加权选择。
-- 错误分类驱动冷却：401→硬禁用；4008/14018/1005→1min（快照仍有额度）/6h（无额度快照或额度为 0）；4011/429→60s；连续错误→10min。
+- 错误分类驱动冷却：
+  - **账号侧失败**（权益不足 4008/14018/1005、限流 4011/429、上游 5xx）→ 立即
+    打 ``FAIL_COOLDOWN``（30s）短冷却，并**异步复检额度**：确认该通道余额为 0
+    就升级 ``PLAN_COOLDOWN_LONG``（6h）。已在冷却中则原样跳过（不重置时长、
+    不再复检），否则一次滞后失败会把 6h 覆盖回 30s。连续失败按 30s→60s→…→4min
+    递增（成功清零），收敛「上游按日/按模型限额、快照却显示有余额」的账号。
+  - **请求侧错误**（模型名/参数类 4xx）与账号无关：404 短冷却，其余累计 3 次后 10min。
+  - 401/403 → 账号登录失效（硬禁用，需重新授权）。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
 - ``reset(aid)`` 手动清除某账号的冷却/禁用状态（页面「手动恢复」按钮）；
+  「额度用尽」6h 长冷却期间若用户充值（快照更新且余额恢复），选号时自动解冻。
   状态在内存中，服务重启即全部复位。
 
 **Trae 双通道（solo / work）**：Trae 账号的积分分「通用」（general，SOLO
@@ -37,11 +45,32 @@ ERR_NOT_FOUND = "not_found"        # 404
 ERR_SERVER = "server"              # 5xx
 ERR_CLIENT = "client"              # 其它 4xx
 
-PLAN_COOLDOWN_SHORT = 60        # 权益不足但额度快照仍有余额：短冷却，尽快自动重试
-PLAN_COOLDOWN_LONG = 6 * 3600   # 权益不足且额度用尽/无快照：长冷却，避免反复空打上游
-SOFT_COOLDOWN = 60
-ERR_THRESHOLD = 3
+PLAN_COOLDOWN_LONG = 6 * 3600   # 额度复检确认该通道余额为 0：长冷却，避免反复空打上游
+SOFT_COOLDOWN = 60              # 请求侧 404：短暂冷却，避免同一坏请求反复落到同一账号
+# 账号侧失败（权益不足 / 限流 / 上游 5xx）的短冷却：**立即**让坏账号退出调度，
+# 而不是被并发请求反复选中；同一账号连续失败则翻倍递增（上限 FAIL_COOLDOWN_MAX），
+# 避免「快照仍有余额、上游却按日/按模型拒绝」的账号被每 30s 空打一次。
+FAIL_COOLDOWN = 30
+FAIL_COOLDOWN_MAX = 4 * 60
+ERR_THRESHOLD = 3               # 请求侧错误（模型名/参数类 4xx）连续多少次才冷却账号
 ERR_COOLDOWN = 10 * 60
+
+# 失败原因文案：前端「冷却中：<reason>，约 X 后自动恢复」直接展示（见 app.js）
+FAIL_REASONS = {
+    ERR_PLAN_LIMIT: "权益不足（短冷却重试）",
+    ERR_SOFT_RATE: "限流",
+    ERR_SERVER: "上游 5xx",
+}
+
+# 失败后的异步额度复检：全站并发上限 + 同一账号最小间隔 + 在途去重。
+# 上游风控敏感，失败风暴下不能把额度接口打爆。
+RECHECK_WORKERS = 4
+RECHECK_MIN_INTERVAL = 60
+_recheck_lock = threading.Lock()
+_recheck_inflight: set[str] = set()
+_recheck_last: dict[str, float] = {}
+_recheck_sem = threading.Semaphore(RECHECK_WORKERS)
+
 AFFINITY_TTL = 30 * 60
 AFFINITY_MAX = 500
 
@@ -80,12 +109,19 @@ def _store(channel: str) -> dict:
 
 
 def _entry(aid: str, channel: str = CH_SOLO) -> dict:
+    """取（或建）某账号在某通道的状态条目。
+
+    ``fail_streak``：账号侧失败连击数，成功即清零，用于冷却时长递增；
+    ``epoch``：状态「被清除」的次数（成功 / 手动恢复），后台复检据此作废
+    —— 复检是异步的，回来时账号可能已经恢复正常，不能拿旧结论再冻结它。
+    """
     store = _store(channel)
     e = store.get(aid)
     if e is None:
         e = {"until": 0.0, "reason": "", "err_count": 0,
              "in_flight": 0, "last_used": 0.0,
-             "success": 0, "err": 0, "disabled": False, "kind": ""}
+             "success": 0, "err": 0, "disabled": False, "kind": "",
+             "fail_streak": 0, "epoch": 0, "frozen_zero_at": 0.0}
         store[aid] = e
     return e
 
@@ -186,6 +222,7 @@ def _resolve_channel(account: dict, now: float, ignore_cooldown: bool = False,
         if exclude and (account["id"], channel) in exclude:
             continue
         e = _entry(account["id"], channel)
+        _maybe_unfreeze(account, channel, e, now)
         if ignore_cooldown:
             if not e["disabled"]:
                 return channel
@@ -314,13 +351,17 @@ def release(aid: str, channel: str = CH_SOLO) -> None:
 
 
 def note_success(aid: str, channel: str = CH_SOLO) -> None:
+    """记一次成功：清冷却与连击，并作废在途的额度复检（``epoch`` +1）。"""
     with _lock:
         e = _entry(aid, channel)
         e["success"] += 1
         e["err_count"] = 0
+        e["fail_streak"] = 0
         e["until"] = 0.0
         e["reason"] = ""
         e["kind"] = ""
+        e["frozen_zero_at"] = 0.0
+        e["epoch"] += 1
 
 
 def note_session_dead(aid: str) -> None:
@@ -332,15 +373,173 @@ def note_session_dead(aid: str) -> None:
             e["reason"] = "登录已失效"
 
 
+def _fail_cooldown(streak: int) -> float:
+    """连续失败第 streak 次的冷却时长：30s 起翻倍递增，上限 ``FAIL_COOLDOWN_MAX``。
+
+    单次失败恒为 30s（满足「立即冷却 30 秒」）；递增只为收敛
+    「上游按日/按模型限额、而额度快照显示仍有余额」这类查不出余额 0 的账号，
+    避免它被每 30s 空打一次。任一次成功即清零（``note_success``）。
+    """
+    if streak <= 1:
+        return FAIL_COOLDOWN
+    return float(min(FAIL_COOLDOWN * (2 ** (streak - 1)), FAIL_COOLDOWN_MAX))
+
+
+def _channel_remaining(result, platform: str, channel: str) -> float | None:
+    """从额度结果里取**该通道**的剩余量；无法判定返回 None。
+
+    Trae 双通道各取各的池（通用 / Work）；其余平台用总量 ``remaining``。
+    与 ``balance_for`` 的区别：这里对 ``unlimited`` / 解析失败返回 None
+    （「不限量」不等于 0，不能拿它去做「额度耗尽」的判定）。
+    """
+    if not isinstance(result, dict) or not result.get("ok"):
+        return None
+    if result.get("expired") or result.get("unlimited"):
+        return None
+    if platform == "trae":
+        key = "work" if channel == CH_WORK else "general"
+        v = _num(result.get(key))
+        if v is None and channel == CH_SOLO:
+            v = _num(result.get("remaining"))    # 旧格式快照无 general
+        return None if v is None else max(0.0, v)
+    v = _num(result.get("remaining"))
+    return None if v is None else max(0.0, v)
+
+
+def _snapshot_zero(result, platform: str, channel: str) -> bool:
+    """额度结果是否**确凿**表明该通道余额为 0（可用于升级长冷却）。
+
+    要求「剩余为 0」且「有额度结构证据」（capacity/used 非 0）：上游字段漂移
+    或解析降级时解析器会给出 ``ok=True, remaining=0`` 的空壳结果，只看剩余会
+    把「查不到额度」误判成「额度耗尽」，把好账号冻结 6 小时。
+    """
+    rem = _channel_remaining(result, platform, channel)
+    if rem is None or rem > 0:
+        return False
+    return bool((_num(result.get("capacity")) or 0.0) > 0
+                or (_num(result.get("used")) or 0.0) > 0)
+
+
+def _apply_long_cooldown(aid: str, channel: str, epoch: int) -> bool:
+    """把该通道升级为 6h 长冷却（不缩短既有冷却）；``epoch`` 不符则放弃。
+
+    额度复检是异步的，回来时账号可能已经成功或已被手动恢复——那种情况下
+    不能再拿旧结论冻结它（``note_success`` / ``reset`` 会递增 ``epoch``）。
+    """
+    now = time.time()
+    with _lock:
+        e = _store(channel).get(aid)
+        if e is None or e.get("epoch") != epoch or e["disabled"]:
+            return False
+        e["until"] = max(e["until"], now + PLAN_COOLDOWN_LONG)
+        e["reason"] = "权益不足（额度已用尽，长冷却）"
+        e["kind"] = ERR_PLAN_LIMIT
+        e["frozen_zero_at"] = now   # 供 _maybe_unfreeze 判定「快照是否已重充」
+        return True
+
+
+def _maybe_unfreeze(account: dict, channel: str, e: dict, now: float) -> bool:
+    """额度已重充则自动解除「额度用尽」长冷却（须在持锁上下文中调用）。
+
+    长冷却期间用户充值后，只靠 6h 到期或手动恢复会很尴尬。这里在每次选号时
+    顺手判定：只要**更新过**的额度快照显示该通道已有余额，就解除冷却、重置连击
+    （``epoch`` +1 以作废可能在途的复检）。快照必须比冻结时刻新，避免拿冻结前
+    的旧快照反复解冻。
+    """
+    frozen = e.get("frozen_zero_at") or 0.0
+    if not frozen:
+        return False        # 不是「额度用尽」冻结（短冷却等无需处理）
+    if e["until"] <= now:
+        return False        # 冷却已自然到期，无需解冻
+    if e["until"] - now <= FAIL_COOLDOWN_MAX:
+        # 已不是长冷却（冻结过期后被短冷却接管）：标记失效，交回普通流程，
+        # 否则这个陈旧标记会在后续某次短冷却期间把它误清掉。
+        e["frozen_zero_at"] = 0.0
+        return False
+    if float(account.get("quota_updated_at") or 0) <= frozen:
+        return False        # 快照没有比冻结更新
+    if balance_for(account, channel) <= 0:
+        return False        # 仍是 0（或查不到）
+    e["until"] = 0.0
+    e["reason"] = ""
+    e["kind"] = ""
+    e["fail_streak"] = 0
+    e["frozen_zero_at"] = 0.0
+    e["epoch"] += 1
+    return True
+
+
+def _recheck_worker(aid: str, channel: str, epoch: int) -> None:
+    """失败后的额度复检：刷新账户额度快照；确认该通道余额为 0 则升级长冷却。
+
+    与签到/保活巡检互斥：额度刷新里 ``ensure_token`` 可能轮换 refreshToken，
+    与巡检并发会互相作废凭证（见 ``scheduler.run_token_keepalive``）。取不到
+    锁就跳过本轮——账号已被短冷却兜住，下次失败再复检。
+    """
+    try:
+        from .. import checkin_service   # 延迟导入，避免循环依赖
+        from .. import quota_service
+        if not checkin_service.try_acquire():
+            return
+        try:
+            acct = db.get_account_by_id(aid)
+            if not acct:
+                return
+            result = quota_service.refresh_account_quota(acct)
+            if _snapshot_zero(result, acct.get("platform") or "", channel):
+                _apply_long_cooldown(aid, channel, epoch)
+        finally:
+            checkin_service.release()
+    except Exception as e:  # 复检失败不影响调度（账号已被短冷却）
+        print(f"[pool] 额度复检失败 id={aid}: {e}", flush=True)
+    finally:
+        with _recheck_lock:
+            _recheck_inflight.discard(aid)
+        _recheck_sem.release()
+
+
+def _spawn_recheck(aid: str, channel: str, epoch: int) -> None:
+    """异步额度复检的去重/限流闸门：同账号在途去重 + 最小间隔 + 全局并发上限。
+
+    取不到并发额度（复检太多）时本轮不排队：账号已被短冷却兜住，下次失败再试。
+    """
+    now = time.time()
+    with _recheck_lock:
+        if aid in _recheck_inflight:
+            return
+        if now - _recheck_last.get(aid, 0.0) < RECHECK_MIN_INTERVAL:
+            return
+        if not _recheck_sem.acquire(blocking=False):
+            return
+        _recheck_inflight.add(aid)
+        _recheck_last[aid] = now
+    try:
+        threading.Thread(target=_recheck_worker, args=(aid, channel, epoch),
+                         daemon=True, name="quota-recheck").start()
+    except Exception:   # 线程起不来：归还额度，别把并发槽位泄漏掉
+        with _recheck_lock:
+            _recheck_inflight.discard(aid)
+        _recheck_sem.release()
+        raise
+
+
 def note_error(aid: str, kind: str, channel: str = CH_SOLO) -> None:
     """按错误类别更新冷却状态（按通道独立）。
+
+    **账号侧失败**（权益不足 / 限流 / 上游 5xx）：
+    1. 立即打 ``FAIL_COOLDOWN``（30s）并把账号移出调度——失败当下就止损，
+       而不是等累计 3 次（旧行为）期间继续被并发请求选中；
+    2. **已在冷却中则原样跳过**：不重置时长、不递增连击、不触发复检，
+       否则一次滞后失败会把刚升级的 6h 长冷却覆盖回 30s；
+    3. 同时异步触发额度复检（``_spawn_recheck``）：复检确认**该通道**余额为 0
+       就把冷却升级为 ``PLAN_COOLDOWN_LONG``（6h），治「快照过期显示有余额、
+       上游实际已耗尽」的账号。虚拟账号（无账号平台）不在库中，跳过复检。
 
     ``ERR_NONE``（未知业务码/无状态信息）不计入：多半是请求本身的问题，
     不该让账号背锅被冷却。
 
-    权益不足（``ERR_PLAN_LIMIT``）时按**该通道**的额度快照分支：仍有余额→
-    短冷却（``PLAN_COOLDOWN_SHORT``，尽快自动重试）；余额为 0 或无快照→长
-    冷却（``PLAN_COOLDOWN_LONG``），避免反复空打上游。
+    **请求侧错误**（``ERR_CLIENT`` / ``ERR_NOT_FOUND``）与账号无关，沿用旧行为
+    （累计阈值 / 短冷却），换号也不会好。
 
     登录失效（``ERR_SESSION_DEAD``）与通道无关：两个通道一起禁用。
     """
@@ -363,37 +562,33 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO) -> None:
             e["kind"] = kind
         note_session_dead(aid)
         return
-    if kind == ERR_PLAN_LIMIT:
-        if aid.startswith("virtual:"):
-            # 虚拟账号不在 accounts 表、无快照可查：按「仍有余额」走短冷却，
-            # 否则会落到 6h 长冷却、把全站唯一通道冻结一整个下午。
-            has_balance = True
-        else:
-            # 锁外读库（db 有自己的锁），按通道判断快照是否仍有余额
-            acct = db.get_account_by_id(aid)
-            has_balance = acct is not None and balance_for(acct, channel) > 0
+
     now = time.time()
+    if kind in FAIL_REASONS:
+        # 账号侧失败：立即短冷却 + 异步额度复检
+        with _lock:
+            e = _entry(aid, channel)
+            e["err"] += 1
+            e["kind"] = kind
+            if e["until"] > now:
+                return              # 已在冷却：跳过（不重置、不复检）
+            e["fail_streak"] += 1
+            e["until"] = now + _fail_cooldown(e["fail_streak"])
+            e["reason"] = FAIL_REASONS[kind]
+            epoch = e["epoch"]
+        if not aid.startswith("virtual:"):
+            _spawn_recheck(aid, channel, epoch)
+        return
+
     with _lock:
         e = _entry(aid, channel)
         e["err"] += 1
         e["kind"] = kind
-        if kind == ERR_PLAN_LIMIT:
-            if has_balance:
-                e["until"] = now + PLAN_COOLDOWN_SHORT
-                e["reason"] = "权益不足（额度快照仍有余额，短冷却重试）"
-            else:
-                e["until"] = now + PLAN_COOLDOWN_LONG
-                e["reason"] = "权益不足（额度已用尽）"
-            return
-        if kind == ERR_SOFT_RATE:
-            e["until"] = now + SOFT_COOLDOWN
-            e["reason"] = "限流"
-            return
         if kind == ERR_NOT_FOUND:
             e["until"] = now + SOFT_COOLDOWN
             e["reason"] = "资源不存在"
             return
-        # 其它错误累计到阈值才冷却
+        # 其它请求侧错误（4xx）累计到阈值才冷却
         e["err_count"] += 1
         if e["err_count"] >= ERR_THRESHOLD:
             e["until"] = now + ERR_COOLDOWN
@@ -426,6 +621,8 @@ def reset(aid: str) -> bool:
             e["kind"] = ""
             e["disabled"] = False
             e["err_count"] = 0
+            e["fail_streak"] = 0
+            e["epoch"] += 1     # 作废在途的额度复检：别把刚恢复的账号又冻结 6h
         return found and abnormal
 
 
