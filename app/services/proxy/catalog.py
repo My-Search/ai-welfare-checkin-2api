@@ -353,6 +353,20 @@ def cached_model_meta(user_id: str, platform: str, model_id: str) -> dict:
     return {}
 
 
+def _rate_of(model: dict) -> float | None:
+    """取模型消耗倍率；无该字段返回 None。
+
+    三个可签到平台的倍率来源不同，由各自解析层统一成 ``rate`` 键：
+    Trae ``display_contact_config.consumption_rate.data.rate``、
+    WorkBuddy ``credits`` 串（形如 "x0.79 credits"）、Qoder ``price_factor``。
+    静态兜底表没有倍率（上游未下发），返回 None，由前端只显示模型名。
+    """
+    val = model.get("rate")
+    if isinstance(val, (int, float)) and val >= 0:
+        return float(val)
+    return None
+
+
 def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
     """构造 OpenAI ``/v1/models`` 的 data 数组（带 platform 前缀）。
 
@@ -366,13 +380,17 @@ def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
         if not model_dicts:
             model_dicts = _static_models(pf)
         for m in model_dicts:
-            out.append({
+            entry = {
                 "id": f"{pf}/{m['id']}",
                 "object": "model",
                 "created": MODEL_CREATED,
                 "owned_by": PLATFORM_LABELS.get(pf, pf),
                 "context_length": _context_length_for(pf, m),
-            })
+            }
+            rate = _rate_of(m)
+            if rate is not None:
+                entry["rate"] = rate
+            out.append(entry)
     return out
 
 
@@ -381,14 +399,20 @@ def catalog_snapshot(user_id: str) -> list[dict]:
     out = []
     for pf in ALL_PLATFORMS:
         info = model_entries(user_id, pf)
+        models = []
+        for m in info["models"]:
+            item = {"id": f"{pf}/{m['id']}", "name": m.get("name") or ""}
+            rate = _rate_of(m)
+            if rate is not None:
+                item["rate"] = rate
+            models.append(item)
         out.append({
             "platform": pf,
             "label": PLATFORM_LABELS.get(pf, pf),
             "source": info["source"],
             "fetched_at": info["fetched_at"],
             "error": info["error"],
-            "models": [{"id": f"{pf}/{m['id']}", "name": m.get("name") or ""}
-                       for m in info["models"]],
+            "models": models,
         })
     return out
 

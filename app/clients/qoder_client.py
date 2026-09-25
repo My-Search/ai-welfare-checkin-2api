@@ -225,7 +225,7 @@ class QoderClient(BaseClient):
         """拉取账号真实可用模型（/algo/api/v2/model/list）。
 
         返回 ``[{"id","name","is_reasoning","context_window","max_input_tokens",
-        "price_factor"}, ...]``；异常抛 PlatformError。
+        "rate"}, ...]``；异常抛 PlatformError。
         """
         session = self._build_session()
         try:
@@ -316,6 +316,10 @@ def _parse_models(resp: dict) -> list[dict]:
 
     按 assistant → developer → chat 类目顺序取第一个非空列表；仅保留
     ``enable != false`` 的模型。参考 qoder2api bridge.parseQoderModels。
+
+    ``rate`` 来自上游 ``price_factor``（积分消耗倍率，实测 0.0～1.4；0 表示
+    免费档如 Qwen3.8-Flash）。统一命名为 ``rate`` 以便 catalog 与另两个平台
+    共用同一条透传路径；字段缺失时不写该键，避免把「无数据」显示成免费。
     """
     if not isinstance(resp, dict):
         return []
@@ -340,14 +344,17 @@ def _parse_models(resp: dict) -> list[dict]:
                             if cfg.get("is_default"):
                                 break
                 max_in = int(it.get("max_input_tokens") or 0)
-                out.append({
+                entry = {
                     "id": key,
                     "name": str(it.get("display_name") or "").strip(),
                     "is_reasoning": bool(it.get("is_reasoning")),
                     "context_window": ctx_win or max_in,
                     "max_input_tokens": max_in,
-                    "price_factor": float(it.get("price_factor") or 0),
-                })
+                }
+                pf = it.get("price_factor")
+                if isinstance(pf, (int, float)) and pf >= 0:
+                    entry["rate"] = float(pf)
+                out.append(entry)
             if out:
                 return out
     return []

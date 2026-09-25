@@ -45,7 +45,17 @@
 <div class="card settings-card">
   <div class="users-head">
     <h3>{{ icon('sparkle') }} 可用模型</h3>
-    <button class="btn btn-ghost btn-sm" onclick="ProxyLogs.reloadModels(this)">{{ icon('refresh') }} 刷新模型</button>
+    <div class="head-actions">
+      <div class="seg-toggle" role="group" aria-label="模型显示方式">
+        <button type="button" class="seg-btn" id="model-mode-id"
+                onclick="ProxyLogs.setModelMode('id')"
+                title="显示调用时实际填写的模型 ID">ID</button>
+        <button type="button" class="seg-btn" id="model-mode-name"
+                onclick="ProxyLogs.setModelMode('name')"
+                title="显示上游的模型名称（无名称的模型仍显示 ID）">名称</button>
+      </div>
+      <button class="btn btn-ghost btn-sm" onclick="ProxyLogs.reloadModels(this)">{{ icon('refresh') }} 刷新模型</button>
+    </div>
   </div>
   <p class="muted">
     反代模型名格式为 <code>平台/模型</code>，可直接填入客户端。

@@ -205,6 +205,21 @@ WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param`
 `context_window_tokens`**（官方模型 dev 窗口多为 200000、custom_model_1M 系为
 1000000），上游未给时回退 `PROXY_TRAE_CONTEXT_LENGTH`（默认 200000）。
 
+**消耗倍率**：三个可签到平台的模型清单里都带倍率，`/v1/models` 对拉到倍率的模型额外
+下发 `rate` 字段（数值，越小越省，`0` 表示不扣积分）。各平台上游字段名与格式完全不同，
+由各平台解析层统一成 `rate`：
+
+| 平台 | 上游字段 | 格式与说明 |
+|---|---|---|
+| WorkBuddy | `credits` | 字符串，形如 `"x0.79 credits"`。前缀 `x` 与后缀 ` credits` 都可能缺失（实测有 `"x0.79"`），故用正则 `x\s*([\d.]+)` 抽取数字。`x0.00` = 不扣积分；`auto` 等浮动计价模型无此字段 |
+| Trae | `display_contact_config.consumption_rate.data.rate` | **嵌套 JSON 字符串**（需二次 `json.loads`），实测 0.01～1.83。`custom_model_*` 自建模型与部分 subagent 无此块。同一 JSON 内另有 `discount` 块（会员折扣），实测其 `is_discount_matched=false` 即折扣未生效，故只取基准 `consumption_rate`，不叠加折扣 |
+| Qoder | `price_factor` | 数值，实测 0.0～1.4；`0` 为免费档（如 Qwen3.8-Flash）。同响应还带 `original_price_factor` / `is_free` / 错峰折扣 `promotion`，当前未展示 |
+
+> ⚠️ 倍率是**各平台自定的相对基准值，只在同平台内可比，不可跨平台比价**（WorkBuddy 的
+> `default` 为 x2.20，而 Qoder 最贵的 Kimi-K3 才 1.4，差异来自各家内部定价基准不同）。
+> OpenCode Zen 是免费层，上游不下发倍率；拉取失败回退静态兜底表时同样没有倍率
+> （上游未下发），故 `rate` 须按**可选字段**处理。
+
 **Trae MAX（长上下文）模式** 默认开启（`PROXY_TRAE_MAX_MODE=all`）：对上游声明
 支持 `max_mode` 的模型，请求会附带 `is_max_mode` / `chat_model_mode` /
 `custom_model` 参数，让上游按长上下文路径处理（上游日志实测声明
@@ -221,7 +236,22 @@ WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param`
 | `拉取失败` | 拉取失败已回退默认表，并显示失败原因 |
 | `默认列表` | 尚未拉取，点「刷新模型」即可获取 |
 
-点击任一模型名即可复制。点「刷新模型」强制重新拉取动态平台。
+模型名右侧以灰色小字标注消耗倍率 `(x0.79)`，与模型 id 的正文色区分，便于挑便宜档位；
+上游未下发倍率的模型只显示名称。点击任一模型名即可复制（复制的是模型 id，不含倍率）。
+点「刷新模型」强制重新拉取动态平台。
+
+卡片头部有 **ID / 名称** 切换（在「刷新模型」左侧）：
+
+- **ID**（默认）：显示实际调用时要填的模型 ID（等宽字体），如 `qoder/qmodel_38max`
+- **名称**：显示上游下发的显示名称（正文字体、主色，与 ID 视觉上区分），如 `Qwen3.8-Max`
+
+切换只影响**展示**，复制始终复制 ID——名称不能直接填给客户端。无显示名或名称为占位符
+（Trae 的 `sagitta`/`aquila` 下发 `-`）的模型在名称模式下仍显示 ID，避免出现空 chip 或
+无法辨认的 `-`。各平台名称覆盖率不同：WorkBuddy 29/29、Qoder 14/14、Trae 27/43
+（`custom_model_*` 自建模型与部分 subagent 上游没给名字）、OpenCode Zen 0/10
+（上游清单只有 `id`/`object`/`created`/`owned_by`，没有名称字段），后两者在名称模式下
+基本等同于 ID 模式。悬停任一 chip 可看到另一种写法（`ID：...` 或 `名称：...`）便于对照。
+该偏好存在浏览器 `localStorage`，刷新或切换页面后保持。
 
 > ⚠️ 模型列表与账号额度相互独立：即使额度已用尽，仍能拉到该账号的模型清单；
 > 实际调用时才由上游按额度返回 `14018 额度已用尽`（WorkBuddy）、`4008`（Trae）。

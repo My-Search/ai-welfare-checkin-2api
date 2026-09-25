@@ -236,6 +236,15 @@ function fmtDuration(sec) {
   return `${sec}秒`;
 }
 
+/** 模型消耗倍率显示文案：0.78 → "x0.78"；无数据（静态兜底表）返回空串。
+    三平台上游字段名与格式各不相同（Trae consumption_rate / WorkBuddy credits
+    串 "x0.79 credits" / Qoder price_factor），后端已统一成 rate 数值；这里统一
+    加 x 前缀。量纲是各平台自定的相对值，只在同平台内可比，不可跨平台比价。 */
+function fmtRate(rate) {
+  if (rate === null || rate === undefined || !isFinite(rate)) return "";
+  return `x${Number(rate).toFixed(2)}`;
+}
+
 /** 账号反代运行态（与 API 反代页账号池同源）：
     cls 同 account-status 配色（ok/fail/warn/off），short 供行内徽章，long 供悬浮与展开面板。 */
 function proxyStateOf(a) {
@@ -1847,7 +1856,22 @@ const ApiKeys = {
 };
 
 /* ---------- 调用日志 ---------- */
+/** 模型显示模式的 localStorage 键（ProxyLogs 初始化时读取，故提到模块级）。 */
+const MODEL_MODE_KEY = "proxy-model-mode";
+
 const ProxyLogs = {
+  /** 模型显示模式：'id' = 实际调用用的模型 ID（默认），'name' = 上游显示名。
+      只影响展示，复制始终复制 ID（填客户端必须用 ID）。
+      该偏好是纯本地展示项，存 localStorage（页面每次导航都是整页加载，
+      不存的话切一次页面就被重置）；读写都兜异常，隐私模式下退回默认值。 */
+  MODEL_MODE_KEY,
+  modelMode: (() => {
+    try {
+      return localStorage.getItem(MODEL_MODE_KEY) === "name" ? "name" : "id";
+    } catch (e) {
+      return "id";
+    }
+  })(),
   async load() {
     this.loadLogs();
   },
@@ -1855,6 +1879,35 @@ const ProxyLogs = {
     const url = document.getElementById("proxy-base-url").textContent;
     navigator.clipboard.writeText(url)
       .then(() => toast("已复制 Base URL", "ok")).catch(() => toast("复制失败", "err"));
+  },
+  /** 切换模型显示模式并重渲染（数据已在 lastStatus 里，无需重拉上游）。 */
+  setModelMode(mode) {
+    if (mode !== "id" && mode !== "name") return;
+    this.modelMode = mode;
+    try { localStorage.setItem(this.MODEL_MODE_KEY, mode); } catch (e) { /* 忽略 */ }
+    this.syncModelMode();
+    const cat = (this.lastStatus && this.lastStatus.catalog) || null;
+    if (cat) this.renderCatalog(cat);
+  },
+  /** 同步分段按钮的选中态与 aria 状态。 */
+  syncModelMode() {
+    for (const m of ["id", "name"]) {
+      const b = document.getElementById(`model-mode-${m}`);
+      if (!b) continue;
+      const on = this.modelMode === m;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+  },
+  /** 该模型在「名称」模式下展示的文本：优先上游 name，缺失/占位（"-"）回退 ID。
+      返回 {text, isName}，isName 用于决定是否加等宽样式与提示。 */
+  modelLabel(m) {
+    const fallback = { text: m.id, isName: false };
+    if (this.modelMode !== "name") return fallback;
+    const name = String(m.name || "").trim();
+    // 占位名（Trae 的 sagitta/aquila 下发 "-"、空串）没有展示价值，回退 ID
+    if (!name || name === "-") return fallback;
+    return { text: name, isName: true };
   },
   /** 可用模型块：按平台分区渲染，支持复制单个模型名。 */
   renderCatalog(catalog) {
@@ -1880,9 +1933,22 @@ const ProxyLogs = {
         badge = `<span class="tag">默认列表</span>`;
         meta = `<span class="muted model-meta">点击「刷新模型」获取该账号真实可用模型</span>`;
       }
-      const chips = g.models.map((m) =>
-        `<button type="button" class="model-chip" data-model="${esc(m.id)}" title="${esc(m.name || m.id)} · 点击复制">${esc(m.id)}</button>`
-      ).join("");
+      // 默认显示实际调用的模型 ID（等宽字体），切到「名称」后显示上游显示名；
+      // 倍率始终拼在右侧、用更淡的灰色与主体区分。复制始终复制 ID。
+      const chips = g.models.map((m) => {
+        const rate = fmtRate(m.rate);
+        const rateHtml = rate
+          ? ` <span class="model-rate">(${esc(rate)})</span>` : "";
+        const { text, isName } = this.modelLabel(m);
+        // 悬停时补齐「另一种写法」，便于对照 ID 与名称
+        const alt = isName
+          ? `ID：${m.id}`
+          : (m.name && m.name !== m.id ? `名称：${m.name}` : "");
+        const title = [alt, rate ? `消耗倍率 ${rate}` : "", "点击复制模型 ID"]
+          .filter(Boolean).join(" · ");
+        const cls = isName ? "model-chip is-name" : "model-chip";
+        return `<button type="button" class="${cls}" data-model="${esc(m.id)}" title="${esc(title)}">${esc(text)}${rateHtml}</button>`;
+      }).join("");
       return `<div class="model-group">
         <div class="model-group-head">
           ${platformIcon(g.platform)}
@@ -1902,6 +1968,7 @@ const ProxyLogs = {
   async loadModels(force) {
     const el = document.getElementById("model-catalog");
     if (!el) return;
+    this.syncModelMode();   // 回显上次选择的显示模式（纯本地偏好）
     try {
       const res = await api(`/api/proxy/status${force ? "?refresh_models=1" : ""}`);
       this.renderCatalog(res.catalog);

@@ -3,6 +3,7 @@
 移植自 auto-checkin-master/checkin.py 的 WorkBuddy 类，逻辑保持一致。
 """
 import json
+import re
 import time
 from datetime import datetime
 
@@ -28,6 +29,25 @@ NON_CHAT_TAGS = {"text-to-image"}
 
 # 会话失效特征
 DEAD_MARKERS = ("Offline user session not found", "12153")
+
+# 模型倍率串：上游 ``credits`` 形如 "x0.79 credits" / "x0.79" / "x0.00"，
+# 数字部分即积分消耗倍率（x0.00 = 不扣积分）。前缀 x 与后缀 credits 都可能缺失，
+# 故用正则抽取数字而非按固定格式切分（参考 workbuddy-openai-proxy src/router.mjs）。
+_CREDITS_RE = re.compile(r"x\s*([0-9]*\.?[0-9]+)", re.I)
+
+
+def parse_credits_multiplier(raw) -> float | None:
+    """把上游倍率串解析成数值；无倍率（如 ``auto`` 浮动计价的模型）返回 None。"""
+    if raw is None:
+        return None
+    m = _CREDITS_RE.search(str(raw))
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    return val if val >= 0 else None
 
 
 def build_credit_resource_body(now: datetime | None = None) -> dict:
@@ -141,7 +161,8 @@ class WorkBuddyClient(BaseClient):
         """从官方后端拉取账号真实可用模型清单。
 
         返回 ``[{"id", "name", "supports_images", "max_input_tokens",
-        "max_output_tokens", "tags"}, ...]``；业务错误或空列表抛 PlatformError。
+        "max_output_tokens", "tags", "rate"}, ...]``；业务错误或空列表抛
+        PlatformError。``rate`` 为积分消耗倍率（上游 ``credits`` 串解析而来）。
 
         参考：CodeRelay-tools ``codebuddy.go`` ``syncCodebuddyModelsFromBackend``。
         """
@@ -175,14 +196,18 @@ class WorkBuddyClient(BaseClient):
             if not mid or mid in seen:
                 continue
             seen.add(mid)
-            out.append({
+            entry = {
                 "id": mid,
                 "name": str(m.get("name") or "").strip(),
                 "supports_images": bool(m.get("supportsImages")),
                 "max_input_tokens": m.get("maxInputTokens") or 0,
                 "max_output_tokens": m.get("maxOutputTokens") or 0,
                 "tags": [t for t in (m.get("tags") or []) if isinstance(t, str)],
-            })
+            }
+            mult = parse_credits_multiplier(m.get("credits"))
+            if mult is not None:
+                entry["rate"] = mult
+            out.append(entry)
         if not out:
             raise PlatformError("模型接口返回空列表")
         return out

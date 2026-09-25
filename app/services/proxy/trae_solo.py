@@ -339,6 +339,32 @@ def fetch_models_sync(account: dict, access_token: str) -> list[dict]:
     return _parse_models(data)
 
 
+def _parse_consumption_rate(raw) -> float | None:
+    """从 ``display_contact_config`` 取消耗倍率；取不到返回 None。
+
+    该字段是上游嵌在 config 里的 **JSON 字符串**（非对象），结构为
+    ``{"consumption_rate":{"enable":true,"data":{"rate":0.78}}, ...}``。
+    同一 JSON 里还可能带 ``discount`` 块（会员折扣后的 ``consumption_rate``），
+    但实测其 ``is_discount_matched`` 为 false（=折扣未生效），故只取基准
+    ``consumption_rate.data.rate``，不叠加折扣，避免显示未实际生效的价格。
+    """
+    if not raw:
+        return None
+    try:
+        cfg = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    block = cfg.get("consumption_rate")
+    if not isinstance(block, dict):
+        return None
+    val = (block.get("data") or {}).get("rate")
+    if isinstance(val, (int, float)) and val >= 0:
+        return float(val)
+    return None
+
+
 def _parse_models(data) -> list[dict]:
     """解析 get_detail_param 响应 → [{"id","name",...}, ...]。异常抛 UpstreamError。
 
@@ -352,6 +378,10 @@ def _parse_models(data) -> list[dict]:
       （比 context_window 小，留给输出/工具调用；无 MAX 参数时的有效上限）。
     - ``max_mode``：``display_config.max_mode``，模型是否支持 MAX 模式
       （客户端据此显示 MAX 开关；开启后按 ``context_window_tokens.max`` 使用）。
+    - ``rate``：``display_contact_config.consumption_rate.data.rate``，该模型的
+      积分消耗倍率（上游实测 0.01～1.83，越小越省）。``display_contact_config``
+      是**嵌套 JSON 字符串**，需二次解析；倍率块缺失（``custom_model_*`` 自建
+      模型、若干 subagent）时不写该键，由调用方按「无倍率数据」处理。
     """
     if not isinstance(data, dict):
         raise UpstreamError(200, "models: unexpected payload")
@@ -376,6 +406,10 @@ def _parse_models(data) -> list[dict]:
             entry["context_window_tokens"] = cw
         if isinstance(display, dict) and display.get("max_mode") is not None:
             entry["max_mode"] = bool(display.get("max_mode"))
+
+        rate = _parse_consumption_rate(cfg.get("display_contact_config"))
+        if rate is not None:
+            entry["rate"] = rate
 
         details = cfg.get("model_detail_list")
         if isinstance(details, list) and details:
