@@ -169,10 +169,15 @@ def _max_mode_params(model: str, meta: dict, obj: dict) -> dict | None:
     if not isinstance(cw, dict):
         cw = {}
     dev = cw.get("dev") if isinstance(cw.get("dev"), (int, float)) else 0
-    if mode == "auto" and dev > 0:
-        est = _estimate_prompt_tokens(obj)
-        if est < dev * config.PROXY_TRAE_MAX_MODE_RATIO:
-            return None
+    if mode == "auto":
+        # 冷缓存拿不到上游 dev 窗口时用配置兜底，否则 auto 会退化成 all
+        # （小请求也开 MAX，失去省积分的意义）。
+        if not dev:
+            dev = int(config.PROXY_TRAE_CONTEXT_LENGTH or 0)
+        if dev > 0:
+            est = _estimate_prompt_tokens(obj)
+            if est < dev * config.PROXY_TRAE_MAX_MODE_RATIO:
+                return None
 
     # 声明的窗口取 MAX 配置值；上游若下发更大的 max 键则尊重之。
     win = trae_max_window(cw) or int(config.PROXY_TRAE_MAX_WINDOW or 0)
@@ -199,8 +204,9 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
 
     ``model_meta`` 为该模型在模型目录缓存里的元信息（``catalog.cached_model_meta``
     读取，含 ``prompt_max_tokens`` / ``context_window_tokens`` / ``max_mode``）。
-    传入且模型支持 MAX 模式时，按 ``config.PROXY_TRAE_MAX_MODE`` 策略附加
-    MAX 模式参数（长上下文）；不传则退回纯 dev 模式请求（旧行为）。
+    按 ``config.PROXY_TRAE_MAX_MODE`` 策略附加 MAX 模式参数（长上下文），
+    **与思考强度等推理参数无关**；``off`` 或客户端显式 ``is_max_mode=0`` 时
+    退回纯 dev 模式请求。
     """
     obj = json.loads(json.dumps(body))
     obj["stream"] = True
@@ -245,10 +251,21 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
     _normalize_tool_choice(obj)
     _normalize_tools(obj)
 
-    # MAX（长上下文）模式参数：模型支持时按策略附加（默认 all）。
-    # 已在 body 里显式指定的 MAX 字段不覆盖（下游客户端可自行控制）。
+    # MAX（长上下文）模式参数：**默认一律附加**，与思考强度 / reasoning_effort
+    # 等推理参数无关。唯一的关闭途径是客户端显式 `is_max_mode=0`。
+    #
+    # ⚠️ 不要改回按「body 里已有 is_max_mode / chat_model_mode 就跳过」——
+    # 客户端随手带一个 `chat_model_mode`（思考相关）就会把 MAX 整个静默关掉，
+    # 上游退回 dev 窗口 200K，正是「开了思考强度上下文就变小」的成因。
     meta = model_meta if isinstance(model_meta, dict) else {}
-    if "is_max_mode" not in obj and "chat_model_mode" not in obj:
+    raw_max = obj.get("is_max_mode")
+    opted_out = False
+    if raw_max is not None:
+        if isinstance(raw_max, str):
+            opted_out = raw_max.strip().lower() in ("", "0", "false", "off", "no")
+        else:
+            opted_out = not raw_max
+    if not opted_out:
         params = _max_mode_params(model, meta, obj)
         if params:
             obj.update(params)

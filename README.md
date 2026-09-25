@@ -227,6 +227,11 @@ WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param`
 三个取值：`all`（默认，一律开）、`auto`（仅当估算上下文超过 dev 窗口
 ×`PROXY_TRAE_MAX_MODE_RATIO` 时才开，省积分）、`off`（关闭，退回 dev 窗口）。
 
+> ✅ **与思考强度无关**：`reasoning_effort`（思考强度）等推理参数不会影响 MAX，
+> 各档位（none/low/medium/high）都照常开最大上下文。请求体里已有的
+> `chat_model_mode` / `is_max_mode` 也不会导致跳过——只有客户端**显式
+> `is_max_mode=0`** 才是关闭 MAX，其余情况一律补齐 MAX 参数与窗口声明。
+
 > ⚠️ **上下文大小取决于这里声明的窗口，不是上游下发的 `dev` 值**。上游
 > `get_detail_param` 实测几乎只下发 `context_window_tokens.dev`（官方模型
 > 200000），而 MAX 参数下单请求 900K tokens 仍正常返回（1.1M 才报 4026
