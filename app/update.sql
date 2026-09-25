@@ -217,3 +217,26 @@ WHERE id = (SELECT id FROM users WHERE is_admin=1 ORDER BY created_at LIMIT 1)
 
 ALTER TABLE users ADD COLUMN log_retention_days INTEGER;
 ALTER TABLE proxy_logs ADD COLUMN account_name TEXT;
+
+-- ========================================
+-- VERSION:v1.0.3
+-- 一日多时段签到：默认签到时间由单点 05 9 改为 0 7,14,18（每天 3 次，各自随机偏移）。
+-- 1) users 加 auto_checkin_done_slots：当天已完成时段标记（JSON，只含当天，
+--    跨天自然失效）；原来的 last_auto_checkin_date 保留为「当天最后一次执行」。
+-- 2) 沿用旧默认值的用户改到新默认：只改**显式存着旧默认** '05 9 * * *' 的行
+--    （v1.0.1 曾把旧全局 meta 的值搬进来，多数用户即由此拿到旧默认）。
+--    schedule 为 NULL/空的行**不动**：它们继续跟随环境变量 CHECKIN_SCHEDULE，
+--    改了环境变量却写死进库会覆盖管理员的自定义默认值。
+-- 3) 当天已执行过的用户标记「当天全部时段完成」：否则升级当天（早已过 7:00）
+--    会立刻补跑一次，把当天已签的账号再打一遍（有风控风险，且旧行为也不会补跑）。
+--    未执行过的用户不标，保持原有的「停机恢复后补跑」语义。
+-- ========================================
+
+ALTER TABLE users ADD COLUMN auto_checkin_done_slots TEXT;
+
+UPDATE users SET checkin_schedule = '0 7,14,18 * * *'
+WHERE checkin_schedule = '05 9 * * *';
+
+UPDATE users SET auto_checkin_done_slots =
+    '{"date":"' || date('now','localtime') || '","slots":[],"all":true}'
+WHERE last_auto_checkin_date = date('now','localtime');

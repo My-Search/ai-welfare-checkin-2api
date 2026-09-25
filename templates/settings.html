@@ -5,34 +5,39 @@
 <div class="page-head"><h2>设置</h2></div>
 <div class="card settings-card">
   <h3>{{ icon('clock') }} 每日自动签到时间</h3>
-  <p class="muted">使用 cron 表达式（分 时 日 月 周），容器时区默认 Asia/Shanghai。<strong>每个用户独立配置</strong>，仅对本人账号生效。</p>
+  <p class="muted">
+    使用 cron 表达式（分 时 日 月 周），容器时区默认 Asia/Shanghai。<strong>每个用户独立配置</strong>，仅对本人账号生效。<br>
+    「时」字段可用逗号列多个时间点，<strong>每个时间点各自动签到一次</strong>（默认 7:00 / 14:00 / 18:00 三次），
+    如 <code>30 7,14,18 * * *</code> = 每天 7:30、14:30、18:30。
+  </p>
   <div class="settings-row">
-    <input id="schedule-input" class="input" placeholder="05 9 * * *" style="max-width:240px">
+    <input id="schedule-input" class="input" placeholder="0 7,14,18 * * *" style="max-width:240px">
   </div>
   <div class="preset-row">
     <span class="muted">快速选择：</span>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.preset('0 7,14,18 * * *')">每天 7:00 / 14:00 / 18:00</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.preset('0 7 * * *')">每天 07:00</button>
     <button class="btn btn-ghost btn-sm" onclick="Settings.preset('0 9 * * *')">每天 09:00</button>
-    <button class="btn btn-ghost btn-sm" onclick="Settings.preset('30 8 * * *')">每天 08:30</button>
-    <button class="btn btn-ghost btn-sm" onclick="Settings.preset('0 12 * * *')">每天 12:00</button>
-    <button class="btn btn-ghost btn-sm" onclick="Settings.preset('0 9 * * 1-5')">工作日 09:00</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.preset('0 7,14,18 * * 1-5')">工作日 三次</button>
   </div>
 
   <h3 style="margin-top:18px">{{ icon('refresh') }} 随机偏移</h3>
   <p class="muted">
-    在 cron 时间基础上随机浮动，避免每天固定时刻触发。负数为提前、正数为延后，单位分钟；
-    填 0 或留空后保存表示不随机（未保存过的用户默认提前 30 分钟内随机）。
-    <strong>每天的随机结果固定</strong>（按日期生成，重启不会改变当天已定时刻）。
+    在上述每个时间点基础上随机浮动，避免每天固定时刻触发。负数为提前、正数为延后，单位分钟；
+    填 0 或留空后保存表示不随机（未保存过的用户默认提前 30 分钟内随机）。<br>
+    多时间点表达式中<strong>每个时间点各自独立随机</strong>，如 <code>-20</code> 表示各时间点分别提前 0~20 分钟。
+    <strong>每个时间点的当天随机结果固定</strong>（按日期与时点生成，重启不会改变当天已定时刻）。
   </p>
   <div class="settings-row">
     <input id="offset-input" class="input" type="number" step="1" placeholder="0" style="max-width:160px">
-    <span class="muted" style="align-self:center">分钟，如 -60 = 提前 0~60 分钟随机，60 = 延后 0~60 分钟随机</span>
+    <span class="muted" style="align-self:center">分钟，如 -20 = 每个时间点各自提前 0~20 分钟随机</span>
   </div>
   <div class="preset-row">
     <span class="muted">快速选择：</span>
     <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(0)">不随机</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(-20)">提前 20 分钟内</button>
     <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(-30)">提前 30 分钟内</button>
-    <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(-60)">提前 60 分钟内</button>
-    <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(60)">延后 60 分钟内</button>
+    <button class="btn btn-ghost btn-sm" onclick="Settings.presetOffset(30)">延后 30 分钟内</button>
   </div>
 
   <div class="settings-row" style="align-items:center">

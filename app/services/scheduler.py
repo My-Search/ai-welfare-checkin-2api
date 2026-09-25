@@ -1,10 +1,14 @@
 """每日定时签到调度器：每 20 秒检查一次是否到达计划时间，避免重复触发。
 
 支持标准 5 字段 cron（分 时 日 月 周），自带一个极简实现。
-支持「随机偏移」：在 cron 命中时间基础上随机提前（负数）/延后（正数）若干分钟；
-随机数按 (日期, 表达式, 偏移) 确定性生成，同一天内结果固定，容器重启不会改变
-当天已定的时刻；随机结果跨天时截断到当天边界，保证每天最多执行一次。
-状态存 meta 表，重启不重复跑；当天已过计划时间仍未执行（如服务停机）会补跑一次。
+**一条表达式可含多个时间点**（如默认的 ``0 7,14,18 * * *`` = 每天 7:00/14:00/18:00），
+每个命中点是一个「时段」，各自执行一次签到、互不影响。
+支持「随机偏移」：在每个时段的 cron 命中时间基础上随机提前（负数）/延后（正数）
+若干分钟；随机数按 (日期, 表达式, 偏移, 时段) 确定性生成，同一时段当天结果固定，
+容器重启不会改变当天已定的时刻；随机结果跨出当天时截断到当天边界，保证
+「每个时段每天至多执行一次」。已完成时段记在 users.auto_checkin_done_slots
+（JSON，只含当天，跨天自然失效）；当天已过时段仍未执行（如服务停机）会补跑一次，
+同时到期的多个时段合并为一次执行（签到本身按天幂等）。
 
 另含 Token 保活线程（keepalive_loop）：定期遍历全部账号（含禁用），
 accessToken 临期即用 refreshToken 换新，保证禁用账号重新启用时登录仍有效。
@@ -196,86 +200,168 @@ def purge_expired_logs() -> int:
     return db.purge_expired_logs(config.LOG_RETENTION_DAYS)
 
 
-def first_hit_of_day(expr: str, day: date) -> datetime | None:
-    """某天 cron 的第一个命中时刻；当天无命中返回 None。"""
+def hits_of_day(expr: str, day: date) -> list[datetime]:
+    """某天 cron 的全部命中时刻（升序）；格式非法或当天无命中返回空列表。
+
+    一条表达式可以含多个时间点（``0 7,14,18 * * *`` → 3 个），
+    每个命中时刻在调度中是一个独立的「时段」。
+    """
     fields = expr.split()
     if len(fields) != 5:
-        return None
+        return []
     probe = datetime(day.year, day.month, day.day, 0, 0)
     if not _date_fields_match(fields[2], fields[3], fields[4], probe):
-        return None
+        return []
+    out = []
     for hour in range(24):
         if not _cron_field_match(fields[1], hour, 0, 23):
             continue
         for minute in range(60):
             if _cron_field_match(fields[0], minute, 0, 59):
-                return probe.replace(hour=hour, minute=minute)
-    return None
+                out.append(probe.replace(hour=hour, minute=minute))
+    return out
 
 
-def _random_shift_minutes(day: date, expr: str, offset_min: int) -> int:
-    """按 (日期, 表达式, 偏移) 确定性生成偏移量：方向随符号，幅度 ∈ [0, |offset|]。"""
-    key = f"{day.isoformat()}|{expr}|{offset_min}"
-    seed = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:8], "big")
+def first_hit_of_day(expr: str, day: date) -> datetime | None:
+    """某天 cron 的第一个命中时刻；当天无命中返回 None。"""
+    hits = hits_of_day(expr, day)
+    return hits[0] if hits else None
+
+
+def slot_key(base: datetime) -> int:
+    """时段的稳定标识：命中时刻的「当日分钟数」（0~1439）。
+
+    完成标记与随机种子都用它，而不是数组下标：用户改了时间点后，同一个时刻
+    仍是同一个时段——不会因为下标复用把新时间点误判成「今天已执行」，
+    随机量也不会因为时间点增删而整体变化。
+    """
+    return base.hour * 60 + base.minute
+
+
+def _random_shift_minutes(day: date, expr: str, offset_min: int,
+                          key: int = 0) -> int:
+    """按 (日期, 表达式, 偏移, 时段标识) 确定性生成偏移量：方向随符号，幅度 ∈ [0, |offset|]。
+
+    时段标识参与种子，使同一天的多个时间点各随机各的（不会整体平移）。
+    """
+    seed_key = f"{day.isoformat()}|{expr}|{offset_min}|{key}"
+    seed = int.from_bytes(hashlib.sha256(seed_key.encode("utf-8")).digest()[:8], "big")
     magnitude = random.Random(seed).randint(0, abs(offset_min))
     return -magnitude if offset_min < 0 else magnitude
 
 
-def daily_target(expr: str, day: date, offset_min: int = 0) -> datetime | None:
-    """某天的实际执行时刻 = 当天第一个 cron 命中点 + 当日随机偏移。
+def slot_targets(expr: str, day: date, offset_min: int = 0) -> list[dict]:
+    """某天全部时段：[{key, base, target}]，按 cron 命中时刻升序。
 
-    offset_min 为负 → 提前，为正 → 延后（0 表示不随机，直接返回命中点）。
-    随机结果跨出当天时截断到 00:00 / 23:59，保证「每天一次」的语义不被破坏。
+    每个时段在各自的命中时刻上**独立**随机：offset_min 为负 → 提前，为正 → 延后，
+    0 表示不随机（target 即 base）。随机结果跨出当天时截断到 00:00 / 23:59，
+    保证「每个时段每天至多执行一次」。
     """
-    base = first_hit_of_day(expr, day)
-    if base is None:
-        return None
-    if not offset_min:
-        return base
-    target = base + timedelta(minutes=_random_shift_minutes(day, expr, offset_min))
     day_start = datetime(day.year, day.month, day.day)
     day_end = day_start + timedelta(hours=23, minutes=59)
-    return min(max(target, day_start), day_end)
+    out = []
+    for base in hits_of_day(expr, day):
+        key = slot_key(base)
+        target = base
+        if offset_min:
+            target = base + timedelta(
+                minutes=_random_shift_minutes(day, expr, offset_min, key))
+            target = min(max(target, day_start), day_end)
+        out.append({"key": key, "base": base, "target": target})
+    return out
+
+
+def daily_target(expr: str, day: date, offset_min: int = 0) -> datetime | None:
+    """某天第一个时段的实际执行时刻（单时间点表达式的便捷入口）。"""
+    slots = slot_targets(expr, day, offset_min)
+    return slots[0]["target"] if slots else None
+
+
+# 「当天全部时段已完成」哨兵：升级迁移用（见 update.sql v1.0.3），
+# 出现在已完成集合里表示当天不再执行任何时段（当日分钟数不可能取到该值）。
+ALL_SLOTS = -1
+
+
+def parse_done_slots(raw, day: date) -> set[int]:
+    """解析「当天已完成时段」标记，返回时段标识集合（见 slot_key）。
+
+    存储格式 ``{"date": "YYYY-MM-DD", "slots": [420, 1080], "all": false}``；
+    ``all=true``（升级迁移写入）返回 ``{ALL_SLOTS}`` 表示当天全部时段均已完成。
+    日期不是 day（跨天）、字段缺失或 JSON 损坏都按空集合处理：跨天自然失效，
+    不需要任何清理任务。
+    """
+    if not raw:
+        return set()
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(data, dict) or data.get("date") != day.isoformat():
+        return set()
+    if data.get("all"):
+        return {ALL_SLOTS}
+    slots = data.get("slots")
+    if not isinstance(slots, list):
+        return set()
+    return {s for s in slots if isinstance(s, int)}
+
+
+def dump_done_slots(day: date, slots) -> str:
+    """序列化「当天已完成时段」标记（与 parse_done_slots 对称）。"""
+    return json.dumps(
+        {"date": day.isoformat(), "slots": sorted({int(s) for s in slots})},
+        ensure_ascii=False)
+
+
+def slot_done(done: set[int], key: int) -> bool:
+    """时段是否已完成（含「当天全部完成」哨兵）。"""
+    return ALL_SLOTS in done or key in done
 
 
 def next_run(expr: str, offset_min: int, now: datetime,
-             ran_today: bool = False) -> datetime | None:
+             done_slots: set[int] | None = None) -> datetime | None:
     """下一次预计执行时刻（设置页展示用）。
 
-    今天计划时间已过且今天未执行时返回今天的时间（表示将补跑）；
-    今天已执行则直接看后续命中日（即使把时间改到今晚更晚，今天也不会再跑），
+    今天尚未完成的时段里最早的那个；时间已过则表示将补跑（合并到一次执行）。
+    今天所有时段都已完成则看后续命中日（即使把时间改到今晚更晚，今天也不会再跑），
     最多找 366 天，覆盖 2 月 29 日等极端表达式。
+
+    取「最早的目标时刻」而不是「第一个未完成时段」：偏移很大时后一个时段的
+    目标可能早于前一个，按目标时刻取才是真正的下一次执行。
     """
+    done = done_slots or set()
     for i in range(366):
         day = now.date() + timedelta(days=i)
-        if i == 0 and ran_today:
-            continue  # 今天已执行，明天再见
-        target = daily_target(expr, day, offset_min)
-        if target is None:
-            continue
-        return target
+        targets = [s["target"] for s in slot_targets(expr, day, offset_min)
+                   if not (i == 0 and slot_done(done, s["key"]))]
+        if targets:
+            return min(targets)
     return None
 
 
 def preview(expr: str, offset_min: int, now: datetime,
-            ran_today: bool = False) -> dict:
-    """设置页预览：下次执行时刻 + 当日随机偏移（用于直观看到生效效果）。"""
-    nr = next_run(expr, offset_min, now, ran_today)
-    today_base = first_hit_of_day(expr, now.date())
-    today_target = daily_target(expr, now.date(), offset_min)
-    tmrw_date = now.date() + timedelta(days=1)
-    tmrw_base = first_hit_of_day(expr, tmrw_date)
-    tomorrow = daily_target(expr, tmrw_date, offset_min)
-    today_shift = _shift_minutes(today_base, today_target)
+            done_slots: set[int] | None = None) -> dict:
+    """设置页预览：下次执行时刻 + 今日各时段（实际时刻、随机量、是否已完成）。"""
+    done = done_slots or set()
+    nr = next_run(expr, offset_min, now, done)
+    today_slots = slot_targets(expr, now.date(), offset_min)
+    tmrw = slot_targets(expr, now.date() + timedelta(days=1), offset_min)
     return {
         "next_run": nr.timestamp() if nr else None,
-        # 今天已到计划点但还没执行（如服务停机后恢复）→ 调度线程约 20 秒内补跑
+        # 今天还有已到点却未执行的时段（如服务停机后恢复）→ 调度线程约 20 秒内补跑
         "pending": bool(nr and nr <= now),
-        "ran_today": ran_today,
-        "today_target": today_target.timestamp() if today_target else None,
-        "today_shift": today_shift,
-        "tomorrow": tomorrow.timestamp() if tomorrow else None,
-        "tomorrow_shift": _shift_minutes(tmrw_base, tomorrow),
+        "ran_today": bool(today_slots)
+        and all(slot_done(done, s["key"]) for s in today_slots),
+        "today_slots": [
+            {"base": s["base"].timestamp(),
+             "target": s["target"].timestamp(),
+             "shift": _shift_minutes(s["base"], s["target"]),
+             "done": slot_done(done, s["key"])}
+            for s in today_slots
+        ],
+        "tomorrow_first": tmrw[0]["target"].timestamp() if tmrw else None,
+        "tomorrow_shift": (_shift_minutes(tmrw[0]["base"], tmrw[0]["target"])
+                           if tmrw else None),
     }
 
 
@@ -284,10 +370,6 @@ def _shift_minutes(base: datetime | None, target: datetime | None) -> int | None
     if base is None or target is None:
         return None
     return int(round((target - base).total_seconds() / 60))
-
-
-def today_key() -> str:
-    return time.strftime("%Y-%m-%d")
 
 
 def user_schedule(user: dict) -> tuple[str, int]:
@@ -312,23 +394,29 @@ def _warn_bad_cron(expr: str) -> None:
 
 
 def run_due_checkin(now: datetime) -> bool:
-    """遍历所有用户：到各自（cron + 随机偏移）时刻且当天未跑过时执行其账号签到。
+    """遍历所有用户：到各自（cron + 随机偏移）时段的时刻且该时段当天未跑过时执行其账号签到。
+
+    一条表达式可含多个时段（默认 7:00/14:00/18:00），各时段独立触发一次。
+    停机恢复等导致多个时段同时到期时**合并为一次执行**（签到本身按天幂等，
+    连跑多次只会被平台判为「今日已签到」并触发风控），执行后把这些时段一起标记完成。
 
     返回是否触发了至少一个用户的签到。抽成独立函数便于单测，异常由调用方处理。
-    若此刻已有签到任务在执行（全局锁被占），先不标记当天已跑，
+    若此刻已有签到任务在执行（全局锁被占），先不标记已完成，
     下轮（约 20 秒后）再试，避免"错过唯一触发点导致当天漏签"。
     """
     triggered = False
-    today = today_key()
+    today = now.date()
     for user in db.list_users():
         expr, offset_min = user_schedule(user)
         if validate_cron(expr):
             _warn_bad_cron(expr)
             continue
-        target = daily_target(expr, now.date(), offset_min)
-        if target is None or now < target:
+        done = parse_done_slots(user.get("auto_checkin_done_slots"), today)
+        if ALL_SLOTS in done:      # 升级迁移标记：当天不再执行任何时段
             continue
-        if user.get("last_auto_checkin_date") == today:
+        due = [s for s in slot_targets(expr, today, offset_min)
+               if not slot_done(done, s["key"]) and now >= s["target"]]
+        if not due:
             continue
         accounts = [a for a in db.list_accounts(user["id"]) if a["enabled"]]
         # 无启用账号时先不标记：同一分钟内新增账号后仍可触发
@@ -338,10 +426,16 @@ def run_due_checkin(now: datetime) -> bool:
             print("[scheduler] 已有签到任务在执行，稍后重试自动签到", flush=True)
             return triggered
         try:
-            db.set_user_last_run(user["id"], today)  # 取得执行权后再标记，防止重入
+            # 取得执行权后再标记，防止重入；合并标记其余到期时段。
+            # 日期取 now 的（与时段同一天），不要用 today_key() 的墙上时钟：
+            # 两者不一致时「最后执行日期」会与实际完成时段对不上。
+            merged = done | {s["key"] for s in due}
+            db.set_user_done_slots(user["id"], today.isoformat(),
+                                   dump_done_slots(today, merged))
+            when = "/".join(f"{s['target']:%H:%M}" for s in due)
             shift = f" 偏移={offset_min}分" if offset_min else ""
             print(f"[scheduler] 触发每日签到 user={user['username']} "
-                  f"(cron={expr!r}{shift} 实际={target:%H:%M})，"
+                  f"(cron={expr!r}{shift} 实际={when} 到期时段={len(due)}个)，"
                   f"共 {len(accounts)} 个账号", flush=True)
             checkin_service.run_checkin_all_locked(user["id"])
             triggered = True

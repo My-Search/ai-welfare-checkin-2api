@@ -1408,7 +1408,7 @@ const Settings = {
   preset(expr) { document.getElementById("schedule-input").value = expr; },
   presetOffset(min) { document.getElementById("offset-input").value = min; },
   presetRetention(days) { document.getElementById("retention-input").value = days; },
-  /** 展示「下次执行」提示；带随机偏移时同时显示随机到的偏移量。 */
+  /** 展示「下次执行」提示；多时间点时列出今日各时间点的实际时刻与随机量。 */
   renderPreview(res) {
     const el = document.getElementById("settings-preview");
     if (!el) return;
@@ -1417,23 +1417,37 @@ const Settings = {
       el.textContent = "暂无启用账号，到达时间也不会触发签到";
       return;
     }
+    const fmtShift = (shift) => {
+      if (!shift) return "";
+      return `随机${shift < 0 ? "提前" : "延后"} ${Math.abs(shift)} 分钟`;
+    };
+    const fmtHM = (ts) => {
+      const d = new Date(ts * 1000);
+      const p = (n) => String(n).padStart(2, "0");
+      return `${p(d.getHours())}:${p(d.getMinutes())}`;
+    };
     const next = fmtDateTime(res.next_run);
     if (res.pending) {
       el.textContent = `今日计划时间（${next}）已到，即将自动执行`;
       return;
     }
-    const fmtShift = (shift) => {
-      if (!shift) return "";
-      return `（随机${shift < 0 ? "提前" : "延后"} ${Math.abs(shift)} 分钟）`;
-    };
-    // 用时间戳比较判断 next_run 落在今天还是明天，分别展示对应的随机量
-    const isToday = res.today_target != null && res.next_run === res.today_target;
-    const isTomorrow = res.tomorrow != null && res.next_run === res.tomorrow;
-    let text = `下次自动签到：${next}`;
-    if (isToday) text += fmtShift(res.today_shift);
-    else if (isTomorrow) text += fmtShift(res.tomorrow_shift);
-    if (isToday && res.tomorrow) {
-      text += ` · 明日约 ${fmtDateTime(res.tomorrow)}${fmtShift(res.tomorrow_shift)}`;
+    const slots = Array.isArray(res.today_slots) ? res.today_slots : [];
+    let text;
+    if (slots.length > 1) {
+      // 多时间点：逐点展示今日实际时刻 + 各自的随机量（✓ 表示该时段已执行）
+      const parts = slots.map((s) => {
+        const sh = fmtShift(s.shift);
+        return `${fmtHM(s.target)}${sh ? `（${sh}）` : ""}${s.done ? "✓" : ""}`;
+      });
+      text = `今日时间点：${parts.join(" / ")} · 下次自动签到：${next}`;
+    } else {
+      text = `下次自动签到：${next}`;
+      const sh = slots.length === 1 ? fmtShift(slots[0].shift) : "";
+      if (sh) text += `（${sh}）`;
+    }
+    if (res.tomorrow_first) {
+      const sh = fmtShift(res.tomorrow_shift);
+      text += ` · 明日首次约 ${fmtDateTime(res.tomorrow_first)}${sh ? `（${sh}）` : ""}`;
     }
     el.textContent = text;
   },

@@ -84,7 +84,8 @@ def _settings_payload(user_row) -> dict:
     """设置页数据：cron、随机偏移、日志保留期、下次执行预览（带启用账号信息）。"""
     expr, offset = _schedule_parts(user_row)
     accounts = db.list_accounts(user_row["id"])
-    ran_today = (user_row["last_auto_checkin_date"] or "") == scheduler.today_key()
+    done = scheduler.parse_done_slots(
+        user_row["auto_checkin_done_slots"], datetime.now().date())
     payload = {
         "schedule": expr,
         "offset": offset,
@@ -98,7 +99,7 @@ def _settings_payload(user_row) -> dict:
         "last_run_date": user_row["last_auto_checkin_date"],
     }
     if not scheduler.validate_cron(expr):
-        payload.update(scheduler.preview(expr, offset, datetime.now(), ran_today))
+        payload.update(scheduler.preview(expr, offset, datetime.now(), done))
     return payload
 
 

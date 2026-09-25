@@ -245,24 +245,28 @@ def list_users() -> list:
     with db() as conn:
         rows = conn.execute(
             "SELECT id, username, is_admin, created_at, checkin_schedule, "
-            "checkin_schedule_offset, last_auto_checkin_date, log_retention_days "
+            "checkin_schedule_offset, last_auto_checkin_date, "
+            "auto_checkin_done_slots, log_retention_days "
             "FROM users ORDER BY created_at"
         ).fetchall()
         return [dict(r) for r in rows]
 
 
 def get_user_schedule(uid: str) -> dict:
-    """用户的签到设置：{schedule, offset, last_run_date}（NULL 表示未设置）。"""
+    """用户的签到设置：{schedule, offset, last_run_date, done_slots}（NULL 表示未设置）。"""
     with db() as conn:
         row = conn.execute(
             "SELECT checkin_schedule, checkin_schedule_offset, "
-            "last_auto_checkin_date FROM users WHERE id=?", (uid,)).fetchone()
+            "last_auto_checkin_date, auto_checkin_done_slots "
+            "FROM users WHERE id=?", (uid,)).fetchone()
         if not row:
-            return {"schedule": None, "offset": None, "last_run_date": None}
+            return {"schedule": None, "offset": None, "last_run_date": None,
+                    "done_slots": None}
         return {
             "schedule": row["checkin_schedule"],
             "offset": row["checkin_schedule_offset"],
             "last_run_date": row["last_auto_checkin_date"],
+            "done_slots": row["auto_checkin_done_slots"],
         }
 
 
@@ -282,10 +286,17 @@ def set_user_schedule(uid: str, schedule: str | None = None,
         conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id=?", vals)
 
 
-def set_user_last_run(uid: str, date_str: str) -> None:
+def set_user_done_slots(uid: str, date_str: str, slots_json: str) -> None:
+    """落库「当天已完成时段」标记（last_auto_checkin_date 与 slots 同源写入）。
+
+    slots_json 为 scheduler.dump_done_slots 的产物，只含当天；跨天自动失效，
+    无需清理任务。两者必须一起写：只改日期会把过期的 slots 留下，
+    造成「当天已跑」与「哪些时段已跑」不一致。
+    """
     with db() as conn:
-        conn.execute("UPDATE users SET last_auto_checkin_date=? WHERE id=?",
-                     (date_str, uid))
+        conn.execute(
+            "UPDATE users SET last_auto_checkin_date=?, auto_checkin_done_slots=? "
+            "WHERE id=?", (date_str, slots_json, uid))
 
 
 def set_user_log_retention(uid: str, days: int) -> None:

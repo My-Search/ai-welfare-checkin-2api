@@ -17,10 +17,13 @@ SECRET_KEY = os.environ.get("SECRET_KEY", "") or None   # None -> 自动生成�
 SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "168"))  # 会话有效期，默认 7 天
 
 # 签到调度
-CHECKIN_SCHEDULE = os.environ.get("CHECKIN_SCHEDULE", "05 9 * * *")  # 默认每天 09:05
-# 随机偏移（分钟）：在 cron 时间基础上随机提前（负）/延后（正），0 表示不随机。
-# 默认提前 30 分钟内随机。随机量按「日期」确定性生成，同一天内固定，
-# 容器重启不会改变当天已定的时刻。
+# 默认每天 3 次：07:00 / 14:00 / 18:00（一条 cron 用小时列表表达多时段）。
+# 每个时段各自独立随机偏移、各自最多执行一次；改这里即改「新用户默认值」，
+# 已保存过设置的用户不受影响（网上设置页可自行修改）。
+CHECKIN_SCHEDULE = os.environ.get("CHECKIN_SCHEDULE", "0 7,14,18 * * *")
+# 随机偏移（分钟）：在每个时段的 cron 时间基础上随机提前（负）/延后（正），
+# 0 表示不随机。默认提前 30 分钟内随机。随机量按「(日期, 时段)」确定性生成，
+# 同一时段当天固定，容器重启不会改变当天已定的时刻。
 try:
     CHECKIN_SCHEDULE_OFFSET = int(os.environ.get("CHECKIN_SCHEDULE_OFFSET", "-30"))
 except ValueError:
