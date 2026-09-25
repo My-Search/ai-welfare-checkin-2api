@@ -305,6 +305,11 @@ def _context_length_for(platform: str, model: dict) -> int:
             val = _pick_trae_window(cw, model)
             if val > 0:
                 return val
+        # 无上游窗口信息（静态兜底表 / 冷缓存）：MAX 开启时按 MAX 窗口上报，
+        # 否则退回配置的 dev 兜底值。绝不能恒报 dev——那会让下游提前截断。
+        win = trae_solo.trae_max_window()
+        if win > 0:
+            return win
         if config.PROXY_TRAE_CONTEXT_LENGTH > 0:
             return config.PROXY_TRAE_CONTEXT_LENGTH
     elif platform == QODER:
@@ -325,7 +330,16 @@ def _pick_trae_window(cw: dict, model: dict | None = None) -> int:
 
     字段语义对齐 Trae 客户端：开关打开且模型支持 MAX 时用 ``max`` 键，
     否则用 ``dev`` 键。缺少所选键时回退另一个键上的有效数值。
+
+    ⚠️ 上游实测几乎只下发 ``dev``（官方模型 200000），MAX 的真实可用窗口
+    远大于它（实测 900K tokens 正常返回）。故 MAX 模式下窗口由
+    ``trae_solo.trae_max_window()`` 给出（默认 1000000），**不再沿用 dev**，
+    否则下游客户端会按 200K 提前截断。
     """
+    if config.PROXY_TRAE_MAX_MODE != "off":
+        win = trae_solo.trae_max_window(cw)
+        if win > 0:
+            return win
     supports_max = bool((model or {}).get("max_mode")) or "max" in cw
     order = ("max", "dev") if supports_max else ("dev", "max")
     for key in order:

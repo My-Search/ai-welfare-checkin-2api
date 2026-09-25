@@ -220,13 +220,22 @@ WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param`
 > OpenCode Zen 是免费层，上游不下发倍率；拉取失败回退静态兜底表时同样没有倍率
 > （上游未下发），故 `rate` 须按**可选字段**处理。
 
-**Trae MAX（长上下文）模式** 默认开启（`PROXY_TRAE_MAX_MODE=all`）：对上游声明
-支持 `max_mode` 的模型，请求会附带 `is_max_mode` / `chat_model_mode` /
-`custom_model` 参数，让上游按长上下文路径处理（上游日志实测声明
-`prompt_max_tokens=936000`）。三个取值：`all`（默认，支持即开）、
-`auto`（仅当估算上下文超过 dev 窗口 ×`PROXY_TRAE_MAX_MODE_RATIO` 时才开，省积分）、
-`off`（关闭，退回 dev 模式）。模型是否支持以模型目录里上游下发的 `max_mode`
-或窗口含 `max` 键为准——对不支持的模型强加该参数会被上游以 4023/4001 拒绝。
+**Trae MAX（长上下文）模式** 默认开启（`PROXY_TRAE_MAX_MODE=all`）：请求会附带
+`is_max_mode` / `chat_model_mode` / `custom_model` 参数，让上游按长上下文路径处理，
+并把 `prompt_max_tokens` / `context_window_size` 声明为完整上下文（默认
+936000 / 1000000，见 `PROXY_TRAE_MAX_PROMPT_TOKENS` / `PROXY_TRAE_MAX_WINDOW`）。
+三个取值：`all`（默认，一律开）、`auto`（仅当估算上下文超过 dev 窗口
+×`PROXY_TRAE_MAX_MODE_RATIO` 时才开，省积分）、`off`（关闭，退回 dev 窗口）。
+
+> ⚠️ **上下文大小取决于这里声明的窗口，不是上游下发的 `dev` 值**。上游
+> `get_detail_param` 实测几乎只下发 `context_window_tokens.dev`（官方模型
+> 200000），而 MAX 参数下单请求 900K tokens 仍正常返回（1.1M 才报 4026
+> 上下文超限）。此前沿用 dev 值声明，等于把反代上下文压回 200K——这是
+> 「反代上下文比桌面端小」的根因。`/v1/models` 的 `context_length` 同样按
+> MAX 窗口上报，否则下游客户端会按 200K 提前截断。
+>
+> ⚠️ 不要改用 `model_name=<模型>__max` 后缀：实测该写法被上游以 4023
+> 「model is unknown」拒绝；`is_max_mode` 参数写法才被接受。
 
 「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae / Qoder 分区展示，标注来源：
 

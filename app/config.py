@@ -100,13 +100,18 @@ PROXY_ZEN_CONTEXT_LENGTH = int(os.environ.get("PROXY_ZEN_CONTEXT_LENGTH", "13107
 # 180000，取相近的 200000 与 Trae 官方模型一致）。
 PROXY_QODER_CONTEXT_LENGTH = int(os.environ.get("PROXY_QODER_CONTEXT_LENGTH", "200000"))
 
-# Trae MAX（长上下文）模式：模型支持时向上游声明，按「长上下文」能力计费，
-# 上下文窗口按模型 MAX 窗口（如 936000）而非 dev 窗口（200000）使用。
-# 实测（2026-09）：携带 MAX 参数的 525K tokens 请求正常返回，裸请求同尺寸
-# 超时/空答，说明该参数确实改变上游的上下文处理路径。
-# all  = 所有支持 MAX 的模型都开（默认；模型自身 max_mode 未声明时不加参数）
+# Trae MAX（长上下文）模式：向上游声明完整上下文窗口，按「长上下文」能力计费。
+#
+# ⚠️ 上游 `get_detail_param` 的 `context_window_tokens` 实测几乎只下发 `dev`
+# 键（官方模型 200000），MAX 的真实可用上下文远大于它（实测单请求 900K
+# tokens 正常返回、1.1M 报 4026 上下文超限）。**沿用 dev 值声明会把上下文
+# 压到 200K/168K**——这就是「反代上下文很小」的根因；桌面端开 MAX 时同样把
+# `prompt_max_tokens` 声明为 936000（远高于模型 dev 值），故这里按下面的
+# MAX 声明值上报，而不是沿用上游 dev。
+#
+# all  = 所有 Trae 模型都开（默认；MAX 参数上游实测对各主流模型均接受）
 # auto = 仅当请求上下文已超过 dev 窗口时才开（省积分，超长会话才走 MAX）
-# off  = 一律不加 MAX 参数
+# off  = 一律不加 MAX 参数（退回 dev 窗口，上下文会被截到 200K）
 PROXY_TRAE_MAX_MODE = os.environ.get("PROXY_TRAE_MAX_MODE", "all").strip().lower()
 if PROXY_TRAE_MAX_MODE not in ("all", "auto", "off"):
     PROXY_TRAE_MAX_MODE = "all"
@@ -117,3 +122,9 @@ try:
         os.environ.get("PROXY_TRAE_MAX_MODE_RATIO", "0.9"))
 except ValueError:
     PROXY_TRAE_MAX_MODE_RATIO = 0.9
+# MAX 模式下向上游声明 / 向 /v1/models 上报的上下文窗口与 prompt 上限（token）。
+# 默认取桌面端实测声明值（prompt_max_tokens=936000）与上游实测上限（~1M）。
+# 上游对超限请求回 4026（context length exceeded），若发现某模型被拒可下调。
+PROXY_TRAE_MAX_WINDOW = int(os.environ.get("PROXY_TRAE_MAX_WINDOW", "1000000"))
+PROXY_TRAE_MAX_PROMPT_TOKENS = int(
+    os.environ.get("PROXY_TRAE_MAX_PROMPT_TOKENS", "936000"))

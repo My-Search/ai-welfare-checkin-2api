@@ -120,20 +120,47 @@ def _estimate_prompt_tokens(obj: dict) -> int:
     return max(1, chars // 3)
 
 
+def trae_max_window(cw: dict | None = None) -> int:
+    """Trae MAX 模式下实际可用的上下文窗口（token）。
+
+    上游 ``context_window_tokens`` 实测几乎只下发 ``dev``（官方模型 200000），
+    而 MAX 参数下单请求 900K tokens 仍正常返回，故窗口取
+    ``config.PROXY_TRAE_MAX_WINDOW``（默认 1000000）；上游若下发更大的 ``max``
+    键则尊重之。``PROXY_TRAE_MAX_MODE=off`` 时返回 0（表示不用 MAX 窗口）；
+    ``PROXY_TRAE_MAX_WINDOW`` 被设为 0 时退回 ``PROXY_TRAE_CONTEXT_LENGTH``
+    （dev 兜底），避免窗口退化为 0 把请求打废。
+
+    请求路径（``_max_mode_params``）与目录上报（``catalog._pick_trae_window``）
+    共用本函数，避免两处对「MAX 窗口是多少」给出不一致的答案。
+    """
+    if config.PROXY_TRAE_MAX_MODE == "off":
+        return 0
+    base = int(config.PROXY_TRAE_MAX_WINDOW or config.PROXY_TRAE_CONTEXT_LENGTH or 0)
+    if isinstance(cw, dict):
+        val = cw.get("max")
+        if isinstance(val, (int, float)) and val > base:
+            return int(val)
+    return base
+
+
 def _max_mode_params(model: str, meta: dict, obj: dict) -> dict | None:
     """构造 Trae MAX（长上下文）模式参数；不启用时返回 None。
 
-    字段对齐 Trae 客户端的真实请求（本机 IDE 实测 + 客户端 bundle 逻辑）：
-    - ``is_max_mode: 1`` / ``chat_model_mode: 2``（VY.Max = 2）——模式标记；
-    - ``custom_model`` 对象带上 ``prompt_max_tokens`` / ``context_window_size``
-      —— 客户端声明的输入上限与窗口，上游据此走长上下文处理路径。
+    字段对齐 Trae 客户端与上游实测：
+    - ``is_max_mode: 1`` / ``chat_model_mode: 2``（客户端枚举 ``VY.Max = 2``）；
+    - ``custom_model`` 声明本次请求使用的 ``prompt_max_tokens`` /
+      ``context_window_size``——上游据此走长上下文处理路径。
 
-    ``config.PROXY_TRAE_MAX_MODE``：``all`` 一律开（模型支持时）、``auto`` 仅在
-    估算 token 超过 dev 窗口的 ``PROXY_TRAE_MAX_MODE_RATIO`` 倍时开、``off`` 关闭。
+    ⚠️ **窗口必须声明成 MAX 值（默认 936000 / 1000000），不能沿用上游
+    ``context_window_tokens.dev``**：实测 dev 多为 200000，而 MAX 下单请求
+    900K tokens 仍正常返回（1.1M 才报 4026 上下文超限）。此前用 dev 值声明，
+    等于把上下文压回 200K——这是「反代上下文很小」的根因。
 
-    ⚠️ 仅对**确知支持 MAX** 的模型启用（``meta.max_mode`` 为真，或上游窗口
-    提供 ``max`` 键）。对不支持的模型（如 glm 系官方模型）强加 MAX 参数会被
-    上游以 4023/4001 拒绝（实测）。
+    ``config.PROXY_TRAE_MAX_MODE``：``all`` 一律开（默认）、``auto`` 仅在估算
+    token 超过 dev 窗口的 ``PROXY_TRAE_MAX_MODE_RATIO`` 倍时开、``off`` 关闭。
+
+    ⚠️ 不要改用 ``model_name=<model>__max`` 后缀：实测该写法被上游以 4023
+    「model is unknown」拒绝（``is_max_mode`` 参数写法才被接受）。
     """
     mode = config.PROXY_TRAE_MAX_MODE
     if mode == "off":
@@ -141,31 +168,25 @@ def _max_mode_params(model: str, meta: dict, obj: dict) -> dict | None:
     cw = meta.get("context_window_tokens") if isinstance(meta, dict) else None
     if not isinstance(cw, dict):
         cw = {}
-    supports = bool(meta.get("max_mode")) or "max" in cw
-    if not supports:
-        return None
     dev = cw.get("dev") if isinstance(cw.get("dev"), (int, float)) else 0
     if mode == "auto" and dev > 0:
         est = _estimate_prompt_tokens(obj)
         if est < dev * config.PROXY_TRAE_MAX_MODE_RATIO:
             return None
 
-    max_win = cw.get("max") if isinstance(cw.get("max"), (int, float)) else 0
-    win = int(max_win or dev or config.PROXY_TRAE_CONTEXT_LENGTH)
-    # prompt 上限：优先上游下发的 prompt_max_tokens（模型真实输入上限），
-    # 否则按窗口留出输出预留（客户端做法：窗口 - max_tokens）。
+    # 声明的窗口取 MAX 配置值；上游若下发更大的 max 键则尊重之。
+    win = trae_max_window(cw) or int(config.PROXY_TRAE_MAX_WINDOW or 0)
+    prompt_max = int(config.PROXY_TRAE_MAX_PROMPT_TOKENS or max(1, win - 32000))
+    # prompt 上限不得大于声明窗口（配置被改小/窗口回退时会出现这种组合）
+    prompt_max = max(1, min(prompt_max, win))
     max_tokens = meta.get("max_tokens") if isinstance(meta, dict) else None
-    prompt_max = meta.get("prompt_max_tokens") if isinstance(meta, dict) else None
-    if not (isinstance(prompt_max, (int, float)) and prompt_max > 0):
-        reserve = max_tokens if isinstance(max_tokens, (int, float)) and max_tokens > 0 else 32000
-        prompt_max = max(1, win - int(reserve))
 
     params = {"is_max_mode": 1, "chat_model_mode": 2}
     params["custom_model"] = {
         "config_name": model,
         "display_model_name": model,
         "use_remote_service": True,
-        "prompt_max_tokens": int(prompt_max),
+        "prompt_max_tokens": prompt_max,
         "context_window_size": win,
         "max_tokens": int(max_tokens) if isinstance(max_tokens, (int, float)) and max_tokens > 0 else 32000,
         "max_turn": 500,
