@@ -62,7 +62,12 @@ def checkin_account(account: dict) -> dict:
         # 签到成功后顺带刷新额度快照（best-effort，失败不影响签到结果）
         try:
             from . import quota_service  # 延迟导入避免循环依赖
-            quota_service.refresh_account_quota(account)
+            from .proxy import pool as proxy_pool
+            result = quota_service.refresh_account_quota(account)
+            # 签到是反代冷却**唯一**的提前解冻入口：刷出积分就解除该账号冷却
+            # （反代请求成功 / 普通额度刷新都不允许把冷却重置回可用）
+            proxy_pool.unfreeze_on_refill(account["id"],
+                                          account.get("platform") or "", result)
         except Exception:
             pass
     return {"ok": ok, "status": status, "credits": credits}

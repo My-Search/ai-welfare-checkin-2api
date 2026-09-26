@@ -11,9 +11,12 @@
   - **请求侧错误**（模型名/参数类 4xx）与账号无关：404 短冷却，其余累计 3 次后 10min。
   - 401/403 → 账号登录失效（硬禁用，需重新授权）。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
-- ``reset(aid)`` 手动清除某账号的冷却/禁用状态（页面「手动恢复」按钮）；
-  「额度用尽」6h 长冷却期间若用户充值（快照更新且余额恢复），选号时自动解冻。
-  状态在内存中，服务重启即全部复位。
+- **冷却的解除只有三条出路**：① 自然到期；② 签到成功且额度刷新**刷出积分**
+  （``unfreeze_on_refill``，唯一的提前解冻入口）；③ 页面「手动恢复」
+  ``reset(aid)``。反代请求成功（``note_success``）、页面/定时的普通额度刷新、
+  选号过程都**不会**把冷却中的账号重置回可用——否则并发在途请求的成功、
+  刷新时序差异都会让「额度冷却还没到期就恢复」。状态在内存中，
+  服务重启即全部复位。
 
 **Trae 双通道（solo / work）**：Trae 账号的积分分「通用」（general，SOLO
 ``llm_utils_chat`` 通道消耗）与「Work」（work，``create_agent_task`` 通道消耗）
@@ -112,8 +115,8 @@ def _entry(aid: str, channel: str = CH_SOLO) -> dict:
     """取（或建）某账号在某通道的状态条目。
 
     ``fail_streak``：账号侧失败连击数，成功即清零，用于冷却时长递增；
-    ``epoch``：状态「被清除」的次数（成功 / 手动恢复），后台复检据此作废
-    —— 复检是异步的，回来时账号可能已经恢复正常，不能拿旧结论再冻结它。
+    ``epoch``：状态「被清除」的次数（签到刷出积分解冻 / 手动恢复），后台复检
+    据此作废——复检是异步的，回来时账号可能已被解冻，不能拿旧结论再冻结它。
     """
     store = _store(channel)
     e = store.get(aid)
@@ -121,7 +124,7 @@ def _entry(aid: str, channel: str = CH_SOLO) -> dict:
         e = {"until": 0.0, "reason": "", "err_count": 0,
              "in_flight": 0, "last_used": 0.0,
              "success": 0, "err": 0, "disabled": False, "kind": "",
-             "fail_streak": 0, "epoch": 0, "frozen_zero_at": 0.0}
+             "fail_streak": 0, "epoch": 0}
         store[aid] = e
     return e
 
@@ -222,7 +225,6 @@ def _resolve_channel(account: dict, now: float, ignore_cooldown: bool = False,
         if exclude and (account["id"], channel) in exclude:
             continue
         e = _entry(account["id"], channel)
-        _maybe_unfreeze(account, channel, e, now)
         if ignore_cooldown:
             if not e["disabled"]:
                 return channel
@@ -351,17 +353,20 @@ def release(aid: str, channel: str = CH_SOLO) -> None:
 
 
 def note_success(aid: str, channel: str = CH_SOLO) -> None:
-    """记一次成功：清冷却与连击，并作废在途的额度复检（``epoch`` +1）。"""
+    """记一次成功：只清失败连击与请求侧错误计数（统计/选号评分用）。
+
+    **不清冷却、不递增 ``epoch``**：冷却中的账号不允许被一次成功重置回可用
+    ——并发在途请求的成功、换模型/免费模型的成功都可能落在额度冷却期间，
+    清了就会「额度冷却还没到期却自动恢复」。冷却只许三条出路：自然到期、
+    签到刷出积分（``unfreeze_on_refill``）、手动 ``reset``。同样，成功不是
+    额度证据，不能作废在途的额度复检（否则复检确认的 6h 冻结会被并发成功
+    拦掉，账号在余额 0 的情况下反复进出调度）。
+    """
     with _lock:
         e = _entry(aid, channel)
         e["success"] += 1
         e["err_count"] = 0
         e["fail_streak"] = 0
-        e["until"] = 0.0
-        e["reason"] = ""
-        e["kind"] = ""
-        e["frozen_zero_at"] = 0.0
-        e["epoch"] += 1
 
 
 def note_session_dead(aid: str) -> None:
@@ -423,8 +428,10 @@ def _snapshot_zero(result, platform: str, channel: str) -> bool:
 def _apply_long_cooldown(aid: str, channel: str, epoch: int) -> bool:
     """把该通道升级为 6h 长冷却（不缩短既有冷却）；``epoch`` 不符则放弃。
 
-    额度复检是异步的，回来时账号可能已经成功或已被手动恢复——那种情况下
-    不能再拿旧结论冻结它（``note_success`` / ``reset`` 会递增 ``epoch``）。
+    额度复检是异步的，回来时账号可能已被签到解冻或手动恢复——那种情况下
+    不能再拿旧结论冻结它（``unfreeze_on_refill`` / ``reset`` 会递增 ``epoch``）。
+    反代请求成功（``note_success``）**不**递增：成功不是额度证据，拦不掉
+    复检确认的「余额为 0」结论。
     """
     now = time.time()
     with _lock:
@@ -434,39 +441,44 @@ def _apply_long_cooldown(aid: str, channel: str, epoch: int) -> bool:
         e["until"] = max(e["until"], now + PLAN_COOLDOWN_LONG)
         e["reason"] = "权益不足（额度已用尽，长冷却）"
         e["kind"] = ERR_PLAN_LIMIT
-        e["frozen_zero_at"] = now   # 供 _maybe_unfreeze 判定「快照是否已重充」
         return True
 
 
-def _maybe_unfreeze(account: dict, channel: str, e: dict, now: float) -> bool:
-    """额度已重充则自动解除「额度用尽」长冷却（须在持锁上下文中调用）。
+def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
+    """签到成功刷出积分后解除该账号的冷却——**唯一允许的提前解冻入口**。
 
-    长冷却期间用户充值后，只靠 6h 到期或手动恢复会很尴尬。这里在每次选号时
-    顺手判定：只要**更新过**的额度快照显示该通道已有余额，就解除冷却、重置连击
-    （``epoch`` +1 以作废可能在途的复检）。快照必须比冻结时刻新，避免拿冻结前
-    的旧快照反复解冻。
+    由 ``checkin_service.checkin_account`` 在「签到成功 + 额度刷新」后调用。
+    刷新结果 ``ok`` 且**该通道**余额 > 0 才解除该通道的冷却（``epoch`` +1
+    作废在途复检——复检可能正拿着刷新前「余额为 0」的旧结论）；余额没变
+    （刷新失败 / 仍是 0）就保持原冷却。登录失效（disabled）不在此列：那是
+    凭证问题，等重新授权。
+
+    其余场景一律**不**提前解除：反代请求成功（``note_success``）、页面手动/
+    自动额度刷新、选号过程都不会重置冷却中的账号；冷却只能自然到期或由本
+    函数解除。与冻结判定对称，用 ``_channel_remaining``（余额 > 0 才放行），
+    不看快照时间戳——时间戳比的是时钟，挡不住并发刷新「先查询后落库」。
     """
-    frozen = e.get("frozen_zero_at") or 0.0
-    if not frozen:
-        return False        # 不是「额度用尽」冻结（短冷却等无需处理）
-    if e["until"] <= now:
-        return False        # 冷却已自然到期，无需解冻
-    if e["until"] - now <= FAIL_COOLDOWN_MAX:
-        # 已不是长冷却（冻结过期后被短冷却接管）：标记失效，交回普通流程，
-        # 否则这个陈旧标记会在后续某次短冷却期间把它误清掉。
-        e["frozen_zero_at"] = 0.0
-        return False
-    if float(account.get("quota_updated_at") or 0) <= frozen:
-        return False        # 快照没有比冻结更新
-    if balance_for(account, channel) <= 0:
-        return False        # 仍是 0（或查不到）
-    e["until"] = 0.0
-    e["reason"] = ""
-    e["kind"] = ""
-    e["fail_streak"] = 0
-    e["frozen_zero_at"] = 0.0
-    e["epoch"] += 1
-    return True
+    if not isinstance(result, dict) or not result.get("ok"):
+        return []
+    now = time.time()
+    unfrozen: list[str] = []
+    with _lock:
+        for channel in _CHANNELS:
+            e = _store(channel).get(aid)
+            if e is None or e["disabled"] or e["until"] <= now:
+                continue        # 没在冷却（或登录失效）：无事可做
+            if (_channel_remaining(result, platform, channel) or 0.0) <= 0:
+                continue        # 该通道仍没有积分：保持冷却
+            e["until"] = 0.0
+            e["reason"] = ""
+            e["kind"] = ""
+            e["fail_streak"] = 0
+            e["epoch"] += 1
+            unfrozen.append(channel)
+    if unfrozen:
+        print(f"[pool] 签到刷出积分，解除冷却 id={aid} "
+              f"channels={','.join(unfrozen)}", flush=True)
+    return unfrozen
 
 
 def _recheck_worker(aid: str, channel: str, epoch: int) -> None:
