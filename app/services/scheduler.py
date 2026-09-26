@@ -418,8 +418,8 @@ def run_due_checkin(now: datetime) -> bool:
                if not slot_done(done, s["key"]) and now >= s["target"]]
         if not due:
             continue
-        accounts = [a for a in db.list_accounts(user["id"]) if a["enabled"]]
-        # 无启用账号时先不标记：同一分钟内新增账号后仍可触发
+        accounts = db.list_accounts(user["id"])
+        # 无账号时先不标记：同一分钟内新增账号后仍可触发
         if not accounts:
             continue
         if not checkin_service.try_acquire():
@@ -472,10 +472,11 @@ def _mark_account_expired(account: dict) -> None:
 
 
 def run_token_keepalive() -> tuple[int, int]:
-    """Token 保活巡检：遍历**全部**账号（含禁用、未勾选反代），临期即刷新并落库。
+    """Token 保活巡检：遍历**全部**账号（含停用、未勾选反代），临期即刷新并落库。
 
-    禁用账号不参与签到/额度刷新/反代，此前其 accessToken 一旦过期只能重新授权；
-    本巡检用 refreshToken 定期换新，保证之后重新启用时登录状态仍然有效。
+    停用（enabled=0）只表示不参与 API 反代，签到与额度刷新照常执行，但仍可能
+    长期拿不到新 accessToken；本巡检用 refreshToken 定期换新，
+    保证任何账号的登录状态都持续有效、随时可重新参与反代。
     只有进入 REFRESH_MARGIN 临期窗口才发网络请求，健康账号零开销。
 
     refreshToken 被平台明确拒绝时把额度快照标记为「登录已失效」并停止后续刷新

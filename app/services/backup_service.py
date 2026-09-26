@@ -712,10 +712,10 @@ def import_payloads(files: list, mode: str = "merge",
 
 
 def _missing_account_ids(user_id: str) -> list[str]:
-    """该用户「无额度快照」且已启用的账号 id（导入后针对性刷新用）。"""
+    """该用户「无额度快照」的账号 id（导入后针对性刷新用，含停用账号）。"""
     from . import quota_service
     return [a["id"] for a in db.list_accounts(user_id)
-            if a["enabled"] and not quota_service.has_quota(a)]
+            if not quota_service.has_quota(a)]
 
 
 # ---------------------------------------------------------------------------

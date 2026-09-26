@@ -114,7 +114,7 @@ def refresh_account_quota(account: dict) -> dict:
 
 def refresh_all(account_ids: list[str] | None = None,
                 user_id: str = "") -> list[dict]:
-    """并发刷新**该用户**全部（或指定）启用账号。
+    """并发刷新**该用户**全部（或指定）账号（含停用账号：停用只影响反代）。
 
     原为串行 + 每账号 sleep 0.4s：账号多时单轮耗时 = 账号数 ×（请求耗时 + 0.4s），
     导入几十个账号后前端要等很久、看起来像"刷不出来"。改为小并发（默认 4）：
@@ -127,7 +127,7 @@ def refresh_all(account_ids: list[str] | None = None,
         raise RuntimeError("已有额度刷新任务在执行中")
     try:
         targets = [a for a in db.list_accounts(user_id)
-                   if a["enabled"] and (account_ids is None or a["id"] in account_ids)]
+                   if account_ids is None or a["id"] in account_ids]
         if not targets:
             return []
 
@@ -229,7 +229,7 @@ def ensure_auto_refresh(user_id: str, force_missing: bool = False) -> bool:
     ``force_missing=True``：导入等场景显式要求立即补齐缺失账号。
     """
     with _auto_lock:
-        accounts = [a for a in db.list_accounts(user_id) if a["enabled"]]
+        accounts = db.list_accounts(user_id)
         if not accounts:
             return False
         missing = [a for a in accounts if not _parsed(a)]

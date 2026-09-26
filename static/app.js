@@ -420,9 +420,9 @@ const Tree = {
   renderAccount(a) {
     const fullStatus = a.last_status || "";
     // 状态：桌面端行内显示文字徽章；触屏/窄屏行内隐藏，收进展开面板（account-meta-status）
+    // 停用只影响反代（反代徽章显示「已停用」），签到状态照常展示
     let stCls, stText;
-    if (!a.enabled) { stCls = "off"; stText = "已停用"; }
-    else if (!fullStatus) { stCls = "warn"; stText = "未签到"; }
+    if (!fullStatus) { stCls = "warn"; stText = "未签到"; }
     else if (fullStatus.includes("成功") || fullStatus.includes("已签") || fullStatus.includes("已领")) {
       stCls = "ok"; stText = fullStatus;
     } else { stCls = "fail"; stText = fullStatus; }
@@ -476,7 +476,7 @@ const Tree = {
         <span class="tree-actions">
           <button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
-          <button class="icon-btn" title="${a.enabled ? "停用" : "启用"}" data-toggle-enable="${a.id}" data-enabled="${a.enabled}">${toggleIcon}</button>
+          <button class="icon-btn" title="${a.enabled ? "停用（仅退出反代，签到/续期照常）" : "启用"}" data-toggle-enable="${a.id}" data-enabled="${a.enabled}">${toggleIcon}</button>
           <button class="icon-btn danger" title="删除" data-delaccount="${a.id}">${svgIcon("trash")}</button>
         </span>
       </div>
@@ -583,6 +583,7 @@ const Tree = {
           });
           toast(`设备号已重置为 ${res.device_id}，正在重试签到…`, "ok");
           this.load();
+          this.pollAccount(el.dataset.resetDevice);  // 重试完成后自动刷新额度
         } catch (e) { toast(e.message, "err"); }
       };
     });
@@ -681,6 +682,9 @@ const Tree = {
           if (t && res.last_checkin_at) t.textContent = fmtDateTime(res.last_checkin_at);
           toast(res.ok ? "签到成功" : "签到未成功", res.ok ? "ok" : "");
         }
+        // 签到完成：重拉账号树与额度总览，额度展示自动更新
+        // （后端在签到成功时已同步刷新额度快照，这里只需重新取缓存）
+        this.load();
         return;
       } catch (e) { /* 轮询失败继续 */ }
     }
@@ -1422,8 +1426,8 @@ const Settings = {
     const el = document.getElementById("settings-preview");
     if (!el) return;
     if (!res || !res.next_run) { el.textContent = ""; return; }
-    if (!res.has_enabled_accounts) {
-      el.textContent = "暂无启用账号，到达时间也不会触发签到";
+    if (!res.has_accounts) {
+      el.textContent = "暂无账号，到达时间也不会触发签到";
       return;
     }
     const fmtShift = (shift) => {

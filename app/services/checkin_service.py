@@ -39,7 +39,11 @@ def make_client(account: dict) -> BaseClient:
 
 
 def checkin_account(account: dict) -> dict:
-    """对单个账号执行签到，返回 {ok, status, credits}。"""
+    """对单个账号执行签到，返回 {ok, status, credits}。
+
+    「签到中」状态覆盖到额度快照刷新完成：前端轮询到 checking=false 时，
+    最近签到时间与额度快照均已落库，直接重拉即可展示最新数据。
+    """
     with _state_lock:
         _account_states[account["id"]] = {"checking": True, "ts": time.time()}
     try:
@@ -48,29 +52,29 @@ def checkin_account(account: dict) -> dict:
             res = client.run_checkin()
         except Exception as e:
             res = {"ok": False, "status": f"执行异常: {e}", "credits": ""}
+
+        ok = bool(res.get("ok"))
+        status = str(res.get("status", "未知"))
+        credits = str(res.get("credits") or "")
+        db.set_account_result(account["id"], ok, status, credits)
+        db.add_log(account["user_id"], account["id"], account["name"],
+                   account["platform"], status, credits, ok, detail="")
+        if ok:
+            # 签到成功后顺带刷新额度快照（best-effort，失败不影响签到结果）
+            try:
+                from . import quota_service  # 延迟导入避免循环依赖
+                from .proxy import pool as proxy_pool
+                result = quota_service.refresh_account_quota(account)
+                # 签到是反代冷却**唯一**的提前解冻入口：刷出积分就解除该账号冷却
+                # （反代请求成功 / 普通额度刷新都不允许把冷却重置回可用）
+                proxy_pool.unfreeze_on_refill(account["id"],
+                                              account.get("platform") or "", result)
+            except Exception:
+                pass
+        return {"ok": ok, "status": status, "credits": credits}
     finally:
         with _state_lock:
             _account_states[account["id"]] = {"checking": False, "ts": time.time()}
-
-    ok = bool(res.get("ok"))
-    status = str(res.get("status", "未知"))
-    credits = str(res.get("credits") or "")
-    db.set_account_result(account["id"], ok, status, credits)
-    db.add_log(account["user_id"], account["id"], account["name"],
-               account["platform"], status, credits, ok, detail="")
-    if ok:
-        # 签到成功后顺带刷新额度快照（best-effort，失败不影响签到结果）
-        try:
-            from . import quota_service  # 延迟导入避免循环依赖
-            from .proxy import pool as proxy_pool
-            result = quota_service.refresh_account_quota(account)
-            # 签到是反代冷却**唯一**的提前解冻入口：刷出积分就解除该账号冷却
-            # （反代请求成功 / 普通额度刷新都不允许把冷却重置回可用）
-            proxy_pool.unfreeze_on_refill(account["id"],
-                                          account.get("platform") or "", result)
-        except Exception:
-            pass
-    return {"ok": ok, "status": status, "credits": credits}
 
 
 def try_acquire() -> bool:
@@ -85,12 +89,14 @@ def release() -> None:
 
 def run_checkin_all_locked(user_id: str,
                            account_ids: list[str] | None = None) -> list[dict]:
-    """串行签到**该用户**全部（或指定）启用的账号。**调用方须已持有执行权**。"""
+    """串行签到**该用户**全部（或指定）账号。**调用方须已持有执行权**。
+
+    停用（enabled=0）账号同样签到：停用只表示不参与 API 反代调度，
+    定时签到 / token 续期 / 额度刷新都不受停用影响。
+    """
     results = []
     for a in db.list_accounts(user_id):
         if account_ids is not None and a["id"] not in account_ids:
-            continue
-        if not a["enabled"]:
             continue
         r = checkin_account(a)
         results.append({"id": a["id"], "name": a["name"],
@@ -102,7 +108,7 @@ def run_checkin_all_locked(user_id: str,
 
 def run_checkin_all(account_ids: list[str] | None = None,
                     user_id: str = "") -> list[dict]:
-    """串行签到该用户全部（或指定）启用的账号。"""
+    """串行签到该用户全部（或指定）账号（含停用账号）。"""
     if not user_id:
         raise RuntimeError("缺少用户上下文")
     if not _lock.acquire(blocking=False):

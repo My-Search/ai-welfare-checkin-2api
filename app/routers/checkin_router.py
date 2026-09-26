@@ -32,8 +32,6 @@ async def run_checkin_one(account_id: str, user=Depends(require_user)):
     a = db.get_account(account_id, user["id"])
     if not a:
         raise HTTPException(404, "账号不存在")
-    if not a["enabled"]:
-        raise HTTPException(400, "账号已停用")
     if checkin_service.account_checking(account_id):
         raise HTTPException(409, "该账号签到正在执行中")
     # 单账号后台执行，前端轮询账号状态
@@ -81,7 +79,7 @@ def _schedule_parts(user_row) -> tuple[str, int]:
 
 
 def _settings_payload(user_row) -> dict:
-    """设置页数据：cron、随机偏移、日志保留期、下次执行预览（带启用账号信息）。"""
+    """设置页数据：cron、随机偏移、日志保留期、下次执行预览（带账号信息）。"""
     expr, offset = _schedule_parts(user_row)
     accounts = db.list_accounts(user_row["id"])
     done = scheduler.parse_done_slots(
@@ -95,7 +93,6 @@ def _settings_payload(user_row) -> dict:
         "max_retention_days": scheduler.MAX_RETENTION_DAYS,
         "tz": config.TZ_NAME,
         "has_accounts": len(accounts) > 0,
-        "has_enabled_accounts": any(a["enabled"] for a in accounts),
         "last_run_date": user_row["last_auto_checkin_date"],
     }
     if not scheduler.validate_cron(expr):

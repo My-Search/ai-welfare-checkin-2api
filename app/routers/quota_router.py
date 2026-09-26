@@ -58,7 +58,7 @@ async def refresh_missing(user=Depends(require_user)):
     不受 auto_refresh 的防抖限制，避免前端"要刷好几次才齐全"。
     """
     uid = user["id"]
-    accounts = [a for a in db.list_accounts(uid) if a["enabled"]]
+    accounts = db.list_accounts(uid)
     missing = [a["id"] for a in accounts if not quota_service.has_quota(a)]
     if not missing:
         return {"ok": True, "started": False, "count": 0}
