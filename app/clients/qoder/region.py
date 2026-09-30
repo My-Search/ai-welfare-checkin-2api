@@ -31,6 +31,12 @@ QUOTA_URL = "https://openapi.qoder.com.cn/api/v2/quota/usage"
 DEVICE_LOGIN_BASE = "https://qoder.com.cn/device/selectAccounts"
 POLL_ENDPOINT = "https://openapi.qoder.com.cn/api/v1/deviceToken/poll"
 
+# device token / refresh token 续期（实测 2026-09-30 可用）：
+#   POST body {"refresh_token": "drt-..."}，普通 JSON，无需 cosy 签名。
+#   响应 {"device_token":"dt-...","refresh_token":"drt-...","expires_at":...}，
+#   每次调用二者都会轮换（旧 refresh_token 一段时间内仍可用，但仍应立刻落库）。
+DEVICE_REFRESH_URL = "https://openapi.qoder.com.cn/api/v1/deviceToken/refresh"
+
 # OAuth 客户端 ID（与官方桌面端一致）
 OAUTH_CLIENT_ID = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
 

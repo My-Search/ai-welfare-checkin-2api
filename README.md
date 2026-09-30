@@ -128,7 +128,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 - 签到 `POST api.trae.cn/trae/api/v2/ug/checkin_credits/claim`（Cloud-IDE-JWT + `x-device-id` 设备去重，服务端限流 9074 自动重试 3 次）
 - **Qoder**（qoder.com.cn 国内版）：OAuth 设备授权（PKCE，`challenge_method=S256`）→ 服务端轮询 `openapi.qoder.com.cn/api/v1/deviceToken/poll` 拿 device token → `/api/v1/userinfo` 补 uid/name，也支持直接粘贴 PAT（`POST /algo/api/v3/user/jobToken` 交换）。签到走 `GET /sash/api/v1/me/campaigns` → `POST .../campaigns/{id}/claim`（仅需 device token + `cosy-clienttype: 10`，无需签名），每日 100 Credits。**额度**走普通 Bearer `GET openapi.qoder.com.cn/api/v2/quota/usage`（+ `/api/v2/user/plan`）；**模型清单/反代**走 **cosy 签名协议**（RSA+AES 会话密钥，`Authorization: Bearer COSY.<payload>.<md5sig>`，自定义 base64 编码），设备指纹按 uid 稳定派生。反代为**强制流式 SSE 信封**（`{body, statusCodeValue}`），请求体基于 `clients/qoder/baseprompt.json` 模板（含 Qoder 系统提示与工具定义）动态填充
   - ⚠️ **两条鉴权链路务必区分**（实测 2026-09）：`openapi.qoder.com.cn` 下的 userinfo / plan / quota 与签到 `/sash/*` 只认**普通 `Authorization: Bearer <deviceToken>`**；`gateway.qoder.com.cn/algo` 下的模型清单 / 聊天 / jobToken 必须用 **cosy 签名**。给前者加 cosy 签名会 `401 TOKEN_INVALID`，给后者用普通 Bearer 会 `403 Signature invalid`
-  - Qoder device token **无刷新端点、有效期至 9999 年**（`drt-` refreshToken 提交 jobToken 交换会 `personal token is invalid`），故本系统不对其做定时刷新，仅存档 refreshToken；失效需重新授权
+  - **令牌续期**（实测 2026-09-30 更新）：device token（`dt-`）约 30 天过期，可用 `POST openapi.qoder.com.cn/api/v1/deviceToken/refresh`（body `{"refresh_token":"drt-..."}`，普通 JSON、无需签名）换取新 dt/drt（二者同时轮换，响应含 `expires_at`）。签到/额度遇 401 会自动用 refreshToken 换新并重试一次；临期（<24h）也会在签到前主动续期，续期失败才提示重新授权。早期文档所称「无刷新端点、有效期至 9999 年」已不成立（`drt-` 提交 jobToken 交换仍会 `personal token is invalid`，那不是续期通道）
 - Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加
 
 ## API 一览（均需登录，Cookie 会话；数据按用户隔离）

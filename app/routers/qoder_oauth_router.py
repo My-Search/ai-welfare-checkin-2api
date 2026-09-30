@@ -73,7 +73,7 @@ async def qoder_poll(flow_id: str, user=Depends(require_user)):
 
     # state=verifier，device_id=nonce
     try:
-        device_token, refresh_token = await run_in_threadpool(
+        device_token, refresh_token, expires_at = await run_in_threadpool(
             qoder_oauth.poll_token, flow["device_id"] or "", flow["state"] or "")
     except Exception:
         return {"status": "pending"}
@@ -82,7 +82,8 @@ async def qoder_poll(flow_id: str, user=Depends(require_user)):
 
     try:
         acct = await run_in_threadpool(
-            qoder_oauth.build_account_from_device_token, device_token, refresh_token)
+            qoder_oauth.build_account_from_device_token, device_token, refresh_token,
+            expires_at)
     except Exception as e:
         db.finish_oauth_flow(flow["state"], "failed",
                              json.dumps({"error": f"获取账号信息失败: {e}"},

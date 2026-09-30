@@ -61,9 +61,18 @@ def http_request(method: str, url: str, headers: dict, body: dict | None = None,
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
         try:
-            return json.loads(raw) if raw else {"_status": e.code}
+            body = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
-            return {"_raw": raw, "_status": e.code}
+            body = {"_raw": raw}
+        if not isinstance(body, dict):
+            body = {"_data": body}
+        # 关键：非 2xx 时**始终**带上 _status。上游错误体多为合法 JSON
+        # （如 Qoder 401 {"code":"TOKEN_EXPIRE",...}），此前直接返回解析结果
+        # 会丢掉 HTTP 状态，调用方（qoder/workbuddy/trae 的鉴权判定、
+        # credit_parse/quota_service 的失效判定）会把它当成正常业务响应，
+        # 表现为「活动列表格式异常」这类误报而不是「登录已失效」。
+        body["_status"] = e.code
+        return body
     except urllib.error.URLError as e:
         raise PlatformError(f"网络请求失败: {e.reason}") from e
     except Exception as e:
