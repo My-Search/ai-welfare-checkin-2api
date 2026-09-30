@@ -695,7 +695,10 @@ def classify(status: int, body: str = "") -> str:
       CodeBuddy SSE 里的错误帧），此时只能靠业务码判定。
 
     业务码对齐上游：Trae ``1005/4008`` 权益不足、``4011`` 限流、``1001`` 认证失败；
-    WorkBuddy ``14018`` 额度用尽（可能包在 ``error.data.code``）、``12153`` 会话失效。
+    WorkBuddy ``14018`` 额度用尽（可能包在 ``error.data.code``）、``12153`` 会话失效；
+    Qoder ``112/115`` 额度耗尽、``10605`` 队列限流（另有 ``pricingUrl`` 字段标识
+    账单拦截）——Qoder 把这些包在 SSE 信封 ``statusCodeValue`` 里，HTTP 仍是 200，
+    只能靠 body 判定，漏判会让额度耗尽的账号永远「可用」。
     """
     lower = (body or "").lower()
     # 1) 业务码优先（可能嵌在 error.data.code 等任意层级，用正则宽松提取所有 code 值）
@@ -707,6 +710,11 @@ def classify(status: int, body: str = "") -> str:
             return ERR_SOFT_RATE
         if code in (1001, 12153):
             return ERR_SESSION_DEAD
+        # Qoder：112/115 = 额度耗尽（QUOTA_EXHAUSTED）；10605 = 队列限流
+        if code in (112, 115):
+            return ERR_PLAN_LIMIT
+        if code == 10605:
+            return ERR_SOFT_RATE
     # 兼容无引号/嵌套写法兜底（旧实现只认 1005 的 JSON 文本）
     if '"code":1005' in body or '"code": 1005' in body or ("1005" in body and "plan" in lower):
         return ERR_PLAN_LIMIT
@@ -720,10 +728,41 @@ def classify(status: int, body: str = "") -> str:
     if ("credit" in lower and ("insufficient" in lower or "not enough" in lower)
             or "积分不足" in body or "余额不足" in body):
         return ERR_PLAN_LIMIT
+    # Qoder 账单拦截的稳定标识：额度耗尽的响应会带 pricingUrl（引导去充值页）
+    if "pricingurl" in lower:
+        return ERR_PLAN_LIMIT
+    # Qoder 登录失效（业务码在 body、HTTP 可能仍是 200）：TOKEN_EXPIRE /
+    # TOKEN_INVALID、token is not active / user not authenticated / login required。
+    # 漏判会让凭证失效的账号不按登录失效处理（既不禁用也不换号），同样表现为
+    # 「一直可用」。**只匹配明确的鉴权文案**，不用裸 "unauthorized"：流内错误帧
+    # 一旦被误判成 session_dead 会硬禁用账号（需人工恢复），措辞需足够收敛。
+    if ("token_expire" in lower or "token_invalid" in lower
+            or "token is not active" in lower
+            or "user not authenticated" in lower
+            or "login required" in lower):
+        return ERR_SESSION_DEAD
     if status in (401, 403):
         return ERR_SESSION_DEAD
     if status == 429:
         return ERR_SOFT_RATE
+    # 402 Payment Required：额度/账单不足（Qoder 等可能用它表示积分耗尽），
+    # 属账号侧失败 → 短冷却 + 额度复检。若漏判会落到下面的 ERR_CLIENT，
+    # 于是「不换号、不冷却、不复检」，额度耗尽的账号就永远显示可用。
+    if status == 402:
+        return ERR_PLAN_LIMIT
+    # 418：上游把自身 provider 故障/额度故障包成 418（见 qoder2api IsTransientUpstream）。
+    # 但客户端参数/内容审核类问题也会用它，那种换号无意义 → ERR_CLIENT。
+    # 先看 body 的客户端故障标记再决定。⚠️ 内容审核是**确定性拒绝**（重试无效），
+    # 必须归 client，别当瞬时故障反复重试。
+    if status == 418:
+        if any(k in lower for k in (
+                "invalid_parameter_error", "invalid_request_error",
+                "authentication_error", "permission_error",
+                "datainspectionfailed", "inappropriate content",
+                "input text data may contain", "contentfilter",
+                "sensitivecontent", "range of ")):
+            return ERR_CLIENT
+        return ERR_SERVER
     if status == 404:
         return ERR_NOT_FOUND
     if status >= 500:

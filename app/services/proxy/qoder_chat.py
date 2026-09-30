@@ -338,12 +338,15 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                 inner = chunk.get("_inner")
                 if chunk.get("_error") is not None:
                     err = chunk["_error"]
+                    # 信封错误带真实上游状态（如 418/5xx）：透传，否则被当成 200
+                    # 业务码，可能落 ERR_NONE 而既不冷却也不复检。
+                    err_status = int(chunk.get("_status") or 200)
                     if not emitted:
-                        raise UpstreamError(200, err)
+                        raise UpstreamError(err_status, err)
                     account["_stream_error"] = err[:300]
                     try:
                         from . import pool as _pool
-                        _pool.note_error(account["id"], _pool.classify(200, err))
+                        _pool.note_error(account["id"], _pool.classify(err_status, err))
                     except Exception:
                         pass
                     yield (f'event: error\ndata: {json.dumps({"error": {"message": err}}, ensure_ascii=False)}\n\n')
@@ -435,7 +438,11 @@ def _iter_inner_chunks(line: str):
     """把一行 SSE data 解包为内层 chunk 列表。
 
     上游帧：``{"headers":{...},"body":"<内层 JSON 字符串>","statusCodeValue":200}``。
-    返回 [{'_inner': dict} | {'_error': str}]；非信封/无法解析时产出空。
+    返回 [{'_inner': dict} | {'_error': str, '_status': int}]；非信封/无法解析时产出空。
+
+    ``_status`` 是**信封** ``statusCodeValue``（信封错误带真实上游状态，如 418/5xx）。
+    必须透传：上游把 provider/额度故障包在 200 信封里，若一律按 200 归类，很多错误
+    会落到 ``classify`` 的 ``ERR_NONE``，账号既不冷却也不复检。
     """
     line = (line or "").strip()
     if not line or line == "[DONE]":
@@ -456,7 +463,7 @@ def _iter_inner_chunks(line: str):
             detail = wrapper.get("body")
             if not isinstance(detail, str) or not detail:
                 detail = json.dumps(wrapper, ensure_ascii=False)[:400]
-            yield {"_error": detail}
+            yield {"_error": detail, "_status": status_int}
             return
     inner_raw = wrapper.get("body")
     if not isinstance(inner_raw, str) or not inner_raw:
@@ -504,7 +511,8 @@ async def collect_chat(account: dict, body: dict, access_token: str,
             line = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
             for chunk in _iter_inner_chunks(line):
                 if chunk.get("_error") is not None:
-                    raise UpstreamError(200, chunk["_error"])
+                    raise UpstreamError(int(chunk.get("_status") or 200),
+                                        chunk["_error"])
                 inner = chunk.get("_inner")
                 if inner is None:
                     continue
