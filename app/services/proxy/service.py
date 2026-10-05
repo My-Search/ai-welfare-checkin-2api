@@ -13,7 +13,8 @@ from fastapi.concurrency import run_in_threadpool
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
-from . import catalog, codebuddy, pool, qoder_chat, trae_solo, trae_work, zen_chat
+from . import (catalog, codebuddy, pool, qoder_chat, trae_solo, trae_work,
+               zcode_chat, zen_chat)
 
 # 单次请求的最大尝试次数（双通道下同一账号可各试一次 solo/work，
 # 3 个账号 × 最多 2 通道也兜得住）
@@ -29,7 +30,7 @@ class ProxyError(Exception):
 
 
 MODULES = {"workbuddy": codebuddy, "trae": trae_solo,
-           "qoder": qoder_chat, "opencode-zen": zen_chat}
+           "qoder": qoder_chat, "zcode": zcode_chat, "opencode-zen": zen_chat}
 
 
 def _module_for(account: dict):
@@ -115,6 +116,11 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         return {"ok": True, "stream": _empty_stream()}
     except module.UpstreamError as e:
         kind = pool.classify(e.status, e.body)
+        if account.get("_captcha_challenge") and kind == pool.ERR_SESSION_DEAD:
+            # ZCode Plan 通道的 403 多为验证码挑战（无痕验证过期），不是凭证
+            # 失效：硬禁用会让账号永久退出调度。按限流短冷却，等前端重新过码。
+            account["_captcha_challenge"] = False
+            kind = pool.ERR_SOFT_RATE
         if account.get("_virtual") and kind == pool.ERR_SESSION_DEAD:
             # 无账号平台无登录态：403 是指纹校验失败（上游策略变化），
             # 按限流短冷却重试；对客户端报 429 而非 account_expired。

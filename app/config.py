@@ -128,3 +128,24 @@ except ValueError:
 PROXY_TRAE_MAX_WINDOW = int(os.environ.get("PROXY_TRAE_MAX_WINDOW", "1000000"))
 PROXY_TRAE_MAX_PROMPT_TOKENS = int(
     os.environ.get("PROXY_TRAE_MAX_PROMPT_TOKENS", "936000"))
+
+# ZCode：上游不单独下发上下文窗口，按旗舰模型 GLM-5.3 的公开窗口公告（200K）。
+# 设 0 退回 catalog.DEFAULT_CONTEXT_LENGTH（1M，不推荐：虚高会被上游拒）。
+PROXY_ZCODE_CONTEXT_LENGTH = int(os.environ.get("PROXY_ZCODE_CONTEXT_LENGTH", "200000"))
+
+# ZCode 激活事件上报（活动套餐投放疑似以当日激活信号为资格）。领取前
+# best-effort 上报 app_launch / app_daily_active；关闭即不上报。
+ZCODE_ACTIVATION_REPORT = _env_bool("ZCODE_ACTIVATION_REPORT", True)
+
+# ZCode 上游额度以 **token** 计量，而其它平台以「积分」计量。为在**统计块/账号树**
+# 里与其它平台同口径展示，按「1 积分 ≈ N Token」把 token 折算成积分
+# （`credits = tokens / N`）。这是**平台内部展示口径**，不用于与其它平台真实比价。
+# 唯一真相源：后端 `quota_service.summary` 用它把 zcode 折算后计入总积分；
+# 前端经模板 `window.ZCODE_TOKENS_PER_CREDIT` 注入，保证两侧永远一致。
+try:
+    ZCODE_TOKENS_PER_CREDIT = float(os.environ.get("ZCODE_TOKENS_PER_CREDIT", "31874"))
+except ValueError:
+    ZCODE_TOKENS_PER_CREDIT = 31874.0
+if ZCODE_TOKENS_PER_CREDIT <= 0:
+    ZCODE_TOKENS_PER_CREDIT = 31874.0
+

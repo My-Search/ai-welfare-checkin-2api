@@ -1,8 +1,9 @@
-# Web Auto Checkin — WorkBuddy / Trae / Qoder 自动签到平台
+# Web Auto Checkin — WorkBuddy / Trae / Qoder / ZCode 自动签到平台
 
 参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**：在网页上完成
-WorkBuddy（腾讯 CodeBuddy 国内版）、Trae（字节 Trae Work 国内版）、Qoder（qoder.com.cn 国内版）
-的 OAuth 授权添加、树状分组管理、手动/定时自动签到。
+WorkBuddy（腾讯 CodeBuddy 国内版）、Trae（字节 Trae Work 国内版）、Qoder（qoder.com.cn 国内版）、
+ZCode（zcode.z.ai / z.ai 国际站）的 OAuth 授权添加、树状分组管理、手动/定时自动签到、
+活动福利领取与额度可视化。
 
 > ⚠️ 第三方逆向接口，与官方无关，可能违反服务条款，接口随时可能失效。请自行评估风险。
 
@@ -16,10 +17,16 @@ WorkBuddy（腾讯 CodeBuddy 国内版）、Trae（字节 Trae Work 国内版）
   - WorkBuddy：设备授权流程（服务端轮询腾讯 SSO 授权状态）
   - Trae：浏览器回调流程（trae.cn 登录后跳转回本服务，自动 ExchangeToken）
   - Qoder：设备授权流程（PKCE，服务端轮询 `deviceToken/poll`），也支持直接粘贴 PAT
-- **树状管理**：平台根（WorkBuddy / Trae / Qoder）→ 任意层级分组 → 账号
+  - ZCode：CLI 服务端中介流程（`oauth/cli/init` → 浏览器登录 → 服务端轮询 `cli/poll`），
+    登录同时自动兑换 API Key（额度用尽时的回退通道）
+- **树状管理**：平台根（WorkBuddy / Trae / Qoder / ZCode）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除。**停用只表示不参与 API 反代**：
     定时/手动签到、token 续期、额度刷新都照常执行
+- **ZCode「签到」= 发现并领取活动套餐**：ZCode 没有每日签到接口，福利是上游**不定时投放**的活动套餐。
+  本系统把「签到」实现为「拉取可领计划 → 自动过阿里云无痕验证 → 逐个领取 → 汇报入账」，
+  因此手动「全部签到」、定时调度、页面「立即领取全部」都会自动发现并领取（`1003 已领取` 视为幂等成功）。
+  需要真浏览器过码，Docker 镜像已内置 Node + Chromium；无依赖时自动降级为「只发现、页面过码领取」
 - **签到执行**：手动单号/全部签到；内置每日定时调度（cron 可配多个时间点，默认每天
   **7:00 / 14:00 / 18:00** 三次，每个时间点各自提前 30 分钟内随机触发），
   **每个用户可在「设置」页配置自己的签到时间**。签到成功后后端同步刷新额度快照，
@@ -55,16 +62,17 @@ web-checkin/
 │   ├── update.sql             # 数据库结构变更账本（-- VERSION:x.y.z 分块，改表只加块）
 │   ├── main.py                # FastAPI 装配
 │   ├── core/                  # 密码哈希/会话/SECRET_KEY
-│   ├── clients/               # WorkBuddy/Trae/Qoder 客户端（签到/刷新/额度/设备指纹/PKCE）
-│   │   ├── credit_parse.py    # 额度响应解析（WorkBuddy / Trae / Qoder 统一结构）
+│   ├── clients/               # WorkBuddy/Trae/Qoder/ZCode 客户端（签到/刷新/额度/设备指纹/PKCE）
+│   │   ├── credit_parse.py    # 额度响应解析（WorkBuddy / Trae / Qoder / ZCode 统一结构）
 │   │   ├── trae_device.py     # Trae 设备指纹确定性派生
-│   │   └── qoder/             # Qoder cosy 签名协议（cosy/transport/fingerprint/oauth/region + baseprompt.json）
-│   ├── routers/               # auth/tree/accounts/oauth/qoder_oauth/checkin/quota/apikey/proxy 路由
+│   │   ├── qoder/             # Qoder cosy 签名协议（cosy/transport/fingerprint/oauth/region + baseprompt.json）
+│   │   └── zcode/             # ZCode 协议（constants/fingerprint/identity/oauth/billing + zcode_system.json）
+│   ├── routers/               # auth/tree/accounts/oauth/qoder_oauth/zcode/checkin/quota/apikey/proxy 路由
 │   └── services/
 │       ├── checkin_service.py # 签到执行
 │       ├── quota_service.py   # 额度刷新与汇总
 │       ├── scheduler.py       # cron 调度线程 + token 保活巡检（含禁用账号）
-│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work/qoder_chat）
+│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work/qoder_chat/zcode_chat）
 ├── templates/                 # 登录/仪表盘/额度/反代/日志/设置
 ├── static/                    # style.css / app.js
 ├── data/                      # SQLite 数据库 + SECRET_KEY（挂载卷）
@@ -101,10 +109,16 @@ docker compose up -d --build
 | `DB_PATH` | `/app/data/checkin.db` | SQLite 路径 |
 | `PROXY_ENABLED` | `true` | 是否启用 `/v1` 反代接口 |
 | `PROXY_REQUIRE_KEY` | `true` | 是否强制校验 sk- API Key（本机调试可设 `false`，但请求仍需带 Key 以确定账号归属） |
-| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`/`qoder`） |
+| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`/`qoder`/`zcode`） |
 | `PROXY_TIMEOUT` | `120` | 反代上游短请求超时（秒） |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `180` | 流式请求的**空闲读超时**（秒）：不限制整条流的时长，只限制两个数据块之间的等待；上游返回 200 后静默（网关黑洞/内容过滤挂起）时按此中断，避免请求永久挂起。`0` 表示不限制 |
 | `PROXY_QODER_CONTEXT_LENGTH` | `200000` | Qoder 上游未下发 `context_config.token_count` 时的兜底上下文窗口（token）；动态拉取优先用上游真实值 |
+| `PROXY_ZCODE_CONTEXT_LENGTH` | `200000` | ZCode 上游不单独下发上下文窗口时的兜底值（token），按旗舰模型 GLM-5.3 公开窗口公告 |
+| `ZCODE_ACTIVATION_REPORT` | `true` | 领取活动套餐前是否上报激活事件（`app_launch`/`app_daily_active`），疑似活动投放的当日资格信号 |
+| `ZCODE_NODE_PATH` | `node` | 验证码求解所用 Node 可执行文件 |
+| `ZCODE_CHROMIUM_PATH` | 自动探测 | Chrome/Edge/Chromium 路径（求解器用；Docker 内为 `/usr/bin/chromium`） |
+| `ZCODE_CAPTCHA_TIMEOUT` | `90` | 单次验证码求解超时（秒） |
+| `ZCODE_CAPTCHA_POOL_MIN` / `_MAX` | `1` / `2` | 验证码预解池的目标库存 / 上限 |
 | `TOKEN_KEEPALIVE_HOURS` | `6` | Token 保活巡检间隔（小时）：遍历**全部账号（含禁用）**，accessToken 临期（24h 内）才用 refreshToken 换新并落库；`0` 关闭巡检 |
 | `LOG_RETENTION_DAYS` | `1` | 日志保留天数默认值：超过保留期的签到日志与反代调用日志由后台每 30 分钟自动清理。仅是**未在网页设置过的用户**的默认值，每个用户可在「设置 → 日志清理」独立修改；`0` 永不清理 |
 
@@ -129,7 +143,13 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 - **Qoder**（qoder.com.cn 国内版）：OAuth 设备授权（PKCE，`challenge_method=S256`）→ 服务端轮询 `openapi.qoder.com.cn/api/v1/deviceToken/poll` 拿 device token → `/api/v1/userinfo` 补 uid/name，也支持直接粘贴 PAT（`POST /algo/api/v3/user/jobToken` 交换）。签到走 `GET /sash/api/v1/me/campaigns` → `POST .../campaigns/{id}/claim`（仅需 device token + `cosy-clienttype: 10`，无需签名），每日 100 Credits。**额度**走普通 Bearer `GET openapi.qoder.com.cn/api/v2/quota/usage`（+ `/api/v2/user/plan`）；**模型清单/反代**走 **cosy 签名协议**（RSA+AES 会话密钥，`Authorization: Bearer COSY.<payload>.<md5sig>`，自定义 base64 编码），设备指纹按 uid 稳定派生。反代为**强制流式 SSE 信封**（`{body, statusCodeValue}`），请求体基于 `clients/qoder/baseprompt.json` 模板（含 Qoder 系统提示与工具定义）动态填充
   - ⚠️ **两条鉴权链路务必区分**（实测 2026-09）：`openapi.qoder.com.cn` 下的 userinfo / plan / quota 与签到 `/sash/*` 只认**普通 `Authorization: Bearer <deviceToken>`**；`gateway.qoder.com.cn/algo` 下的模型清单 / 聊天 / jobToken 必须用 **cosy 签名**。给前者加 cosy 签名会 `401 TOKEN_INVALID`，给后者用普通 Bearer 会 `403 Signature invalid`
   - **令牌续期**（实测 2026-09-30 更新）：device token（`dt-`）约 30 天过期，可用 `POST openapi.qoder.com.cn/api/v1/deviceToken/refresh`（body `{"refresh_token":"drt-..."}`，普通 JSON、无需签名）换取新 dt/drt（二者同时轮换，响应含 `expires_at`）。签到/额度遇 401 会自动用 refreshToken 换新并重试一次；临期（<24h）也会在签到前主动续期，续期失败才提示重新授权。早期文档所称「无刷新端点、有效期至 9999 年」已不成立（`drt-` 提交 jobToken 交换仍会 `personal token is invalid`，那不是续期通道）
-- Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加
+- **ZCode**（zcode.z.ai / z.ai 国际站，Coding Plan）：CLI 服务端中介 OAuth（`POST zcode.z.ai/api/v1/oauth/cli/init` → 浏览器打开 `authorize_url` 登录 → 服务端轮询 `GET .../oauth/cli/poll/{flow_id}`），登录同时用 OAuth 凭证兑换 BigModel/Z.AI API Key（额度用尽时的回退通道）。**额度**走 `GET zcode.z.ai/api/v1/zcode-plan/billing/balance`（Bearer 业务 JWT，`data.balances[]`）；**活动福利领取**走 `GET .../billing/preview`（免验证码）→ `POST .../billing/claim`（**必须带阿里云无痕验证参数**）；**反代**走 Anthropic Messages 协议 `POST zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages`，本服务翻译为 OpenAI 兼容
+  - ⚠️ **Plan 凭证不可续期**：`zcodejwttoken`（Plan 通道与 billing 的 Bearer）只能由 OAuth 登录下发，没有 refresh grant，**失效只能重新授权**（与其它平台不同）。注意 `POST api.z.ai/api/auth/z/login` 换出的是**另一种业务 token**（仅供兑换 API Key），不是 Plan 凭证，别拿它当续期。本平台不做主动续期，过期由调用侧 401 暴露
+  - ⚠️ **「签到」= 发现并领取活动套餐**（ZCode 无签到接口）：ZCode 的福利是上游**不定时投放**的活动套餐，领取需阿里云无痕验证。本系统把「签到」实现为「`billing/preview` 拉可领计划 → 自动过码 → 逐个 `billing/claim` → 汇报入账」；`1003 已领取` 视为幂等成功。手动「全部签到」/ 定时调度 / 页面「立即领取全部」（`POST /api/zcode/claim/auto`）三处都会**真正领取**。领取成功后自动刷新额度并解除该账号反代冷却
+  - ⚠️ **验证码（阿里云无痕）需真浏览器**：服务端用 `captcha_node/solver.js`（puppeteer-core + 系统 Chrome/Edge/Chromium）自动求解，Docker 镜像**已内置 Node + Chromium**；本机部署需 `captcha_node` 下 `npm install` 且装有 Chrome/Edge。**缺依赖时自动降级**为「只发现、页面过码领取」，平台功能不会不可用。⚠️ 领取请求必须同时带 `X-Aliyun-Captcha-Verify-Region`（缺该头即使 verifyParam 有效也 3007）
+  - ⚠️ **反代 Plan 通道复用同一验证码池**：反代每次请求从池里取一枚（只读、不阻塞）；池空时 Plan 通道请求提示重新过码，或自动降级到该账号的 API Key 回退通道（无需干预）
+  - ⚠️ **版本门槛**：上游疑似按客户端版本门槛投放活动套餐，钉旧版会让 `billing/preview` 恒空。`app/clients/zcode/constants.py` 的 `CLIENT_APP_VERSION` 是唯一真相源，发现 preview 恒空先核对它是否落后于官方现行版
+- Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加（ZCode 见上：JWT 可自动续期，无需频繁重授权）
 
 ## API 一览（均需登录，Cookie 会话；数据按用户隔离）
 
@@ -147,6 +167,14 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | POST/GET | `/api/oauth/trae/start` `/poll` | 回调流程（回调由内嵌 127.0.0.1:18080 服务接收） |
 | POST/GET | `/api/oauth/qoder/start` `/poll` | Qoder 设备授权流程（PKCE，服务端轮询 `deviceToken/poll`） |
 | POST | `/api/oauth/qoder/pat` | 用 PAT（个人访问令牌）添加 Qoder 账号 |
+| POST/GET | `/api/oauth/zcode/start` `/poll` | ZCode CLI 服务端中介授权流程（登录同时兑换 API Key） |
+| GET | `/api/zcode/claim/preview` | 拉取 ZCode 账号可领活动套餐（免验证码）+ 验证码配置（并 best-effort 上报激活事件） |
+| POST | `/api/zcode/claim` | 手动提交领取（需 `verify_param`，由浏览器过码产生）；成功后刷新额度并解除反代冷却 |
+| POST | `/api/zcode/claim/auto` | **服务端自动过码并领取该账号全部可领套餐**（页面「立即领取全部」；与签到同一逻辑） |
+| GET/POST | `/api/zcode/captcha` | 反代 Plan 通道的验证码缓存状态 / 回填验证参数 |
+| GET | `/api/zcode/captcha/config` | 阿里云验证码 SDK 初始化参数（sceneId/region/prefix） |
+| GET | `/api/zcode/captcha/solver` | 自动过码求解器状态（是否就绪 / 缺什么 / 池内 token 数） |
+| GET | `/api/zcode/accounts/{id}/credential` | ZCode 凭证状态（Plan JWT 是否可解析到期 / 是否失效 / 是否有 API Key 回退） |
 | POST | `/api/checkin/run` `/api/checkin/run/{id}` | 全部/单账号签到 |
 | GET/DELETE | `/api/logs` | 日志查询/清空 |
 | GET/POST | `/api/settings` | **当前用户**的签到 cron / 随机偏移 / 日志保留期设置 |
@@ -157,7 +185,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | GET/POST | `/api/apikeys` | 反代 API Key 列表/创建（仅本人 Key；创建时 `key` 可选，留空自动生成） |
 | PATCH/DELETE | `/api/apikeys/{id}` | Key 启停/改名/删除 |
 | GET/DELETE | `/api/proxy/logs` | 反代调用日志查询/清空 |
-| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新动态模型，WorkBuddy/Trae/Qoder/OpenCode Zen） |
+| GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新动态模型，WorkBuddy/Trae/Qoder/ZCode/OpenCode Zen） |
 | GET | `/api/backup/export` | 导出 JSON 备份（仅本人数据，兼容 9router 格式） |
 | POST | `/api/backup/import` | 导入 JSON 备份（写入本人名下） |
 
@@ -176,14 +204,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 
 ### 模型列表（`/v1/models`）
 
-模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`qoder/auto`、`opencode-zen/mimo-v2.6-flash-free`）。
-**WorkBuddy、Trae、Qoder、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
+模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`qoder/auto`、`zcode/GLM-5.3`、`opencode-zen/mimo-v2.6-flash-free`）。
+**WorkBuddy、Trae、Qoder、ZCode、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
 
 | 平台 | 动态来源 | 说明 |
 |---|---|---|
 | WorkBuddy | `GET copilot.tencent.com/v2/enterprises/personal/models` | Bearer 鉴权 + IDE 头，返回含 `supportsImages` / `maxInputTokens` 等能力字段 |
 | Trae | `POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param` | 解析 `config_info_list[].config_name` |
 | Qoder | `GET gateway.qoder.com.cn/algo/api/v2/model/list?Encode=1` | cosy 签名鉴权，取 `assistant` 类目 `enable=true`，透传 `context_config.token_count` 为窗口 |
+| ZCode | 由账号额度快照（`billing/balance` 的 `show_name`）推导 | 上游**无独立模型目录接口**，模型由套餐余额窗口决定；名称大小写敏感（`GLM-5.3`），小写别名由 `MODEL_NAME_MAP` 归一 |
 | OpenCode Zen | `GET opencode.ai/zen/v1/models` | **无需账号**，实时拉取上游全部模型后只保留 `*-free`（免费层仅放行这些）；无 `context_length` 字段，按 `PROXY_ZEN_CONTEXT_LENGTH`（默认 128K 保守值）公告窗口 |
 
 > **OpenCode Zen 是无账号平台**：不走账号池（`pool.VIRTUAL_ACCOUNTS` 虚拟账号）、
@@ -205,9 +234,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 每个模型都带 `context_length`（上下文窗口 token 数），下游客户端按此窗口使用：
 WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param` 下发的
 `context_window_tokens`**（官方模型 dev 窗口多为 200000、custom_model_1M 系为
-1000000），上游未给时回退 `PROXY_TRAE_CONTEXT_LENGTH`（默认 200000）。
+1000000），上游未给时回退 `PROXY_TRAE_CONTEXT_LENGTH`（默认 200000）；
+ZCode 上游不单独下发窗口，按 `PROXY_ZCODE_CONTEXT_LENGTH`（默认 200000，GLM-5.3 公开窗口）公告。
 
-**消耗倍率**：三个可签到平台的模型清单里都带倍率，`/v1/models` 对拉到倍率的模型额外
+**消耗倍率**：WorkBuddy / Trae / Qoder 的模型清单里带倍率，`/v1/models` 对拉到倍率的模型额外
 下发 `rate` 字段（数值，越小越省，`0` 表示不扣积分）。各平台上游字段名与格式完全不同，
 由各平台解析层统一成 `rate`：
 
@@ -244,7 +274,7 @@ WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param`
 > ⚠️ 不要改用 `model_name=<模型>__max` 后缀：实测该写法被上游以 4023
 > 「model is unknown」拒绝；`is_max_mode` 参数写法才被接受。
 
-「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae / Qoder 分区展示，标注来源：
+「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae / Qoder / ZCode 分区展示，标注来源：
 
 | 标识 | 含义 |
 |---|---|
@@ -283,6 +313,7 @@ WorkBuddy 透传上游 `maxInputTokens`；Trae **透传上游 `get_detail_param`
 3. 模型名格式为 `平台/模型`：
    - `workbuddy/glm-5.2`、`workbuddy/glm-5.3`、`workbuddy/deepseek-v4-pro` 等
    - `trae/DeepSeek-V4-Pro`、`trae/glm-5.2` 等（Trae 模型名透传，未列出的也可尝试）
+   - `zcode/GLM-5.3`、`zcode/GLM-5-Turbo` 等（ZCode 走 Anthropic 上游，Plan 通道需先在「账号管理」页完成一次人机验证；无缓存时自动降级到该账号的 API Key 回退通道）
    - `codebuddy/*`、`cbcn/*` 为 WorkBuddy 别名；不带前缀时用 `PROXY_DEFAULT_PLATFORM`
 
 ```bash
@@ -297,7 +328,7 @@ curl http://localhost:8765/v1/chat/completions \
 - 仅 **启用** 且账号设置中勾选「参与 API 反代」的账号加入调度（账号管理 → 编辑账号可切换）
 - 多账号轮转：请求失败自动换号重试（最多 6 次尝试），并按剩余额度/闲置时间加权选号
 - **Trae 双积分透明消耗**：Trae 账号的「通用积分」与「Work 积分」分属两个上游通道（SOLO `llm_utils_chat` 消耗通用、`create_agent_task` 消耗 Work）。调度时按额度快照自动选通道：有通用积分先走 SOLO，通用耗尽或 SOLO 冷却时同账号自动切换到 Work 通道，**work 积分与通用积分一样被反代透明消耗**（对外模型名/用法不变）。冷却按 (账号, 通道) 独立，一侧失败不拖累另一侧
-- 冷却状态机：`401/403` → 账号登录失效（需重新授权）；**账号侧失败**（Trae `1005/4008`、WorkBuddy `14018`、Qoder 额度不足，以及 `4011`/`429` 限流与上游 5xx）→ **失败当下即冷却 30s**，同时异步复检该账号额度：复检确认**该通道**余额为 0 则升级 6h 长冷却（避免反复空打上游），仍有余额则保持短冷却等重试；连续失败 30s→60s→2min→4min 递增（成功即清零），收敛「上游按日/按模型限额、快照却显示有余额」的账号。冷却中重复失败会被**跳过**（不重置时长，否则滞后失败会把 6h 覆盖回 30s）。**请求侧错误**（模型名/参数类 4xx）不冷却账号，累计 3 次后才冷 10min。**冷却的解除只有三条出路**：自然到期、**签到成功且额度刷新刷出积分**（`unfreeze_on_refill`，唯一提前解冻入口）、页面「手动恢复」——反代请求成功、普通额度刷新、选号都不会把冷却中的账号重置回可用
+- 冷却状态机：`401/403` → 账号登录失效（需重新授权；ZCode 的 403 若为验证码挑战则降级为限流冷却，不误杀账号）；**账号侧失败**（Trae `1005/4008`、WorkBuddy `14018`、Qoder 额度不足、ZCode `1005` 额度用尽，以及 `4011`/`429` 限流与上游 5xx）→ **失败当下即冷却 30s**，同时异步复检该账号额度：复检确认**该通道**余额为 0 则升级 6h 长冷却（避免反复空打上游），仍有余额则保持短冷却等重试；连续失败 30s→60s→2min→4min 递增（成功即清零），收敛「上游按日/按模型限额、快照却显示有余额」的账号。冷却中重复失败会被**跳过**（不重置时长，否则滞后失败会把 6h 覆盖回 30s）。**请求侧错误**（模型名/参数类 4xx）不冷却账号，累计 3 次后才冷 10min。**冷却的解除只有三条出路**：自然到期、**签到成功且额度刷新刷出积分**（`unfreeze_on_refill`，唯一提前解冻入口）、页面「手动恢复」——反代请求成功、普通额度刷新、选号都不会把冷却中的账号重置回可用
 - 上游用 **HTTP 200 + 流内错误**（Trae SOLO `event: error`、WorkBuddy SSE 错误帧）下发业务错误的场景已覆盖：未输出内容前抛错换号并冷却；已输出内容后透传错误事件并记为失败日志
 - 会话粘性：同一 `X-Session-ID` 的请求优先复用同一账号（提升上游缓存命中）
 
@@ -386,5 +417,7 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 | [TraeWorkAssistant](https://github.com/smart-open/TraeWorkAssistant) | Trae 额度查询参考 |
 | [auto-checkin](https://github.com/iicookies/auto-checkin) | WorkBuddy / Trae 签到参考 |
 | [qoder2api](https://github.com/Zhengyuuuui/qoder2api) | Qoder 签到 / 额度 / 反代 / OAuth（cosy 签名协议、SSE 信封、`baseprompt.json`）参考 |
+| [zcode2api](https://github.com/dengyie/zcode2api) | ZCode 全链路参考（CLI OAuth、业务 JWT 兑换、billing 额度/领取、阿里云无痕验证、Anthropic↔OpenAI 翻译、每账号桌面指纹） |
+| [zcode-switch](https://github.com/pjpv/zcode-switch) | ZCode 凭证/额度/领取实证参考（`credentials.json` 形状、`billing/balance` 解析、无痕验证浏览器实现、JWT `exp` 判定） |
 
 常见坑位速查：模型名必须为 `平台/模型` 格式；反代 Base URL 用动态 `{{ request.base_url }}v1`（勿硬编码端口）；路由需兼容 `/v1` 前缀变体；`proxy_logs` / `checkin_logs` 只存元数据不存请求体，日志按各用户保留期自动清理（默认 1 天，「设置 → 日志清理」可改，`0` 永不清理），另有每用户每类日志最多 500 条的兜底上限；反代调用日志落库即记账号名（`proxy_logs.account_name`），「最近调用」账号列显示 `平台 + 账号名`。

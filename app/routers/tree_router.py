@@ -22,7 +22,7 @@ from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "trae", "qoder")
+PLATFORMS = ("workbuddy", "trae", "qoder", "zcode")
 
 
 def _assert_platform(platform: str) -> None:
@@ -76,6 +76,12 @@ def _account_view(a: dict) -> dict:
         # Qoder 无设备号概念：展示 device token 掩码，便于识别凭证状态
         from ..clients.qoder_client import device_token_of, mask_token
         view["token_masked"] = mask_token(device_token_of(_cred_of(a)))
+    elif a["platform"] == "zcode":
+        # ZCode 业务 JWT 寿命短：展示到期时间供用户判断是否需续期
+        from ..clients.zcode import oauth as zcode_oauth
+        cred = _cred_of(a)
+        exp = zcode_oauth.jwt_expiry(cred.get("zcodejwttoken") or "")
+        view["zcode_jwt_expires_at"] = exp or cred.get("expiresAt") or None
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
     view["proxy"] = proxy_pool.account_state(a["id"])
     view.update(quota_service.account_quota_view(a))

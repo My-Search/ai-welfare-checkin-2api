@@ -6,21 +6,34 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai \
     DATA_DIR=/app/data \
     AUTHS_DIR=/app/auths \
-    LOG_DIR=/app/logs
+    LOG_DIR=/app/logs \
+    ZCODE_CHROMIUM_PATH=/usr/bin/chromium
 
 WORKDIR /app
 
-# 时区数据
-RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
+# Node.js + Chromium：ZCode 活动套餐领取的阿里云无痕验证需要真浏览器
+# （captcha_node/solver.js 用 puppeteer-core 驱动系统 Chromium 跑官方 SDK）。
+# 不需要自动过码时，可去掉 nodejs / chromium 两处安装以显著缩小镜像。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        tzdata ca-certificates curl gnupg \
     && ln -sf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs chromium \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# 验证码求解器依赖（puppeteer-core；浏览器用系统 chromium，不下载自带浏览器）
+COPY captcha_node/package.json ./captcha_node/
+COPY captcha_node/package-lock.json* ./captcha_node/
+RUN cd captcha_node && npm install --omit=dev --no-audit --no-fund \
+    && npm cache clean --force
+
 COPY app ./app
 COPY templates ./templates
 COPY static ./static
+COPY captcha_node ./captcha_node
 
 # 数据目录挂载点
 VOLUME ["/app/data"]

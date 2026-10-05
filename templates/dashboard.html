@@ -142,6 +142,25 @@
 
 {% block extra_modals %}{% endblock %}
 
+<!-- ZCode 活动套餐领取弹窗（需阿里云无痕验证码，浏览器内完成） -->
+<div class="modal-mask" id="modal-zcode-claim" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head">
+      <h3>ZCode 活动套餐领取</h3>
+      <button class="modal-close" onclick="ZcodeClaim.close()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <div class="oauth-hint" id="zcode-claim-hint">正在拉取可领套餐…</div>
+      <div id="zcode-claim-plans" class="zcode-claim-plans"></div>
+      <div id="zcode-captcha-holder"></div>
+      <button id="zcode-captcha-btn" class="btn btn-primary" hidden>{{ icon('check-shield') }} 开始人机验证</button>
+      <div class="oauth-status" id="zcode-claim-status" hidden>
+        <span class="spinner"></span> <span id="zcode-claim-status-text"></span>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast-box"></div>
 {% endblock %}
 {% block scripts %}<script>window.STATIC_VER = {
@@ -149,6 +168,9 @@
   trae: "{{ static_ver('logos/trae.svg') }}",
   qoder: "{{ static_ver('logos/qoder.svg') }}",
   "qoder-light": "{{ static_ver('logos/qoder-light.svg') }}",
+  zcode: "{{ static_ver('logos/zcode.svg') }}",
   "opencode-zen": "{{ static_ver('logos/opencode.svg') }}",
-};</script>
+};
+/* ZCode token→积分 折算比：唯一真相源在后端 config，注入前端避免两侧漂移 */
+window.ZCODE_TOKENS_PER_CREDIT = {{ zcode_tokens_per_credit() }};</script>
 <script src="/static/app.js?v={{ static_ver('app.js') }}"></script>{% endblock %}

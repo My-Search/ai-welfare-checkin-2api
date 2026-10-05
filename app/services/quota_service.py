@@ -258,11 +258,13 @@ def ensure_auto_refresh(user_id: str, force_missing: bool = False) -> bool:
 def summary(user_id: str) -> dict:
     """聚合**该用户**账号额度：总剩余、按平台、通用/Work 拆分、最近到期。"""
     total = general = work = 0.0
-    by_platform: dict[str, float] = {"workbuddy": 0.0, "trae": 0.0, "qoder": 0.0}
+    by_platform: dict[str, float] = {"workbuddy": 0.0, "trae": 0.0,
+                                     "qoder": 0.0, "zcode": 0.0}
     earliest = None
     unlimited_count = 0
     expired_count = 0
     missing = 0
+    zcode_tokens = 0.0
     for a in db.list_accounts(user_id):
         data = _parsed(a)
         if not data:
@@ -277,6 +279,11 @@ def summary(user_id: str) -> dict:
         if not data.get("ok"):
             continue
         remaining = float(data.get("remaining") or 0)
+        # ZCode 上游以 token 计量：折算成**积分**后计入总积分，与其它平台同口径
+        # （换算比唯一真相源 config.ZCODE_TOKENS_PER_CREDIT，前端经模板注入同值）。
+        if a["platform"] == "zcode":
+            zcode_tokens += remaining
+            remaining = remaining / config.ZCODE_TOKENS_PER_CREDIT
         total += remaining
         by_platform[a["platform"]] = by_platform.get(a["platform"], 0.0) + remaining
         if data.get("general") is not None:
@@ -292,6 +299,8 @@ def summary(user_id: str) -> dict:
         "workbuddy": round(by_platform.get("workbuddy", 0.0), 2),
         "trae": round(by_platform.get("trae", 0.0), 2),
         "qoder": round(by_platform.get("qoder", 0.0), 2),
+        "zcode": round(by_platform.get("zcode", 0.0), 2),        # 已折算积分
+        "zcode_tokens": round(zcode_tokens, 2),                    # 原始 token（副显）
         "general": round(general, 2),
         "work": round(work, 2),
         "earliest_expire": earliest,

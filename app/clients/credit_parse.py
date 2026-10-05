@@ -547,6 +547,89 @@ def parse_qoder(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# ZCode（zcode.z.ai / Z.AI）
+# ---------------------------------------------------------------------------
+# ZCode 的额度由 ``billing/balance`` 下发（解析见 ``clients/zcode/billing.py``），
+# 那里已归一化为 ``{items, plan_slots, plan_expire, total, used, remaining}``。
+# 本函数把该结构翻译成项目通用的额度视图（segments 分片 + 到期分布）。
+
+# 套餐档位名 → 分片来源标签（未命中的用原套餐名）
+_ZCODE_TIER_LABEL = (
+    ("max", "Max 套餐"), ("pro", "Pro 套餐"), ("lite", "Lite 套餐"),
+    ("start", "Start Plan"), ("trial", "体验套餐"),
+)
+
+
+def _zcode_tier_label(slot: dict) -> str:
+    """按套餐 id / 名称判定档位标签（对齐参考实现的 plan_tier_from_id）。"""
+    text = f"{slot.get('plan_id') or ''} {slot.get('name') or ''}".lower()
+    for key, label in _ZCODE_TIER_LABEL:
+        if key in text:
+            return label
+    return str(slot.get("name") or "额度").strip() or "额度"
+
+
+def parse_zcode(payload) -> dict:
+    """把 ZCode 额度结构翻译为通用额度视图。
+
+    ``payload`` 可以是 ``ZCodeClient.query_credits_detail()`` 的返回（已归一化
+    的 dict，带 ``items``/``plan_slots``），也可以是原始的 ``billing/balance``
+    响应体。两者按有无 ``items`` 键区分。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新授权", expired=True)
+
+    from .zcode import billing as zcode_billing
+
+    if "items" in payload and "plan_slots" in payload:
+        data = payload
+    else:
+        body = payload
+        if isinstance(body.get("_status"), int) and body["_status"] >= 400:
+            return error_result(str(body.get("msg") or "额度接口返回错误"))
+        data = zcode_billing.normalize_balance(zcode_billing.unwrap(body))
+
+    segments = []
+    for slot in data.get("plan_slots") or []:
+        label = _zcode_tier_label(slot)
+        for seg in slot.get("segments") or []:
+            segments.append({**seg, "source": f"{label} · {seg.get('source') or ''}".strip(" ·"),
+                             "kind": "套餐"})
+    for seg in data.get("items") or []:
+        # 已归入套餐的分片不再重复计入（plan_slots 的分片是同一批对象的引用副本）
+        if any(s.get("package_code") and s.get("package_code") == seg.get("package_code")
+               and s.get("source", "").endswith(str(seg.get("source") or ""))
+               for s in segments):
+            continue
+        segments.append({**seg, "source": str(seg.get("source") or "额度"),
+                         "kind": str(seg.get("kind") or "额度")})
+
+    segments = merge_segments(segments)
+    remaining = _r2(data.get("remaining") or 0)
+    capacity = _r2(data.get("total") or 0)
+    used = _r2(data.get("used") or 0)
+
+    # 兜底补差：剩余总量大于明细分片之和（套餐未配对等）时补「其他额度」
+    seg_sum = _r2(sum(s["remaining"] for s in segments))
+    if remaining > seg_sum + 0.01:
+        segments.append({
+            "remaining": _r2(remaining - seg_sum), "total": _r2(remaining - seg_sum),
+            "expires_at": None, "source": "其他额度", "kind": "", "package_code": "",
+        })
+        segments = _sort_segments(segments)
+
+    return _base_result(
+        remaining=remaining,
+        capacity=capacity if capacity else _r2(sum(s["total"] for s in segments)),
+        used=used,
+        segments=segments,
+        membership_expire=data.get("plan_expire"),
+    )
+
+
+# ---------------------------------------------------------------------------
 # 路由分发
 # ---------------------------------------------------------------------------
 def parse(platform: str, payload, enterprise: bool = False) -> dict:
@@ -556,4 +639,6 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_workbuddy_enterprise(payload) if enterprise else parse_workbuddy(payload)
     if platform == "qoder":
         return parse_qoder(payload)
+    if platform == "zcode":
+        return parse_zcode(payload)
     return error_result(f"未知平台: {platform}")

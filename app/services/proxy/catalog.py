@@ -22,6 +22,7 @@ from . import trae_solo
 WORKBUDDY = "workbuddy"
 TRAE = "trae"
 QODER = "qoder"
+ZCODE = "zcode"        # ZCode（zcode.z.ai）：Anthropic Messages 上游 + 验证码通道
 ZEN = "opencode-zen"   # 无账号平台：免费层按客户端指纹校验，不走账号池（见 pool.VIRTUAL_ACCOUNTS）
 
 PLATFORM_ALIASES = {
@@ -34,16 +35,21 @@ PLATFORM_ALIASES = {
     "qoder": QODER,
     "qoder-cn": QODER,
     "qd": QODER,
+    "zcode": ZCODE,
+    "z-code": ZCODE,
+    "zai": ZCODE,
+    "bigmodel": ZCODE,
+    "glm": ZCODE,
     "opencode-zen": ZEN,
     "zen": ZEN,
     "opencode": ZEN,
 }
 
 PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae", QODER: "Qoder",
-                   ZEN: "OpenCode Zen"}
+                   ZCODE: "ZCode", ZEN: "OpenCode Zen"}
 
 # 全部平台（/v1/models、目录快照、管理页遍历的唯一来源）
-ALL_PLATFORMS = (WORKBUDDY, TRAE, QODER, ZEN)
+ALL_PLATFORMS = (WORKBUDDY, TRAE, QODER, ZCODE, ZEN)
 
 # WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
@@ -88,10 +94,18 @@ ZEN_MODELS = [
 
 ZEN_DEFAULT_MODEL = "mimo-v2.6-flash-free"
 
+# ZCode 静态兜底表（账号额度快照拉不到时的回退）。
+# 上游模型名大小写敏感，取自 clients/zcode/constants.py 单一真相源。
+from ...clients.zcode import constants as _zcode_constants  # noqa: E402
+
+ZCODE_MODELS = list(_zcode_constants.ZCODE_MODELS)
+ZCODE_DEFAULT_MODEL = _zcode_constants.ZCODE_DEFAULT_MODEL
+
 _STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, TRAE: TRAE_MODELS,
-                  QODER: QODER_MODELS, ZEN: ZEN_MODELS}
+                  QODER: QODER_MODELS, ZCODE: ZCODE_MODELS, ZEN: ZEN_MODELS}
 _DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL,
-                   QODER: QODER_DEFAULT_MODEL, ZEN: ZEN_DEFAULT_MODEL}
+                   QODER: QODER_DEFAULT_MODEL, ZCODE: ZCODE_DEFAULT_MODEL,
+                   ZEN: ZEN_DEFAULT_MODEL}
 
 MODEL_CREATED = 1753600000
 
@@ -108,7 +122,7 @@ FAIL_COOLDOWN = 300
 # OpenCode Zen 无需账号：`_fetch_dynamic` 对它特判直调 zen_chat.fetch_models()
 # （GET /zen/v1/models 只需 UA），不走 pool.pick 选号。
 # Qoder 走账号池（cosy 签名 GET /model/list）。
-DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE, QODER, ZEN)
+DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE, QODER, ZCODE, ZEN)
 
 _cache_lock = threading.Lock()
 # (user_id, platform) -> {"models": [...], "fetched": ts}
@@ -173,6 +187,11 @@ def _fetch_from_account(platform: str, account: dict, client) -> list[dict]:
         token = client.cred.get("deviceToken", "")
         account["_cred"] = client.cred
         return _qc.fetch_models_sync(account, token)
+    if platform == ZCODE:
+        from . import zcode_chat as _zc
+        token = client.primary_token()
+        account["_cred"] = client.cred
+        return _zc.fetch_models_sync(account, token)
     return client.fetch_models()
 
 
@@ -318,6 +337,13 @@ def _context_length_for(platform: str, model: dict) -> int:
             return int(val)
         if config.PROXY_QODER_CONTEXT_LENGTH > 0:
             return config.PROXY_QODER_CONTEXT_LENGTH
+    elif platform == ZCODE:
+        # 上游不单独下发窗口；按旗舰模型 GLM-5.3 的公开窗口公告（200K）
+        val = model.get("context_length") or model.get("max_input_tokens")
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+        if config.PROXY_ZCODE_CONTEXT_LENGTH > 0:
+            return config.PROXY_ZCODE_CONTEXT_LENGTH
     elif platform == ZEN:
         # 上游清单无窗口字段：保守配置值（默认 128K），0 才退回 DEFAULT
         if config.PROXY_ZEN_CONTEXT_LENGTH > 0:

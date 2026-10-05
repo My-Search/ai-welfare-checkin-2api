@@ -4,6 +4,9 @@ __pycache__/
 .venv/
 venv/
 
+# Node（ZCode 验证码求解器依赖）：只提交 package.json/package-lock.json + 源码
+captcha_node/node_modules/
+
 # IDE
 .idea/
 .vscode/

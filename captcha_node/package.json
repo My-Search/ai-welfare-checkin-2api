@@ -1,0 +1,11 @@
+{
+  "name": "web-checkin-captcha-solver",
+  "version": "1.0.0",
+  "private": true,
+  "description": "阿里云无痕验证求解器：真浏览器（puppeteer-core + 系统 Chrome/Edge/Chromium）跑官方 SDK 产出 verifyParam，供 ZCode 活动套餐领取/反代 Plan 通道使用",
+  "type": "commonjs",
+  "main": "solver.js",
+  "dependencies": {
+    "puppeteer-core": "^23.0.0"
+  }
+}

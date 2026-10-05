@@ -1,0 +1,67 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Node（ZCode 验证码求解器依赖）：只提交 package.json/package-lock.json + 源码
+captcha_node/node_modules/
+
+# IDE
+.idea/
+.vscode/
+
+# 数据与凭证（敏感，勿上传）
+data/
+data-test/
+data-test2/
+auths/
+logs/
+*.db
+*.db-wal
+*.db-shm
+.env
+
+# 第三方参考项目离线副本（在线地址见 后续维护参考.md；内含敏感凭证如 auths/*.json）
+三方项目参考/
+
+# 本地验证 / 调试产物
+.verify/
+.verify_judge/
+.zcode/
+
+# AI 助手工作区（本地记忆/日志，非项目产物）
+.workbuddy-ai/
+
+# Windows 设备名空文件（误生成的 "nul"）
+nul
+
+# ===== ↑ 以上同步自 .gitignore（「从 .gitignore 同步」只重写以上部分）=====
+.git/
+.hg/
+.svn/
+node_modules/
+bower_components/
+jspm_packages/
+site-packages/
+coverage/
+htmlcov/
+lcov-report/
+cmakefiles/
+cmake-build-*/
+bazel-*/
+pods/
+deriveddata/
+storybook-static/
+playwright-report/
+test-results/
+allure-results/
+allure-report/
+cdk.out/
+*.egg-info/
+*.dist-info/
+eggs/
+pip-wheel-metadata/
+wheels/
+# ----- ↑ 以上为 ZCode 默认排除规则（自定义规则请写在本行下方，不会被同步/恢复改动）-----
+# 自定义规则写在下方（本行提示可删除）

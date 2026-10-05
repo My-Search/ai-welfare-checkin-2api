@@ -23,7 +23,8 @@ from ..clients.base import user_id_from_jwt
 from ..clients.trae_device import new_device_fingerprint
 
 # 平台 → 9router provider 名
-PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "trae": "trae", "qoder": "qoder"}
+PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "trae": "trae",
+                        "qoder": "qoder", "zcode": "zcode"}
 PROVIDER_TO_PLATFORM = {
     "codebuddy-cn": "workbuddy",
     "codebuddy": "workbuddy",
@@ -35,11 +36,16 @@ PROVIDER_TO_PLATFORM = {
     "qoder": "qoder",
     "qoder-cn": "qoder",
     "qoder_cn": "qoder",
+    "zcode": "zcode",
+    "zcode-cn": "zcode",
+    "zai": "zcode",
+    "bigmodel": "zcode",
 }
-PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "trae": "Trae", "qoder": "Qoder"}
+PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "trae": "Trae",
+                  "qoder": "Qoder", "zcode": "ZCode"}
 
 # 导入/导出支持的全部平台
-SUPPORTED_PLATFORMS = ("workbuddy", "trae", "qoder")
+SUPPORTED_PLATFORMS = ("workbuddy", "trae", "qoder", "zcode")
 
 EXPORT_VERSION = 1
 
@@ -137,8 +143,7 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
         "updatedAt": _iso(now),
         "accessToken": (cred.get("accessToken")
                         or (cred.get("deviceToken", "") if platform == "qoder" else "")),
-        "refreshToken": cred.get("refreshToken", ""),
-        "expiresAt": _iso(exp),
+        "refreshToken": cred.get("refreshToken", ""),        "expiresAt": _iso(exp),
         "expiresIn": max(0, int(exp - now)) if exp else 0,
         "testStatus": "unknown" if not acct.get("last_status") else "active",
         # 本系统扩展字段（9router 会忽略）
@@ -167,6 +172,17 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
             "email": cred.get("email", ""),
             "userType": cred.get("userType", ""),
         }
+    elif platform == "zcode":
+        conn["uid"] = uid
+        # ZCode 的主凭证是业务 JWT（zcodejwttoken），accessToken 槽位存 OAuth
+        # token（续期用）；两者都在 wcCredentials 里完整保留，保证本系统往返无损。
+        conn["providerSpecificData"] = {
+            "provider": cred.get("provider", "zai"),
+            "name": cred.get("name", ""),
+            "email": cred.get("email", ""),
+            "apiKey": cred.get("apiKey", ""),
+        }
+        conn["wcCredentials"] = dict(cred)
     else:  # workbuddy
         conn["uid"] = uid
         conn["providerSpecificData"] = {
@@ -415,6 +431,31 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
             cred["expiresAt"] = exp
         return cred, uid
 
+    if platform == "zcode":
+        # 本系统导出的包带完整凭证（wcCredentials）；9router 裸包只有 accessToken，
+        # 那种情况下 accessToken 即 OAuth token，缺业务 JWT（导后需重新授权一次）。
+        wc_cred = conn.get("wcCredentials")
+        if isinstance(wc_cred, dict) and (wc_cred.get("zcodejwttoken") or wc_cred.get("accessToken")):
+            cred = dict(wc_cred)
+            uid = str(conn.get("wcUid") or cred.get("uid") or "")
+            cred["uid"] = uid
+            return cred, uid
+        psd = conn.get("providerSpecificData") or {}
+        uid = str(conn.get("wcUid") or conn.get("uid") or "")
+        cred = {
+            "provider": str(psd.get("provider") or "zai") if isinstance(psd, dict) else "zai",
+            "zcodejwttoken": "",
+            "accessToken": access,
+            "uid": uid,
+            "name": str(conn.get("name") or "") or (
+                str(psd.get("name") or "") if isinstance(psd, dict) else ""),
+            "email": str(psd.get("email") or "") if isinstance(psd, dict) else "",
+            "expiresAt": exp,
+        }
+        if isinstance(psd, dict) and psd.get("apiKey"):
+            cred["apiKey"] = psd["apiKey"]
+        return cred, uid
+
     # trae
     uid = str(conn.get("wcUid") or conn.get("userId") or conn.get("uid") or "")
     if not uid:
@@ -436,6 +477,9 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
 def _guess_platform(cred: dict, hint: str = "") -> str | None:
     """识别裸凭证属于哪个平台（含文件名提示）。"""
     token = cred.get("accessToken") or ""
+    # zcode 凭证固定含 zcodejwttoken（业务 JWT）或 provider=zai/bigmodel
+    if "zcodejwttoken" in cred or cred.get("provider") in ("zai", "bigmodel"):
+        return "zcode"
     # qoder 凭证固定含 deviceToken / region=cn 字段
     if "deviceToken" in cred or "device_token" in cred:
         return "qoder"
@@ -461,6 +505,8 @@ def _guess_platform(cred: dict, hint: str = "") -> str | None:
         return "trae"
     if "workbuddy" in low or "codebuddy" in low:
         return "workbuddy"
+    if "zcode" in low or "zai" in low or "bigmodel" in low:
+        return "zcode"
     return None
 
 

@@ -8,6 +8,7 @@ from ..clients.base import BaseClient
 from ..clients.qoder_client import QoderClient
 from ..clients.trae import TraeClient
 from ..clients.workbuddy import WorkBuddyClient
+from ..clients.zcode_client import ZCodeClient
 
 # 同一时间只允许一个签到任务在跑（避免定时任务与手动触发叠加）。
 # 全局锁：所有用户共用，跨用户串行以降低平台风控风险。
@@ -18,7 +19,7 @@ _account_states: dict[str, dict] = {}
 _state_lock = threading.Lock()
 
 CLIENTS = {"workbuddy": WorkBuddyClient, "trae": TraeClient,
-           "qoder": QoderClient}
+           "qoder": QoderClient, "zcode": ZCodeClient}
 
 
 def account_checking(account_id: str) -> bool:

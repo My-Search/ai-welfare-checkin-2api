@@ -1,0 +1,136 @@
+"""ZCode 上游常量收口。
+
+模块代码禁止再硬编码上游 URL / 版本号 / 判定关键字，一律 import 本模块。
+值来自两个参考项目的源码实证：
+
+- ``三方项目参考`` 同级的 ``zcode2api``（app/constants.py）与 ``zcode-switch``
+  （src-tauri/src/quota.rs）实测。
+- 关键风险点：上游按**客户端版本门槛**投放活动套餐，钉旧版会让
+  ``billing/preview`` 恒空（ineligible）。发现 preview 空先核对
+  ``CLIENT_APP_VERSION`` 是否落后于官方现行版。
+"""
+
+# ── 上游 origin ──────────────────────────────────────────────────────────────
+ZCODE_ORIGIN = "https://zcode.z.ai"          # Plan 通道 + billing + OAuth
+ZAI_API_ORIGIN = "https://api.z.ai"          # API Key 通道 + 业务 token 交换
+BIGMODEL_ORIGIN = "https://open.bigmodel.cn"  # 智谱开放平台
+
+# ── OAuth（CLI server-mediated，headless 友好）───────────────────────────────
+OAUTH_CLI_INIT_URL = f"{ZCODE_ORIGIN}/api/v1/oauth/cli/init"
+OAUTH_CLI_POLL_URL = f"{ZCODE_ORIGIN}/api/v1/oauth/cli/poll"   # + /{flow_id}
+OAUTH_TOKEN_URL = f"{ZCODE_ORIGIN}/api/v1/oauth/token"
+# OAuth access_token → 业务 JWT（ZCode 用的 zcodejwttoken）
+ZAI_BUSINESS_LOGIN_URL = f"{ZAI_API_ORIGIN}/api/auth/z/login"
+
+# ── 对话（Plan 通道，需验证码）──────────────────────────────────────────────
+PLAN_MESSAGES_URL = f"{ZCODE_ORIGIN}/api/v1/zcode-plan/anthropic/v1/messages"
+# API Key 回退通道（免验证码）
+ZAI_ANTHROPIC_URL = f"{ZAI_API_ORIGIN}/api/anthropic/v1/messages"
+BIGMODEL_ANTHROPIC_URL = f"{BIGMODEL_ORIGIN}/api/anthropic/v1/messages"
+
+# ── 计费 / 额度 ─────────────────────────────────────────────────────────────
+BILLING_BASE = f"{ZCODE_ORIGIN}/api/v1/zcode-plan"
+BILLING_BALANCE_PATH = "/billing/balance"
+BILLING_CURRENT_PATH = "/billing/current"
+BILLING_PREVIEW_PATH = "/billing/preview"
+BILLING_CLAIM_PATH = "/billing/claim"
+
+# ── 免鉴权客户端配置（验证码 scene/region/prefix 的来源）────────────────────
+CLIENT_CONFIGS_URL = f"{ZCODE_ORIGIN}/api/v1/client/configs"
+
+# ── 激活上报（活动套餐投放的资格信号）──────────────────────────────────────
+EVENT_REPORT_URL = f"{ZCODE_ORIGIN}/api/v1/event/report"
+ACTIVATION_ELEMENTS = ("app_launch", "app_daily_active")
+
+# ── 客户端版本（单一真相源；上游按版本门槛投放活动，升版先改这里）──────────
+CLIENT_APP_VERSION = "3.14.4"
+USER_AGENT = f"ZCode/{CLIENT_APP_VERSION}"
+BILLING_TITLE = "Z Code@electron"
+RELEASE_CHANNEL = "stable"
+HTTP_REFERER = "https://zcode.z.ai"
+ANTHROPIC_VERSION = "2023-06-01"
+X_ZCODE_AGENT = "glm"
+
+# 无账号路径（billing 自检等）的伪装平台：官方桌面端形态。
+# 有账号时 X-Platform 一律跟该号 DeviceProfile 走（一号一台）。
+CLIENT_PLATFORM = "darwin-arm64"
+
+# ── 验证码 ─────────────────────────────────────────────────────────────────
+# 请求头（与 claim / Plan 通道对话成对下发，缺失易 3007）
+CAPTCHA_HEADER = "X-Aliyun-Captcha-Verify-Param"
+CAPTCHA_REGION_HEADER = "X-Aliyun-Captcha-Verify-Region"
+# client/configs 拉取失败时的兜底（region 实测线上为 cn）
+CAPTCHA_DEFAULTS = {"enabled": True, "prefix": "no8xfe", "region": "cn",
+                    "sceneId": "11xygtvd"}
+
+# ── 模型 ───────────────────────────────────────────────────────────────────
+# 上游模型名大小写敏感（``GLM-5.3`` / ``GLM-5-Turbo``），小写别名在此归一。
+MODEL_NAME_MAP = {
+    "glm-5.3-flash": "GLM-5.3-Flash",
+    "glm-5.3": "GLM-5.3",
+    "glm-5.2": "GLM-5.2",
+    "glm-5-turbo": "GLM-5-Turbo",
+    "glm-turbo": "GLM-5-Turbo",
+    "glm-5.1": "GLM-5.1",
+    "glm-4.7": "GLM-4.7",
+}
+# 静态兜底模型表（无账号 / 拉取失败时公告）
+ZCODE_MODELS = ["GLM-5.3", "GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo",
+                "GLM-5.1", "GLM-4.7"]
+ZCODE_DEFAULT_MODEL = "GLM-5.3"
+# 上游 max_tokens 合法区间（超限报 400 code 1210）
+MAX_TOKENS_LIMIT = 131072
+
+# ── 被拒信号 → 账号动作 ────────────────────────────────────────────────────
+# 额度耗尽
+EXHAUST_HTTP_STATUSES = (402,)
+EXHAUST_KEYWORDS = ("quota", "insufficient", "balance", "exhaust", "额度", "余额不足")
+# 验证码挑战：HTTP 403 + 文案，或 HTTP 400/403 + body {"code":3007}
+# 403 不得无条件判登录失效：必须先排除验证码挑战，否则一次人机校验续期
+# 就把账号错杀成「登录已失效」。
+CAPTCHA_BODY_MARKERS = ('"code":3007', '"code": 3007')
+# 风控「unusual activity」（HTTP 405 承载，业务码 3012）
+RISK_CONTROL_HTTP_STATUSES = (405,)
+RISK_CONTROL_MARKERS = ('"code":3012', '"code": 3012', "unusual activity")
+# 业务码语义（billing 族与账号状态判定共用）
+BIZ_AUTH_FAIL = (401, 1006)          # 凭证失效
+BIZ_QUOTA_EXHAUSTED = (1005,)
+BIZ_RATE_LIMITED = (3002, 3008, 3009, 3010)
+BIZ_SECURITY_REJECT = (3007,)
+BIZ_PARAM = (3001, 3006, 3102)
+BIZ_SERVER = (2007,)
+
+
+def biz_code(body) -> int:
+    """从响应体取业务码并归一为 int；缺失/非数字返回 -1。
+
+    ⚠️ 与 ``business_ok`` 的区别：这里把「缺失」也记成 -1（便于日志与状态判定），
+    而 ``business_ok`` 把「缺失」当成功（上游部分端点不带 code）。
+    """
+    if not isinstance(body, dict):
+        return -1
+    code = body.get("code")
+    if code is None:
+        return -1
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return -1
+
+
+def business_ok(code) -> bool:
+    """上游业务码是否表示成功。
+
+    ⚠️ **不是只有 0**：z.ai 的 ``api/auth/z/login`` 实测返回 ``code: 200
+    "Operation successful"``（真实账号 2026-10-04 实证），billing 族同样可能用
+    200。判定对齐参考实现：**缺 code / 0 / 200 都算成功**。
+
+    曾因只认 0，把成功的业务凭证兑换误判成失败（表现为「续期被上游拒绝
+    （code=200 Operation successful）」），并连带让登录时的 API Key 兑换静默失败。
+    """
+    if code is None:
+        return True
+    try:
+        return int(code) in (0, 200)
+    except (TypeError, ValueError):
+        return False

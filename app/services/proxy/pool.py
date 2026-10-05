@@ -715,6 +715,17 @@ def classify(status: int, body: str = "") -> str:
             return ERR_PLAN_LIMIT
         if code == 10605:
             return ERR_SOFT_RATE
+        # ZCode：1005 额度用尽、1006/401 凭证失效；
+        # 3007 验证码被拒（非账号故障，按限流短冷却等前端重新过码）；
+        # 3002/3008/3009/3010 限流。
+        if code == 1005:
+            return ERR_PLAN_LIMIT
+        if code in (1006, 401):
+            return ERR_SESSION_DEAD
+        if code == 3007:
+            return ERR_SOFT_RATE
+        if code in (3002, 3008, 3009, 3010):
+            return ERR_SOFT_RATE
     # 兼容无引号/嵌套写法兜底（旧实现只认 1005 的 JSON 文本）
     if '"code":1005' in body or '"code": 1005' in body or ("1005" in body and "plan" in lower):
         return ERR_PLAN_LIMIT

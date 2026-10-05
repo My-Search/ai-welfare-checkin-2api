@@ -10,9 +10,11 @@
   --ok: #16a34a;
   --warn: #d97706;
   --err: #dc2626;
+  --gold: #d4a017;
   --workbuddy: #0f6bff;
   --trae: #c93c3c;
   --qoder: #7c3aed;
+  --zcode: #4d8bff;
   --radius: 12px;
   --shadow: 0 4px 18px rgba(20, 30, 60, .06);
 }
@@ -137,10 +139,11 @@ a { color: var(--primary); text-decoration: none; }
 .btn-danger-ghost { background: #fdecec; color: var(--err); }
 .btn-danger-ghost:hover { background: #fbdcdc; }
 .btn-sm { padding: 5px 10px; font-size: 12.5px; }
-.btn-workbuddy, .btn-trae, .btn-qoder { color: #fff; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.btn-workbuddy, .btn-trae, .btn-qoder, .btn-zcode { color: #fff; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .btn-workbuddy { background: var(--workbuddy); }
 .btn-trae { background: var(--trae); }
 .btn-qoder { background: var(--qoder); }
+.btn-zcode { background: var(--zcode); }
 .btn .icon { width: 14px; height: 14px; }
 
 /* ---- tree ---- */
@@ -187,6 +190,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .platform-icon .icon { width: 100%; height: 100%; }
 .platform-icon.workbuddy { color: var(--workbuddy); }
 .platform-icon.qoder { color: var(--qoder); }
+.platform-icon.zcode { color: var(--zcode); }
 .platform-icon.group { background: #8b93a7; color: #fff; }
 .platform-icon.group .icon { width: 13px; height: 13px; }
 .group-count { font-size: 11px; color: var(--muted); background: #f0f2f8; border-radius: 10px; padding: 1px 8px; }
@@ -211,6 +215,8 @@ img.platform-icon { display: block; object-fit: cover; }
 .account-status.fail { background: #fdecec; color: var(--err); }
 .account-status.warn { background: #fdf3e0; color: var(--warn); }
 .account-status.off { background: #f0f2f8; color: var(--muted); }
+/* ZCode「发现可领」：底色保留绿色，文字用金黄色提醒有福利待领 */
+.account-status.claimable { background: #e5f7eb; color: var(--gold); }
 /* 反代运行状态徽章（与反代页账号池同源）：可用/冷却中/登录失效/不反代 */
 .account-proxy {
   font-size: 11px; border-radius: 10px; padding: 2px 8px; flex-shrink: 0;
@@ -237,6 +243,8 @@ img.platform-icon { display: block; object-fit: cover; }
 .credit-segment.within7 { background: rgba(217,119,6,.68); }
 .credit-segment.within3 { background: rgba(217,119,6,.85); }
 .credit-segment.within1 { background: #dc2626; }
+/* ZCode：token 是赠送额度，一律绿色（不按到期紧迫度变红/变黄） */
+.credit-segment.zcode { background: #22c55e; }
 
 /* 可压缩但 min-width:auto（默认）保证不低于内容宽，文字/刷新按钮不会被压出重叠 */
 .account-quota { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; width: 190px; }
@@ -277,11 +285,14 @@ img.platform-icon { display: block; object-fit: cover; }
 .stat-trae .quota-stat-label .icon { color: #2ccf7a; }  /* Trae 实心 logo 用品牌绿，避免默认主题蓝走样 */
 /* Qoder 统计块右侧水印也用浅色 logo 文件（与标题同款字形），不用内联紫色字形 */
 .stat-qoder .quota-stat-label img.stat-logo { display: block; width: 14px; height: 14px; flex-shrink: 0; }
+.stat-zcode .stat-bg { color: var(--zcode); }
 .stat-expire .stat-bg { color: var(--primary); }  /* 最近到期：沿用默认主题蓝 */
 .quota-stat-label { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .quota-stat-label .icon { width: 14px; height: 14px; color: var(--primary); }
 .quota-stat-value { font-size: 24px; font-weight: 600; margin-top: 6px; font-variant-numeric: tabular-nums; }
 .quota-stat-value-sm { font-size: 16px; }
+/* ZCode 积分换算后缀（统计块/额度条/详情共用）：弱化显示，不与主数值抢视觉；悬浮提示换算比 */
+.unit-conv { font-size: .68em; font-weight: 500; color: var(--muted); white-space: nowrap; }
 .quota-stat-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
 .quota-stat-sub.warn { color: var(--warn); }
 
@@ -312,6 +323,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .quota-seg-dot.within7 { background: rgba(217,119,6,.68); }
 .quota-seg-dot.within3 { background: rgba(217,119,6,.85); }
 .quota-seg-dot.within1 { background: #dc2626; }
+.quota-seg-dot.zcode { background: #22c55e; }  /* ZCode 赠送额度：一律绿色，不按到期紧迫度变红 */
 .quota-seg-src { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quota-kind { font-size: 10.5px; background: #e8f0ff; color: var(--primary); border-radius: 8px; padding: 1px 6px; margin-left: 6px; }
 .quota-seg-amt { font-variant-numeric: tabular-nums; font-weight: 500; }
@@ -420,6 +432,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .tag.workbuddy { background: #e8f0ff; color: var(--workbuddy); }
 .tag.trae { background: #f3e8ff; color: #9333ea; }  /* 偏品红的深紫，与 WorkBuddy 蓝拉开色相距离，也避开红/绿/黄状态色 */
 .tag.qoder { background: #ede9fe; color: #6d28d9; }  /* Qoder：靛紫，与 Trae 品红紫拉开明度 */
+.tag.zcode { background: #e6efff; color: #2563eb; }  /* ZCode：品牌蓝偏深，与 WorkBuddy 蓝区分明度 */
 .tag.opencode-zen { background: #eceff2; color: #3d4650; }  /* OpenCode Zen：中性深灰，避开三平台色与状态色 */
 .tag.ok { background: #e5f7eb; color: var(--ok); }
 .tag.fail { background: #fdecec; color: var(--err); }
@@ -844,3 +857,19 @@ img.platform-icon { display: block; object-fit: cover; }
 .meta-status.fail { color: var(--err); }
 .meta-status.warn { color: var(--warn); }
 .meta-status.off { color: var(--muted); }
+.meta-status.claimable { color: var(--gold); }
+
+/* ---- ZCode 活动套餐领取弹窗 ---- */
+.zcode-claim-plans { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; }
+.zcode-plan { border: 1px solid #e4e8f0; border-radius: 10px; padding: 10px 12px; background: #fafbfe; }
+.zcode-plan-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.zcode-plan-name { font-weight: 600; font-size: 13.5px; }
+.zcode-plan-desc { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+.zcode-plan-grants { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.zcode-grant { font-size: 12px; background: #eef3ff; color: #2563eb; border-radius: 8px; padding: 2px 8px; }
+#zcode-captcha-btn { margin-top: 8px; }
+.claim-btn { color: var(--zcode); }
+
+/* ---- ZCode 自动领取 ---- */
+.zcode-claim-bulk { margin-bottom: 10px; }
+.zcode-claim-bulk .btn { width: 100%; }

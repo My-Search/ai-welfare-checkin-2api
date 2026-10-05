@@ -1,9 +1,9 @@
 /* AI福利自动签到系统 前端逻辑 */
-const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae", qoder: "Qoder", "opencode-zen": "OpenCode Zen" };
+const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae", qoder: "Qoder", zcode: "ZCode", "opencode-zen": "OpenCode Zen" };
 /* 分组根目录 / 额度统计等处的平台展示顺序。
    opencode-zen 是无账号平台（免费层按指纹校验，不能添加账号），
    故刻意不进本列表——避免出现「OpenCode Zen 根目录」和添加账号入口。 */
-const PLATFORM_ORDER = ["workbuddy", "trae", "qoder"];
+const PLATFORM_ORDER = ["workbuddy", "trae", "qoder", "zcode"];
 
 /** 静态资源 URL 带版本号破缓存（window.STATIC_VER 由模板注入；缺省则原样返回） */
 function logoUrl(path, key) {
@@ -20,6 +20,7 @@ function logoUrl(path, key) {
 const PLATFORM_LOGO = {
   trae: logoUrl("/static/logos/trae.svg", "trae"),
   qoder: logoUrl("/static/logos/qoder.svg", "qoder"),
+  zcode: logoUrl("/static/logos/zcode.svg", "zcode"),
   "opencode-zen": logoUrl("/static/logos/opencode.svg", "opencode-zen"),
 };
 /* 统计块内的平台 logo：白底卡片需要浅色版字形（Qoder 同一字形、去底色换品牌绿），
@@ -60,6 +61,7 @@ const ICONS = {
   zap: '<path d="M13 2.5 5 13.5h6l-1 8 8-11h-6l1-8z"/>',
   sparkle: '<path d="M12 3.5c.7 3.9 2.6 5.8 6.5 6.5-3.9.7-5.8 2.6-6.5 6.5-.7-3.9-2.6-5.8-6.5-6.5 3.9-.7 5.8-2.6 6.5-6.5z"/><path d="M18.5 15.5c.3 1.7 1.1 2.5 2.8 2.8-1.7.3-2.5 1.1-2.8 2.8-.3-1.7-1.1-2.5-2.8-2.8 1.7-.3 2.5-1.1 2.8-2.8z"/>',
   key: '<circle cx="8" cy="15.5" r="4"/><path d="m10.8 12.7 8-8"/><path d="M16.5 7l2.5 2.5M14 9.5l2.5 2.5"/>',
+  gift: '<rect x="3.5" y="8.5" width="17" height="12" rx="1.5"/><path d="M3.5 12.5h17M12 8.5V20.5"/><path d="M12 8.5C12 6 10.5 4 8.5 4S6 5.5 6 7s1.5 1.5 3 1.5h3zM12 8.5C12 6 13.5 4 15.5 4S18 5.5 18 7s-1.5 1.5-3 1.5h-3z"/>',
 };
 
 /* 填充风格图标：外部图标库原样引入（viewBox 非 24，靠 fill 上色）。
@@ -82,6 +84,11 @@ const FILL_ICONS = {
   "stat-trae": {
     viewBox: "0 0 1024 1024",
     body: '<path d="M981.333333 847.061333H176.768v-133.973333H42.666667V176.64h938.666666v670.421333z m-804.565333-133.973333h670.464V310.656H176.768v402.346667zM512 509.781333l-94.848 94.805334-94.805333-94.805334 94.805333-94.805333 94.848 94.805333z m268.16-0.042666l-94.805333 94.805333-94.805334-94.805333 94.805334-94.848 94.805333 94.848z"/>',
+  },
+  // ZCode 统计块字形（官方 Z 标，靠 color 上色；与账号行图片 logo 同一品牌图形）
+  "stat-zcode": {
+    viewBox: "0 0 1024 1024",
+    body: '<path d="M515.072 154.624L437.76 259.584H107.52l77.312-104.96h330.24z m397.312 607.232l-77.312 104.96H505.856l77.312-104.96h329.216z m26.624-607.232L414.208 867.328H83.968L608.768 154.624h330.24z"/>',
   },
   // 「最近到期」统计块：日历时钟水印（iconfont 原样引入，靠 fill 上色）
   "stat-expire": {
@@ -171,6 +178,38 @@ function fmtDateTime(ts) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/* ---------- ZCode 积分换算 ----------
+   ZCode 上游额度以 **token** 计量，其它平台以「积分」计量。为在统计块/账号树里与
+   其它平台**同口径**展示，按「1 积分 ≈ N Token」把 token 折算成积分
+   （`credits = tokens / N`，N 由后端 config 注入 window.ZCODE_TOKENS_PER_CREDIT）。
+   这是平台内部展示口径，不用于跨平台真实比价。数值兜底与后端默认值一致。 */
+const ZCODE_TOKENS_PER_CREDIT = Number(window.ZCODE_TOKENS_PER_CREDIT) || 31874;
+const ZCODE_UNIT_HINT = `1 积分 ≈ ${fmtCredits(ZCODE_TOKENS_PER_CREDIT)} Token`;
+
+/** 把 ZCode 的 token 数折算成积分（数值）。 */
+function zcodeTokensToCredits(tokens) {
+  const n = Number(tokens);
+  if (!isFinite(n)) return 0;
+  return n / ZCODE_TOKENS_PER_CREDIT;
+}
+
+/** 「剩余 N（原始 token）」行内 HTML；无 token 数据返回空串。
+    详情面板以**积分为主**，故这里把上游 token 作为次要信息附在积分后面。 */
+function zcodeConvertedHtml(tokens) {
+  if (tokens === null || tokens === undefined || !isFinite(Number(tokens))) return "";
+  return `<span class="unit-conv" title="${esc(ZCODE_UNIT_HINT)}">（${fmtCredits(tokens)} token）</span>`;
+}
+
+/** 分片/账号到期文案：不足 1 天显示「Xh」（如 2 小时后 → 2h），否则走完整日期。 */
+function fmtExpireShort(ts) {
+  if (!ts) return "长期有效";
+  const d = new Date(ts * 1000);
+  if (isNaN(d.getTime()) || d.getFullYear() >= 2099) return "长期有效";
+  const left = ts - Date.now() / 1000;
+  if (left > 0 && left < 86400) return `${Math.max(1, Math.ceil(left / 3600))}h`;
+  return fmtDateTime(ts);
+}
+
 /** 到期紧迫度分档（用于分段条颜色）。 */
 function creditTone(expiresAt) {
   if (!expiresAt) return "safe";
@@ -183,20 +222,30 @@ function creditTone(expiresAt) {
   return "within1";
 }
 
+/** 分档 → 颜色类。ZCode 一律绿色（token 是赠送额度，不按到期紧迫度变红）。 */
+function toneClass(tone, platform) {
+  return platform === "zcode" ? "zcode" : tone;
+}
+
 function creditTip(seg) {
   const src = seg.source || "积分";
   const kind = seg.kind ? `（${seg.kind}）` : "";
-  const exp = fmtDateTime(seg.expires_at);
+  const exp = fmtExpireShort(seg.expires_at);
   let extra = "";
   if (seg.expires_at) {
     const days = Math.max(0, Math.ceil((seg.expires_at - Date.now() / 1000) / 86400));
     extra = `（剩余 ${days} 天）`;
   }
+  // ZCode 分片以 token 计量：主显换算后积分，附原始 token 与换算比
+  if (seg.platform === "zcode") {
+    const credits = fmtCredits(zcodeTokensToCredits(seg.remaining));
+    return `${src}${kind}\n剩余：${credits}\n原始 token：${fmtCredits(seg.remaining)}\n到期：${exp}${extra}\n（${ZCODE_UNIT_HINT}）`;
+  }
   return `${src}${kind}\n剩余：${fmtCredits(seg.remaining)}\n到期：${exp}${extra}`;
 }
 
 /** 额度到期分布条：每段一个色块，宽度按剩余量占比。 */
-function creditBarHtml(segments, fallback) {
+function creditBarHtml(segments, fallback, platform) {
   let list = (Array.isArray(segments) ? segments : []).filter((s) => s && Number(s.remaining) > 0);
   if (!list.length && Number(fallback) > 0) {
     list = [{ remaining: Number(fallback), source: "积分", expires_at: null }];
@@ -206,19 +255,27 @@ function creditBarHtml(segments, fallback) {
   const cells = list.map((seg) => {
     const amount = Math.max(0, Number(seg.remaining) || 0);
     const weight = Math.max(0.008, amount / total);
-    const tip = esc(creditTip(seg)).replace(/"/g, "&quot;");
-    return `<span class="credit-segment ${creditTone(seg.expires_at)}" data-tip="${tip}" style="flex:${weight.toFixed(4)} 1 0"></span>`;
+    const tip = esc(creditTip({ platform, ...seg })).replace(/"/g, "&quot;");
+    return `<span class="credit-segment ${toneClass(creditTone(seg.expires_at), platform)}" data-tip="${tip}" style="flex:${weight.toFixed(4)} 1 0"></span>`;
   }).join("");
   return `<span class="credit-bar" role="img" aria-label="额度到期分布">${cells}</span>`;
 }
 
 /** 账号额度状态（用于树内联与额度页）。 */
-function quotaState(q) {
+function quotaState(q, platform) {
   if (!q) return { cls: "off", text: "未查询", bar: "" };
   if (q.expired) return { cls: "expired", text: "登录已失效", bar: "" };
   if (q.unlimited) return { cls: "unlimited", text: "不限量", bar: "" };
   if (!q.ok) return { cls: "fail", text: "查询失败", bar: "" };
-  const bar = creditBarHtml(q.segments, q.remaining);
+  const bar = creditBarHtml(q.segments, q.remaining, platform);
+  if (platform === "zcode") {
+    // 账号树「剩余」显示**换算后的积分**，与其它平台同口径；上游原始 token 放悬浮提示。
+    const credits = fmtCredits(zcodeTokensToCredits(q.remaining));
+    return { cls: "ok", bar,
+             text: `剩余 ${credits}`,
+             conv: credits,
+             tokens: fmtCredits(q.remaining) };
+  }
   return { cls: "ok", text: `剩余 ${fmtCredits(q.remaining)}`, bar };
 }
 
@@ -264,12 +321,14 @@ function proxyStateOf(a) {
 /** 账号额度详情 HTML（账号行展开面板）。 */
 function quotaDetailHtml(a) {
   const q = a.quota;
+  const platform = a.platform;
+  const isZcode = platform === "zcode";
   const updated = a.quota_updated_at
     ? `<div class="quota-detail-updated">更新于 ${fmtTime(a.quota_updated_at)}</div>` : "";
   if (!q) {
     return `<div class="quota-card-hint muted">${updated}尚未查询额度，点击该账号行的「刷新」图标查询。</div>`;
   }
-  const state = quotaState(q);
+  const state = quotaState(q, platform);
   if (state.cls === "expired") {
     return `<div class="quota-card-hint expired">${updated}${esc(q.error || "登录已失效，请重新授权添加")}</div>`;
   }
@@ -281,17 +340,17 @@ function quotaDetailHtml(a) {
   }
   const segs = (q.segments || []).map((s) => `
       <li class="quota-seg">
-        <span class="quota-seg-dot ${creditTone(s.expires_at)}"></span>
+        <span class="quota-seg-dot ${toneClass(creditTone(s.expires_at), platform)}"></span>
         <span class="quota-seg-src">${esc(s.source || "积分")}${s.kind ? `<span class="quota-kind">${esc(s.kind)}</span>` : ""}</span>
-        <span class="quota-seg-amt">${fmtCredits(s.remaining)}</span>
-        <span class="quota-seg-exp">${fmtDateTime(s.expires_at)}</span>
+        <span class="quota-seg-amt">${isZcode ? fmtCredits(zcodeTokensToCredits(s.remaining)) : fmtCredits(s.remaining)}${isZcode ? zcodeConvertedHtml(s.remaining) : ""}</span>
+        <span class="quota-seg-exp">${fmtExpireShort(s.expires_at)}</span>
       </li>`).join("");
   return `
     <div class="quota-card-bar">
-      <div class="quota-card-total">剩余 <b>${fmtCredits(q.remaining)}</b></div>
-      ${creditBarHtml(q.segments, q.remaining) || '<span class="muted">暂无可用额度</span>'}
+      <div class="quota-card-total">剩余 <b>${isZcode ? fmtCredits(zcodeTokensToCredits(q.remaining)) : fmtCredits(q.remaining)}</b>${isZcode ? zcodeConvertedHtml(q.remaining) : ""}</div>
+      ${creditBarHtml(q.segments, q.remaining, platform) || '<span class="muted">暂无可用额度</span>'}
     </div>
-    ${q.membership_expire ? `<div class="quota-card-meta">会员到期：${fmtDateTime(q.membership_expire)}${q.membership_next_billing ? ` · 下次续费：${fmtDateTime(q.membership_next_billing)}` : ""}</div>` : ""}
+    ${q.membership_expire ? `<div class="quota-card-meta">会员到期：${fmtExpireShort(q.membership_expire)}${q.membership_next_billing ? ` · 下次续费：${fmtDateTime(q.membership_next_billing)}` : ""}</div>` : ""}
     ${segs ? `<ul class="quota-seg-list">${segs}</ul>` : ""}`;
 }
 
@@ -344,6 +403,19 @@ function applyAccountStatus(node, cls, text) {
     meta.className = `account-meta-value meta-status ${cls}`;
     meta.textContent = text;
   }
+}
+
+/** 账号行「签到状态」文案 → 徽章配色类。
+    ZCode 语义特殊（见 renderAccount）；其它平台沿用 ok/fail。 */
+function statusClassFor(platform, status) {
+  const s = status || "";
+  if (platform === "zcode") {
+    if (s.includes("失败") || s.includes("失效") || s.includes("异常")) return "fail";
+    if (s.includes("发现") && s.includes("可领")) return "claimable";   // 有福利待领：绿底金字
+    return "ok";
+  }
+  if (s.includes("成功") || s.includes("已签") || s.includes("已领")) return "ok";
+  return "fail";
 }
 
 /* ---------- 树 ---------- */
@@ -423,15 +495,14 @@ const Tree = {
     // 停用只影响反代（反代徽章显示「已停用」），签到状态照常展示
     let stCls, stText;
     if (!fullStatus) { stCls = "warn"; stText = "未签到"; }
-    else if (fullStatus.includes("成功") || fullStatus.includes("已签") || fullStatus.includes("已领")) {
-      stCls = "ok"; stText = fullStatus;
-    } else { stCls = "fail"; stText = fullStatus; }
+    else { stCls = statusClassFor(a.platform, fullStatus); stText = fullStatus; }
     const stHtml = `<span class="account-status ${stCls}" data-status="${esc(stText)}" title="${esc(stText)}">${esc(stText)}</span>`;
     // 反代状态：与 API 反代页账号池同源；桌面端行内显示短徽章，完整原因/剩余时间在悬浮提示与展开面板
     const ps = proxyStateOf(a);
     const psBadge = `<span class="account-proxy ${ps.cls}" title="反代状态：${esc(ps.long)}">${esc(ps.short)}</span>`;
     const toggleIcon = a.enabled ? svgIcon("pause") : svgIcon("power");
-    const qs = quotaState(a.quota);
+    const qs = quotaState(a.quota, a.platform);
+    const isZcode = a.platform === "zcode";
     const detailOpen = this.detailOpen.has(a.id);
     // 次要信息统一收纳进账号行展开面板；移动端 UID/签到状态也放这里（行内不再显示）
     const metaRows = [];
@@ -454,6 +525,12 @@ const Tree = {
       metaRows.push(`<div class="account-meta-row" title="签到设备号"><span class="account-meta-label">设备号</span>${dev}<button class="icon-btn meta-device-reset" title="重置设备号并重试签到" data-reset-device="${a.id}">${svgIcon("refresh")}</button></div>`);
     } else if (a.platform === "qoder" && a.token_masked) {
       metaRows.push(`<div class="account-meta-row" title="Qoder 凭证 Token（脱敏）"><span class="account-meta-label">Token</span><code>${esc(a.token_masked)}</code></div>`);
+    } else if (a.platform === "zcode") {
+      // ZCode 的 Plan 凭证（zcodejwttoken）没有免交互续期途径：失效只能重新授权。
+      // 实测该 JWT 通常不带 exp（只有 iat/sub），故「未声明」是正常状态而非异常。
+      const exp = a.zcode_jwt_expires_at;
+      const expText = exp ? fmtDateTime(exp) : "未声明（服务端判定）";
+      metaRows.push(`<div class="account-meta-row" title="ZCode 业务 JWT（Plan 通道凭证）。该凭证无免交互续期途径，失效时请重新授权"><span class="account-meta-label">Plan JWT</span><span class="account-meta-value">${esc(expText)}</span></div>`);
     }
     metaRows.push(`<div class="account-meta-row" title="账号添加时间"><span class="account-meta-label">添加时间</span><span class="account-meta-value">${a.created_at ? fmtDateTime(a.created_at) : "—"}</span></div>`);
     metaRows.push(`<div class="account-meta-row" title="最近签到时间"><span class="account-meta-label">最近签到</span><span class="account-meta-value" data-last-checkin>${a.last_checkin_at ? fmtDateTime(a.last_checkin_at) : "从未签到"}</span></div>`);
@@ -470,11 +547,12 @@ const Tree = {
         ${psBadge}
         <span class="account-quota">
           ${qs.bar}
-          <span class="account-quota-text ${qs.cls}" title="额度">${esc(qs.text)}</span>
+          <span class="account-quota-text ${qs.cls}" title="${isZcode && qs.tokens ? esc(`${qs.tokens} token · ${ZCODE_UNIT_HINT}`) : "额度"}">${esc(qs.text)}</span>
           <button class="icon-btn quota-refresh" title="刷新额度" data-quota-refresh="${a.id}">${svgIcon("refresh-fill")}</button>
         </span>
         <span class="tree-actions">
           <button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>
+          ${a.platform === "zcode" ? `<button class="icon-btn claim-btn" title="领取活动套餐（需人机验证）" data-zcode-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
           <button class="icon-btn" title="${a.enabled ? "停用（仅退出反代，签到/续期照常）" : "启用"}" data-toggle-enable="${a.id}" data-enabled="${a.enabled}">${toggleIcon}</button>
           <button class="icon-btn danger" title="删除" data-delaccount="${a.id}">${svgIcon("trash")}</button>
@@ -522,6 +600,14 @@ const Tree = {
           toast(res.changed ? "已恢复为正常状态" : "该账号当前已是正常状态", "ok");
           this.load();
         } catch (e) { toast(e.message, "err"); }
+      };
+    });
+
+    // ZCode：领取活动套餐（需浏览器过码，见 ZcodeClaim）
+    root.querySelectorAll("[data-zcode-claim]").forEach((el) => {
+      el.onclick = (ev) => {
+        ev.stopPropagation();
+        ZcodeClaim.open(el.dataset.zcodeClaim);
       };
     });
 
@@ -677,7 +763,8 @@ const Tree = {
         const res = await api(`/api/accounts/${accountId}/status`);
         if (res.checking) continue;           // 仍在执行
         if (node && res.last_status) {
-          applyAccountStatus(node, res.ok ? "ok" : "fail", res.last_status);
+          const plat = node.dataset?.platform || "";
+          applyAccountStatus(node, statusClassFor(plat, res.last_status), res.last_status);
           const t = node.querySelector("[data-last-checkin]");
           if (t && res.last_checkin_at) t.textContent = fmtDateTime(res.last_checkin_at);
           toast(res.ok ? "签到成功" : "签到未成功", res.ok ? "ok" : "");
@@ -719,6 +806,7 @@ const AuthFlow = {
     this.stopped = true;   // 尚未开始轮询：stop() 尽早调用也不会漏掉定时器
     if (ctx.platform === "workbuddy") return this.startWorkbuddy();
     if (ctx.platform === "qoder") return this.startQoder();
+    if (ctx.platform === "zcode") return this.startZcode();
     return this.startTrae();
   },
   stop() {
@@ -754,6 +842,22 @@ const AuthFlow = {
         + "3. <b>无浏览器可授权时</b>，也可直接粘贴 PAT（个人访问令牌）添加。",
     });
     this.poll(`/api/oauth/qoder/poll?flow_id=${res.flow_id}`, 3000, "qoder");
+  },
+  async startZcode() {
+    const { accountId } = this.ctx;
+    const res = await api("/api/oauth/zcode/start", {
+      method: "POST", body: { account_id: accountId || "" },
+    });
+    window.open(res.auth_url, "_blank");
+    this.ctx.onStarted?.({
+      authUrl: res.auth_url,
+      manual: false,
+      flowId: res.flow_id,
+      hint: "1. 已在新窗口打开 ZCode 授权页（若被拦截，点击下方链接）。<br>"
+        + "2. 用 z.ai 账号完成登录并授权，本窗口会自动检测并保存凭证。<br>"
+        + "3. 授权同时会兑换 API Key（额度用尽时的回退通道），稍等片刻即可。",
+    });
+    this.poll(`/api/oauth/zcode/poll?flow_id=${res.flow_id}`, 3000, "zcode");
   },
   async startTrae() {
     const { accountId } = this.ctx;
@@ -897,6 +1001,7 @@ const AddModal = {
     btn.classList.toggle("btn-workbuddy", !platform || platform === "workbuddy");
     btn.classList.toggle("btn-trae", platform === "trae");
     btn.classList.toggle("btn-qoder", platform === "qoder");
+    btn.classList.toggle("btn-zcode", platform === "zcode");
     label.textContent = `${PLATFORM_LABEL[platform] || ""} 授权添加`;
   },
   async startOAuth() {
@@ -1037,6 +1142,8 @@ const ReauthModal = {
       ? "将打开 Trae 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
       : a.platform === "qoder"
       ? "将打开 Qoder 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
+      : a.platform === "zcode"
+      ? "将打开 ZCode 授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。授权同时会重新兑换 API Key。"
       : "将打开腾讯授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。";
     tip.hidden = false;
     document.getElementById("reauth-link-row").hidden = true;
@@ -1165,6 +1272,200 @@ const ReauthModal = {
   },
 };
 
+
+/* ---------- ZCode 活动套餐领取（浏览器过码）----------
+   ZCode 的福利以活动套餐形式投放在上游 billing/preview；领取必须携带阿里云
+   无痕验证参数，而该参数只能在真实浏览器里跑阿里云官方 SDK 产出。故本弹窗：
+     1. 拉取可领套餐（免验证码）；
+     2. 加载阿里云 SDK 并自动尝试无痕验证（过不了则显示按钮让用户点击）；
+     3. 拿到 verify_param 后提交领取，并顺带把它存进服务端缓存，供 Plan 通道
+        反代请求复用（见后端 /api/zcode/captcha）。 */
+const ZCODE_CAPTCHA_SDK = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
+const ZcodeClaim = {
+  accountId: null, plans: [], cfg: null, region: "",
+  open(accountId) {
+    this.accountId = accountId;
+    this.plans = [];
+    document.getElementById("modal-zcode-claim").hidden = false;
+    document.getElementById("zcode-claim-plans").innerHTML = "";
+    document.getElementById("zcode-claim-status").hidden = true;
+    document.getElementById("zcode-captcha-btn").hidden = true;
+    document.getElementById("zcode-captcha-holder").innerHTML = "";
+    this.hint("正在拉取可领套餐…");
+    this.load();
+  },
+  close() {
+    document.getElementById("modal-zcode-claim").hidden = true;
+  },
+  hint(text, cls) {
+    const el = document.getElementById("zcode-claim-hint");
+    el.textContent = text;
+    el.className = "oauth-hint" + (cls ? ` ${cls}` : "");
+  },
+  status(text) {
+    const box = document.getElementById("zcode-claim-status");
+    if (!text) { box.hidden = true; return; }
+    box.hidden = false;
+    box.className = "oauth-status";
+    document.getElementById("zcode-claim-status-text").textContent = text;
+  },
+  async load() {
+    try {
+      const res = await api(`/api/zcode/claim/preview?account_id=${encodeURIComponent(this.accountId)}`);
+      this.plans = res.plans || [];
+      this.cfg = res.captcha || {};
+      this.autoCaptcha = !!res.auto_captcha;
+      this.region = this.cfg.region || "";
+      this.renderPlans();
+    } catch (e) {
+      this.hint(`拉取可领套餐失败：${e.message}`, "failed");
+    }
+  },
+  renderPlans() {
+    const box = document.getElementById("zcode-claim-plans");
+    if (!this.plans.length) {
+      this.hint("当前没有可领取的活动套餐。ZCode 活动不定时投放，点「全部签到」也会自动发现并领取。");
+      box.innerHTML = "";
+      return;
+    }
+    this.hint(this.autoCaptcha
+      ? `发现 ${this.plans.length} 个可领套餐。服务端已启用自动过码，可直接点「立即领取」；也可逐条手动领取。`
+      : `发现 ${this.plans.length} 个可领套餐，点击领取（需完成一次人机验证）：`);
+    const bulk = this.autoCaptcha
+      ? `<div class="zcode-claim-bulk"><button class="btn btn-primary btn-sm" id="zcode-claim-all">${svgIcon("gift")} 立即领取全部</button></div>`
+      : "";
+    box.innerHTML = bulk + this.plans.map((p) => {
+      const grants = (p.grants || []).map((g) => {
+        const period = { daily: "每日", weekly: "每周", monthly: "每月" }[g.period] || "一次性";
+        return `<span class="zcode-grant">${esc(g.name)} ${fmtCredits(g.units)} · ${period}</span>`;
+      }).join("");
+      return `<div class="zcode-plan">
+        <div class="zcode-plan-head">
+          <span class="zcode-plan-name">${esc(p.name || p.plan_id)}</span>
+          <button class="btn btn-primary btn-sm" data-claim-plan="${esc(p.plan_id)}">领取</button>
+        </div>
+        ${p.description ? `<div class="zcode-plan-desc">${esc(p.description)}</div>` : ""}
+        ${grants ? `<div class="zcode-plan-grants">${grants}</div>` : ""}
+      </div>`;
+    }).join("");
+    box.querySelectorAll("[data-claim-plan]").forEach((btn) => {
+      btn.onclick = () => this.beginClaim(btn.dataset.claimPlan, btn);
+    });
+    const all = document.getElementById("zcode-claim-all");
+    if (all) all.onclick = () => this.claimAuto(all);
+  },
+  async claimAuto(btn) {
+    btn.disabled = true;
+    this.status("服务端正在自动过码并领取，可能需要十几秒…");
+    try {
+      const res = await api(`/api/zcode/claim/auto`, {
+        method: "POST", body: { account_id: this.accountId },
+      });
+      this.status("");
+      const n = (res.claimed || []).length;
+      const f = (res.failed || []).length;
+      this.hint(n ? `已领取 ${n} 个套餐${f ? `，${f} 个失败` : ""}` : "没有新入账的套餐",
+                n ? "ok" : "");
+      if (n) toast(`ZCode 领取成功 ${n} 个`, "ok");
+      this.load();
+      if (window.Tree) Tree.load();
+      if (window.Quota) Quota.load();
+    } catch (e) {
+      this.status("");
+      this.hint(`自动领取失败：${e.message}。可改用逐条手动领取。`, "failed");
+    } finally {
+      btn.disabled = false;
+    }
+  },
+  async beginClaim(planId, btn) {
+    this.pendingPlan = planId;
+    btn.disabled = true;
+    this.status("正在准备人机验证…");
+    try {
+      await this.loadSdk();
+    } catch (e) {
+      this.status("");
+      this.hint(`验证码组件加载失败：${e.message}。可稍后重试。`, "failed");
+      btn.disabled = false;
+      return;
+    }
+    const cfg = this.cfg || {};
+    if (!cfg.sceneId) {
+      this.status("");
+      this.hint("未获取到验证码配置，请稍后重试。", "failed");
+      btn.disabled = false;
+      return;
+    }
+    window.AliyunCaptchaConfig = { region: cfg.region, prefix: cfg.prefix };
+    this.status("正在自动完成无痕验证…（若长时间无反应，请点击下方按钮）");
+    const submit = (param) => this.submit(param);
+    try {
+      window.initAliyunCaptcha({
+        SceneId: cfg.sceneId,
+        mode: "popup",
+        language: "zh-CN",
+        showErrorTip: false,
+        element: "#zcode-captcha-holder",
+        button: "#zcode-captcha-btn",
+        getInstance: (instance) => {
+          if (instance && typeof instance.startTracelessVerification === "function") {
+            instance.startTracelessVerification();
+          } else {
+            document.getElementById("zcode-captcha-btn").hidden = false;
+          }
+        },
+        success: (param) => submit(typeof param === "string" ? param : param?.captchaVerifyParam),
+        fail: () => {
+          document.getElementById("zcode-captcha-btn").hidden = false;
+          this.status("");
+          this.hint("无痕验证未通过，请点击下方按钮手动完成验证。", "failed");
+        },
+        onError: () => {
+          document.getElementById("zcode-captcha-btn").hidden = false;
+          this.status("");
+          this.hint("验证码组件异常，请点击下方按钮重试。", "failed");
+        },
+      });
+    } catch (e) {
+      this.status("");
+      this.hint(`验证码初始化失败：${e}`, "failed");
+      btn.disabled = false;
+    }
+  },
+  loadSdk() {
+    return new Promise((resolve, reject) => {
+      if (typeof window.initAliyunCaptcha === "function") return resolve();
+      const s = document.createElement("script");
+      s.src = ZCODE_CAPTCHA_SDK;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error("SDK 加载失败（检查网络/浏览器拦截）"));
+      document.head.appendChild(s);
+    });
+  },
+  async submit(param) {
+    if (!param || !param.trim()) return;
+    this.status("正在提交领取…");
+    try {
+      // 同时存入服务端缓存：Plan 通道反代请求复用同一枚验证参数
+      api("/api/zcode/captcha", { method: "POST", body: { verify_param: param, region: this.region } })
+        .catch(() => {});
+      const res = await api("/api/zcode/claim", {
+        method: "POST",
+        body: { account_id: this.accountId, plan_id: this.pendingPlan,
+                verify_param: param, region: this.region },
+      });
+      this.status("");
+      const when = res.ends_at ? `，有效期至 ${fmtDateTime(res.ends_at)}` : "";
+      this.hint(`领取成功${when}`, "ok");
+      toast("ZCode 套餐领取成功", "ok");
+      if (window.Tree) Tree.load();
+      if (window.Quota) Quota.load();
+    } catch (e) {
+      this.status("");
+      this.hint(`领取失败：${e.message}`, "failed");
+    }
+  },
+};
 
 /* ---------- 重命名/移动弹窗 ---------- */
 const RenameModal = {
@@ -1723,6 +2024,12 @@ const Quota = {
         <div class="stat-bg"><img src="${STAT_LOGO.qoder}" alt=""></div>
         <div class="quota-stat-label"><img class="stat-logo" src="${STAT_LOGO.qoder}" alt=""> Qoder</div>
         <div class="quota-stat-value">${fmtCredits(s.qoder)}</div>
+      </div>
+      <div class="quota-stat stat-zcode">
+        <div class="stat-bg">${svgIcon("stat-zcode")}</div>
+        <div class="quota-stat-label">${svgIcon("stat-zcode")} ZCode</div>
+        <div class="quota-stat-value" title="${esc(ZCODE_UNIT_HINT)}">${fmtCredits(s.zcode)}</div>
+        <div class="quota-stat-sub" title="${esc(ZCODE_UNIT_HINT)}">token：${fmtCredits(s.zcode_tokens)}</div>
       </div>
       <div class="quota-stat stat-expire">
         <div class="stat-bg">${svgIcon("stat-expire")}</div>
