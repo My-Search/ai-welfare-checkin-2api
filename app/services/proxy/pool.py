@@ -9,7 +9,9 @@
     不再复检），否则一次滞后失败会把 6h 覆盖回 30s。连续失败按 30s→60s→…→4min
     递增（成功清零），收敛「上游按日/按模型限额、快照却显示有余额」的账号。
   - **请求侧错误**（模型名/参数类 4xx）与账号无关：404 短冷却，其余累计 3 次后 10min。
-  - 401/403 → 账号登录失效（硬禁用，需重新授权）。
+  - 401/403 → 账号登录失效（硬禁用，需重新授权）。例外：403 带明确的额度/计费
+    签名（Qoder `110 Billing daily count exceeded`、ZCode 验证码挑战）属账号侧
+    限制而非凭证问题，按各自类别冷却，不硬禁用。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
 - **冷却的解除只有三条出路**：① 自然到期；② 签到成功且额度刷新**刷出积分**
   （``unfreeze_on_refill``，唯一的提前解冻入口）；③ 页面「手动恢复」
@@ -710,8 +712,14 @@ def classify(status: int, body: str = "") -> str:
             return ERR_SOFT_RATE
         if code in (1001, 12153):
             return ERR_SESSION_DEAD
-        # Qoder：112/115 = 额度耗尽（QUOTA_EXHAUSTED）；10605 = 队列限流
-        if code in (112, 115):
+        # Qoder：110 = 当日计费次数上限（Billing daily count exceeded，实测
+        # 以 **HTTP 403** 下发）、112/115 = 额度耗尽（QUOTA_EXHAUSTED）；
+        # 10605 = 队列限流。
+        # ⚠️ 110 必须在下面 `status in (401, 403) → session_dead` **之前**摘出来：
+        # 该 403 是账号侧的额度/计费限制（换号有用、次日会重置），不是凭证失效，
+        # 落到 session_dead 会把账号硬禁用（disabled，只有手动恢复才能回池）。
+        # 三家平台都不产出 3 位业务码（Trae/ZCode 4 位、WorkBuddy 5 位），不撞码。
+        if code in (110, 112, 115):
             return ERR_PLAN_LIMIT
         if code == 10605:
             return ERR_SOFT_RATE
@@ -741,6 +749,11 @@ def classify(status: int, body: str = "") -> str:
         return ERR_PLAN_LIMIT
     # Qoder 账单拦截的稳定标识：额度耗尽的响应会带 pricingUrl（引导去充值页）
     if "pricingurl" in lower:
+        return ERR_PLAN_LIMIT
+    # Qoder 当日计费次数上限：实测 403 + ``{"code":"110","message":"Billing
+    # daily count exceeded"}``（code 已在上面按业务码识别，这里兜底报文变形）。
+    # 与 pricingUrl 同一层级，必须在 403→session_dead 之前判定。
+    if "billing daily count exceeded" in lower or "daily count exceeded" in lower:
         return ERR_PLAN_LIMIT
     # Qoder 登录失效（业务码在 body、HTTP 可能仍是 200）：TOKEN_EXPIRE /
     # TOKEN_INVALID、token is not active / user not authenticated / login required。
