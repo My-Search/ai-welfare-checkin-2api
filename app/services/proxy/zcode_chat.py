@@ -406,17 +406,28 @@ def _build(account: dict, body: dict, force_apikey: bool = False) -> tuple[str, 
     """构造 (url, headers, payload, use_plan)。"""
     from ...clients.zcode import oauth
 
+    # 入站翻译：OpenAI 请求体 → Anthropic Messages 体。**两条通道的上游都是
+    # Anthropic 协议**，必须在通道分支之前完成；否则会以 OpenAI 原始形态直发
+    # 上游（纯文本恰好协议兼容而“看似成功”，一旦带 tools 即被拒：
+    # ``400 body.tools.0.name: Field required``——tools 嵌在 OpenAI 的
+    # ``function`` 里，上游读顶层 ``name`` 自然缺字段）。
+    anthropic_body, err = openai_to_anthropic(body)
+    if err:
+        raise UpstreamError(400, json.dumps(
+            {"type": "error", "error": {"type": "invalid_request_error",
+                                        "message": err}}, ensure_ascii=False))
+
     token = str(account.get("_token") or "")
     use_plan, token = _resolve_channel(account, token, force_apikey)
     if use_plan:
         user_id = oauth.jwt_user_id(token)
-        payload = prepare_plan_body(body, user_id)
+        payload = prepare_plan_body(anthropic_body, user_id)
         verify_param, verify_region = take_captcha()
         url = _plan_url()
     else:
         cred = account.get("_cred") or {}
         provider = str(cred.get("provider") or "zai")
-        payload = json.loads(json.dumps(body, ensure_ascii=False))
+        payload = json.loads(json.dumps(anthropic_body, ensure_ascii=False))
         verify_param = verify_region = ""
         url = _api_key_url(provider)
     headers = _headers(account, token, verify_param, verify_region, use_plan)
