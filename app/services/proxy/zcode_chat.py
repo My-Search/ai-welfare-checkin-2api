@@ -81,6 +81,28 @@ def _as_int(value):
         return None
 
 
+def _prompt_tokens(usage: dict) -> int | None:
+    """OpenAI ``prompt_tokens`` 语义：**全部**输入 token（含命中缓存部分）。
+
+    Anthropic 的 ``input_tokens`` **不含** ``cache_read_input_tokens`` /
+    ``cache_creation_input_tokens``，相加才是调用方可感知的真实输入上下文
+    占用（上游实测 system 身份块走缓存：input 57 + cache_read 256）。缺
+    ``input_tokens`` 返回 None，调用方保留原值。
+    """
+    inp = _as_int(usage.get("input_tokens"))
+    if inp is None:
+        return None
+    for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+        extra = _as_int(usage.get(key))
+        if extra:
+            inp += extra
+    return inp
+
+
+def _cached_tokens(usage: dict) -> int:
+    return _as_int(usage.get("cache_read_input_tokens")) or 0
+
+
 def _text_from_content(content) -> str:
     if isinstance(content, str):
         return content
@@ -476,11 +498,16 @@ def _anthropic_to_openai(data: dict, model: str) -> dict:
                                                      ensure_ascii=False)},
             })
     usage = data.get("usage") or {}
-    in_tok = _as_int(usage.get("input_tokens")) or 0
+    in_tok = _prompt_tokens(usage) or 0
     out_tok = _as_int(usage.get("output_tokens")) or 0
+    cached = _cached_tokens(usage)
     message = {"role": "assistant", "content": "".join(text_parts) or None}
     if tool_calls:
         message["tool_calls"] = tool_calls
+    usage_out = {"prompt_tokens": in_tok, "completion_tokens": out_tok,
+                 "total_tokens": in_tok + out_tok}
+    if cached:
+        usage_out["prompt_tokens_details"] = {"cached_tokens": cached}
     return {
         "id": str(data.get("id") or f"chatcmpl-{uuid.uuid4().hex[:24]}"),
         "object": "chat.completion",
@@ -490,8 +517,7 @@ def _anthropic_to_openai(data: dict, model: str) -> dict:
             "index": 0, "message": message,
             "finish_reason": _STOP_REASON_MAP.get(data.get("stop_reason"), "stop"),
         }],
-        "usage": {"prompt_tokens": in_tok, "completion_tokens": out_tok,
-                  "total_tokens": in_tok + out_tok},
+        "usage": usage_out,
     }
 
 
@@ -504,6 +530,7 @@ class _StreamConverter:
         self.created = int(time.time())
         self.usage = {"prompt_tokens": None, "completion_tokens": None,
                       "total_tokens": None}
+        self.cached_tokens = 0
         self._tool_seq = 0
 
     def start(self) -> str:
@@ -546,9 +573,16 @@ class _StreamConverter:
         if etype == "message_delta":
             reason = _STOP_REASON_MAP.get((evt.get("delta") or {}).get("stop_reason"),
                                           "stop")
-            out = _as_int((evt.get("usage") or {}).get("output_tokens"))
+            usage = evt.get("usage") or {}
+            # 收尾的 message_delta 才带真实 input_tokens（message_start 恒为
+            # 占位 0），且不含缓存命中部分——用 _prompt_tokens 覆盖归一。
+            prompt = _prompt_tokens(usage)
+            if prompt is not None:
+                self.usage["prompt_tokens"] = prompt
+            out = _as_int(usage.get("output_tokens"))
             if out is not None:
                 self.usage["completion_tokens"] = out
+            self.cached_tokens = _cached_tokens(usage)
             return [self._chunk({}, finish_reason=reason)]
         return []
 
@@ -563,7 +597,11 @@ class _StreamConverter:
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
         }
         if finish_reason is not None:
-            payload["usage"] = dict(self.usage)
+            usage_out = dict(self.usage)
+            if self.cached_tokens:
+                usage_out["prompt_tokens_details"] = {
+                    "cached_tokens": self.cached_tokens}
+            payload["usage"] = usage_out
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
