@@ -41,12 +41,20 @@ async def run_checkin_one(account_id: str, user=Depends(require_user)):
 
 @router.get("/accounts/{account_id}/status")
 async def account_status(account_id: str, user=Depends(require_user)):
-    """前端轮询：签到是否仍在执行 + 最近一次结果。"""
+    """前端轮询：签到是否仍在执行 + 最近一次结果。
+
+    ok 优先读落库的真实布尔 last_ok；旧数据无该值（NULL）时回退
+    last_status 文案关键字判定。
+    """
     a = db.get_account(account_id, user["id"])
     if not a:
         raise HTTPException(404, "账号不存在")
     st = str(a["last_status"] or "")
-    ok = any(k in st for k in ("成功", "已签到", "已领取"))
+    last_ok = a.get("last_ok")
+    if last_ok is None:
+        ok = any(k in st for k in ("成功", "已签到", "已领取"))
+    else:
+        ok = bool(last_ok)
     return {
         "checking": checkin_service.account_checking(account_id),
         "last_status": a["last_status"],

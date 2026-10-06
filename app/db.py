@@ -566,11 +566,13 @@ def delete_orphan_accounts(user_id: str, supported: tuple[str, ...]) -> list[dic
 
 
 def set_account_result(aid: str, ok: bool, status: str, credits: str) -> None:
+    """落最近一次签到结果（last_ok 为真实布尔，供状态接口直接读取，
+    避免前端用 last_status 文案关键字猜成败——ZCode 成功文案不含关键字）。"""
     with db() as conn:
         conn.execute(
-            "UPDATE accounts SET last_checkin_at=?, last_status=?, last_credits=? "
-            "WHERE id=?",
-            (now_ts(), status, credits, aid),
+            "UPDATE accounts SET last_checkin_at=?, last_status=?, last_credits=?, "
+            "last_ok=? WHERE id=?",
+            (now_ts(), status, credits, 1 if ok else 0, aid),
         )
 
 

@@ -240,3 +240,21 @@ WHERE checkin_schedule = '05 9 * * *';
 UPDATE users SET auto_checkin_done_slots =
     '{"date":"' || date('now','localtime') || '","slots":[],"all":true}'
 WHERE last_auto_checkin_date = date('now','localtime');
+
+-- ========================================
+-- VERSION:v1.0.4
+-- 签到结果落真实布尔标志：accounts 加 last_ok。
+-- 之前前端轮询 /api/accounts/{id}/status 只能用 last_status 文案关键字
+-- 猜成败，ZCode 成功文案「领取 N 个活动套餐：…」不含任何关键字，被误判
+-- 为「签到未成功」。现在 checkin_service 把真实 ok 写进 last_ok，接口
+-- 直接读库。存量行按该账号最近一条签到日志的 ok 回填（无日志留 NULL，
+-- 前端回退文案关键字判定）。
+-- ========================================
+
+ALTER TABLE accounts ADD COLUMN last_ok INTEGER;
+
+UPDATE accounts SET last_ok = (
+    SELECT l.ok FROM checkin_logs l
+    WHERE l.account_id = accounts.id AND l.ok IS NOT NULL
+    ORDER BY l.created_at DESC, l.id DESC LIMIT 1
+);
