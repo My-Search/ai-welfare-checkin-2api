@@ -1788,14 +1788,48 @@ const Settings = {
 };
 
 /* ---------- 数据导入 / 导出（所有登录用户可用） ---------- */
+// 加密备份信封的格式标识（须与 app/core/backup_crypto.py 的 ENVELOPE_FORMAT 一致）。
+// 用于导入前判断文件是否加密，从而决定是否弹出「输入解密口令」。
+const BACKUP_ENC_FORMAT = "wc-checkin-encrypted-backup";
+
 const Backup = {
   files: [],
-  async exportData(btn) {
-    btn.disabled = true;
+  replace: false,
+  input: null,
+  texts: [],          // 与 files 一一对应的文本内容
+  importPassword: "", // 加密备份的解密口令（仅本次导入内使用，不持久化）
+
+  /* ----- 导出（必须加密） ----- */
+  openExport() {
+    const err = document.getElementById("backup-export-error");
+    err.hidden = true;
+    document.getElementById("backup-export-pwd").value = "";
+    document.getElementById("backup-export-pwd2").value = "";
+    document.getElementById("modal-backup-export").hidden = false;
+    setTimeout(() => document.getElementById("backup-export-pwd").focus(), 30);
+  },
+  closeExport() {
+    document.getElementById("modal-backup-export").hidden = true;
+  },
+  async confirmExport() {
+    const pwd = document.getElementById("backup-export-pwd").value;
+    const pwd2 = document.getElementById("backup-export-pwd2").value;
+    const err = document.getElementById("backup-export-error");
+    const fail = (msg) => { err.textContent = msg; err.hidden = false; };
+    if (pwd.length < 6) return fail("加密口令至少 6 位");
+    if (pwd !== pwd2) return fail("两次输入的口令不一致");
+    err.hidden = true;
+
+    const btn = document.getElementById("backup-export-btn");
     const old = btn.innerHTML;
+    btn.disabled = true;
     btn.innerHTML = `${svgIcon("refresh")} 导出中…`;
     try {
-      const resp = await fetch("/api/backup/export");
+      const resp = await fetch("/api/backup/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: pwd }),
+      });
       if (resp.status === 302 || resp.redirected) { location.href = "/login"; return; }
       if (!resp.ok) {
         const d = await resp.json().catch(() => ({}));
@@ -1804,43 +1838,88 @@ const Backup = {
       const blob = await resp.blob();
       const cd = resp.headers.get("Content-Disposition") || "";
       const m = /filename="?([^"]+)"?/.exec(cd);
-      const name = m ? m[1] : `checkin-backup-${Date.now()}.json`;
+      const name = m ? m[1] : `checkin-backup-${Date.now()}.wcenc.json`;
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url; a.download = name;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast("已导出备份文件", "ok");
-    } catch (e) { toast(e.message, "err"); }
-    finally { btn.disabled = false; btn.innerHTML = old; }
+      this.closeExport();
+      toast("已导出加密备份（请牢记口令）", "ok");
+    } catch (e) {
+      fail(e.message);
+    } finally {
+      btn.disabled = false; btn.innerHTML = old;
+    }
   },
+
+  /* ----- 导入 ----- */
   pickFile() { document.getElementById("backup-file").click(); },
-  onFiles(input) {
+  async onFiles(input) {
+    this.input = input;
     this.files = Array.from(input.files || []);
     if (!this.files.length) return;
     const names = this.files.map((f) => f.name).join("、");
-    const replace = document.getElementById("backup-replace").checked;
-    if (replace && !confirm(`⚠️ 覆盖导入将先清空你名下的全部账号与分组，然后导入：\n${names}\n\n确定继续？`)) {
-      input.value = ""; this.files = []; return;
+    this.replace = document.getElementById("backup-replace").checked;
+    if (this.replace && !confirm(`⚠️ 覆盖导入将先清空你名下的全部账号与分组，然后导入：\n${names}\n\n确定继续？`)) {
+      this.reset(); return;
     }
-    if (!replace && !confirm(`确定导入以下文件？\n${names}`)) {
-      input.value = ""; this.files = []; return;
+    if (!this.replace && !confirm(`确定导入以下文件？\n${names}`)) {
+      this.reset(); return;
     }
-    this.run(replace, input);
+    // 先把文件读成文本（后续判断是否加密、需要时可重试解密而无需重选文件）
+    try {
+      this.texts = await Promise.all(this.files.map((f) => f.text()));
+    } catch (e) { toast("读取文件失败：" + e.message, "err"); this.reset(); return; }
+
+    if (this.anyEncrypted()) {
+      this.openImportPwd();   // 加密备份：先要口令
+    } else {
+      this.run();             // 明文备份：直接导入
+    }
   },
-  async run(replace, input) {
+  anyEncrypted() {
+    return this.texts.some((t) => {
+      try { const o = JSON.parse(t); return !!(o && o.format === BACKUP_ENC_FORMAT); }
+      catch (e) { return false; }
+    });
+  },
+  openImportPwd() {
+    const err = document.getElementById("backup-import-error");
+    err.hidden = true;
+    document.getElementById("backup-import-pwd").value = this.importPassword || "";
+    document.getElementById("modal-backup-import").hidden = false;
+    setTimeout(() => document.getElementById("backup-import-pwd").focus(), 30);
+  },
+  closeImportPwd() {
+    document.getElementById("modal-backup-import").hidden = true;
+    this.reset();
+  },
+  confirmImport() {
+    const pwd = document.getElementById("backup-import-pwd").value;
+    const err = document.getElementById("backup-import-error");
+    if (!pwd) { err.textContent = "请输入解密口令"; err.hidden = false; return; }
+    this.importPassword = pwd;
+    this.run();
+  },
+  reset() {
+    if (this.input) this.input.value = "";
+    this.files = []; this.texts = []; this.importPassword = ""; this.replace = false;
+  },
+  async run() {
     const panel = document.getElementById("backup-result");
     panel.hidden = false;
     panel.innerHTML = `<div class="backup-loading"><span class="spinner spinner-sm"></span> 正在导入…</div>`;
     try {
-      const files = await Promise.all(this.files.map(async (f) => ({
-        name: f.name,
-        content: await f.text(),
-      })));
+      const files = this.files.map((f, i) => ({ name: f.name, content: this.texts[i] }));
       const res = await api("/api/backup/import", {
         method: "POST",
-        body: { files, mode: replace ? "replace" : "merge", confirm: replace },
+        body: {
+          files, mode: this.replace ? "replace" : "merge", confirm: this.replace,
+          password: this.importPassword,
+        },
       });
+      this.closeImportPwd();
       this.showResult(res);
       Tree.load();
       Settings.load();
@@ -1848,10 +1927,16 @@ const Backup = {
       // 避免用户手动反复刷新才看到完整额度。
       if (res.imported) this.trackQuota(res.imported);
     } catch (e) {
-      panel.innerHTML = `<div class="notice notice-error">${svgIcon("x-circle", "notice-icon")}<span>${esc(e.message)}</span></div>`;
-    } finally {
-      if (input) input.value = "";
-      this.files = [];
+      // 口令错误 / 未提供：留在弹窗内提示，允许重输后重试（不丢已读内容）
+      const msg = e.message || "导入失败";
+      if (this.anyEncrypted() && /口令|解密/.test(msg)) {
+        const err = document.getElementById("backup-import-error");
+        err.textContent = msg; err.hidden = false;
+        panel.hidden = true;
+        return;
+      }
+      panel.innerHTML = `<div class="notice notice-error">${svgIcon("x-circle", "notice-icon")}<span>${esc(msg)}</span></div>`;
+      this.reset();
     }
   },
   /** 导入后跟踪额度补齐进度：轮询到没有缺失账号为止，期间在结果面板显示进度。 */

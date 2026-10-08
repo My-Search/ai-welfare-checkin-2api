@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from .. import config, db
 from ..clients.base import user_id_from_jwt
 from ..clients.trae_device import new_device_fingerprint
+from ..core import backup_crypto
 
 # 平台 → 9router provider 名
 PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "trae": "trae",
@@ -265,9 +266,19 @@ def export_backup(user_id: str) -> dict:
     }
 
 
-def export_filename() -> str:
+def export_backup_encrypted(user_id: str, password: str) -> dict:
+    """构造备份并加密为信封字典（``password`` 为空则抛 ``ValueError``）。
+
+    导出必须加密：备份含全部账号 accessToken/refreshToken，明文落盘（下载目录、
+    网盘、邮件附件）等同于凭证外泄。
+    """
+    return backup_crypto.encrypt_backup(export_backup(user_id), password)
+
+
+def export_filename(encrypted: bool = False) -> str:
     stamp = time.strftime("%Y-%m-%dT%H-%M-%S")
-    return f"checkin-backup-{stamp}.json"
+    ext = "wcenc.json" if encrypted else "json"
+    return f"checkin-backup-{stamp}.{ext}"
 
 
 # ---------------------------------------------------------------------------
@@ -669,8 +680,12 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
         )
 
 
-def _iter_payloads(files: list) -> list:
-    """把请求体归一为待解析的 JSON 对象列表。"""
+class ImportPasswordRequired(Exception):
+    """导入的文件是加密备份，但请求未提供口令。"""
+
+
+def _parse_files(files: list) -> list:
+    """把请求体归一为 ``[(name, payload_or_error), ...]``（不做解密）。"""
     out = []
     for f in files:
         if not isinstance(f, dict):
@@ -689,22 +704,57 @@ def _iter_payloads(files: list) -> list:
     return out
 
 
+def _iter_payloads(files: list, password: str = "") -> list:
+    """把请求体归一为待解析的 JSON 对象列表，并解密其中的加密备份。
+
+    - 加密备份：必须提供正确 ``password``；缺失 → ``ImportPasswordRequired``，
+      错误 → ``backup_crypto.BackupCryptoError``。二者都是整批失败（同一次导出
+      的文件用同一口令，不存在「部分能解」的正常场景），由路由转成提示用户
+      补口令/重输的 400，避免先清空（replace）再报错导致数据被删。
+    - 明文备份（9router / 裸凭证）：原样返回，不受影响。
+    """
+    parsed = _parse_files(files)
+
+    encrypted = [(n, p) for n, p in parsed
+                 if isinstance(p, dict) and backup_crypto.is_encrypted_backup(p)]
+    if not encrypted:
+        return parsed
+    if not password:
+        raise ImportPasswordRequired(
+            f"「{encrypted[0][0] or '备份文件'}」是加密备份，请输入导出时设置的口令")
+
+    out = []
+    for name, payload in parsed:
+        if isinstance(payload, dict) and backup_crypto.is_encrypted_backup(payload):
+            decrypted = backup_crypto.decrypt_backup(payload, password)
+            out.append((name, decrypted))
+        else:
+            out.append((name, payload))
+    return out
+
+
 def import_payloads(files: list, mode: str = "merge",
-                    user_id: str = "") -> dict:
+                    user_id: str = "", password: str = "") -> dict:
     """导入一批文件内容（写入该用户名下）。
 
     ``files``: ``[{"name": str, "content": dict|list|str}, ...]``
     ``mode``: ``merge``（追加）或 ``replace``（先清空**该用户**全部账号与分组）
+    ``password``: 加密备份的解密口令（明文备份忽略此参数）
+
+    加密备份的解密在 ``_Importer`` 创建**之前**完成，因此口令错误 / 缺失时
+    不会执行 replace 清空，用户数据保持原样。
     """
     if not user_id:
         raise ValueError("缺少用户上下文")
     if mode not in ("merge", "replace"):
         mode = "merge"
+    # 先解密（可能抛 ImportPasswordRequired / BackupCryptoError），再动数据
+    payloads = _iter_payloads(files, password)
     imp = _Importer(user_id, mode)
     errors = []
     low_name = ""
 
-    for name, payload in _iter_payloads(files):
+    for name, payload in payloads:
         if isinstance(payload, dict) and "__error__" in payload:
             errors.append({"name": name, "error": payload["__error__"]})
             continue

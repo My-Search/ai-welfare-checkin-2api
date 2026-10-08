@@ -1,19 +1,22 @@
 """数据导入/导出 API（所有登录用户可用，只操作自己的数据）。
 
-- GET  /api/backup/export  → 下载兼容 9router 的 JSON 备份（仅本人账号与分组）
-- POST /api/backup/import  → 导入 JSON（本系统 / 9router / 裸凭证），写入本人名下
+- POST /api/backup/export  → 下载兼容 9router 的 JSON 备份（**必须提供加密口令**）
+- POST /api/backup/import  → 导入 JSON（本系统 / 9router / 裸凭证），写入本人名下；
+                             加密备份需附 ``password``
 - GET  /api/backup/orphans → 预览本人名下的「孤儿账号」（平台已不受支持、不在账号树里）
 - POST /api/backup/orphans/cleanup → 清理这些孤儿账号（危险操作，需 confirm）
 
 权限说明：本系统登录即可操作账号（增删签到、反代 Key 等），导入/导出同样
 对所有登录用户开放；仅「用户管理」保留管理员限制。备份文件含账号凭证，
-前端与文档均已提醒妥善保管。
+因此**导出强制加密**：用户在浏览器输入口令，服务端用 PBKDF2+AES-256-GCM
+加密后再下载；导入时识别到加密信封则要求同一口令解密。
 """
 import json
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
+from ..core import backup_crypto
 from ..core.auth import require_user
 from ..services import backup_service
 
@@ -23,13 +26,23 @@ MAX_FILES = 50
 MAX_FILE_BYTES = 8 * 1024 * 1024  # 单文件 8MB
 
 
-@router.get("/export")
-async def export_data(user=Depends(require_user)):
-    payload = backup_service.export_backup(user["id"])
-    body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-    filename = backup_service.export_filename()
+@router.post("/export")
+async def export_data(body: dict | None = None, user=Depends(require_user)):
+    """导出本人数据（加密）。
+
+    请求体：``{"password": "..."}`` —— 口令必填，至少 6 位。导出文件为
+    ``checkin-backup-<时间>.wcenc.json``，含格式标识，导入时据此索要口令。
+    """
+    password = str((body or {}).get("password") or "")
+    if len(password) < backup_crypto.MIN_PASSWORD_LEN:
+        raise HTTPException(
+            400, f"请设置至少 {backup_crypto.MIN_PASSWORD_LEN} 位的导出加密口令")
+
+    envelope = backup_service.export_backup_encrypted(user["id"], password)
+    body_bytes = json.dumps(envelope, ensure_ascii=False, indent=2).encode("utf-8")
+    filename = backup_service.export_filename(encrypted=True)
     return Response(
-        content=body,
+        content=body_bytes,
         media_type="application/json; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -69,7 +82,14 @@ async def import_data(body: dict, user=Depends(require_user)):
     if mode == "replace" and not body.get("confirm"):
         raise HTTPException(400, "覆盖导入需要确认（confirm=true）")
 
-    result = backup_service.import_payloads(files, mode=mode, user_id=user["id"])
+    password = str(body.get("password") or "")
+    try:
+        result = backup_service.import_payloads(
+            files, mode=mode, user_id=user["id"], password=password)
+    except backup_service.ImportPasswordRequired as e:
+        raise HTTPException(400, str(e))
+    except backup_crypto.BackupCryptoError as e:
+        raise HTTPException(400, f"解密失败：{e}")
     return result
 
 
