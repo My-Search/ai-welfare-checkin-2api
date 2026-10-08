@@ -3,6 +3,14 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    """环境变量按布尔解析：0/false/no/off/空 视为 False，其余为 True。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
 # 数据文件
 DATA_DIR = Path(os.environ.get("DATA_DIR", BASE_DIR / "data"))
 AUTHS_DIR = Path(os.environ.get("AUTHS_DIR", BASE_DIR / "auths"))
@@ -15,6 +23,22 @@ DB_PATH = Path(os.environ.get("DB_PATH", DATA_DIR / "checkin.db"))
 # 安全
 SECRET_KEY = os.environ.get("SECRET_KEY", "") or None   # None -> 自动生成并持久化
 SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "168"))  # 会话有效期，默认 7 天
+
+# 会话 Cookie 是否带 Secure 标志（只经 HTTPS 发送）。
+# 默认「自动」：请求本身是 HTTPS 时才加，明文 HTTP 部署（本机/局域网直连）
+# 加了会让浏览器完全不回传 Cookie，等于登录失效。反代终止 TLS 的场景由
+# COOKIE_SECURE=1 显式开启（反代需转发 X-Forwarded-Proto）。
+# 取值：auto（默认）| 1/true（强制开）| 0/false（强制关）
+_COOKIE_SECURE_RAW = os.environ.get("COOKIE_SECURE", "auto").strip().lower()
+COOKIE_SECURE = _COOKIE_SECURE_RAW not in ("0", "false", "no", "off")
+COOKIE_SECURE_AUTO = _COOKIE_SECURE_RAW in ("", "auto")
+
+# 是否给响应加 HSTS 头（Strict-Transport-Security）。仅在确定全站 HTTPS 时开启，
+# 否则浏览器会把后续 http:// 访问也强制升级，明文部署会直接打不开。
+HSTS_ENABLED = _env_bool("HSTS_ENABLED", False)
+
+# 是否把明文 HTTP 请求 302 跳转到 HTTPS（反代场景由反代自己做更稳妥，这里作为兜底）。
+HTTPS_REDIRECT = _env_bool("HTTPS_REDIRECT", False)
 
 # 签到调度
 # 默认每天 3 次：07:00 / 14:00 / 18:00（一条 cron 用小时列表表达多时段）。
@@ -58,12 +82,6 @@ TRAE_CALLBACK_PORT = int(os.environ.get("TRAE_CALLBACK_PORT", "18080"))
 # ---------------------------------------------------------------------------
 # OpenAI 兼容反代
 # ---------------------------------------------------------------------------
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off", "")
-
 # 是否启用 /v1 反代接口
 PROXY_ENABLED = _env_bool("PROXY_ENABLED", True)
 # 是否强制校验 API Key（关闭后任何请求都放行，仅建议本机调试）

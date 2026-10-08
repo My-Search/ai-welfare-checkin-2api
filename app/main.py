@@ -50,6 +50,24 @@ async def _normalize_double_v1(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def _enforce_https(request: Request, call_next):
+    """可选的全站 HTTPS 强制：明文跳转 + HSTS 头。
+
+    仅当配置开启时生效（``HTTPS_REDIRECT=1`` / ``HSTS_ENABLED=1``），默认关闭
+    以兼容本机/局域网明文部署。TLS 通常在反代终止，这里识别
+    ``X-Forwarded-Proto`` 判断浏览器侧的真实协议。
+    """
+    if config.HTTPS_REDIRECT and not auth.request_is_https(request):
+        return RedirectResponse(str(request.url.replace(scheme="https")),
+                                status_code=308)
+    response = await call_next(request)
+    if config.HSTS_ENABLED and auth.request_is_https(request):
+        response.headers["Strict-Transport-Security"] = \
+            "max-age=31536000; includeSubDomains"
+    return response
+
+
 @app.exception_handler(auth.RedirException)
 async def _redir_handler(request: Request, exc: auth.RedirException):
     return RedirectResponse("/login", status_code=302)

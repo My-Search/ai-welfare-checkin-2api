@@ -4,9 +4,14 @@ services:
     container_name: web-checkin
     restart: unless-stopped
     ports:
+      # 8765 是管理面（登录后可读全部账号凭证）。本机自用时保持现状；
+      # 若经反代做 TLS 终止，建议改为只监听回环： "127.0.0.1:8765:8765"
       - "8765:8765"
       # Trae OAuth 回调固定使用 http://127.0.0.1:18080/authorize（与官方客户端一致），
-      # 部署在本机时必须映射；映射到其他宿主端口会导致使授权页报「网络错误」
+      # 部署在本机时必须映射；映射到其他宿主端口会导致使授权页报「网络错误」。
+      # ⚠️ 该回调服务是明文 HTTP 且无鉴权：本机自用可保留，**不要暴露到公网**；
+      # 远程部署建议删掉此行，改用页面上的「手动提交回调」，或只映射回环：
+      #   "127.0.0.1:18080:18080"
       - "18080:18080"
     environment:
       # 管理面板时区（同时影响每日签到 cron 的解释）
@@ -25,6 +30,12 @@ services:
       # SECRET_KEY: "change-me-to-a-random-string"
       # Trae 回调服务监听地址：容器内固定 0.0.0.0
       TRAE_CALLBACK_HOST: "0.0.0.0"
+      # 会话 Cookie 的 Secure 标志：auto=仅 HTTPS 请求加（本机明文可用）；
+      # 反代终止 TLS 时设为 "true"，让浏览器只经 HTTPS 回传会话 Cookie
+      COOKIE_SECURE: "auto"
+      # 全站 HTTPS 时才开启（否则浏览器会把 http 访问也强制升级）：HSTS 头 + 明文跳转
+      HSTS_ENABLED: "false"
+      HTTPS_REDIRECT: "false"
       # OpenAI 兼容反代（/v1/*）
       PROXY_ENABLED: "true"
       # 是否强制校验 sk- API Key（本机调试可设 false 直接放行）

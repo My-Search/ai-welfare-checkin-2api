@@ -61,14 +61,8 @@ async def login(request: Request):
 
     token = auth.create_session_cookie(user["id"])
     resp = auth_redir("/")
-    resp.set_cookie(auth.SESSION_COOKIE, token, httponly=True,
-                    samesite="lax", max_age=config_session_ttl())
+    auth.set_session_cookie(resp, token, request)
     return resp
-
-
-def config_session_ttl() -> int:
-    from .. import config
-    return config.SESSION_TTL_HOURS * 3600
 
 
 # ---------------------------------------------------------------------------
@@ -117,8 +111,7 @@ async def setup(request: Request):
     user = db.get_user_by_name(username)
     token = auth.create_session_cookie(user["id"])
     resp = auth_redir("/")
-    resp.set_cookie(auth.SESSION_COOKIE, token, httponly=True,
-                    samesite="lax", max_age=config_session_ttl())
+    auth.set_session_cookie(resp, token, request)
     return resp
 
 
