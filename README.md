@@ -40,9 +40,10 @@ ZCode（zcode.z.ai / z.ai 国际站）的 OAuth 授权添加、树状分组管�
   可直接接入 Cline / Cursor / Continue 等工具；sk- API Key 鉴权 + 多账号轮转/冷却。
   **每个 Key 只能调度创建者自己的账号**。详见下文。
 - **日志**：每次签到记录状态与积分，支持按平台筛选、清空；反代页另有调用日志
-- **数据导入/导出**：一键导出 JSON 备份（**只含本人数据**，格式兼容
-  [9router](https://github.com/) 的 `providerConnections`）；导入支持本系统备份、9router 备份
-  及 auto-checkin-master 的 `auths/*.json`。可选「覆盖导入」先清空自己的账号再导入。详见下文。
+- **数据导入/导出**：导出**强制加密**的 JSON 备份（**只含本人数据**，解密后格式兼容
+  [9router](https://github.com/) 的 `providerConnections`，口令加密防止备份文件泄露）；
+  导入支持本系统加密备份（自动索要口令）、明文 9router 备份及 auto-checkin-master 的
+  `auths/*.json`。可选「覆盖导入」先清空自己的账号再导入。详见下文。
 
 ## 技术栈
 
@@ -121,6 +122,16 @@ docker compose up -d --build
 | `ZCODE_CAPTCHA_POOL_MIN` / `_MAX` | `1` / `2` | 验证码预解池的目标库存 / 上限 |
 | `TOKEN_KEEPALIVE_HOURS` | `6` | Token 保活巡检间隔（小时）：遍历**全部账号（含禁用）**，accessToken 临期（24h 内）才用 refreshToken 换新并落库；`0` 关闭巡检 |
 | `LOG_RETENTION_DAYS` | `1` | 日志保留天数默认值：超过保留期的签到日志与反代调用日志由后台每 30 分钟自动清理。仅是**未在网页设置过的用户**的默认值，每个用户可在「设置 → 日志清理」独立修改；`0` 永不清理 |
+| `COOKIE_SECURE` | `auto` | 会话 Cookie 是否带 `Secure`（只经 HTTPS 发送）。`auto`＝仅当请求是 HTTPS 时加（识别 `X-Forwarded-Proto`）；反代终止 TLS 时建议显式设 `1`；本机明文 HTTP 直连保持 `auto`/`0` |
+| `HSTS_ENABLED` | `false` | 是否给 HTTPS 响应加 `Strict-Transport-Security`。**仅在全站 HTTPS 时开启**，否则浏览器会把 `http://` 访问也强制升级 |
+| `HTTPS_REDIRECT` | `false` | 是否把明文 HTTP 请求 308 跳转到 HTTPS。反代已做跳转时无需开启 |
+
+> 🔒 **部署安全**：``8765`` 是管理面（登录后可读全部账号凭证）。生产/公网部署请务必：
+> 1. 前置 Caddy/Nginx 做 **TLS 终止**，把 ``8765`` 收到 ``127.0.0.1``（compose 里写
+>    ``"127.0.0.1:8765:8765"``），并开启 ``COOKIE_SECURE=1`` / ``HSTS_ENABLED=1``；
+> 2. ``18080``（Trae 回调，明文 HTTP 且无鉴权）**不要**发布到公网；远程部署改用页面上的
+>    「手动提交回调」，或仅 ``127.0.0.1:18080:18080``；
+> 3. 反代若与 uvicorn 不同机，两者之间也应是内网可信链路。
 
 ### 数据持久化
 
@@ -186,8 +197,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | PATCH/DELETE | `/api/apikeys/{id}` | Key 启停/改名/删除 |
 | GET/DELETE | `/api/proxy/logs` | 反代调用日志查询/清空 |
 | GET | `/api/proxy/status` | 反代模型目录（`?refresh_models=1` 强制刷新动态模型，WorkBuddy/Trae/Qoder/ZCode/OpenCode Zen） |
-| GET | `/api/backup/export` | 导出 JSON 备份（仅本人数据，兼容 9router 格式） |
-| POST | `/api/backup/import` | 导入 JSON 备份（写入本人名下） |
+| POST | `/api/backup/export` | 导出**加密** JSON 备份（仅本人数据，需 `password` 加密口令；兼容 9router 格式） |
+| POST | `/api/backup/import` | 导入 JSON 备份（写入本人名下；加密文件需附 `password`，明文文件无需） |
 
 > 跨用户的资源 id（账号/分组/Key/流程）一律返回 404（不暴露存在性）。
 
@@ -345,11 +356,31 @@ curl http://localhost:8765/v1/chat/completions \
 
 入口：**设置 → 数据导入 / 导出**（所有登录用户可用）。
 **导出只包含当前登录用户自己的账号与分组**；导入写入当前用户名下，覆盖导入也只清空
-自己的账号/分组，不影响其它用户。备份文件包含账号凭证，请妥善保管。
+自己的账号/分组，不影响其它用户。
+
+> 🔐 **导出强制加密**：备份含全部账号 accessToken/refreshToken，导出时必须设置一个
+> **只有你知道的口令**，服务端用 `PBKDF2-HMAC-SHA256`（600k 迭代）派生密钥、
+> `AES-256-GCM` 加密后下载。导入时识别到加密文件会自动要求输入该口令。
+> **口令不保存在任何地方，忘记后备份无法恢复。**
 
 ### 导出
 
-下载 `checkin-backup-<时间>.json`，顶层结构对齐 9router 备份：
+下载 `checkin-backup-<时间>.wcenc.json`，为加密信封（口令加密），结构如下：
+
+```jsonc
+{
+  "format": "wc-checkin-encrypted-backup",  // 加密信封标识（导入时据此索要口令）
+  "version": 1,
+  "cipher": "AES-256-GCM",
+  "kdf": "PBKDF2-HMAC-SHA256",
+  "iterations": 600000,
+  "salt": "...",        // 每次导出随机
+  "nonce": "...",       // 每次导出随机
+  "ciphertext": "..."   // 加密后的原始备份 JSON（下述结构，base64）
+}
+```
+
+解密后的**原始备份**顶层结构对齐 9router 备份：
 
 ```jsonc
 {
@@ -377,17 +408,20 @@ curl http://localhost:8765/v1/chat/completions \
 - **平台映射**：WorkBuddy ↔ `codebuddy-cn`，Trae ↔ `trae`；`expiresAt` 统一为 ISO-8601。
 - 分组树、启停状态、签到时间等 9router 无对应概念的字段放在 `wcCheckin` 与 `wc*` 扩展字段里。
 - `wcCheckin.settings.schedule / scheduleOffset` 为该用户自己的签到设置。
+- 加密口令至少 6 位；同一口令两次导出因随机 salt/nonce 而密文不同。
 
 ### 导入
 
 支持三种来源，可一次选择多个文件：
 
-1. **本系统备份**（含 `wcCheckin` 段）：完整还原分组树、账号、启停状态与签到 cron 设置。
-2. **9router 备份**（`providerConnections` 数组）：导入 `codebuddy-cn`（WorkBuddy）、
+1. **本系统备份（加密）**：识别到 `format=wc-checkin-encrypted-backup` 即弹出「输入解密口令」，
+   解密后按 `wcCheckin` 段完整还原分组树、账号、启停状态与签到 cron 设置。
+   **口令错误或文件被篡改会直接报错**（AEAD 完整性校验），且不会清空任何已有数据。
+2. **9router 备份**（明文 `providerConnections` 数组）：导入 `codebuddy-cn`（WorkBuddy）、
    `trae`（Trae）的 OAuth 连接；其它 provider（codex、gemini-cli、commandcode 等）与
-   `authType=apikey` 会跳过并在结果中说明原因。
-3. **裸凭证**（`auths/*.json` 单条或数组）：按字段自动识别平台（`userId`/`deviceId` → Trae，
-   `uid`/`domain` → WorkBuddy），也可用文件名（含 `trae` / `workbuddy`）辅助判断。
+   `authType=apikey` 会跳过并在结果中说明原因。明文文件无需口令。
+3. **裸凭证**（明文 `auths/*.json` 单条或数组）：按字段自动识别平台（`userId`/`deviceId` → Trae，
+   `uid`/`domain` → WorkBuddy），也可用文件名（含 `trae` / `workbuddy`）辅助判断。无需口令。
 
 导入选项：
 
@@ -398,7 +432,17 @@ curl http://localhost:8765/v1/chat/completions \
 
 ```bash
 # 命令行示例（需登录 Cookie）
-curl -b cookies.txt -o backup.json http://localhost:8765/api/backup/export
+# 导出：POST + 加密口令
+curl -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"password":"your-strong-passphrase"}' \
+  -o backup.wcenc.json http://localhost:8765/api/backup/export
+
+# 导入加密备份：附同一口令
+curl -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"password":"your-strong-passphrase","files":[{"name":"backup.wcenc.json","content":'"$(python -c 'import json;print(json.dumps(open("backup.wcenc.json",encoding="utf-8").read()))')"'}]}' \
+  http://localhost:8765/api/backup/import
+
+# 导入明文 9router / 裸凭证：无需 password
 curl -b cookies.txt -H 'Content-Type: application/json' \
   -d '{"files":[{"name":"9router.json","content":'"$(python -c 'import json,sys;print(json.dumps(open("9router.json",encoding="utf-8").read()))')"'}]}' \
   http://localhost:8765/api/backup/import

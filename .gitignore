@@ -26,12 +26,27 @@ logs/
 三方项目参考/
 
 # 本地验证 / 调试产物
+# 注意：目录名同时存在「点前缀」与「下划线前缀」两种历史写法，两种都必须忽略。
+# 只写 `.verify/` 时，`_verify/` 目录本身不受保护——其中非 *.db 的产物
+# （临时导出的备份 json、探针输出等）会被 git 跟踪，曾据此差点误提交凭证。
 .verify/
 .verify_judge/
+_verify/
+_verify_judge/
 .zcode/
 
 # AI 助手工作区（本地记忆/日志，非项目产物）
 .workbuddy-ai/
+
+# 应急备份 / 探针临时目录（含明文凭证，禁止入库）
+_revoke_bak/
+# 探针脚本会把原始 accessToken/refreshToken 明文写入此文件（见 _revoke_bak/probe.py）
+_revoke_bak/probe_out.json
+probe_out.json
+
+# 临时探针 / 素材目录（下划线前缀，历史命名习惯）
+_tmp_logo/
+_tmp_mobtest/
 
 # Windows 设备名空文件（误生成的 "nul"）
 nul
