@@ -1,5 +1,7 @@
 """登录态依赖：从 Cookie 中解析会话，校验有效期。"""
-from fastapi import Depends, Request
+import ipaddress
+
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from .. import config, db
@@ -60,12 +62,89 @@ def request_is_https(request: Request) -> bool:
     """判断当前请求是否走 HTTPS（含反代终止 TLS 的情形）。
 
     反代转发 ``X-Forwarded-Proto: https`` 时也算 HTTPS —— 否则反代部署下
-    Secure Cookie / HSTS 都不会生效。
+    Secure Cookie / HSTS 都不会生效。**仅供 Cookie Secure / HSTS 这类
+    「误判只会导致功能退化」的场景使用**：它直接读客户端可控的请求头，
+    不能用来做安全判定（能用的话就说明「自填 XFP 即可绕过」）。需要安全
+    判定时用 `transport_ok_for_sensitive()`。
     """
     if request.url.scheme == "https":
         return True
     proto = request.headers.get("x-forwarded-proto", "")
     return proto.split(",")[0].strip().lower() == "https"
+
+
+def _trusted_plaintext_host(host: str) -> bool:
+    """明文链路的某一跳是否属于「本机直连」白名单（默认回环网段）。
+
+    本机内部（127.0.0.1 / ::1）不存在中间人，明文可接受；一旦涉及局域网/公网
+    地址，明文就等于把凭证摊在别人面前。
+    """
+    if not host:
+        return False
+    host = host.strip().split(",")[0].strip()
+    if host.startswith("[") and "]" in host:          # [::1]:5678
+        host = host[1:host.index("]")]
+    elif host.count(":") == 1:                        # 1.2.3.4:5678
+        host = host.split(":")[0]
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return host.lower() == "localhost"
+    for raw in config.BACKUP_TRUSTED_PLAINTEXT_HOSTS.split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            if addr in ipaddress.ip_network(raw, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def transport_ok_for_sensitive(request: Request) -> bool:
+    """当前请求的链路能否用于「含凭证/口令」的敏感接口。
+
+    判定只看**服务端可信的**协议判定结果，不看原始请求头：
+
+    1. 配置关闭检查（``BACKUP_REQUIRE_TLS=0``）→ 放行；
+    2. ``request.url.scheme == "https"`` → 放行。uvicorn 的 proxy 中间件
+       **只当直接对端在 ``forwarded_allow_ips``（默认 127.0.0.1）内**才会按
+       ``X-Forwarded-Proto`` 改写 scheme，因此这个值既可覆盖「反代终止 TLS」，
+       又不会被客户端伪造；
+    3. 否则明文：直接对端是本机回环（本机自用，无中间人）→ 放行；
+    4. 其余一律拒绝。
+
+    ⚠️ 不要改成读 ``X-Forwarded-Proto`` 头来判断：该头由客户端完全可控，
+    局域网里直连并自填 ``X-Forwarded-Proto: https`` 就能绕过本检查（而
+    ``request_is_https()`` 因为要兼容旧行为是读头的，**不能**拿来做安全判定）。
+    反代部署若没配 ``FORWARDED_ALLOW_IPS``，这里会把合法 HTTPS 请求误判成明文
+    → 报错引导配置，方向是安全的（误拒而非误放）。
+    """
+    if not config.BACKUP_REQUIRE_TLS:
+        return True
+    if request.url.scheme == "https":
+        return True
+    peer = request.client.host if request.client else ""
+    return bool(peer) and _trusted_plaintext_host(peer)
+
+
+def require_secure_transport(request: Request) -> None:
+    """敏感接口（含凭证/口令的备份导出导入）的传输层守卫。
+
+    不满足时抛 400 并给出可执行的修复建议，而不是静默放行——这条链路一旦
+    明文，加密口令与整份凭证备份同时暴露，后续所有加密都白做。
+    """
+    if transport_ok_for_sensitive(request):
+        return
+    raise HTTPException(400, (
+        "当前是明文 HTTP 链路（非本机访问），导入/导出备份已被拒绝："
+        "请求体含口令、响应体含全部账号凭证，明文传输等同于凭证外泄。"
+        "请改用 HTTPS 访问本服务：配置 TLS_CERTFILE/TLS_KEYFILE 直接开 TLS，"
+        "或在前置反代做 TLS 终止——后者还需让 uvicorn 信任该反代"
+        "（设 FORWARDED_ALLOW_IPS），否则协议判定不会生效。"
+        "确认链路已由外层加密后，可设 BACKUP_REQUIRE_TLS=0 关闭此检查"
+    ))
 
 
 def set_session_cookie(resp, token: str, request: Request):

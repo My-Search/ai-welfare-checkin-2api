@@ -125,13 +125,22 @@ docker compose up -d --build
 | `COOKIE_SECURE` | `auto` | 会话 Cookie 是否带 `Secure`（只经 HTTPS 发送）。`auto`＝仅当请求是 HTTPS 时加（识别 `X-Forwarded-Proto`）；反代终止 TLS 时建议显式设 `1`；本机明文 HTTP 直连保持 `auto`/`0` |
 | `HSTS_ENABLED` | `false` | 是否给 HTTPS 响应加 `Strict-Transport-Security`。**仅在全站 HTTPS 时开启**，否则浏览器会把 `http://` 访问也强制升级 |
 | `HTTPS_REDIRECT` | `false` | 是否把明文 HTTP 请求 308 跳转到 HTTPS。反代已做跳转时无需开启 |
+| `TLS_CERTFILE` / `TLS_KEYFILE` | （空） | **uvicorn 直接起 HTTPS**（不依赖反代）：成对设置证书/私钥路径后由 `python run.py` 启动即为 `https://`；只配一个会提示并按明文启动。生产推荐仍是前置反代做 TLS 终止 |
+| `HOST` / `PORT` | `127.0.0.1` / `8765` | 仅 `run.py` 启动方式读取的监听地址/端口 |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | uvicorn 信任的反代来源 IP（反代与 uvicorn 不同机时设为反代内网 IP）。**只有来自这些 IP 的 `X-Forwarded-Proto` 才会把请求标记为 HTTPS**，是备份传输链路判定的信任根 |
+| `BACKUP_REQUIRE_TLS` | `true` | 导入/导出备份是否**强制安全链路**：仅接受 HTTPS 或**回环直连**（`127.0.0.0/8`/`::1`），其余明文请求 400 拒绝。设 `0` 关闭（不推荐，仅限受信任内网明文部署） |
+| `BACKUP_TRUSTED_PLAINTEXT_HOSTS` | `127.0.0.0/8,::1` | `BACKUP_REQUIRE_TLS=1` 时额外放行的**对端 IP 网段**（逗号分隔 CIDR，如内网网段）。按 TCP 对端地址判定，**不受客户端伪造的 `X-Forwarded-Proto` 影响** |
 
 > 🔒 **部署安全**：``8765`` 是管理面（登录后可读全部账号凭证）。生产/公网部署请务必：
 > 1. 前置 Caddy/Nginx 做 **TLS 终止**，把 ``8765`` 收到 ``127.0.0.1``（compose 里写
 >    ``"127.0.0.1:8765:8765"``），并开启 ``COOKIE_SECURE=1`` / ``HSTS_ENABLED=1``；
 > 2. ``18080``（Trae 回调，明文 HTTP 且无鉴权）**不要**发布到公网；远程部署改用页面上的
 >    「手动提交回调」，或仅 ``127.0.0.1:18080:18080``；
-> 3. 反代若与 uvicorn 不同机，两者之间也应是内网可信链路。
+> 3. 反代若与 uvicorn 不同机，两者之间也应是内网可信链路；
+> 4. **数据导入/导出已硬性要求安全链路**（`BACKUP_REQUIRE_TLS`，默认开）：非 HTTPS 且非
+>    本机直连的导出/导入请求直接 400，伪造 `X-Forwarded-Proto` 也不能绕过——备份含全部
+>    账号凭证，明文链路上传输等同于凭证外泄。若只能明文部署，把回环外的网段加进
+>    `BACKUP_TRUSTED_PLAINTEXT_HOSTS`，或显式 `BACKUP_REQUIRE_TLS=0` 关闭（自担风险）。
 
 ### 数据持久化
 
@@ -362,10 +371,18 @@ curl http://localhost:8765/v1/chat/completions \
 > **只有你知道的口令**，服务端用 `PBKDF2-HMAC-SHA256`（600k 迭代）派生密钥、
 > `AES-256-GCM` 加密后下载。导入时识别到加密文件会自动要求输入该口令。
 > **口令不保存在任何地方，忘记后备份无法恢复。**
+>
+> 导入/导出前还有两道门槛（与加密互相独立）：
+> 1. **二次核对登录密码**（step-up）：每次操作都要重新提交登录密码，服务端校验通过才执行
+>    （错 5 次锁 15 分钟）。**口令默认就取这次输入的登录密码**，也可取消勾选改用自定义口令；
+> 2. **强制安全链路**：仅允许 HTTPS 或本机回环直连（`BACKUP_REQUIRE_TLS`，见环境变量表）。
+>    登录密码、解密口令都不允许经明文 HTTP 传输——口令一旦在链路上被截获，备份即等于明文。
 
 ### 导出
 
-下载 `checkin-backup-<时间>.wcenc.json`，为加密信封（口令加密），结构如下：
+下载 `checkin-backup-<时间>.wcenc.json`，为加密信封（口令加密）。**口令默认＝本次输入的
+登录密码**（页面上「使用登录密码作为口令」默认勾选）；改为自定义口令时至少 6 位、输两次。
+两种口令都不落库、不回显，只用于本次加密。结构如下：
 
 ```jsonc
 {
@@ -431,21 +448,32 @@ curl http://localhost:8765/v1/chat/completions \
 导入结果会展示成功数量、新建分组数，以及每一条跳过/失败的原因。
 
 ```bash
-# 命令行示例（需登录 Cookie）
-# 导出：POST + 加密口令
+# 命令行示例（需登录 Cookie；每个请求都要带 login_password = 登录密码做二次核对，
+# 且只允许 HTTPS 或本机 http://127.0.0.1 直连，否则 400）
+# 导出：口令默认＝登录密码（use_login_password 可省略，默认 true）
 curl -b cookies.txt -H 'Content-Type: application/json' \
-  -d '{"password":"your-strong-passphrase"}' \
-  -o backup.wcenc.json http://localhost:8765/api/backup/export
+  -d '{"login_password":"your-login-password"}' \
+  -o backup.wcenc.json https://localhost:8765/api/backup/export
 
-# 导入加密备份：附同一口令
+# 导出：自定义口令（至少 6 位；口令同样经加密链路传输，勿走明文 HTTP）
 curl -b cookies.txt -H 'Content-Type: application/json' \
-  -d '{"password":"your-strong-passphrase","files":[{"name":"backup.wcenc.json","content":'"$(python -c 'import json;print(json.dumps(open("backup.wcenc.json",encoding="utf-8").read()))')"'}]}' \
-  http://localhost:8765/api/backup/import
+  -d '{"login_password":"your-login-password","use_login_password":false,"password":"your-strong-passphrase"}' \
+  -o backup.wcenc.json https://localhost:8765/api/backup/export
 
-# 导入明文 9router / 裸凭证：无需 password
+# 导入加密备份：use_login_password=true 时口令＝登录密码，无需另传 password
 curl -b cookies.txt -H 'Content-Type: application/json' \
-  -d '{"files":[{"name":"9router.json","content":'"$(python -c 'import json,sys;print(json.dumps(open("9router.json",encoding="utf-8").read()))')"'}]}' \
-  http://localhost:8765/api/backup/import
+  -d '{"login_password":"your-login-password","files":[{"name":"backup.wcenc.json","content":'"$(python -c 'import json;print(json.dumps(open("backup.wcenc.json",encoding="utf-8").read()))')"'}]}' \
+  https://localhost:8765/api/backup/import
+
+# 导入：自定义口令导出的备份
+curl -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"login_password":"your-login-password","use_login_password":false,"password":"your-strong-passphrase","files":[...]}' \
+  https://localhost:8765/api/backup/import
+
+# 导入明文 9router / 裸凭证：无需 password，但仍需 login_password
+curl -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"login_password":"your-login-password","files":[{"name":"9router.json","content":'"$(python -c 'import json,sys;print(json.dumps(open("9router.json",encoding="utf-8").read()))')"'}]}' \
+  https://localhost:8765/api/backup/import
 ```
 
 ## 后续维护参考

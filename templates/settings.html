@@ -94,11 +94,14 @@
     导入支持本系统加密备份、明文 9router 备份，以及 auto-checkin-master 的
     <code>auths/*.json</code> 凭证。<br>
     <strong>仅包含当前登录用户自己的数据</strong>，与其它用户互不影响。备份含账号凭证，
-    导出时请设置一个<strong>只有你知道的口令</strong>并妥善保管——口令丢失后备份无法恢复。
+    导出时请设置一个<strong>只有你知道的口令</strong>并妥善保管——口令丢失后备份无法恢复。<br>
+    导入/导出会<strong>再次核对登录密码</strong>，且只允许经 <strong>HTTPS</strong>
+    或本机直连进行——备份含全部账号凭证，明文链路上传输等同于凭证外泄。
   </p>
+  <div class="notice notice-error" id="backup-transport-warn" hidden></div>
   <div class="settings-row" style="flex-wrap:wrap">
-    <button class="btn btn-primary" onclick="Backup.openExport()">{{ icon('download') }} 导出我的数据（加密）</button>
-    <button class="btn btn-ghost" onclick="Backup.pickFile()">{{ icon('upload') }} 选择文件导入</button>
+    <button class="btn btn-primary" id="backup-export-open" onclick="Backup.openExport()">{{ icon('download') }} 导出我的数据（加密）</button>
+    <button class="btn btn-ghost" id="backup-import-open" onclick="Backup.pickFile()">{{ icon('upload') }} 选择文件导入</button>
     <input id="backup-file" type="file" accept=".json,application/json" multiple hidden onchange="Backup.onFiles(this)">
     <label class="checkbox-inline muted" title="先清空自己名下的全部账号与分组再导入">
       <input type="checkbox" id="backup-replace"> 覆盖导入（清空我的账号/分组）
@@ -144,32 +147,48 @@
 </div>
 {% endif %}
 
-<!-- 导出加密口令弹窗 -->
+<!-- 导出弹窗：先核对登录密码（step-up），再确定加密口令 -->
 <div class="modal-mask" id="modal-backup-export" hidden>
   <div class="modal modal-sm">
     <div class="modal-head">
-      <h3>{{ icon('lock') }} 设置导出加密口令</h3>
+      <h3>{{ icon('lock') }} 导出我的数据</h3>
       <button class="modal-close" onclick="Backup.closeExport()">{{ icon('close') }}</button>
     </div>
     <div class="modal-body">
       <div class="notice notice-error" id="backup-export-error" hidden></div>
       <p class="muted" style="margin-top:0">
-        备份含全部账号凭证，将用此口令加密（AES-256-GCM）。口令<strong>不会保存</strong>在任何地方，
-        导入时需要输入同一个口令，<strong>忘记将无法恢复</strong>。
+        备份含全部账号凭证，将用口令加密（AES-256-GCM）。口令<strong>不会保存</strong>在任何地方，
+        导入时需要同一个口令，<strong>忘记将无法恢复</strong>。
       </p>
-      <label class="field-label">加密口令（至少 6 位）</label>
-      <input id="backup-export-pwd" class="input" type="password" placeholder="请输入加密口令"
+      <label class="field-label">登录密码（用于确认身份）</label>
+      <input id="backup-export-login-pwd" class="input" type="password" autocomplete="current-password"
+             placeholder="请输入当前账号的登录密码"
              onkeydown="if(event.key==='Enter')Backup.confirmExport()">
-      <label class="field-label">确认口令</label>
-      <input id="backup-export-pwd2" class="input" type="password" placeholder="请再次输入"
-             onkeydown="if(event.key==='Enter')Backup.confirmExport()">
+      <label class="checkbox-inline" style="margin-top:10px">
+        <input type="checkbox" id="backup-export-use-login" checked
+               onchange="Backup.onUseLoginChange()"> 加密口令沿用登录密码
+      </label>
+      <div id="backup-export-custom">
+        <label class="field-label">加密口令（至少 6 位）</label>
+        <input id="backup-export-pwd" class="input" type="password" autocomplete="new-password"
+               placeholder="请输入加密口令"
+               onkeydown="if(event.key==='Enter')Backup.confirmExport()">
+        <label class="field-label">确认口令</label>
+        <input id="backup-export-pwd2" class="input" type="password" autocomplete="new-password"
+               placeholder="请再次输入"
+               onkeydown="if(event.key==='Enter')Backup.confirmExport()">
+      </div>
+      <p class="muted" style="font-size:12.5px;margin-bottom:0">
+        沿用登录密码省事，但若之后<strong>重置了登录密码</strong>，此前导出的备份将无法解开；
+        想让备份长期可用，建议改用独立口令。
+      </p>
       <button class="btn btn-primary" style="margin-top:14px;width:100%" id="backup-export-btn"
               onclick="Backup.confirmExport()">{{ icon('download') }} 加密并下载</button>
     </div>
   </div>
 </div>
 
-<!-- 导入解密口令弹窗 -->
+<!-- 导入口令弹窗：先核对登录密码，再输入备份口令 -->
 <div class="modal-mask" id="modal-backup-import" hidden>
   <div class="modal modal-sm">
     <div class="modal-head">
@@ -178,12 +197,25 @@
     </div>
     <div class="modal-body">
       <div class="notice notice-error" id="backup-import-error" hidden></div>
-      <p class="muted" style="margin-top:0">
+      <p class="muted" style="margin-top:0" id="backup-import-hint">
         所选备份是<strong>加密文件</strong>，请输入导出时设置的口令。
       </p>
-      <label class="field-label">解密口令</label>
-      <input id="backup-import-pwd" class="input" type="password" placeholder="请输入解密口令"
+      <label class="field-label">登录密码（用于确认身份）</label>
+      <input id="backup-import-login-pwd" class="input" type="password" autocomplete="current-password"
+             placeholder="请输入当前账号的登录密码"
              onkeydown="if(event.key==='Enter')Backup.confirmImport()">
+      <div id="backup-import-enc-block">
+        <label class="checkbox-inline" style="margin-top:10px">
+          <input type="checkbox" id="backup-import-use-login" checked
+                 onchange="Backup.onUseLoginChange()"> 备份口令就是登录密码
+        </label>
+        <div id="backup-import-custom">
+          <label class="field-label">解密口令</label>
+          <input id="backup-import-pwd" class="input" type="password" autocomplete="off"
+                 placeholder="请输入解密口令"
+                 onkeydown="if(event.key==='Enter')Backup.confirmImport()">
+        </div>
+      </div>
       <button class="btn btn-primary" style="margin-top:14px;width:100%" id="backup-import-btn"
               onclick="Backup.confirmImport()">{{ icon('upload') }} 解密并导入</button>
     </div>

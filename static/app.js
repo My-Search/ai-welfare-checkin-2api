@@ -1717,6 +1717,10 @@ const Settings = {
       document.getElementById("offset-input").value = res.offset || 0;
       document.getElementById("retention-input").value = res.log_retention_days ?? 1;
       this.renderPreview(res);
+      // 明文链路（非本机）下停用导入/导出并给出提示：后端同样会拦，
+      // 这里只是让用户在点按钮前就知道原因。
+      Backup.transportOk = res.backup_transport_ok !== false;
+      Backup.applyTransportState();
     } catch (e) {}
   },
   preset(expr) { document.getElementById("schedule-input").value = expr; },
@@ -1797,27 +1801,65 @@ const Backup = {
   replace: false,
   input: null,
   texts: [],          // 与 files 一一对应的文本内容
-  importPassword: "", // 加密备份的解密口令（仅本次导入内使用，不持久化）
+  importPassword: "", // 自定义解密口令（仅本次导入内使用，不持久化）
+  importEncrypted: false, // 本次所选文件是否含加密备份（决定弹窗里是否要口令）
+  transportOk: true,  // 当前链路能否用于导入/导出（明文非本机 = false，由 /api/settings 告知）
+
+  /** 导出/导入按钮的可用态 + 顶部提示：明文链路上不让点，提前说清原因。
+   *  后端也会在接口上再拦一次（前端提示只是体验，不是安全边界）。 */
+  applyTransportState() {
+    const warn = document.getElementById("backup-transport-warn");
+    if (warn) {
+      warn.hidden = this.transportOk;
+      warn.innerHTML = this.transportOk ? "" :
+        `${svgIcon("x-circle", "notice-icon")}<span>当前是<strong>明文 HTTP</strong>链路（非本机访问），` +
+        `为防凭证外泄已停用导入/导出。请改用 <strong>HTTPS</strong> 访问本页` +
+        `（或在服务端配置 TLS 后重试）。</span>`;
+    }
+    for (const id of ["backup-export-open", "backup-import-open"]) {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = !this.transportOk;
+    }
+  },
+
+  /** 「口令沿用登录密码」勾选框：勾上时隐藏自定义口令输入，避免用户以为两个都要填。 */
+  onUseLoginChange() {
+    const sync = (boxId, customId) => {
+      const box = document.getElementById(boxId);
+      const custom = document.getElementById(customId);
+      if (box && custom) custom.hidden = box.checked;
+    };
+    sync("backup-export-use-login", "backup-export-custom");
+    sync("backup-import-use-login", "backup-import-custom");
+  },
 
   /* ----- 导出（必须加密） ----- */
   openExport() {
     const err = document.getElementById("backup-export-error");
     err.hidden = true;
+    document.getElementById("backup-export-login-pwd").value = "";
     document.getElementById("backup-export-pwd").value = "";
     document.getElementById("backup-export-pwd2").value = "";
+    document.getElementById("backup-export-use-login").checked = true;
+    this.onUseLoginChange();
     document.getElementById("modal-backup-export").hidden = false;
-    setTimeout(() => document.getElementById("backup-export-pwd").focus(), 30);
+    setTimeout(() => document.getElementById("backup-export-login-pwd").focus(), 30);
   },
   closeExport() {
     document.getElementById("modal-backup-export").hidden = true;
   },
   async confirmExport() {
+    const loginPwd = document.getElementById("backup-export-login-pwd").value;
+    const useLogin = document.getElementById("backup-export-use-login").checked;
     const pwd = document.getElementById("backup-export-pwd").value;
     const pwd2 = document.getElementById("backup-export-pwd2").value;
     const err = document.getElementById("backup-export-error");
     const fail = (msg) => { err.textContent = msg; err.hidden = false; };
-    if (pwd.length < 6) return fail("加密口令至少 6 位");
-    if (pwd !== pwd2) return fail("两次输入的口令不一致");
+    if (!loginPwd) return fail("请输入登录密码");
+    if (!useLogin) {
+      if (pwd.length < 6) return fail("加密口令至少 6 位");
+      if (pwd !== pwd2) return fail("两次输入的口令不一致");
+    }
     err.hidden = true;
 
     const btn = document.getElementById("backup-export-btn");
@@ -1825,10 +1867,12 @@ const Backup = {
     btn.disabled = true;
     btn.innerHTML = `${svgIcon("refresh")} 导出中…`;
     try {
+      const body = { login_password: loginPwd, use_login_password: useLogin };
+      if (!useLogin) body.password = pwd;
       const resp = await fetch("/api/backup/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: pwd }),
+        body: JSON.stringify(body),
       });
       if (resp.status === 302 || resp.redirected) { location.href = "/login"; return; }
       if (!resp.ok) {
@@ -1845,7 +1889,9 @@ const Backup = {
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       this.closeExport();
-      toast("已导出加密备份（请牢记口令）", "ok");
+      toast(useLogin
+        ? "已导出加密备份（口令＝登录密码，重置登录密码后该备份将无法导入）"
+        : "已导出加密备份（请牢记自定义口令）", "ok");
     } catch (e) {
       fail(e.message);
     } finally {
@@ -1872,11 +1918,9 @@ const Backup = {
       this.texts = await Promise.all(this.files.map((f) => f.text()));
     } catch (e) { toast("读取文件失败：" + e.message, "err"); this.reset(); return; }
 
-    if (this.anyEncrypted()) {
-      this.openImportPwd();   // 加密备份：先要口令
-    } else {
-      this.run();             // 明文备份：直接导入
-    }
+    // 导入一律走弹窗：即便是明文备份也需要重输登录密码（step-up），
+    // 弹窗里再按是否加密决定要不要展开「口令」输入。
+    this.openImportPwd();
   },
   anyEncrypted() {
     return this.texts.some((t) => {
@@ -1887,24 +1931,43 @@ const Backup = {
   openImportPwd() {
     const err = document.getElementById("backup-import-error");
     err.hidden = true;
+    const enc = this.anyEncrypted();
+    this.importEncrypted = enc;
+    document.getElementById("backup-import-hint").innerHTML = enc
+      ? "所选备份是<strong>加密文件</strong>，请输入导出时设置的口令。"
+      : "所选文件为<strong>明文备份</strong>，无需解密口令，仅需确认登录密码。";
+    document.getElementById("backup-import-enc-block").hidden = !enc;
+    document.getElementById("backup-import-login-pwd").value = "";
+    const useLogin = document.getElementById("backup-import-use-login");
+    useLogin.checked = true;
     document.getElementById("backup-import-pwd").value = this.importPassword || "";
+    this.onUseLoginChange();
     document.getElementById("modal-backup-import").hidden = false;
-    setTimeout(() => document.getElementById("backup-import-pwd").focus(), 30);
+    setTimeout(() => document.getElementById("backup-import-login-pwd").focus(), 30);
   },
   closeImportPwd() {
     document.getElementById("modal-backup-import").hidden = true;
     this.reset();
   },
   confirmImport() {
-    const pwd = document.getElementById("backup-import-pwd").value;
+    const loginPwd = document.getElementById("backup-import-login-pwd").value;
     const err = document.getElementById("backup-import-error");
-    if (!pwd) { err.textContent = "请输入解密口令"; err.hidden = false; return; }
-    this.importPassword = pwd;
+    const fail = (msg) => { err.textContent = msg; err.hidden = false; };
+    if (!loginPwd) return fail("请输入登录密码");
+    if (this.importEncrypted && !document.getElementById("backup-import-use-login").checked) {
+      const pwd = document.getElementById("backup-import-pwd").value;
+      if (!pwd) return fail("请输入解密口令");
+      this.importPassword = pwd;
+    } else {
+      this.importPassword = "";
+    }
+    err.hidden = true;
     this.run();
   },
   reset() {
     if (this.input) this.input.value = "";
     this.files = []; this.texts = []; this.importPassword = ""; this.replace = false;
+    this.importEncrypted = false;
   },
   async run() {
     const panel = document.getElementById("backup-result");
@@ -1912,10 +1975,14 @@ const Backup = {
     panel.innerHTML = `<div class="backup-loading"><span class="spinner spinner-sm"></span> 正在导入…</div>`;
     try {
       const files = this.files.map((f, i) => ({ name: f.name, content: this.texts[i] }));
+      const useLogin = this.importEncrypted
+        ? document.getElementById("backup-import-use-login").checked : true;
       const res = await api("/api/backup/import", {
         method: "POST",
         body: {
           files, mode: this.replace ? "replace" : "merge", confirm: this.replace,
+          login_password: document.getElementById("backup-import-login-pwd").value,
+          use_login_password: useLogin,
           password: this.importPassword,
         },
       });
@@ -1927,9 +1994,14 @@ const Backup = {
       // 避免用户手动反复刷新才看到完整额度。
       if (res.imported) this.trackQuota(res.imported);
     } catch (e) {
-      // 口令错误 / 未提供：留在弹窗内提示，允许重输后重试（不丢已读内容）
+      // 口令错误 / 登录密码错误 / 未提供：留在弹窗内提示，允许重输后重试
+      // （不丢已读文件内容）。传输层被拒（明文链路）也留在弹窗里，用户改完
+      // 访问方式后可直接重试。
       const msg = e.message || "导入失败";
-      if (this.anyEncrypted() && /口令|解密/.test(msg)) {
+      const inModal = this.anyEncrypted() || this.importEncrypted
+        ? /口令|解密|密码|明文|HTTPS/.test(msg)
+        : /密码|明文|HTTPS/.test(msg);
+      if (inModal) {
         const err = document.getElementById("backup-import-error");
         err.textContent = msg; err.hidden = false;
         panel.hidden = true;

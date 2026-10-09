@@ -1,10 +1,11 @@
 """签到触发 + 日志查询 + 设置接口（按用户隔离）。"""
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
 from .. import config, db
+from ..core import auth
 from ..core.auth import require_user
 from ..services import checkin_service, scheduler
 
@@ -86,8 +87,12 @@ def _schedule_parts(user_row) -> tuple[str, int]:
     return expr, scheduler.parse_offset(raw)
 
 
-def _settings_payload(user_row) -> dict:
-    """设置页数据：cron、随机偏移、日志保留期、下次执行预览（带账号信息）。"""
+def _settings_payload(user_row, request=None) -> dict:
+    """设置页数据：cron、随机偏移、日志保留期、下次执行预览（带账号信息）。
+
+    另附 ``backup_transport_ok``：当前链路能否用于导入/导出（明文非本机 =
+    False）。前端据此在设置页提前提示，而不是等用户点了导出才吃 400。
+    """
     expr, offset = _schedule_parts(user_row)
     accounts = db.list_accounts(user_row["id"])
     done = scheduler.parse_done_slots(
@@ -102,6 +107,8 @@ def _settings_payload(user_row) -> dict:
         "tz": config.TZ_NAME,
         "has_accounts": len(accounts) > 0,
         "last_run_date": user_row["last_auto_checkin_date"],
+        "backup_transport_ok": (
+            auth.transport_ok_for_sensitive(request) if request is not None else True),
     }
     if not scheduler.validate_cron(expr):
         payload.update(scheduler.preview(expr, offset, datetime.now(), done))
@@ -109,8 +116,8 @@ def _settings_payload(user_row) -> dict:
 
 
 @router.get("/settings")
-async def get_settings(user=Depends(require_user)):
-    return _settings_payload(db.get_user(user["id"]))
+async def get_settings(request: Request, user=Depends(require_user)):
+    return _settings_payload(db.get_user(user["id"]), request)
 
 
 @router.post("/settings")

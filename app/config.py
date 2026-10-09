@@ -40,6 +40,26 @@ HSTS_ENABLED = _env_bool("HSTS_ENABLED", False)
 # 是否把明文 HTTP 请求 302 跳转到 HTTPS（反代场景由反代自己做更稳妥，这里作为兜底）。
 HTTPS_REDIRECT = _env_bool("HTTPS_REDIRECT", False)
 
+# 服务自身直接终止 TLS（不经反代）。填证书/私钥路径即启用，uvicorn 直接以
+# https 监听；留空则维持 HTTP（由反代做 TLS 终止）。
+# 这是「无反向代理也能安全暴露」的路径：备份口令、登录密码、账号凭证都在
+# 浏览器 ↔ 本服务之间明文过网，只有 TLS 能整体覆盖。
+TLS_CERTFILE = os.environ.get("TLS_CERTFILE", "").strip()
+TLS_KEYFILE = os.environ.get("TLS_KEYFILE", "").strip()
+
+# 导入/导出是否要求加密传输（HTTPS）。默认开启：
+# 导出请求体含加密口令、响应体含全部账号凭证备份，明文链路上等于把口令与
+# 备份同时摊开；直接用 http://<非回环地址>:8765 访问时一律拒绝并要求改用
+# HTTPS（本机 127.0.0.1 / localhost / ::1 直连视为可信，放行以免本机自用
+# 被卡死）。仅在明确知道自己在做什么（例如已在内网可信链路、由外层网关
+# 保证加密）时才设 BACKUP_REQUIRE_TLS=0 关闭。
+BACKUP_REQUIRE_TLS = _env_bool("BACKUP_REQUIRE_TLS", True)
+
+# 本机直连（回环地址）白名单：明文访问这些地址时不判为「不安全链路」。
+# 逗号分隔，按 IP/CIDR 匹配远端地址。
+BACKUP_TRUSTED_PLAINTEXT_HOSTS = os.environ.get(
+    "BACKUP_TRUSTED_PLAINTEXT_HOSTS", "127.0.0.0/8,::1")
+
 # 签到调度
 # 默认每天 3 次：07:00 / 14:00 / 18:00（一条 cron 用小时列表表达多时段）。
 # 每个时段各自独立随机偏移、各自最多执行一次；改这里即改「新用户默认值」，
