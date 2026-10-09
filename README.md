@@ -98,6 +98,24 @@ docker compose up -d --build
 5. 在弹出的新窗口完成平台登录；授权成功后账号自动落入所选分组
 6. 点「▶ 全部签到」立即签到，或在「设置」里调整每日自动签到时间（每人独立）
 
+### 构建失败排查（apt 报 `Temporary failure resolving`）
+
+构建期 apt 解析 `deb.debian.org` 失败是**容器内 DNS 不可用**（宿主机解析正常也不代表容器内正常），已做的兜底：
+
+- **构建期**：compose 里 `build.network: host`，构建直接用宿主机的网络与解析器；
+- **运行期**：容器固定用 `223.5.5.5` / `119.29.29.29`，不依赖 daemon.json 里可能配错的 `dns`；
+- **apt / curl**：自带 5 次重试，网络抖动不会一次就失败。
+
+仍失败时按顺序排查：
+
+```bash
+getent hosts deb.debian.org        # 1) 宿主机自己解析不了 → 修宿主机 resolv.conf（VPN 改写过 DNS 路径时常见）
+cat /etc/docker/daemon.json        # 2) 有不可达的 "dns"（如 8.8.8.8 被墙）→ 合并进 "dns": ["223.5.5.5","119.29.29.29"]
+sudo systemctl restart docker      #    改完重启 Docker 再构建
+```
+
+国内网络 Debian 官方源慢/不稳时，项目根目录建 `.env`（已 gitignore）写一行 `APT_MIRROR=mirrors.aliyun.com`，构建即换国内源；需要别的 DNS 同理可写 `DNS_PRIMARY=` / `DNS_SECONDARY=`。
+
 ### 环境变量（docker-compose.yml）
 
 | 变量 | 默认 | 说明 |

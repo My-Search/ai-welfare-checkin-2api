@@ -1,8 +1,20 @@
 services:
   web-checkin:
-    build: .
+    build:
+      context: .
+      # 构建期借用宿主机网络/解析器：Docker 内嵌 DNS 异常导致 apt 报
+      # 「Temporary failure resolving 'deb.debian.org'」时的兜底（不影响运行期网络）
+      network: host
+      args:
+        # 可选 Debian 国内镜像源：在 .env 写 APT_MIRROR=mirrors.aliyun.com
+        APT_MIRROR: ${APT_MIRROR:-}
     container_name: web-checkin
     restart: unless-stopped
+    # 运行期固定 DNS，不依赖 daemon.json 里可能配错的解析器；
+    # 部署机需要别的解析器时在 .env 写 DNS_PRIMARY / DNS_SECONDARY（如内网 DNS）
+    dns:
+      - ${DNS_PRIMARY:-223.5.5.5}
+      - ${DNS_SECONDARY:-119.29.29.29}
     ports:
       # 8765 是管理面（登录后可读全部账号凭证）。本机自用时保持现状；
       # 若经反代做 TLS 终止，建议改为只监听回环： "127.0.0.1:8765:8765"

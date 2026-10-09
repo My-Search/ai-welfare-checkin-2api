@@ -14,10 +14,21 @@ WORKDIR /app
 # Node.js + Chromium：ZCode 活动套餐领取的阿里云无痕验证需要真浏览器
 # （captcha_node/solver.js 用 puppeteer-core 驱动系统 Chromium 跑官方 SDK）。
 # 不需要自动过码时，可去掉 nodejs / chromium 两处安装以显著缩小镜像。
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# APT_MIRROR：可选 Debian 镜像源（compose 从 .env 读，如 APT_MIRROR=mirrors.aliyun.com），
+# 须选同时提供 /debian 与 /debian-security 的完整镜像。
+ARG APT_MIRROR=""
+
+# Acquire::Retries：apt 拉包遇瞬时网络失败自动重试，避免一次抖动就构建失败
+RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries \
+    && if [ -n "$APT_MIRROR" ]; then \
+           for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
+               [ ! -f "$f" ] || sed -i "s|deb.debian.org|$APT_MIRROR|g" "$f"; \
+           done; \
+       fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
         tzdata ca-certificates curl gnupg \
     && ln -sf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs chromium \
     && rm -rf /var/lib/apt/lists/*
 
