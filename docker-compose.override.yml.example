@@ -1,0 +1,28 @@
+# 容器运行期 DNS 覆盖——仅当容器内解析异常时才需要（本文件不会被自动加载）。
+#
+# 启用方法：
+#   cp docker-compose.override.yml.example docker-compose.override.yml
+# 拷贝成 docker-compose.override.yml 后 docker compose 会自动加载；
+# 改完 DNS 必须重建容器才生效：docker compose up -d
+#
+# 什么时候需要：面板里所有账号的额度查询/签到同时报
+# 「网络请求失败: [Errno -3] Temporary failure in name resolution」，
+# 且 docker exec web-checkin cat /etc/resolv.conf 显示的解析器在该网络不可达。
+#
+# ⚠️ 解析器必须选部署机所在网络实际可达的：
+#   跨境 UDP 53 很不可靠——海外服务器配国内解析器（或反之）会让容器内
+#   DNS 整体失败，症状就是上面那个 [Errno -3]。
+services:
+  web-checkin:
+    # 海外服务器（美国/欧洲等）用这一组：
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    # 国内服务器改为下面这组：
+    # dns:
+    #   - 223.5.5.5
+    #   - 119.29.29.29
+    #
+    # 验证是否生效：
+    #   docker exec web-checkin cat /etc/resolv.conf        # 应显示上面配的 nameserver
+    #   docker exec web-checkin python -c "import socket;print(socket.getaddrinfo('api.trae.cn',443)[0][4][0])"   # 应输出 IP

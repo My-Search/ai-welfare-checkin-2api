@@ -10,11 +10,11 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
     container_name: web-checkin
     restart: unless-stopped
-    # 运行期固定 DNS，不依赖 daemon.json 里可能配错的解析器；
-    # 部署机需要别的解析器时在 .env 写 DNS_PRIMARY / DNS_SECONDARY（如内网 DNS）
-    dns:
-      - ${DNS_PRIMARY:-223.5.5.5}
-      - ${DNS_SECONDARY:-119.29.29.29}
+    # 运行期不强制指定 DNS：容器继承 Docker 宿主解析设置。
+    # 切勿无脑固定解析器——跨境不可达（如海外服务器配国内 DNS）会让容器内
+    # 所有域名解析整体失败，额度/签到齐报「Temporary failure in name resolution」。
+    # 仅当容器内解析确实异常时，复制 docker-compose.override.yml.example
+    # 为 docker-compose.override.yml 按地域选配（改完须 docker compose up -d 重建）
     ports:
       # 8765 是管理面（登录后可读全部账号凭证）。本机自用时保持现状；
       # 若经反代做 TLS 终止，建议改为只监听回环： "127.0.0.1:8765:8765"

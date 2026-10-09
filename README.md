@@ -100,21 +100,39 @@ docker compose up -d --build
 
 ### 构建失败排查（apt 报 `Temporary failure resolving`）
 
-构建期 apt 解析 `deb.debian.org` 失败是**容器内 DNS 不可用**（宿主机解析正常也不代表容器内正常），已做的兜底：
+构建期 apt 解析 `deb.debian.org` 失败，通常是构建沙箱拿到的解析器不可达（典型：宿主机用 systemd-resolved 的 `127.0.0.53` stub，被原样带进构建沙箱后就成了死地址）。已做的兜底：
 
 - **构建期**：compose 里 `build.network: host`，构建直接用宿主机的网络与解析器；
-- **运行期**：容器固定用 `223.5.5.5` / `119.29.29.29`，不依赖 daemon.json 里可能配错的 `dns`；
 - **apt / curl**：自带 5 次重试，网络抖动不会一次就失败。
 
 仍失败时按顺序排查：
 
 ```bash
 getent hosts deb.debian.org        # 1) 宿主机自己解析不了 → 修宿主机 resolv.conf（VPN 改写过 DNS 路径时常见）
-cat /etc/docker/daemon.json        # 2) 有不可达的 "dns"（如 8.8.8.8 被墙）→ 合并进 "dns": ["223.5.5.5","119.29.29.29"]
+cat /etc/docker/daemon.json        # 2) 有不可达的 "dns" → 改成该网络实际可用的解析器
 sudo systemctl restart docker      #    改完重启 Docker 再构建
 ```
 
-国内网络 Debian 官方源慢/不稳时，项目根目录建 `.env`（已 gitignore）写一行 `APT_MIRROR=mirrors.aliyun.com`，构建即换国内源；需要别的 DNS 同理可写 `DNS_PRIMARY=` / `DNS_SECONDARY=`。
+国内网络 Debian 官方源慢/不稳时，项目根目录建 `.env`（已 gitignore）写一行 `APT_MIRROR=mirrors.aliyun.com`，构建即换国内源。
+
+### 运行期 DNS 异常（额度/签到齐报 `Temporary failure in name resolution`）
+
+容器默认继承 Docker 的宿主解析设置，**不要**在 compose 里给容器强制指定固定 DNS——解析器跨地域不可达（例如海外服务器配国内 DNS）会让容器内所有域名解析整体失败，面板全部账号的额度查询/签到同时报 `[Errno -3]`。
+
+只有确认容器内解析确实坏了（宿主机自己解析正常、容器内失败），才复制示例文件按地域选配：
+
+```bash
+cp docker-compose.override.yml.example docker-compose.override.yml
+# 海外服务器：1.1.1.1 / 8.8.8.8；国内服务器：223.5.5.5 / 119.29.29.29（示例文件里二选一）
+docker compose up -d               # dns: 是容器创建参数，改完必须重建才生效
+```
+
+验证：
+
+```bash
+docker exec web-checkin cat /etc/resolv.conf    # 应显示你配的 nameserver
+docker exec web-checkin python -c "import socket;print(socket.getaddrinfo('api.trae.cn',443)[0][4][0])"   # 应输出 IP
+```
 
 ### 环境变量（docker-compose.yml）
 

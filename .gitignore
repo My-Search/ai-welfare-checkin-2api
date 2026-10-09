@@ -11,6 +11,9 @@ captcha_node/node_modules/
 .idea/
 .vscode/
 
+# 本地 DNS/网络覆盖（从 docker-compose.override.yml.example 拷贝，按部署机地域选配）
+docker-compose.override.yml
+
 # 数据与凭证（敏感，勿上传）
 data/
 data-test/
