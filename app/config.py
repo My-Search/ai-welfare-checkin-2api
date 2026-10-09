@@ -47,13 +47,13 @@ HTTPS_REDIRECT = _env_bool("HTTPS_REDIRECT", False)
 TLS_CERTFILE = os.environ.get("TLS_CERTFILE", "").strip()
 TLS_KEYFILE = os.environ.get("TLS_KEYFILE", "").strip()
 
-# 导入/导出是否要求加密传输（HTTPS）。默认开启：
-# 导出请求体含加密口令、响应体含全部账号凭证备份，明文链路上等于把口令与
-# 备份同时摊开；直接用 http://<非回环地址>:8765 访问时一律拒绝并要求改用
-# HTTPS（本机 127.0.0.1 / localhost / ::1 直连视为可信，放行以免本机自用
-# 被卡死）。仅在明确知道自己在做什么（例如已在内网可信链路、由外层网关
-# 保证加密）时才设 BACKUP_REQUIRE_TLS=0 关闭。
-BACKUP_REQUIRE_TLS = _env_bool("BACKUP_REQUIRE_TLS", True)
+# 导入/导出是否强制加密传输（HTTPS）。**默认关闭**：常见部署是「反代/CDN
+# 终止 TLS」，容器内的 uvicorn 只看得到明文 HTTP + 非回环对端，无法自证
+# 外层已加密，误拒不等于安全，反而会把浏览器明明是 https 的正常用户挡在
+# 门外。需要加固时（例如把 8765 公网明文直暴露）显式设 BACKUP_REQUIRE_TLS=1：
+# 届时仅接受 HTTPS（uvicorn 可信判定）或白名单回环直连，其余明文请求一律
+# 400 拒绝，伪造 X-Forwarded-Proto 也不能绕过。
+BACKUP_REQUIRE_TLS = _env_bool("BACKUP_REQUIRE_TLS", False)
 
 # 本机直连（回环地址）白名单：明文访问这些地址时不判为「不安全链路」。
 # 逗号分隔，按 IP/CIDR 匹配远端地址。

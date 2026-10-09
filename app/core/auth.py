@@ -107,7 +107,8 @@ def transport_ok_for_sensitive(request: Request) -> bool:
 
     判定只看**服务端可信的**协议判定结果，不看原始请求头：
 
-    1. 配置关闭检查（``BACKUP_REQUIRE_TLS=0``）→ 放行；
+    1. 检查未启用（默认 ``BACKUP_REQUIRE_TLS=0``）→ 放行；启用（``=1``）时
+       才继续以下判定；
     2. ``request.url.scheme == "https"`` → 放行。uvicorn 的 proxy 中间件
        **只当直接对端在 ``forwarded_allow_ips``（默认 127.0.0.1）内**才会按
        ``X-Forwarded-Proto`` 改写 scheme，因此这个值既可覆盖「反代终止 TLS」，
@@ -118,8 +119,9 @@ def transport_ok_for_sensitive(request: Request) -> bool:
     ⚠️ 不要改成读 ``X-Forwarded-Proto`` 头来判断：该头由客户端完全可控，
     局域网里直连并自填 ``X-Forwarded-Proto: https`` 就能绕过本检查（而
     ``request_is_https()`` 因为要兼容旧行为是读头的，**不能**拿来做安全判定）。
-    反代部署若没配 ``FORWARDED_ALLOW_IPS``，这里会把合法 HTTPS 请求误判成明文
-    → 报错引导配置，方向是安全的（误拒而非误放）。
+    反代部署若没配 ``FORWARDED_ALLOW_IPS``，启用后会把合法 HTTPS 请求误判成
+    明文 → 报错引导配置，方向是安全的（误拒而非误放）——也正因为无法从
+    容器内自证外层 TLS，本检查默认关闭、仅作显式加固项。
     """
     if not config.BACKUP_REQUIRE_TLS:
         return True
@@ -132,8 +134,9 @@ def transport_ok_for_sensitive(request: Request) -> bool:
 def require_secure_transport(request: Request) -> None:
     """敏感接口（含凭证/口令的备份导出导入）的传输层守卫。
 
-    不满足时抛 400 并给出可执行的修复建议，而不是静默放行——这条链路一旦
-    明文，加密口令与整份凭证备份同时暴露，后续所有加密都白做。
+    仅当 ``BACKUP_REQUIRE_TLS=1``（默认关）时才会真正拦截。不满足时抛 400
+    并给出可执行的修复建议，而不是静默放行——这条链路一旦明文，加密口令
+    与整份凭证备份同时暴露，后续所有加密都白做。
     """
     if transport_ok_for_sensitive(request):
         return
