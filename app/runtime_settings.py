@@ -11,6 +11,7 @@
 只放**全局**设置（不分用户）：这里的值影响反代默认模型与后台签到链路，本身没有
 「按用户不同」的语义。用户级设置仍走 users 表（见 checkin_router 的 /api/settings）。
 """
+import json
 import re
 import threading
 
@@ -21,6 +22,21 @@ K_DAILY_MODEL = "wbintl_daily_model"
 K_DEFAULT_MODEL = "wbintl_default_model"
 K_DAILY_WEB = "wbintl_daily_web"
 K_WEB_TIMEOUT = "wbintl_web_turn_timeout"
+K_COOLDOWN_CLEAR = "cooldown_clear_platforms"
+
+# 可勾选「该平台账号全部冷却时自动全部解冷却」的平台 = **有真实账号**的平台。
+# OpenCode Zen 刻意不在内：它没有账号（虚拟单通道），其冷却本就保守，
+# 自动清除会持续空打上游免费层，与那段特判的设计意图相悖。
+# 标签在此本地定义而非复用 catalog.PLATFORM_LABELS——catalog 反向 import 本模块，
+# 引它会成环；两处都是平台展示名，增删平台时一并改。
+COOLDOWN_CLEAR_CHOICES = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
+COOLDOWN_CLEAR_LABELS = {
+    "workbuddy": "WorkBuddy",
+    "workbuddy-intl": "WorkBuddy 国际版",
+    "trae": "Trae",
+    "qoder": "Qoder",
+    "zcode": "ZCode",
+}
 
 # 模型 ID 的形状（上游模型名只含字母数字与 . _ : -，如 deepseek-v4.1-flash）
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}$")
@@ -117,6 +133,54 @@ def wbintl_snapshot() -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# 冷却消除：某平台账号「全部冷却」时自动解冷却
+# ---------------------------------------------------------------------------
+def cooldown_clear_platforms() -> set[str]:
+    """已启用「全部冷却即自动解冷却」的平台集合。
+
+    存 JSON 数组字符串（meta 值只能是 str）。未设置 / 解析失败返回空集
+    （默认全关，保持既有行为）。只保留白名单内的平台，避免历史脏值生效。
+    """
+    raw = _raw(K_COOLDOWN_CLEAR)
+    if not raw:
+        return set()
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {str(p).strip() for p in data
+            if str(p).strip() in COOLDOWN_CLEAR_CHOICES}
+
+
+def cooldown_clear_enabled(platform: str) -> bool:
+    """该平台是否启用了自动解冷却（反代热路径用；读缓存，代价低）。"""
+    return platform in cooldown_clear_platforms()
+
+
+def cooldown_clear_snapshot() -> dict:
+    """供设置页展示：已启用平台 + 全部可选平台（带标签）。"""
+    enabled = cooldown_clear_platforms()
+    return {
+        "enabled": sorted(enabled),
+        "choices": [{"id": p, "label": COOLDOWN_CLEAR_LABELS[p]}
+                    for p in COOLDOWN_CLEAR_CHOICES],
+    }
+
+
+def save_cooldown_clear(platforms) -> None:
+    """写入启用平台集合（白名单过滤 + 稳定排序，便于比对）。"""
+    if platforms is None:
+        return
+    if isinstance(platforms, str):
+        platforms = [platforms]
+    clean = sorted({str(p).strip() for p in platforms
+                    if str(p).strip() in COOLDOWN_CLEAR_CHOICES})
+    _store(K_COOLDOWN_CLEAR, json.dumps(clean, ensure_ascii=False))
+
+
 def validate_wbintl(payload: dict) -> str:
     """校验面板提交；返回错误文案，空串表示通过。
 
@@ -154,6 +218,15 @@ def save_wbintl(payload: dict) -> None:
 
 
 def reset_wbintl() -> None:
-    """全部恢复默认（清掉 meta 里的覆盖，回到环境变量/内置默认）。"""
+    """全部恢复默认（清掉 meta 里的覆盖，回到环境变量/内置默认值）。
+
+    只清 WBINTL_* 四项；冷却消除设置是独立功能，由 ``reset_cooldown_clear``
+    单独处理（不要在这里连带清掉，否则「恢复默认」会误关用户已开的平台）。
+    """
     for key in (K_DAILY_MODEL, K_DEFAULT_MODEL, K_DAILY_WEB, K_WEB_TIMEOUT):
         _store(key, "")
+
+
+def reset_cooldown_clear() -> None:
+    """关闭全部平台的自动解冷却（清空启用集合）。"""
+    _store(K_COOLDOWN_CLEAR, "[]")

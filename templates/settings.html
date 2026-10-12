@@ -125,6 +125,27 @@
 </div>
 {% endif %}
 
+{% if user['is_admin'] %}
+<div class="card settings-card">
+  <h3>{{ icon('refresh') }} 反代冷却消除（全局设置）</h3>
+  <p class="muted">
+    勾选某平台后：该平台下<strong>参与反代的账号全部进入冷却</strong>时，
+    自动把该平台所有账号<strong>解冷却</strong>、恢复可用（立即生效、无需重启）。<br>
+    ⚠️ 这解决的是「上游把整个平台的账号一起限额/风控，导致反代长时间全平台不可用」；
+    代价是<strong>上游真故障时会「冷却→清除→再冷却」反复重试</strong>。
+    登录失效（凭证过期）的账号不会被清冷却——那是凭证问题，清了也不可用，请重新授权。<br>
+    默认全不勾选（保持既有行为）。
+  </p>
+  <div class="settings-row" style="flex-wrap:wrap;gap:14px">
+    <div id="cooldown-platforms" class="checkbox-group"></div>
+  </div>
+  <div class="settings-row">
+    <button class="btn btn-primary" id="cooldown-save" onclick="CooldownClear.save()">{{ icon('check-circle') }} 保存冷却消除设置</button>
+    <span class="muted" id="cooldown-status"></span>
+  </div>
+</div>
+{% endif %}
+
 <div class="card settings-card">
   <h3>{{ icon('database') }} 数据导入 / 导出</h3>
   <p class="muted">

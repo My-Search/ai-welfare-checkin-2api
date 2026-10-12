@@ -77,11 +77,13 @@ def _prepare_account(account: dict):
 
 
 async def _run_once(platform: str, account: dict, body: dict, stream: bool,
-                    model_meta: dict | None = None):
+                    model_meta: dict | None = None, user_id: str = ""):
     """对单个账号执行一次请求。返回 (成功?, 结果或上游异常信息)。
 
     流式时返回异步生成器；非流式返回 dict。失败时按账号所在通道写入冷却。
     ``model_meta`` 为该模型在目录缓存里的元信息（Trae MAX 模式判定用）。
+    ``user_id`` 透传给 ``pool.note_error``：平台开了「全部冷却即自动解冷却」时，
+    需要在冷却发生的那一刻知道是哪个用户的账号池。
     """
     module = _module_for(account)
     channel = _channel_of(account)
@@ -95,7 +97,8 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
             # 上游超时长）：放线程池，避免阻塞事件循环影响其它所有请求。
             client, token = await run_in_threadpool(_prepare_account, account)
         except ProxyError as e:
-            pool.note_error(account["id"], pool.ERR_SESSION_DEAD, channel=channel)
+            pool.note_error(account["id"], pool.ERR_SESSION_DEAD, channel=channel,
+                            platform=platform, user_id=user_id)
             return {"ok": False, "kind": pool.ERR_SESSION_DEAD, "error": e.message,
                     "status": 401}
 
@@ -126,14 +129,17 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
             # 无账号平台无登录态：403 是指纹校验失败（上游策略变化），
             # 按限流短冷却重试；对客户端报 429 而非 account_expired。
             kind = pool.ERR_SOFT_RATE
-        pool.note_error(account["id"], kind, channel=channel)
+        pool.note_error(account["id"], kind, channel=channel,
+                        platform=platform, user_id=user_id)
         return {"ok": False, "kind": kind, "error": _short(e.body),
                 "status": e.status if e.status >= 400 else 502}
     except PlatformError as e:
-        pool.note_error(account["id"], pool.ERR_SERVER, channel=channel)
+        pool.note_error(account["id"], pool.ERR_SERVER, channel=channel,
+                        platform=platform, user_id=user_id)
         return {"ok": False, "kind": pool.ERR_SERVER, "error": str(e), "status": 502}
     except Exception as e:  # 防御
-        pool.note_error(account["id"], pool.ERR_SERVER, channel=channel)
+        pool.note_error(account["id"], pool.ERR_SERVER, channel=channel,
+                        platform=platform, user_id=user_id)
         return {"ok": False, "kind": pool.ERR_SERVER, "error": str(e), "status": 502}
 
 
@@ -253,7 +259,8 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
         pool.acquire(account["id"], channel)
         started = time.time()
         try:
-            outcome = await _run_once(platform, account, body, stream, model_meta)
+            outcome = await _run_once(platform, account, body, stream, model_meta,
+                                      user_id)
         finally:
             pool.release(account["id"], channel)
 

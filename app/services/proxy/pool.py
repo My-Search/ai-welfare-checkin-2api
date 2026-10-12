@@ -13,11 +13,12 @@
     签名（Qoder `110 Billing daily count exceeded`、ZCode 验证码挑战）属账号侧
     限制而非凭证问题，按各自类别冷却，不硬禁用。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
-- **冷却的解除只有三条出路**：① 自然到期；② 签到成功且额度刷新**刷出积分**
-  （``unfreeze_on_refill``，唯一的提前解冻入口）；③ 页面「手动恢复」
-  ``reset(aid)``。反代请求成功（``note_success``）、页面/定时的普通额度刷新、
-  选号过程都**不会**把冷却中的账号重置回可用——否则并发在途请求的成功、
-  刷新时序差异都会让「额度冷却还没到期就恢复」。状态在内存中，
+- **冷却的解除只有四条出路**：① 自然到期；② 签到成功且额度刷新**刷出积分**
+  （``unfreeze_on_refill``）；③ 页面「手动恢复」``reset(aid)``；
+  ④ **平台全部冷却时的自动解冷却**（``maybe_clear_platform_cooldowns``，需管理员
+  在面板勾选该平台，见 runtime_settings）。反代请求成功（``note_success``）、
+  页面/定时的普通额度刷新、选号过程都**不会**把冷却中的账号重置回可用——否则
+  并发在途请求的成功、刷新时序差异都会让「额度冷却还没到期就恢复」。状态在内存中，
   服务重启即全部复位。
 
 **Trae 双通道（solo / work）**：Trae 账号的积分分「通用」（general，SOLO
@@ -117,8 +118,8 @@ def _entry(aid: str, channel: str = CH_SOLO) -> dict:
     """取（或建）某账号在某通道的状态条目。
 
     ``fail_streak``：账号侧失败连击数，成功即清零，用于冷却时长递增；
-    ``epoch``：状态「被清除」的次数（签到刷出积分解冻 / 手动恢复），后台复检
-    据此作废——复检是异步的，回来时账号可能已被解冻，不能拿旧结论再冻结它。
+    ``epoch``：状态「被清除」的次数（签到刷出积分解冻 / 手动恢复 / 自动解冷却），
+    后台复检据此作废——复检是异步的，回来时账号可能已被解冻，不能拿旧结论再冻结它。
     """
     store = _store(channel)
     e = store.get(aid)
@@ -129,6 +130,84 @@ def _entry(aid: str, channel: str = CH_SOLO) -> dict:
              "fail_streak": 0, "epoch": 0}
         store[aid] = e
     return e
+
+
+def _cooldown_clear_platform(platform: str) -> bool:
+    """该平台是否开了「全部冷却即自动解冷却」（面板配置；默认全关）。"""
+    if not platform:
+        return False
+    try:
+        from ... import runtime_settings
+        return runtime_settings.cooldown_clear_enabled(platform)
+    except Exception:
+        # 配置层异常不该影响反代主链路：按「未启用」处理（保守）
+        return False
+
+
+def _platform_all_cooling(candidates: list[dict], now: float) -> bool:
+    """给定候选账号是否**全部**不可用（须在持锁上下文中调用）。
+
+    用 ``_resolve_channel`` 判定「该账号现在能不能被选中」——它是选号的权威口径
+    （已含 Trae 双通道、通道优先级）。不用「逐通道看 until」那种写法：某账号只有
+    solo 条目在冷却、没有 work 条目时，那种写法会把缺失的 work 当成健康而误判。
+
+    登录失效（disabled）的账号**不计入**：那是凭证问题，清冷却也依然不可用，
+    算进来会让「全部冷却」永远不成立，自动解冷却形同虚设。
+    有任一账号可用 → False；一个可用账号都没有 → True。
+    """
+    saw_cooling = False
+    for a in candidates:
+        if _disabled_locked(a["id"]):
+            continue
+        if _resolve_channel(a, now) is not None:
+            return False
+        saw_cooling = True
+    return saw_cooling
+
+
+def maybe_clear_platform_cooldowns(platform: str, user_id: str) -> list[str]:
+    """面板开关打开时：该平台账号**全部冷却**则把该平台所有账号解冷却。
+
+    触发点放在「账号刚被打冷却」之后（``note_error`` 与长冷却升级），即在冷却
+    发生的那一刻就判断，而不是等请求进来发现选不出号——这样下一个请求到来时
+    平台已恢复可用，不会先失败一次。
+
+    清除范围：只清**冷却**（``until``/原因/连击/错误计数），**不动 ``disabled``**
+    （登录失效是凭证问题，清了也不可用，还会掩盖真实故障）；``epoch`` 自增作废
+    在途的额度复检，否则复检回来会把刚解冷却的账号又冻成 6h 长冷却。
+
+    ⚠️ 上游真全平台故障时会出现「冷却→清除→再冷却」循环——这是用户显式打开该
+    开关时选择的取舍（宁可反复重试，也不让整平台长时间不可用）。
+
+    返回被清除的账号 id（供调用方记日志）。
+    """
+    if not user_id or not _cooldown_clear_platform(platform):
+        return []
+    now = time.time()
+    with _lock:
+        candidates = [a for a in db.list_accounts(user_id)
+                      if a["platform"] == platform and a["enabled"]
+                      and a.get("proxy_enabled", 1)]
+        if not candidates or not _platform_all_cooling(candidates, now):
+            return []
+        cleared: list[str] = []
+        for a in candidates:
+            touched = False
+            for channel in _CHANNELS:
+                e = _store(channel).get(a["id"])
+                if e is None:
+                    continue
+                if e["until"] > now or e["reason"] or e["kind"] or e["fail_streak"]:
+                    touched = True
+                e["until"] = 0.0
+                e["reason"] = ""
+                e["kind"] = ""
+                e["err_count"] = 0
+                e["fail_streak"] = 0
+                e["epoch"] += 1     # 作废在途额度复检：别把刚解冷却的账号又冻 6h
+            if touched:
+                cleared.append(a["id"])
+        return cleared
 
 
 def _num(value):
@@ -359,8 +438,9 @@ def note_success(aid: str, channel: str = CH_SOLO) -> None:
 
     **不清冷却、不递增 ``epoch``**：冷却中的账号不允许被一次成功重置回可用
     ——并发在途请求的成功、换模型/免费模型的成功都可能落在额度冷却期间，
-    清了就会「额度冷却还没到期却自动恢复」。冷却只许三条出路：自然到期、
-    签到刷出积分（``unfreeze_on_refill``）、手动 ``reset``。同样，成功不是
+    清了就会「额度冷却还没到期却自动恢复」。冷却只许四条出路：自然到期、
+    签到刷出积分（``unfreeze_on_refill``）、手动 ``reset``、平台全部冷却时的
+    自动解冷却（``maybe_clear_platform_cooldowns``）。同样，成功不是
     额度证据，不能作废在途的额度复检（否则复检确认的 6h 冻结会被并发成功
     拦掉，账号在余额 0 的情况下反复进出调度）。
     """
@@ -456,8 +536,9 @@ def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
     凭证问题，等重新授权。
 
     其余场景一律**不**提前解除：反代请求成功（``note_success``）、页面手动/
-    自动额度刷新、选号过程都不会重置冷却中的账号；冷却只能自然到期或由本
-    函数解除。与冻结判定对称，用 ``_channel_remaining``（余额 > 0 才放行），
+    自动额度刷新、选号过程都不会重置冷却中的账号；冷却只能自然到期，或由本
+    函数 / ``reset`` / ``maybe_clear_platform_cooldowns`` 解除。与冻结判定对称，
+    用 ``_channel_remaining``（余额 > 0 才放行），
     不看快照时间戳——时间戳比的是时钟，挡不住并发刷新「先查询后落库」。
     """
     if not isinstance(result, dict) or not result.get("ok"):
@@ -483,12 +564,16 @@ def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
     return unfrozen
 
 
-def _recheck_worker(aid: str, channel: str, epoch: int) -> None:
+def _recheck_worker(aid: str, channel: str, epoch: int,
+                    platform: str = "", user_id: str = "") -> None:
     """失败后的额度复检：刷新账户额度快照；确认该通道余额为 0 则升级长冷却。
 
     与签到/保活巡检互斥：额度刷新里 ``ensure_token`` 可能轮换 refreshToken，
     与巡检并发会互相作废凭证（见 ``scheduler.run_token_keepalive``）。取不到
     锁就跳过本轮——账号已被短冷却兜住，下次失败再复检。
+
+    升级长冷却后同样走一次「该平台是否已全部冷却」判断：复检是**延后**生效的，
+    升级那一刻可能正是最后一个账号被冻住的时点，不在这里判就漏掉了。
     """
     try:
         from .. import checkin_service   # 延迟导入，避免循环依赖
@@ -501,7 +586,9 @@ def _recheck_worker(aid: str, channel: str, epoch: int) -> None:
                 return
             result = quota_service.refresh_account_quota(acct)
             if _snapshot_zero(result, acct.get("platform") or "", channel):
-                _apply_long_cooldown(aid, channel, epoch)
+                if _apply_long_cooldown(aid, channel, epoch):
+                    _maybe_clear_and_log(platform or (acct.get("platform") or ""),
+                                         user_id)
         finally:
             checkin_service.release()
     except Exception as e:  # 复检失败不影响调度（账号已被短冷却）
@@ -512,7 +599,8 @@ def _recheck_worker(aid: str, channel: str, epoch: int) -> None:
         _recheck_sem.release()
 
 
-def _spawn_recheck(aid: str, channel: str, epoch: int) -> None:
+def _spawn_recheck(aid: str, channel: str, epoch: int,
+                   platform: str = "", user_id: str = "") -> None:
     """异步额度复检的去重/限流闸门：同账号在途去重 + 最小间隔 + 全局并发上限。
 
     取不到并发额度（复检太多）时本轮不排队：账号已被短冷却兜住，下次失败再试。
@@ -528,7 +616,8 @@ def _spawn_recheck(aid: str, channel: str, epoch: int) -> None:
         _recheck_inflight.add(aid)
         _recheck_last[aid] = now
     try:
-        threading.Thread(target=_recheck_worker, args=(aid, channel, epoch),
+        threading.Thread(target=_recheck_worker,
+                         args=(aid, channel, epoch, platform, user_id),
                          daemon=True, name="quota-recheck").start()
     except Exception:   # 线程起不来：归还额度，别把并发槽位泄漏掉
         with _recheck_lock:
@@ -537,8 +626,14 @@ def _spawn_recheck(aid: str, channel: str, epoch: int) -> None:
         raise
 
 
-def note_error(aid: str, kind: str, channel: str = CH_SOLO) -> None:
+def note_error(aid: str, kind: str, channel: str = CH_SOLO,
+               platform: str = "", user_id: str = "") -> None:
     """按错误类别更新冷却状态（按通道独立）。
+
+    ``platform`` / ``user_id`` 可选：带上时，若该平台开启了「全部冷却即自动解
+    冷却」（面板配置），在**本次冷却生效后**判断并执行（见
+    ``maybe_clear_platform_cooldowns``）。不带则只做冷却，不做自动清除——旧调用
+    点不传也不会出错，只是少了自动恢复。
 
     **账号侧失败**（权益不足 / 限流 / 上游 5xx）：
     1. 立即打 ``FAIL_COOLDOWN``（30s）并把账号移出调度——失败当下就止损，
@@ -578,6 +673,7 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO) -> None:
         return
 
     now = time.time()
+    cooled = False
     if kind in FAIL_REASONS:
         # 账号侧失败：立即短冷却 + 异步额度复检
         with _lock:
@@ -590,24 +686,39 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO) -> None:
             e["until"] = now + _fail_cooldown(e["fail_streak"])
             e["reason"] = FAIL_REASONS[kind]
             epoch = e["epoch"]
+        cooled = True
         if not aid.startswith("virtual:"):
-            _spawn_recheck(aid, channel, epoch)
-        return
+            _spawn_recheck(aid, channel, epoch, platform, user_id)
+    else:
+        with _lock:
+            e = _entry(aid, channel)
+            e["err"] += 1
+            e["kind"] = kind
+            if kind == ERR_NOT_FOUND:
+                e["until"] = now + SOFT_COOLDOWN
+                e["reason"] = "资源不存在"
+                cooled = True
+            else:
+                # 其它请求侧错误（4xx）累计到阈值才冷却
+                e["err_count"] += 1
+                if e["err_count"] >= ERR_THRESHOLD:
+                    e["until"] = now + ERR_COOLDOWN
+                    e["reason"] = "连续错误"
+                    e["err_count"] = 0
+                    cooled = True
+    # 本次确实造成了冷却 → 判断该平台是否已「全部冷却」，是则整体解冷却
+    if cooled:
+        _maybe_clear_and_log(platform, user_id)
 
-    with _lock:
-        e = _entry(aid, channel)
-        e["err"] += 1
-        e["kind"] = kind
-        if kind == ERR_NOT_FOUND:
-            e["until"] = now + SOFT_COOLDOWN
-            e["reason"] = "资源不存在"
-            return
-        # 其它请求侧错误（4xx）累计到阈值才冷却
-        e["err_count"] += 1
-        if e["err_count"] >= ERR_THRESHOLD:
-            e["until"] = now + ERR_COOLDOWN
-            e["reason"] = "连续错误"
-            e["err_count"] = 0
+
+def _maybe_clear_and_log(platform: str, user_id: str) -> None:
+    """执行「全部冷却即自动解冷却」并记一行日志（供面板/排障看到确实发生过）。"""
+    if not platform or not user_id:
+        return
+    cleared = maybe_clear_platform_cooldowns(platform, user_id)
+    if cleared:
+        print(f"[pool] 平台全部冷却 → 自动解冷却 platform={platform} "
+              f"accounts={len(cleared)}", flush=True)
 
 
 def reset(aid: str) -> bool:

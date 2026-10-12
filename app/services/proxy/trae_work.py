@@ -417,7 +417,7 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                         200, json.dumps({"code": code, "message": msg},
                                         ensure_ascii=False))
                 # 已输出内容：只能注入错误事件（HTTP 200 已发出），尽力冷却
-                _cool_account(account["id"], code, msg)
+                _cool_account(account, code, msg)
                 account["_stream_error"] = msg
                 yield (f'event: error\ndata: {json.dumps({"error": {"message": msg, "code": code}}, ensure_ascii=False)}\n\n')
                 yield "data: [DONE]\n\n"
@@ -427,13 +427,19 @@ async def stream_chat(account: dict, body: dict, access_token: str):
         yield "data: [DONE]\n\n"
 
 
-def _cool_account(aid: str, code: int, msg: str) -> None:
-    """流内业务错误 → pool 冷却（work 通道；尽力而为，不让异常打断响应流）。"""
+def _cool_account(account: dict, code: int, msg: str) -> None:
+    """流内业务错误 → pool 冷却（work 通道；尽力而为，不让异常打断响应流）。
+
+    传 ``platform`` / ``user_id``：平台若开了「全部冷却即自动解冷却」，
+    冷却发生的那一刻就要能判定，否则 work 通道把最后可用账号冻住后不会自动恢复。
+    """
     try:
         from . import pool as _pool
         kind = _pool.classify(200, json.dumps({"code": code, "message": msg},
                                               ensure_ascii=False))
-        _pool.note_error(aid, kind, channel=_pool.CH_WORK)
+        _pool.note_error(account["id"], kind, channel=_pool.CH_WORK,
+                         platform=account.get("platform", ""),
+                         user_id=account.get("user_id", ""))
     except Exception:
         pass
 

@@ -2637,6 +2637,50 @@ const WbIntl = {
   },
 };
 
+/* ---------- 反代冷却消除（仅管理员） ----------
+ * 勾选某平台后：该平台参与反代的账号「全部冷却」时自动整体解冷却。
+ * 后端在冷却发生的那一刻判定并执行（见 pool.maybe_clear_platform_cooldowns）。 */
+const CooldownClear = {
+  choices: [],
+  async load() {
+    const box = document.getElementById("cooldown-platforms");
+    if (!box) return;   // 非管理员页面没有这块
+    try {
+      const res = await api("/api/settings/cooldown");
+      this.choices = res.choices || [];
+      const on = new Set(res.enabled || []);
+      box.innerHTML = this.choices.map((c) => `
+        <label class="checkbox-inline">
+          <input type="checkbox" value="${esc(c.id)}" ${on.has(c.id) ? "checked" : ""}>
+          ${esc(c.label)}
+        </label>`).join("");
+      this.renderStatus(res);
+    } catch (e) { /* 非管理员或网络抖动：静默 */ }
+  },
+  renderStatus(res) {
+    const el = document.getElementById("cooldown-status");
+    if (!el) return;
+    const n = (res.enabled || []).length;
+    el.textContent = n ? `已对 ${n} 个平台启用自动解冷却` : "当前未启用任何平台";
+  },
+  payload() {
+    const box = document.getElementById("cooldown-platforms");
+    return [...box.querySelectorAll("input[type=checkbox]:checked")].map((i) => i.value);
+  },
+  async save() {
+    const btn = document.getElementById("cooldown-save");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/settings/cooldown", {
+        method: "POST", body: { platforms: this.payload() },
+      });
+      this.renderStatus(res);
+      toast("冷却消除设置已保存并立即生效", "ok");
+    } catch (e) { toast(e.message, "err"); }
+    if (btn) btn.disabled = false;
+  },
+};
+
 /* ---------- 页面初始化 ---------- */
 const Dashboard = {
   /** 账号管理页：并行加载账号树与顶部额度总览，随后自动查询缺失的额度。 */
@@ -2651,5 +2695,5 @@ document.addEventListener("DOMContentLoaded", () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); }
+  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); }
 });

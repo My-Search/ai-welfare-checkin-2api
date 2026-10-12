@@ -167,6 +167,29 @@ async def reset_wbintl_settings(user=Depends(auth.require_admin)):
     return {"ok": True, **runtime_settings.wbintl_snapshot()}
 
 
+# ---------------------------------------------------------------------------
+# 反代冷却消除（**仅管理员**）：某平台账号全部冷却时自动解冷却
+# ---------------------------------------------------------------------------
+@router.get("/settings/cooldown")
+async def get_cooldown_settings(user=Depends(auth.require_admin)):
+    return runtime_settings.cooldown_clear_snapshot()
+
+
+@router.post("/settings/cooldown")
+async def save_cooldown_settings(body: dict, user=Depends(auth.require_admin)):
+    """保存启用「全部冷却即自动解冷却」的平台集合。
+
+    ``body.platforms`` 为平台 id 数组（白名单外的值忽略）。
+    """
+    if not isinstance(body, dict) or "platforms" not in body:
+        raise HTTPException(400, "缺少 platforms 字段")
+    platforms = body.get("platforms")
+    if not isinstance(platforms, list):
+        raise HTTPException(400, "platforms 应为平台 id 数组")
+    runtime_settings.save_cooldown_clear(platforms)
+    return {"ok": True, **runtime_settings.cooldown_clear_snapshot()}
+
+
 @router.post("/settings")
 async def save_settings(body: dict, user=Depends(require_user)):
     uid = user["id"]

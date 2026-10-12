@@ -346,7 +346,9 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                     account["_stream_error"] = err[:300]
                     try:
                         from . import pool as _pool
-                        _pool.note_error(account["id"], _pool.classify(err_status, err))
+                        _pool.note_error(account["id"], _pool.classify(err_status, err),
+                                         platform=account.get("platform", ""),
+                                         user_id=account.get("user_id", ""))
                     except Exception:
                         pass
                     yield (f'event: error\ndata: {json.dumps({"error": {"message": err}}, ensure_ascii=False)}\n\n')

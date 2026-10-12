@@ -572,7 +572,9 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                     from . import pool as _pool
                     kind = _pool.classify(200, json.dumps({"code": code, "message": msg},
                                                           ensure_ascii=False))
-                    _pool.note_error(account["id"], kind)
+                    _pool.note_error(account["id"], kind,
+                                     platform=account.get("platform", ""),
+                                     user_id=account.get("user_id", ""))
                 except Exception:
                     pass
                 account["_stream_error"] = msg
