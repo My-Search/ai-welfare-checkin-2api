@@ -21,6 +21,7 @@ import uuid
 from .. import runtime_settings
 from . import wb_webagent
 from .base import BaseClient, PlatformError, http_request
+from .credit_parse import upstream_hint
 from .workbuddy import (build_credit_resource_body, normalize_model_list,
                         parse_credits_text)
 
@@ -345,8 +346,13 @@ class WorkBuddyIntlClient(BaseClient):
         status = resp.get("_status")
         code = resp.get("code")
         if (status is not None and status >= 400) or code not in (0, 200, None):
+            # 已知业务码（如 14017 试用版未激活）给可读原因，其余保留原始片段供排查
+            hint = upstream_hint(resp)
+            head = f"HTTP {status or code}"
+            if hint:
+                raise PlatformError(f"{hint}（{head}）")
             raise PlatformError(
-                f"HTTP {status or code}: {json.dumps(resp, ensure_ascii=False)[:120]}")
+                f"{head}: {json.dumps(resp, ensure_ascii=False)[:120]}")
 
     def _web_conversation_create(self) -> str:
         body = {

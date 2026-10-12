@@ -281,8 +281,26 @@ def _merge_tool_call(store: dict, delta: dict) -> None:
         cur["function"]["arguments"] += fn["arguments"]
 
 
+def _error_body(raw: str) -> str:
+    """给已知上游业务码补一句可读原因，客户端看到的就不再是裸 JSON。
+
+    如国际版新账号未激活试用时回 429 / code 14017——把原因直接写进错误里，
+    比让用户对着 ``{"error":{"data":{"code":14017...}}}`` 猜要好。
+    """
+    text = (raw or "").strip()
+    if not text.startswith("{"):
+        return raw
+    try:
+        from ...clients.credit_parse import upstream_hint
+        payload = json.loads(text)
+        hint = upstream_hint(payload) if isinstance(payload, dict) else ""
+    except Exception:
+        hint = ""
+    return f"{hint}｜{raw}" if hint else raw
+
+
 class UpstreamError(Exception):
     def __init__(self, status: int, body: str):
         self.status = status
-        self.body = body
-        super().__init__(f"upstream {status}: {body[:200]}")
+        self.body = _error_body(body)
+        super().__init__(f"upstream {status}: {self.body[:200]}")

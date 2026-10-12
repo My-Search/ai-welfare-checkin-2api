@@ -240,6 +240,92 @@ def merge_segments(segs):
     return _sort_segments(list(merged.values()))
 
 
+#: 上游业务码 → 可读原因。这些码在**额度**与**对话**接口上都会出现，故放在共用层。
+UPSTREAM_HINTS = {
+    # 国际版新账号：试用版未激活时，对话接口回 429 且额度接口查不到权益包。
+    # 激活发生在官方侧（官方客户端/网页端完成登录与开通），三方接口没有对应的
+    # 激活端点——参考实现 wb-proxy 同样没有处理，所以这里只能如实告知用户。
+    14017: "试用版尚未激活：请先用官方客户端或网页端登录该账号一次，"
+           "开通试用后再刷新额度",
+}
+
+#: 错误信封的常见层级。**不做全量递归下钻**——`dig` 会误命中 Accounts 等对象里
+#: 的同名键（如某个包里恰好有 ``code`` 字段），把正常响应判成错误。
+_ENVELOPE_PATHS = ((), ("data",), ("error",), ("error", "data"), ("data", "error"))
+
+
+def _envelope_get(payload, key: str):
+    for path in _ENVELOPE_PATHS:
+        node = payload
+        for k in path:
+            node = node.get(k) if isinstance(node, dict) else None
+            if node is None:
+                break
+        if isinstance(node, dict):
+            val = node.get(key)
+            if val not in (None, ""):
+                return val
+    return None
+
+
+def _code_num(payload) -> int | None:
+    try:
+        return int(_envelope_get(payload, "code"))
+    except (TypeError, ValueError):
+        return None
+
+
+def upstream_hint(payload) -> str:
+    """已知上游业务码对应的可读原因；不认识返回空串。"""
+    if not isinstance(payload, dict):
+        return ""
+    num = _code_num(payload)
+    if num in UPSTREAM_HINTS:
+        return UPSTREAM_HINTS[num]
+    msg = _envelope_get(payload, "msg") or _envelope_get(payload, "message") or ""
+    if isinstance(msg, str) and "trial version is not yet" in msg.lower():
+        return UPSTREAM_HINTS[14017]
+    return ""
+
+
+def wb_error_hint(payload) -> str:
+    """WorkBuddy 额度响应「取不到 Accounts」时的失败原因；无法判定为错误则返回空串。
+
+    严格区分两种「没有 Accounts」：
+      - 上游正常回了空权益包（无错误字段、业务码 0/200）→ 空串 = 真的是 0 额度；
+      - 上游报错（非 2xx / error 信封 / 非零业务码）→ 可读原因，绝不当成成功。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    hint = upstream_hint(payload)
+    if hint:
+        return hint
+
+    detail = _envelope_get(payload, "msg") or _envelope_get(payload, "message") or ""
+    if not isinstance(detail, str):
+        detail = ""
+    detail = detail.strip()
+    err_field = payload.get("error")
+    has_error = bool(err_field) and isinstance(err_field, (dict, str))
+    if not detail and has_error:
+        detail = str(err_field)[:120]
+
+    status = payload.get("_status")
+    try:
+        status_num = int(status)
+    except (TypeError, ValueError):
+        status_num = None
+    if status_num is not None and status_num >= 400:
+        return f"上游返回 HTTP {status_num}" + (f"：{detail}" if detail else "")
+
+    code = _envelope_get(payload, "code")
+    code_num = _code_num(payload)
+    if has_error or (code_num is not None and code_num not in (0, 200)):
+        shown = code if code is not None else "?"
+        return f"上游返回错误 code={shown}" + (f"：{detail}" if detail else "")
+    return ""
+
+
 def _wb_accounts(payload) -> tuple[list, dict]:
     """从 WorkBuddy 响应中取出 Accounts 列表与可能的 TotalDosage 所在 data。"""
     for path in (("data", "Response", "Data"),
@@ -265,13 +351,18 @@ def _wb_accounts(payload) -> tuple[list, dict]:
 
 
 def parse_workbuddy(payload) -> dict:
-    """解析个人版 ``get-user-resource`` 响应。"""
+    """解析个人版 ``get-user-resource`` 响应（国内版 / 国际版同构）。"""
     if not isinstance(payload, dict):
         return error_result("响应格式异常")
-    if payload.get("code") not in (0, None) and not dig(payload, ["Accounts", "accounts"]):
-        return error_result(payload.get("msg") or payload.get("message") or "额度接口返回错误")
 
     accounts, node = _wb_accounts(payload)
+    if not accounts:
+        # 取不到 Accounts 时必须区分「确实没有权益包」与「上游报错」：
+        # 后者若当成功处理，界面会显示「剩余 0」——真实原因被吞掉，用户只会觉得
+        # 「余额查不出来」。国际版未激活试用时上游回的就是错误信封（code 14017）。
+        hint = wb_error_hint(payload)
+        if hint:
+            return error_result(hint)
 
     credits = 0.0
     for a in accounts:
