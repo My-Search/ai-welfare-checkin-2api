@@ -1,11 +1,14 @@
-"""WorkBuddy（腾讯 CodeBuddy 国内版）→ OpenAI 兼容反代。
+"""WorkBuddy（腾讯 CodeBuddy 国内版 / 国际版）→ OpenAI 兼容反代。
 
-上游 ``POST https://copilot.tencent.com/v2/chat/completions`` 本身就是 OpenAI
-兼容格式（GLM/Kimi/MiniMax/DeepSeek 统一网关），因此只需：
+上游 ``POST /v2/chat/completions`` 本身就是 OpenAI 兼容格式（GLM/Kimi/MiniMax/
+DeepSeek 统一网关），因此只需：
 - **强制 stream=True**（上游拒绝非流式：HTTP 400 / code 11101），非流式由本地聚合；
 - 中性化 agent system prompt（腾讯内容过滤会拦截 "You are Claude Code..." 类提示）；
 - 推理参数：``none/off`` 删除，显式要求时补 ``reasoning_summary:"auto"``；
 - SSE 透传清洗（删除空 ``tool_calls: []``、补 ``object/created``、确保 ``[DONE]``）。
+
+**双区域**：国内版走 ``copilot.tencent.com``，国际版走 ``www.workbuddy.ai``
+（同一套协议、不同主机与身份头），由 ``_endpoint()`` 按账号平台选择。
 
 参考：9router open-sse/executors/codebuddy-cn.js
 """
@@ -19,6 +22,7 @@ import httpx
 from . import http
 
 CHAT_URL = "https://copilot.tencent.com/v2/chat/completions"
+INTL_CHAT_URL = "https://www.workbuddy.ai/v2/chat/completions"
 
 CHAT_HEADERS = {
     "User-Agent": "CLI/2.108.1 CodeBuddy/2.108.1",
@@ -30,7 +34,30 @@ CHAT_HEADERS = {
     "Content-Type": "application/json",
 }
 
+
+def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
+    """按账号平台返回 (上游 URL, 请求头)。
+
+    国际版的身份头必须带设备指纹（X-Machine-ID / X-Session-ID，由 UID 稳定派生）
+    与 ``X-Domain``，否则上游按「非法客户端」拒绝；国内版沿用原样头不动。
+    """
+    if account.get("platform") == "workbuddy-intl":
+        from ...clients.workbuddy_intl import chat_headers
+        cred = dict(account.get("_cred") or {})
+        cred["accessToken"] = access_token
+        headers = chat_headers(cred)
+        headers["Accept"] = "text/event-stream"
+        return INTL_CHAT_URL, headers
+
+    headers = dict(CHAT_HEADERS)
+    headers["Authorization"] = f"Bearer {access_token}"
+    headers["Accept"] = "text/event-stream"
+    return CHAT_URL, headers
+
 NEUTRAL_PROMPT = "You are a helpful AI assistant that helps with software engineering tasks."
+# 国际版上游要求首条必须是 system 时补的提示（对齐参考实现的 DEFAULT_SYSTEM_PROMPT）
+DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
+INTL_PLATFORM = "workbuddy-intl"
 # 9router 的 agent 特征正则（原样移植）：命中即替换为中性提示，规避内容过滤。
 _AGENT_PATTERN = re.compile(
     r"you are claude code|claude.?code.+official.+cli|anthropic.+official.+cli"
@@ -51,8 +78,13 @@ def _flatten(content) -> str:
     return ""
 
 
-def prepare_body(body: dict) -> dict:
-    """改写 OpenAI 请求体以适配 CodeBuddy 上游。"""
+def prepare_body(body: dict, platform: str = "workbuddy") -> dict:
+    """改写 OpenAI 请求体以适配 CodeBuddy 上游。
+
+    ``platform`` 只影响「是否补首条 system」：国际版上游**强制要求**首条是
+    system，否则 HTTP 400 ``code 11-128 first message is not system prompt``
+    （实测 deepseek-v4.1-flash / hy3 等均如此）。国内版无此要求，保持原样。
+    """
     out = json.loads(json.dumps(body))  # 深拷贝，避免污染调用方
     out["stream"] = True  # 上游仅接受流式
 
@@ -69,6 +101,13 @@ def prepare_body(body: dict) -> dict:
                 repl = ([{"type": "text", "text": NEUTRAL_PROMPT}]
                         if isinstance(msg.get("content"), list) else NEUTRAL_PROMPT)
                 msg["content"] = repl
+
+    # 国际版：首条不是 system 就补一条（对齐参考实现的 build_upstream_body）。
+    # 放在中性化之后，保证补进去的是中性提示。
+    if platform == INTL_PLATFORM and isinstance(messages, list):
+        first = messages[0] if messages else None
+        if not (isinstance(first, dict) and first.get("role") == "system"):
+            out["messages"] = [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}] + messages
 
     # 推理参数：仅当客户端显式要求时带 reasoning_effort + reasoning_summary
     eff = out.get("reasoning_effort")
@@ -87,14 +126,12 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     上游可能用 HTTP 200 的 SSE 帧下发业务错误（如 14018 额度用尽）。未输出内容
     前抛 ``UpstreamError`` 交给上层换号/冷却；已输出内容后透传错误帧 + [DONE]。
     """
-    payload = prepare_body(body)
-    headers = dict(CHAT_HEADERS)
-    headers["Authorization"] = f"Bearer {access_token}"
-    headers["Accept"] = "text/event-stream"
+    payload = prepare_body(body, account.get("platform") or "")
+    url, headers = _endpoint(account, access_token)
 
     emitted = False  # 是否已输出过有效内容（决定错误能否换号重试）
     client = http.get_client()
-    async with client.stream("POST", CHAT_URL, json=payload, headers=headers,
+    async with client.stream("POST", url, json=payload, headers=headers,
                              timeout=http.STREAM_TIMEOUT) as resp:
         if resp.status_code >= 400:
             raw = (await resp.aread()).decode("utf-8", errors="replace")
@@ -175,10 +212,8 @@ def _clean_chunk(chunk: dict) -> None:
 
 async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     """非流式：聚合上游 SSE 为单个 chat.completion。"""
-    payload = prepare_body(body)
-    headers = dict(CHAT_HEADERS)
-    headers["Authorization"] = f"Bearer {access_token}"
-    headers["Accept"] = "text/event-stream"
+    payload = prepare_body(body, account.get("platform") or "")
+    url, headers = _endpoint(account, access_token)
 
     client = http.get_client()
     content: list[str] = []
@@ -187,7 +222,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     finish_reason = "stop"
     usage = None
     model = payload.get("model") or ""
-    async with client.stream("POST", CHAT_URL, json=payload, headers=headers,
+    async with client.stream("POST", url, json=payload, headers=headers,
                              timeout=http.STREAM_TIMEOUT) as resp:
         if resp.status_code >= 400:
             raw = (await resp.aread()).decode("utf-8", errors="replace")

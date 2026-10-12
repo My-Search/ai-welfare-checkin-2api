@@ -40,6 +40,8 @@ _verify_judge/
 
 # AI 助手工作区（本地记忆/日志，非项目产物）
 .workbuddy-ai/
+# ZCode 助手工作区（agent 定义 / memory / session 上下文）
+.agentswork/
 
 # 应急备份 / 探针临时目录（含明文凭证，禁止入库）
 _revoke_bak/

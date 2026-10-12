@@ -29,7 +29,8 @@ class ProxyError(Exception):
         super().__init__(message)
 
 
-MODULES = {"workbuddy": codebuddy, "trae": trae_solo,
+MODULES = {"workbuddy": codebuddy, "workbuddy-intl": codebuddy,
+           "trae": trae_solo,
            "qoder": qoder_chat, "zcode": zcode_chat, "opencode-zen": zen_chat}
 
 

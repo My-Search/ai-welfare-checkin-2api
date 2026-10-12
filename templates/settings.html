@@ -86,6 +86,45 @@
 </div>
 {% endif %}
 
+{% if user['is_admin'] %}
+<div class="card settings-card">
+  <h3>{{ icon('server') }} WorkBuddy 国际版（全局设置）</h3>
+  <p class="muted">
+    仅管理员可改，改完<strong>立即生效、无需重启</strong>。这些值影响<strong>所有用户</strong>：
+    后台「每日活跃」用哪个模型、反代不带模型名时落到哪个模型。<br>
+    ⚠️ 两个模型都应保持<strong>免费档</strong>（上游标 <code>x0.00</code>）——账号额度耗尽后
+    只有免费档还能调通，换成收费模型会让没额度的账号连每日活跃都跑不动。<br>
+    留空并保存 = 该值回到默认；也可以直接点「恢复默认值」把四项一起复位。
+  </p>
+  <div class="settings-row">
+    <label class="field-label" for="wbintl-daily-model">每日活跃模型</label>
+    <input id="wbintl-daily-model" class="input" list="wbintl-model-list"
+           maxlength="64" autocomplete="off" style="max-width:260px">
+  </div>
+  <div class="settings-row">
+    <label class="field-label" for="wbintl-default-model">反代默认模型</label>
+    <input id="wbintl-default-model" class="input" list="wbintl-model-list"
+           maxlength="64" autocomplete="off" style="max-width:260px">
+  </div>
+  <datalist id="wbintl-model-list"></datalist>
+  <div class="settings-row">
+    <label class="checkbox-inline muted" title="关掉后只发一条桌面身分对话，不会计入官方每日活跃奖励">
+      <input type="checkbox" id="wbintl-daily-web"> 每日活跃走网页端云会话（只有真跑完才计入官方活跃奖励）
+    </label>
+  </div>
+  <div class="settings-row">
+    <label class="field-label" for="wbintl-web-timeout">网页会话等待上限（秒）</label>
+    <input id="wbintl-web-timeout" class="input" type="number" min="10" max="600"
+           style="max-width:120px">
+  </div>
+  <div class="settings-row">
+    <button class="btn btn-primary" id="wbintl-save" onclick="WbIntl.save()">{{ icon('check-circle') }} 保存国际版设置</button>
+    <button class="btn btn-ghost" onclick="WbIntl.reset()">{{ icon('refresh') }} 恢复默认值</button>
+    <span class="muted" id="wbintl-status"></span>
+  </div>
+</div>
+{% endif %}
+
 <div class="card settings-card">
   <h3>{{ icon('database') }} 数据导入 / 导出</h3>
   <p class="muted">

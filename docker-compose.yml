@@ -57,6 +57,13 @@ services:
       # 流式请求空闲读超时（秒）：只限制两个数据块之间的等待，不限制整条流时长；
       # 上游返回 200 后静默时按此中断，避免请求永久挂起（0 表示不限制）
       PROXY_STREAM_IDLE_TIMEOUT: "180"
+      # WorkBuddy 国际版的运行参数（每日活跃模型 / 反代默认模型 / 网页通道开关 /
+      # 等待上限）**在「设置」页由管理员改**，存 meta 表、改完立即生效、无需重启，
+      # 正常不需要在这里配。下面两个只是「面板未覆盖时」的首次默认值。
+      # 注意两个模型都应保持上游免费档（credits x0.00）：账号额度耗尽后只有
+      # 免费档还能调通，换成收费模型会让没额度的账号连每日活跃都跑不动。
+      # WBINTL_DAILY_MODEL: "deepseek-v4.1-flash"
+      # WBINTL_DEFAULT_MODEL: "deepseek-v4.1-flash"
     volumes:
       # SQLite 数据库、自动生成的 SECRET_KEY 都在这里，务必持久化
       - ./data:/app/data

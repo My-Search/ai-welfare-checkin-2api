@@ -12,6 +12,7 @@
   --err: #dc2626;
   --gold: #d4a017;
   --workbuddy: #0f6bff;
+  --workbuddy-intl: #0dbd8b;  /* 国际版：青绿，与国内版品牌蓝区分（同品牌不同区域） */
   --trae: #c93c3c;
   --qoder: #7c3aed;
   --zcode: #4d8bff;
@@ -139,8 +140,9 @@ a { color: var(--primary); text-decoration: none; }
 .btn-danger-ghost { background: #fdecec; color: var(--err); }
 .btn-danger-ghost:hover { background: #fbdcdc; }
 .btn-sm { padding: 5px 10px; font-size: 12.5px; }
-.btn-workbuddy, .btn-trae, .btn-qoder, .btn-zcode { color: #fff; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.btn-workbuddy, .btn-workbuddy-intl, .btn-trae, .btn-qoder, .btn-zcode { color: #fff; flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .btn-workbuddy { background: var(--workbuddy); }
+.btn-workbuddy-intl { background: var(--workbuddy-intl); }
 .btn-trae { background: var(--trae); }
 .btn-qoder { background: var(--qoder); }
 .btn-zcode { background: var(--zcode); }
@@ -189,6 +191,7 @@ img.platform-icon { display: block; object-fit: cover; }
 /* 字形型平台 logo（WorkBuddy 统计块同款字形）：品牌蓝实心渲染，铺满整块 */
 .platform-icon .icon { width: 100%; height: 100%; }
 .platform-icon.workbuddy { color: var(--workbuddy); }
+.platform-icon.workbuddy-intl { color: var(--workbuddy-intl); }
 .platform-icon.qoder { color: var(--qoder); }
 .platform-icon.zcode { color: var(--zcode); }
 .platform-icon.group { background: #8b93a7; color: #fff; }
@@ -281,6 +284,8 @@ img.platform-icon { display: block; object-fit: cover; }
 .stat-bg img { display: block; width: 100%; height: 100%; }
 .stat-total .stat-bg { color: var(--warn); }
 .stat-workbuddy .stat-bg { color: var(--workbuddy); }
+.stat-workbuddy-intl .stat-bg { color: var(--workbuddy-intl); }
+.stat-workbuddy-intl .quota-stat-label .icon { color: var(--workbuddy-intl); }
 .stat-trae .stat-bg { color: #2ccf7a; }  /* Trae 图标原色（品牌绿） */
 .stat-trae .quota-stat-label .icon { color: #2ccf7a; }  /* Trae 实心 logo 用品牌绿，避免默认主题蓝走样 */
 /* Qoder 统计块右侧水印也用浅色 logo 文件（与标题同款字形），不用内联紫色字形 */
@@ -430,6 +435,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .table tr:last-child td { border-bottom: none; }
 .tag { border-radius: 10px; padding: 2px 9px; font-size: 12px; }
 .tag.workbuddy { background: #e8f0ff; color: var(--workbuddy); }
+.tag.workbuddy-intl { background: #e2f7f0; color: #0b8f6b; }  /* 国际版：青绿，与国内版蓝同族不同色 */
 .tag.trae { background: #f3e8ff; color: #9333ea; }  /* 偏品红的深紫，与 WorkBuddy 蓝拉开色相距离，也避开红/绿/黄状态色 */
 .tag.qoder { background: #ede9fe; color: #6d28d9; }  /* Qoder：靛紫，与 Trae 品红紫拉开明度 */
 .tag.zcode { background: #e6efff; color: #2563eb; }  /* ZCode：品牌蓝偏深，与 WorkBuddy 蓝区分明度 */

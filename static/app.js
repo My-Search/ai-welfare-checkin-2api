@@ -1,9 +1,17 @@
 /* AI福利自动签到系统 前端逻辑 */
-const PLATFORM_LABEL = { workbuddy: "WorkBuddy", trae: "Trae", qoder: "Qoder", zcode: "ZCode", "opencode-zen": "OpenCode Zen" };
+const PLATFORM_LABEL = { workbuddy: "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版", trae: "Trae", qoder: "Qoder", zcode: "ZCode", "opencode-zen": "OpenCode Zen" };
 /* 分组根目录 / 额度统计等处的平台展示顺序。
    opencode-zen 是无账号平台（免费层按指纹校验，不能添加账号），
    故刻意不进本列表——避免出现「OpenCode Zen 根目录」和添加账号入口。 */
-const PLATFORM_ORDER = ["workbuddy", "trae", "qoder", "zcode"];
+const PLATFORM_ORDER = ["workbuddy", "workbuddy-intl", "trae", "qoder", "zcode"];
+/* 备注名前缀：与展示名分开——「WorkBuddy 国际版」当备注前缀太长，用 WorkBuddy-Intl。
+   未列出的平台沿用展示名。 */
+const PLATFORM_NAME_PREFIX = { "workbuddy-intl": "WorkBuddy-Intl" };
+
+/** 平台的备注名前缀（「添加账号」输入框默认值 / 前缀替换用） */
+function platformNamePrefix(platform) {
+  return PLATFORM_NAME_PREFIX[platform] || PLATFORM_LABEL[platform] || platform || "";
+}
 
 /** 静态资源 URL 带版本号破缓存（window.STATIC_VER 由模板注入；缺省则原样返回） */
 function logoUrl(path, key) {
@@ -30,6 +38,8 @@ const STAT_LOGO = {
 };
 const PLATFORM_GLYPH = {
   workbuddy: "stat-workbuddy",
+  /* 国际版与国内版同一品牌字形，靠 CSS 里的品牌色区分（国际版用青绿） */
+  "workbuddy-intl": "stat-workbuddy",
 };
 
 /* ---------- 内联 SVG 图标 ---------- */
@@ -407,15 +417,20 @@ function applyAccountStatus(node, cls, text) {
 
 /** 账号行「签到状态」文案 → 徽章配色类。
     ZCode 语义特殊（见 renderAccount）；其它平台沿用 ok/fail。 */
-function statusClassFor(platform, status) {
+/* 签到状态配色。
+   优先用后端落库的**真实布尔** last_ok——文案是各平台自己写的（「今日已签到」
+   「每日活跃完成（网页通道 1 段输出）」…），靠关键字猜必然漏，漏了就误报红色。
+   仅旧数据（last_ok 为 NULL）才退回文案判定，保持历史行为。 */
+function statusClassFor(platform, status, ok) {
   const s = status || "";
-  if (platform === "zcode") {
-    if (s.includes("失败") || s.includes("失效") || s.includes("异常")) return "fail";
-    if (s.includes("发现") && s.includes("可领")) return "claimable";   // 有福利待领：绿底金字
-    return "ok";
-  }
-  if (s.includes("成功") || s.includes("已签") || s.includes("已领")) return "ok";
-  return "fail";
+  // ZCode「发现可领」是待办态（绿底金字）：既不是成功也不是失败，先于 ok 判定
+  if (platform === "zcode" && s.includes("发现") && s.includes("可领")) return "claimable";
+  // 真布尔或 SQLite 的 0/1 都算权威结果（后端已按 enabled 的约定转布尔，这里再兜一层）
+  if (typeof ok === "boolean" || ok === 0 || ok === 1) return ok ? "ok" : "fail";
+  if (s.includes("失败") || s.includes("失效") || s.includes("异常")) return "fail";
+  if (platform === "zcode") return "ok";
+  return (s.includes("成功") || s.includes("已签") || s.includes("已领")
+          || s.includes("完成")) ? "ok" : "fail";
 }
 
 /* ---------- 树 ---------- */
@@ -495,7 +510,7 @@ const Tree = {
     // 停用只影响反代（反代徽章显示「已停用」），签到状态照常展示
     let stCls, stText;
     if (!fullStatus) { stCls = "warn"; stText = "未签到"; }
-    else { stCls = statusClassFor(a.platform, fullStatus); stText = fullStatus; }
+    else { stCls = statusClassFor(a.platform, fullStatus, a.last_ok); stText = fullStatus; }
     const stHtml = `<span class="account-status ${stCls}" data-status="${esc(stText)}" title="${esc(stText)}">${esc(stText)}</span>`;
     // 反代状态：与 API 反代页账号池同源；桌面端行内显示短徽章，完整原因/剩余时间在悬浮提示与展开面板
     const ps = proxyStateOf(a);
@@ -764,7 +779,8 @@ const Tree = {
         if (res.checking) continue;           // 仍在执行
         if (node && res.last_status) {
           const plat = node.dataset?.platform || "";
-          applyAccountStatus(node, statusClassFor(plat, res.last_status), res.last_status);
+          // 用接口返回的真实布尔 ok，不按文案关键字猜（ZCode/国际版文案不含关键字）
+          applyAccountStatus(node, statusClassFor(plat, res.last_status, res.ok), res.last_status);
           const t = node.querySelector("[data-last-checkin]");
           if (t && res.last_checkin_at) t.textContent = fmtDateTime(res.last_checkin_at);
           toast(res.ok ? "签到成功" : "签到未成功", res.ok ? "ok" : "");
@@ -805,6 +821,7 @@ const AuthFlow = {
     this.timer = null;
     this.stopped = true;   // 尚未开始轮询：stop() 尽早调用也不会漏掉定时器
     if (ctx.platform === "workbuddy") return this.startWorkbuddy();
+    if (ctx.platform === "workbuddy-intl") return this.startWorkbuddyIntl();
     if (ctx.platform === "qoder") return this.startQoder();
     if (ctx.platform === "zcode") return this.startZcode();
     return this.startTrae();
@@ -826,6 +843,24 @@ const AuthFlow = {
       flowId: res.flow_id,
     });
     this.poll(`/api/oauth/workbuddy/poll?flow_id=${res.flow_id}`, 3000);
+  },
+  async startWorkbuddyIntl() {
+    /* 国际版是独立上游（www.workbuddy.ai）：授权页、凭证都与国内版不通用，
+       登录时请确认打开的是 workbuddy.ai 而不是 codebuddy.cn。 */
+    const { accountId } = this.ctx;
+    const res = await api("/api/oauth/workbuddy-intl/start", {
+      method: "POST", body: { account_id: accountId || "" },
+    });
+    window.open(res.auth_url, "_blank");
+    this.ctx.onStarted?.({
+      authUrl: res.auth_url,
+      manual: false,
+      hint: "1. 已在新窗口打开 <b>workbuddy.ai</b> 国际版授权页面（若被拦截，点击下方链接）。<br>"
+        + "2. 用国际版账号完成登录，本窗口会自动检测并保存凭证。<br>"
+        + "3. 注意：国际版与国内版账号不通用，请勿在此页登录国内版账号。",
+      flowId: res.flow_id,
+    });
+    this.poll(`/api/oauth/workbuddy-intl/poll?flow_id=${res.flow_id}`, 3000);
   },
   async startQoder() {
     const { accountId } = this.ctx;
@@ -947,9 +982,12 @@ const AddModal = {
     const input = document.getElementById("add-name");
     if (!input) return;
     const cur = input.value.trim();
-    const newPrefix = `${PLATFORM_LABEL[platform]}-`;
+    const newPrefix = `${platformNamePrefix(platform)}-`;
     if (!cur) { input.value = newPrefix; return; }
-    const hit = Object.values(PLATFORM_LABEL).find((l) => cur.startsWith(`${l}-`));
+    // 长前缀优先匹配：「WorkBuddy-Intl-主号」不能被「WorkBuddy-」先截走
+    const hit = Object.keys(PLATFORM_LABEL).map(platformNamePrefix)
+      .sort((a, b) => b.length - a.length)
+      .find((l) => cur.startsWith(`${l}-`));
     if (hit) input.value = newPrefix + cur.slice(hit.length + 1);
   },
   close() {
@@ -999,6 +1037,7 @@ const AddModal = {
     if (!btn || !label) return;
     if (platform) this.syncNamePrefix(platform);
     btn.classList.toggle("btn-workbuddy", !platform || platform === "workbuddy");
+    btn.classList.toggle("btn-workbuddy-intl", platform === "workbuddy-intl");
     btn.classList.toggle("btn-trae", platform === "trae");
     btn.classList.toggle("btn-qoder", platform === "qoder");
     btn.classList.toggle("btn-zcode", platform === "zcode");
@@ -1144,6 +1183,8 @@ const ReauthModal = {
       ? "将打开 Qoder 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
       : a.platform === "zcode"
       ? "将打开 ZCode 授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。授权同时会重新兑换 API Key。"
+      : a.platform === "workbuddy-intl"
+      ? "将打开 <b>workbuddy.ai</b> 国际版授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。<br>注意：国际版与国内版账号不通用，请勿在此页登录国内版账号。"
       : "将打开腾讯授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。";
     tip.hidden = false;
     document.getElementById("reauth-link-row").hidden = true;
@@ -2171,6 +2212,11 @@ const Quota = {
         <div class="quota-stat-label">${svgIcon("stat-workbuddy")} WorkBuddy</div>
         <div class="quota-stat-value">${fmtCredits(s.workbuddy)}</div>
       </div>
+      <div class="quota-stat stat-workbuddy-intl">
+        <div class="stat-bg">${svgIcon("stat-workbuddy")}</div>
+        <div class="quota-stat-label">${svgIcon("stat-workbuddy")} WorkBuddy 国际版</div>
+        <div class="quota-stat-value">${fmtCredits(s.workbuddy_intl)}</div>
+      </div>
       <div class="quota-stat stat-trae">
         <div class="stat-bg">${svgIcon("stat-trae")}</div>
         <div class="quota-stat-label">${svgIcon("stat-trae")} Trae</div>
@@ -2519,6 +2565,78 @@ _logPage: 1,
   },
 };
 
+/* ---------- WorkBuddy 国际版全局设置（仅管理员可见/可改） ----------
+ * 值存在后端 meta 表，读取按请求实时生效——改完不用重启服务。
+ * 候选模型用 datalist 提示（来自后端缓存，不打网络），并标出免费档：
+ * 两个字段都应保持免费档，否则账号额度耗尽后连每日活跃都跑不动。 */
+const WbIntl = {
+  async load() {
+    if (!document.getElementById("wbintl-daily-model")) return;  // 非管理员页面没有这块
+    try {
+      this.apply(await api("/api/settings/wbintl"));
+    } catch (e) { /* 非管理员或网络抖动：静默，不影响设置页其它块 */ }
+  },
+  apply(res) {
+    if (!res) return;
+    document.getElementById("wbintl-daily-model").value = res.daily_model || "";
+    document.getElementById("wbintl-default-model").value = res.default_model || "";
+    document.getElementById("wbintl-daily-web").checked = !!res.daily_web;
+    document.getElementById("wbintl-web-timeout").value = res.web_turn_timeout ?? "";
+    this.renderModels(res.models || []);
+    this.renderStatus(res);
+  },
+  renderModels(models) {
+    const list = document.getElementById("wbintl-model-list");
+    if (!list) return;
+    list.innerHTML = models.map((m) => {
+      const rate = typeof m.rate === "number" ? `x${m.rate.toFixed(2)}` : "";
+      const tag = m.rate === 0 ? "免费档" : rate;
+      const label = [m.name ? `${m.id}（${m.name}）` : m.id, tag]
+        .filter(Boolean).join(" · ");
+      return `<option value="${esc(m.id)}">${esc(label)}</option>`;
+    }).join("");
+  },
+  // 哪些项还没被面板覆盖过（仍吃环境变量/内置默认），让管理员一眼看出当前来源
+  renderStatus(res) {
+    const el = document.getElementById("wbintl-status");
+    if (!el) return;
+    const ov = res.overridden || {};
+    const fromDefault = [];
+    if (!ov.daily_model) fromDefault.push("每日活跃模型");
+    if (!ov.default_model) fromDefault.push("反代默认模型");
+    if (!ov.daily_web) fromDefault.push("网页通道开关");
+    if (!ov.web_turn_timeout) fromDefault.push("等待上限");
+    el.textContent = fromDefault.length
+      ? `未覆盖项仍用环境变量/内置默认：${fromDefault.join("、")}`
+      : "四项均由面板设置";
+  },
+  payload() {
+    return {
+      wbintl_daily_model: document.getElementById("wbintl-daily-model").value.trim(),
+      wbintl_default_model: document.getElementById("wbintl-default-model").value.trim(),
+      wbintl_daily_web: document.getElementById("wbintl-daily-web").checked,
+      wbintl_web_turn_timeout: document.getElementById("wbintl-web-timeout").value.trim(),
+    };
+  },
+  async save() {
+    const btn = document.getElementById("wbintl-save");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/settings/wbintl", { method: "POST", body: this.payload() });
+      this.apply(res);
+      toast("国际版设置已保存并立即生效", "ok");
+    } catch (e) { toast(e.message, "err"); }
+    if (btn) btn.disabled = false;
+  },
+  async reset() {
+    if (!confirm("把国际版四项设置全部恢复为默认值？")) return;
+    try {
+      this.apply(await api("/api/settings/wbintl/reset", { method: "POST", body: {} }));
+      toast("已恢复默认值", "ok");
+    } catch (e) { toast(e.message, "err"); }
+  },
+};
+
 /* ---------- 页面初始化 ---------- */
 const Dashboard = {
   /** 账号管理页：并行加载账号树与顶部额度总览，随后自动查询缺失的额度。 */
@@ -2533,5 +2651,5 @@ document.addEventListener("DOMContentLoaded", () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { Settings.load(); Users.load(); }
+  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); }
 });

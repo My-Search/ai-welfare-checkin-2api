@@ -635,7 +635,8 @@ def parse_zcode(payload) -> dict:
 def parse(platform: str, payload, enterprise: bool = False) -> dict:
     if platform == "trae":
         return parse_trae(payload)
-    if platform == "workbuddy":
+    if platform in ("workbuddy", "workbuddy-intl"):
+        # 国际版与国内版的 get-user-resource 响应同构（data.Response.Data.Accounts）
         return parse_workbuddy_enterprise(payload) if enterprise else parse_workbuddy(payload)
     if platform == "qoder":
         return parse_qoder(payload)

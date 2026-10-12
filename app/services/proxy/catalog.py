@@ -6,8 +6,10 @@
 
 WorkBuddy / Trae 支持**动态拉取账号真实可用模型**，失败时回退静态表：
 
-- **WorkBuddy**：``GET copilot.tencent.com/v2/enterprises/personal/models``
+- **WorkBuddy（国内版）**：``GET copilot.tencent.com/v2/enterprises/personal/models``
   （Bearer 鉴权 + IDE 头），参考 CodeRelay-tools CLIProxyAPI。
+- **WorkBuddy（国际版）**：``GET www.workbuddy.ai/v2/enterprises/personal/models``
+  （同一路径，模型挂在 ``data.agents[].models`` 下）。
 - **Trae**：``POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param``，
   参考 trae2api internal/server/handler.go。
 
@@ -16,10 +18,11 @@ WorkBuddy / Trae 支持**动态拉取账号真实可用模型**，失败时回�
 import threading
 import time
 
-from ... import config
+from ... import config, runtime_settings
 from . import trae_solo
 
 WORKBUDDY = "workbuddy"
+WORKBUDDY_INTL = "workbuddy-intl"   # WorkBuddy 国际版（www.workbuddy.ai）
 TRAE = "trae"
 QODER = "qoder"
 ZCODE = "zcode"        # ZCode（zcode.z.ai）：Anthropic Messages 上游 + 验证码通道
@@ -30,6 +33,11 @@ PLATFORM_ALIASES = {
     "codebuddy": WORKBUDDY,
     "codebuddy-cn": WORKBUDDY,
     "cbcn": WORKBUDDY,
+    "workbuddy-intl": WORKBUDDY_INTL,
+    "workbuddy-ai": WORKBUDDY_INTL,
+    "codebuddy-ai": WORKBUDDY_INTL,
+    "wbintl": WORKBUDDY_INTL,
+    "wbi": WORKBUDDY_INTL,
     "trae": TRAE,
     "trae-work": TRAE,
     "qoder": QODER,
@@ -45,11 +53,12 @@ PLATFORM_ALIASES = {
     "opencode": ZEN,
 }
 
-PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", TRAE: "Trae", QODER: "Qoder",
+PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", WORKBUDDY_INTL: "WorkBuddy 国际版",
+                   TRAE: "Trae", QODER: "Qoder",
                    ZCODE: "ZCode", ZEN: "OpenCode Zen"}
 
 # 全部平台（/v1/models、目录快照、管理页遍历的唯一来源）
-ALL_PLATFORMS = (WORKBUDDY, TRAE, QODER, ZCODE, ZEN)
+ALL_PLATFORMS = (WORKBUDDY, WORKBUDDY_INTL, TRAE, QODER, ZCODE, ZEN)
 
 # WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
@@ -59,6 +68,33 @@ WORKBUDDY_MODELS = [
     "kimi-k2.7", "kimi-k2.6", "kimi-k3", "hy3", "hy4-preview",
     "glm-5.3", "glm-5.3-flash", "deepseek-v4-pro", "deepseek-v4.1-flash",
 ]
+
+# WorkBuddy 国际版静态兜底表。
+# 来源：wb-proxy 的 intl 目录（workbuddy.ai 桌面端模型快照的 UI 顺序子集）。
+# 注意与国际版的区域独占：gpt-* / gemini-* / grok-* 只在国际版可用，
+# deepseek-v4-pro / minimax-* 等只在（国内版）可用——两边用各自平台前缀区分。
+WORKBUDDY_INTL_MODELS = [
+    "deepseek-v4.1-flash", "hy4-preview-f", "hy3",
+    "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+    "gpt-5.5", "gpt-5.4", "gpt-5.3-codex", "grok-4.7", "gemini-3.5-flash",
+    "glm-5.3-flash", "glm-5.3", "glm-5.2",
+    "kimi-k3", "kimi-k2.8-preview", "kimi-k2.6",
+]
+
+# 国际版动态清单的清洗规则（参考实现 curate_remote_catalog 的同名集合）。
+# 上游窄端点（CLI 面向）会把桌面端的**档位别名**当模型下发（Auto/Fast/Balanced/
+# Primary/Deep），它们不是可长期依赖的模型身份，与补全通道、专线变体一并剔除。
+_INTL_ALIAS_MODELS = frozenset({
+    "default-model", "fast-model", "balanced-model", "primary-model",
+    "deep-model", "auto",
+})
+_INTL_NON_CHAT_PREFIXES = ("codewise-", "completion-")
+_INTL_NON_CHAT_SUFFIXES = ("-image-alpha", "-image-alpha-edit", "-taco-completion")
+_INTL_VARIANT_SUFFIXES = ("-sg", "-x")
+
+# 国际版默认模型：客户端传 ``auto`` / 不带模型名时用。取值可在「设置」页由管理员
+# 改（存 meta 表），环境变量 ``WBINTL_DEFAULT_MODEL`` 只是首次默认值/兜底——
+# 见 ``_default_model_for()``，**按请求实时读**，改完不用重启。
 
 # Trae SOLO 静态模型表（动态拉取失败时的兜底）。
 # 来源：trae2api internal/server/handler.go staticModels
@@ -101,11 +137,24 @@ from ...clients.zcode import constants as _zcode_constants  # noqa: E402
 ZCODE_MODELS = list(_zcode_constants.ZCODE_MODELS)
 ZCODE_DEFAULT_MODEL = _zcode_constants.ZCODE_DEFAULT_MODEL
 
-_STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, TRAE: TRAE_MODELS,
+_STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, WORKBUDDY_INTL: WORKBUDDY_INTL_MODELS,
+                  TRAE: TRAE_MODELS,
                   QODER: QODER_MODELS, ZCODE: ZCODE_MODELS, ZEN: ZEN_MODELS}
-_DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0], TRAE: TRAE_DEFAULT_MODEL,
+_DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0],
+                   TRAE: TRAE_DEFAULT_MODEL,
                    QODER: QODER_DEFAULT_MODEL, ZCODE: ZCODE_DEFAULT_MODEL,
                    ZEN: ZEN_DEFAULT_MODEL}
+
+
+def _default_model_for(platform: str) -> str:
+    """该平台的默认模型（客户端传 ``auto`` / 不带模型名时用）。
+
+    国际版走面板可改的运行期设置（按请求实时读，改完立即生效）；其余平台用
+    模块常量，与各自静态表保持同源。
+    """
+    if platform == WORKBUDDY_INTL:
+        return runtime_settings.wbintl_default_model()
+    return _DEFAULT_MODELS.get(platform, WORKBUDDY_MODELS[0])
 
 MODEL_CREATED = 1753600000
 
@@ -122,7 +171,7 @@ FAIL_COOLDOWN = 300
 # OpenCode Zen 无需账号：`_fetch_dynamic` 对它特判直调 zen_chat.fetch_models()
 # （GET /zen/v1/models 只需 UA），不走 pool.pick 选号。
 # Qoder 走账号池（cosy 签名 GET /model/list）。
-DYNAMIC_PLATFORMS = (WORKBUDDY, TRAE, QODER, ZCODE, ZEN)
+DYNAMIC_PLATFORMS = (WORKBUDDY, WORKBUDDY_INTL, TRAE, QODER, ZCODE, ZEN)
 
 _cache_lock = threading.Lock()
 # (user_id, platform) -> {"models": [...], "fetched": ts}
@@ -149,7 +198,7 @@ def resolve_model(model: str) -> tuple[str, str]:
         if mapped:
             platform, raw = mapped, rest.strip()
     if not raw or raw.lower() == "auto":
-        raw = _DEFAULT_MODELS.get(platform, WORKBUDDY_MODELS[0])
+        raw = _default_model_for(platform)
     return platform, raw
 
 
@@ -193,6 +242,57 @@ def _fetch_from_account(platform: str, account: dict, client) -> list[dict]:
         account["_cred"] = client.cred
         return _zc.fetch_models_sync(account, token)
     return client.fetch_models()
+
+
+def _curate_intl_models(models: list[dict]) -> list[dict]:
+    """清洗国际版动态清单：剔档位别名、补全通道与区域变体。"""
+    out = []
+    for m in models:
+        mid = str((m or {}).get("id") or "").strip()
+        if not mid or mid.lower() in _INTL_ALIAS_MODELS:
+            continue
+        low = mid.lower()
+        if low.startswith(_INTL_NON_CHAT_PREFIXES):
+            continue
+        if low.endswith(_INTL_NON_CHAT_SUFFIXES) or low.endswith(_INTL_VARIANT_SUFFIXES):
+            continue
+        out.append(m)
+    return out
+
+
+def _merge_intl_static(live: list[dict]) -> list[dict]:
+    """静态表打底 + live 元数据覆盖 + 追加 live 独有模型。
+
+    上游窄端点（CLI 面向）**会漏模型**：实测 18 条里没有 deepseek-v4.1-flash /
+    gpt-6-astra / grok-4.7 / kimi-k2.8-preview，而这些在桌面端目录里是有的
+    （参考实现同样靠静态表补齐）。所以「有 live 就完全不用静态表」是错的：
+    必须以静态表为底，live 拿到的倍率/窗口/名称逐字段覆盖，live 独有的新模型
+    再追加在后面——上游上新不发版也能进 /v1/models。
+    """
+    live_by_id: dict[str, dict] = {}
+    for m in live:
+        mid = str((m or {}).get("id") or "").strip()
+        if mid and mid not in live_by_id:
+            live_by_id[mid] = m
+    out = []
+    for mid in WORKBUDDY_INTL_MODELS:
+        entry = dict(live_by_id.get(mid) or {})
+        entry["id"] = mid          # live 缺该模型时只剩 id（名称留空由前端回落显示 ID）
+        out.append(entry)
+    seen = set(WORKBUDDY_INTL_MODELS)
+    for m in live:
+        mid = str((m or {}).get("id") or "").strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            out.append(m)
+    return out
+
+
+def _post_process_models(platform: str, models: list[dict]) -> list[dict]:
+    """按平台对动态清单做后处理（当前只有国际版需要清洗 + 静态表合并）。"""
+    if platform == WORKBUDDY_INTL:
+        return _merge_intl_static(_curate_intl_models(models))
+    return models
 
 
 def _fetch_dynamic(platform: str, user_id: str) -> tuple[list[dict], str]:
@@ -259,6 +359,8 @@ def dynamic_models(user_id: str, platform: str, force: bool = False) -> list[dic
             return []
 
     models, error = _fetch_dynamic(platform, user_id)
+    if models:
+        models = _post_process_models(platform, models)
 
     with _cache_lock:
         if models:
@@ -318,6 +420,12 @@ def _context_length_for(platform: str, model: dict) -> int:
             return int(val)
         if config.PROXY_WORKBUDDY_CONTEXT_LENGTH > 0:
             return config.PROXY_WORKBUDDY_CONTEXT_LENGTH
+    elif platform == WORKBUDDY_INTL:
+        val = model.get("max_input_tokens") or model.get("maxInputTokens")
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+        if config.PROXY_WORKBUDDY_INTL_CONTEXT_LENGTH > 0:
+            return config.PROXY_WORKBUDDY_INTL_CONTEXT_LENGTH
     elif platform == TRAE:
         cw = model.get("context_window_tokens")
         if isinstance(cw, dict):

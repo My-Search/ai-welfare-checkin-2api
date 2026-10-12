@@ -21,16 +21,24 @@ from datetime import datetime, timezone
 from .. import config, db
 from ..clients.base import user_id_from_jwt
 from ..clients.trae_device import new_device_fingerprint
+from ..clients.workbuddy_intl import CN_MARKERS as WB_CN_MARKERS
+from ..clients.workbuddy_intl import INTL_MARKERS as WB_INTL_MARKERS
 from ..core import backup_crypto
 
 # 平台 → 9router provider 名
-PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "trae": "trae",
+PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "workbuddy-intl": "codebuddy-ai",
+                        "trae": "trae",
                         "qoder": "qoder", "zcode": "zcode"}
 PROVIDER_TO_PLATFORM = {
     "codebuddy-cn": "workbuddy",
     "codebuddy": "workbuddy",
     "workbuddy": "workbuddy",
     "codebuddy_cn": "workbuddy",
+    "codebuddy-ai": "workbuddy-intl",
+    "codebuddy_ai": "workbuddy-intl",
+    "workbuddy-ai": "workbuddy-intl",
+    "workbuddy-intl": "workbuddy-intl",
+    "codebuddy-intl": "workbuddy-intl",
     "trae": "trae",
     "trae-cn": "trae",
     "trae_cn": "trae",
@@ -42,11 +50,12 @@ PROVIDER_TO_PLATFORM = {
     "zai": "zcode",
     "bigmodel": "zcode",
 }
-PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "trae": "Trae",
+PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版",
+                  "trae": "Trae",
                   "qoder": "Qoder", "zcode": "ZCode"}
 
 # 导入/导出支持的全部平台
-SUPPORTED_PLATFORMS = ("workbuddy", "trae", "qoder", "zcode")
+SUPPORTED_PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
 
 EXPORT_VERSION = 1
 
@@ -184,11 +193,17 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
             "apiKey": cred.get("apiKey", ""),
         }
         conn["wcCredentials"] = dict(cred)
-    else:  # workbuddy
+    else:  # workbuddy（国内版 / 国际版）
         conn["uid"] = uid
         conn["providerSpecificData"] = {
-            "domain": cred.get("domain", "codebuddy.cn"),
+            "domain": cred.get("domain") or (
+                "www.workbuddy.ai" if platform == "workbuddy-intl"
+                else "codebuddy.cn"),
         }
+        if platform == "workbuddy-intl":
+            # 国际版凭证带「当天是否已完成每日活跃」等本地状态，
+            # 走 wcCredentials 完整往返（9router 会忽略该扩展字段）
+            conn["wcCredentials"] = dict(cred)
     return conn
 
 
@@ -407,6 +422,34 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
     refresh = conn.get("refreshToken") or conn.get("refresh_token") or ""
     exp = _normalize_transfer(conn.get("expiresAt") or conn.get("expires_at"))
 
+    if platform == "workbuddy-intl":
+        # 本系统导出的包带完整凭证（wcCredentials）；裸包只有 accessToken，
+        # 按国际版默认 domain 补齐即可（刷新/额度都用得上）。
+        wc_cred = conn.get("wcCredentials")
+        if isinstance(wc_cred, dict) and wc_cred.get("accessToken"):
+            cred = dict(wc_cred)
+            uid = str(conn.get("wcUid") or cred.get("uid") or "")
+            cred["uid"] = uid
+            cred["domain"] = cred.get("domain") or "www.workbuddy.ai"
+            cred["realm"] = "intl"
+            return cred, uid
+        uid = str(conn.get("wcUid") or conn.get("uid") or "")
+        if not uid:
+            pl = _jwt_payload(access)
+            uid = str(pl.get("sub") or pl.get("userId") or "")
+        domain = conn.get("domain")
+        if not domain and isinstance(conn.get("providerSpecificData"), dict):
+            domain = conn["providerSpecificData"].get("domain")
+        cred = {
+            "uid": uid,
+            "accessToken": access,
+            "refreshToken": refresh,
+            "expiresAt": exp,
+            "domain": domain or "www.workbuddy.ai",
+            "realm": "intl",
+        }
+        return cred, uid
+
     if platform == "workbuddy":
         uid = str(conn.get("wcUid") or conn.get("uid") or "")
         if not uid:
@@ -485,6 +528,21 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
     return cred, uid
 
 
+def _looks_intl(cred: dict, token: str = "") -> bool:
+    """凭证是否属于 WorkBuddy 国际版（realm 字段 / domain / JWT iss）。"""
+    if str(cred.get("realm") or "").lower() == "intl":
+        return True
+    domain = str(cred.get("domain") or "")
+    if any(m in domain for m in WB_INTL_MARKERS):
+        return True
+    if any(m in domain for m in WB_CN_MARKERS):
+        return False
+    iss = str(_jwt_payload(token or cred.get("accessToken") or "").get("iss") or "")
+    if any(m in iss for m in WB_INTL_MARKERS):
+        return True
+    return False
+
+
 def _guess_platform(cred: dict, hint: str = "") -> str | None:
     """识别裸凭证属于哪个平台（含文件名提示）。"""
     token = cred.get("accessToken") or ""
@@ -497,6 +555,10 @@ def _guess_platform(cred: dict, hint: str = "") -> str | None:
     # trae 凭证固定含 userId/screenName/deviceId 字段（即使值为空）
     if "userId" in cred or "screenName" in cred or "deviceId" in cred:
         return "trae"
+    # WorkBuddy 双区域：domain / realm / JWT iss 指向国际版才算国际版，
+    # 否则按国内版（历史上所有裸包都是国内版）。
+    if _looks_intl(cred, token):
+        return "workbuddy-intl"
     # workbuddy 凭证固定含 uid/domain 字段
     if "uid" in cred or "domain" in cred:
         return "workbuddy"
@@ -504,6 +566,8 @@ def _guess_platform(cred: dict, hint: str = "") -> str | None:
     if isinstance(payload.get("data"), dict):
         return "trae"
     iss = str(payload.get("iss") or "")
+    if any(m in iss for m in WB_INTL_MARKERS):
+        return "workbuddy-intl"
     if "codebuddy" in iss or "copilot" in iss or payload.get("preferred_username"):
         return "workbuddy"
     if payload:
@@ -514,6 +578,10 @@ def _guess_platform(cred: dict, hint: str = "") -> str | None:
         return "qoder"
     if "trae" in low:
         return "trae"
+    # 国际版文件名提示（workbuddy-ai / codebuddy-ai / intl）要先于国内版判断
+    if "intl" in low or "workbuddy-ai" in low or "codebuddy-ai" in low \
+            or "workbuddy.ai" in low or "codebuddy.ai" in low:
+        return "workbuddy-intl"
     if "workbuddy" in low or "codebuddy" in low:
         return "workbuddy"
     if "zcode" in low or "zai" in low or "bigmodel" in low:
@@ -650,17 +718,22 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
         if platform not in SUPPORTED_PLATFORMS:
             imp.report.skip(cred.get("name") or cred.get("uid") or cred.get("userId"),
                             cred.get("provider"),
-                            "无法识别平台（请在文件名或内容中注明 workbuddy / trae / qoder）")
+                            "无法识别平台（请在文件名或内容中注明 workbuddy / "
+                            "workbuddy-intl / trae / qoder / zcode）")
             continue
-        if platform == "workbuddy":
+        if platform in ("workbuddy", "workbuddy-intl"):
             uid = str(cred.get("uid") or "")
             normalized = {
                 "uid": uid,
                 "accessToken": cred.get("accessToken", ""),
                 "refreshToken": cred.get("refreshToken", ""),
                 "expiresAt": _normalize_transfer(cred.get("expiresAt")),
-                "domain": cred.get("domain") or "codebuddy.cn",
+                "domain": cred.get("domain") or (
+                    "www.workbuddy.ai" if platform == "workbuddy-intl"
+                    else "codebuddy.cn"),
             }
+            if platform == "workbuddy-intl":
+                normalized["realm"] = "intl"
         else:
             uid = str(cred.get("userId") or "")
             normalized = {

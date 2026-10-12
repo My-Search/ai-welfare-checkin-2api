@@ -16,10 +16,10 @@ from ..services.proxy import pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "trae", "qoder", "zcode")
+PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
 
 # 历史脏数据里 uid 列被写成平台名本身（当年没有真实用户 ID），这类值不参与去重判定
-PLACEHOLDER_UIDS = ("workbuddy", "trae", "qoder", "zcode")
+PLACEHOLDER_UIDS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
 
 # 凭证中一定属于「本次授权结果」的字段：重新授权时整体替换这些键，
 # 其余历史字段（如企业 ID、设备指纹等）保留，避免授权后丢信息。
@@ -27,7 +27,8 @@ AUTH_CREDENTIAL_KEYS = ("accessToken", "refreshToken", "expiresAt", "domain",
                         "uid", "name", "email")
 
 # 各平台的主鉴权字段（校验凭证是否可用）：多数为 accessToken，Qoder 为 deviceToken。
-_TOKEN_FIELD = {"workbuddy": "accessToken", "trae": "accessToken",
+_TOKEN_FIELD = {"workbuddy": "accessToken", "workbuddy-intl": "accessToken",
+                "trae": "accessToken",
                 "qoder": "deviceToken", "zcode": "zcodejwttoken"}
 
 

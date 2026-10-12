@@ -4,7 +4,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
-from .. import config, db
+from .. import config, db, runtime_settings
 from ..core import auth
 from ..core.auth import require_user
 from ..services import checkin_service, scheduler
@@ -53,7 +53,9 @@ async def account_status(account_id: str, user=Depends(require_user)):
     st = str(a["last_status"] or "")
     last_ok = a.get("last_ok")
     if last_ok is None:
-        ok = any(k in st for k in ("成功", "已签到", "已领取"))
+        # 旧数据兜底：关键字只覆盖各平台常见成功文案，宁少勿错——
+        # 真正的判据是 last_ok，这里只为让历史行不至于全红。
+        ok = any(k in st for k in ("成功", "已签到", "已领取", "完成"))
     else:
         ok = bool(last_ok)
     return {
@@ -118,6 +120,51 @@ def _settings_payload(user_row, request=None) -> dict:
 @router.get("/settings")
 async def get_settings(request: Request, user=Depends(require_user)):
     return _settings_payload(db.get_user(user["id"]), request)
+
+
+# ---------------------------------------------------------------------------
+# WorkBuddy 国际版：全局运行期设置（**仅管理员**）
+# ---------------------------------------------------------------------------
+# 为什么不放在用户级设置里：这两个模型值影响的是「后台签到链路用哪个模型」与
+# 「反代不带模型名时落到哪个模型」，本身没有按用户不同的语义；而反代解析模型名
+# 时也拿不到（也不该依赖）请求方身份。故做成全局设置，存 meta 表。
+def _wbintl_models_hint(user_id: str) -> list[dict]:
+    """给设置页的候选模型（**只读缓存，不打网络**，避免打开设置页就发请求）。"""
+    from ..services.proxy import catalog
+    try:
+        info = catalog.model_entries(user_id, "workbuddy-intl")
+    except Exception:
+        return []
+    out = []
+    for m in info.get("models") or []:
+        item = {"id": m.get("id") or "", "name": m.get("name") or ""}
+        rate = m.get("rate")
+        if isinstance(rate, (int, float)):
+            item["rate"] = float(rate)
+        out.append(item)
+    return out
+
+
+@router.get("/settings/wbintl")
+async def get_wbintl_settings(user=Depends(auth.require_admin)):
+    return {**runtime_settings.wbintl_snapshot(),
+            "models": _wbintl_models_hint(user["id"])}
+
+
+@router.post("/settings/wbintl")
+async def save_wbintl_settings(body: dict, user=Depends(auth.require_admin)):
+    err = runtime_settings.validate_wbintl(body)
+    if err:
+        raise HTTPException(400, err)
+    runtime_settings.save_wbintl(body)
+    return {"ok": True, **runtime_settings.wbintl_snapshot()}
+
+
+@router.post("/settings/wbintl/reset")
+async def reset_wbintl_settings(user=Depends(auth.require_admin)):
+    """全部恢复默认（回到环境变量/内置默认值）。"""
+    runtime_settings.reset_wbintl()
+    return {"ok": True, **runtime_settings.wbintl_snapshot()}
 
 
 @router.post("/settings")

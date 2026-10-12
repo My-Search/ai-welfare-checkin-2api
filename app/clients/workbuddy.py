@@ -50,6 +50,45 @@ def parse_credits_multiplier(raw) -> float | None:
     return val if val >= 0 else None
 
 
+def normalize_model_list(raw_models: list) -> list[dict]:
+    """把上游模型数组归一成 ``[{"id","name","supports_images",...}, ...]``。
+
+    国内版与国际版的模型接口返回同一套字段（国际版多一层 ``agents[].models``
+    包裹，取数组的事由各自客户端做），清洗规则也一致，故在这里共用。
+    """
+    out, seen = [], set()
+    for m in raw_models:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "").strip()
+        if not mid:
+            continue
+        tags = [str(t).strip().lower() for t in (m.get("tags") or [])
+                if isinstance(t, (str, int, float))]
+        if any(t in NON_CHAT_TAGS for t in tags):
+            continue
+        for suffix in THINKING_SUFFIXES:
+            if mid.endswith(suffix) and len(mid) > len(suffix):
+                mid = mid[: -len(suffix)]
+                break
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        entry = {
+            "id": mid,
+            "name": str(m.get("name") or "").strip(),
+            "supports_images": bool(m.get("supportsImages")),
+            "max_input_tokens": m.get("maxInputTokens") or 0,
+            "max_output_tokens": m.get("maxOutputTokens") or 0,
+            "tags": [t for t in (m.get("tags") or []) if isinstance(t, str)],
+        }
+        mult = parse_credits_multiplier(m.get("credits"))
+        if mult is not None:
+            entry["rate"] = mult
+        out.append(entry)
+    return out
+
+
 def build_credit_resource_body(now: datetime | None = None) -> dict:
     """构造个人资源查询请求体（移植自 WorkDaddy credit-resource-queries.js）。
 
@@ -71,6 +110,21 @@ def build_credit_resource_body(now: datetime | None = None) -> dict:
         "PackageEndTimeRangeBegin": fmt(now),
         "PackageEndTimeRangeEnd": fmt(end),
     }
+
+
+def parse_credits_text(r: dict) -> str:
+    """从 ``get-user-resource`` 响应里取一个可读的积分文本（国内版/国际版同构）。"""
+    data = r.get("data") or {}
+    resp = data.get("Response") or {}
+    resp_data = resp.get("Data") or {}
+    total = resp_data.get("TotalDosage")
+    if total is not None:
+        return f"当前积分: {total}"
+    credits = (data.get("credits") or data.get("totalCredits")
+               or data.get("balance") or data.get("TotalCount"))
+    if credits is None:
+        return ""
+    return f"当前积分: {credits}"
 
 
 class WorkBuddyClient(BaseClient):
@@ -178,36 +232,7 @@ class WorkBuddyClient(BaseClient):
         if not isinstance(raw_models, list):
             raise PlatformError("模型接口响应缺少 data.models")
 
-        out, seen = [], set()
-        for m in raw_models:
-            if not isinstance(m, dict):
-                continue
-            mid = str(m.get("id") or "").strip()
-            if not mid:
-                continue
-            tags = [str(t).strip().lower() for t in (m.get("tags") or [])
-                    if isinstance(t, (str, int, float))]
-            if any(t in NON_CHAT_TAGS for t in tags):
-                continue
-            for suffix in THINKING_SUFFIXES:
-                if mid.endswith(suffix) and len(mid) > len(suffix):
-                    mid = mid[: -len(suffix)]
-                    break
-            if not mid or mid in seen:
-                continue
-            seen.add(mid)
-            entry = {
-                "id": mid,
-                "name": str(m.get("name") or "").strip(),
-                "supports_images": bool(m.get("supportsImages")),
-                "max_input_tokens": m.get("maxInputTokens") or 0,
-                "max_output_tokens": m.get("maxOutputTokens") or 0,
-                "tags": [t for t in (m.get("tags") or []) if isinstance(t, str)],
-            }
-            mult = parse_credits_multiplier(m.get("credits"))
-            if mult is not None:
-                entry["rate"] = mult
-            out.append(entry)
+        out = normalize_model_list(raw_models)
         if not out:
             raise PlatformError("模型接口返回空列表")
         return out
@@ -305,17 +330,7 @@ class WorkBuddyClient(BaseClient):
 
     @staticmethod
     def _parse_credits(r: dict) -> str:
-        data = r.get("data") or {}
-        resp = data.get("Response") or {}
-        resp_data = resp.get("Data") or {}
-        total = resp_data.get("TotalDosage")
-        if total is not None:
-            return f"当前积分: {total}"
-        credits = (data.get("credits") or data.get("totalCredits")
-                   or data.get("balance") or data.get("TotalCount"))
-        if credits is None:
-            return ""
-        return f"当前积分: {credits}"
+        return parse_credits_text(r)
 
     def to_cred(self) -> dict:
         out = {

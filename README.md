@@ -1,7 +1,8 @@
-# Web Auto Checkin — WorkBuddy / Trae / Qoder / ZCode 自动签到平台
+# Web Auto Checkin — WorkBuddy（国内版/国际版）/ Trae / Qoder / ZCode 自动签到平台
 
 参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**：在网页上完成
-WorkBuddy（腾讯 CodeBuddy 国内版）、Trae（字节 Trae Work 国内版）、Qoder（qoder.com.cn 国内版）、
+WorkBuddy（腾讯 CodeBuddy 国内版 `codebuddy.cn`、国际版 `workbuddy.ai`）、
+Trae（字节 Trae Work 国内版）、Qoder（qoder.com.cn 国内版）、
 ZCode（zcode.z.ai / z.ai 国际站）的 OAuth 授权添加、树状分组管理、手动/定时自动签到、
 活动福利领取与额度可视化。
 
@@ -14,15 +15,28 @@ ZCode（zcode.z.ai / z.ai 国际站）的 OAuth 授权添加、树状分组管�
 - **多用户数据隔离**：账号/分组/签到日志/签到时间/反代 Key/反代日志均按用户隔离，
   任何用户（含管理员）只能看到和操作自己的数据；管理员仅额外拥有「用户管理」权限
 - **OAuth 添加账号**：
-  - WorkBuddy：设备授权流程（服务端轮询腾讯 SSO 授权状态）
+  - WorkBuddy（国内版）：设备授权流程（服务端轮询腾讯 SSO 授权状态）
+  - WorkBuddy（国际版）：设备授权流程（服务端轮询 `www.workbuddy.ai/v2/plugin/auth/token`）
   - Trae：浏览器回调流程（trae.cn 登录后跳转回本服务，自动 ExchangeToken）
   - Qoder：设备授权流程（PKCE，服务端轮询 `deviceToken/poll`），也支持直接粘贴 PAT
   - ZCode：CLI 服务端中介流程（`oauth/cli/init` → 浏览器登录 → 服务端轮询 `cli/poll`），
     登录同时自动兑换 API Key（额度用尽时的回退通道）
-- **树状管理**：平台根（WorkBuddy / Trae / Qoder / ZCode）→ 任意层级分组 → 账号
+- **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除。**停用只表示不参与 API 反代**：
     定时/手动签到、token 续期、额度刷新都照常执行
+- **WorkBuddy 双区域独立**：国内版与国际版是**两套独立上游**（凭证、额度、模型都不通用），
+  在系统里是两个并列的平台根，各自授权、各自反代，不会互相串号
+- **WorkBuddy 国际版「签到」= 每日活跃对话**：国际版没有每日签到接口，福利是「每日活跃」
+  （官方口径 30/50 积分），且**只有真跑完一次网页端云 agent 会话**才计入。本系统按官方链路
+  完整驱动：桌面身分轻量对话 → 创建网页会话 → 接上沙箱（ACP over streamable HTTP，
+  `initialize`/`session/load`/`session/prompt`）→ 轮询到 `completed` 才算完成，当天只跑一次。
+- **国际版参数可在面板改（仅管理员）**：「设置 → WorkBuddy 国际版（全局设置）」里可改
+  **每日活跃模型**、**反代默认模型**、**是否走网页端会话**、**网页会话等待上限**，
+  存 meta 表、**改完立即生效无需重启**，候选模型带免费档标注。环境变量
+  `WBINTL_DAILY_MODEL` / `WBINTL_DEFAULT_MODEL` / `WBINTL_DAILY_WEB` /
+  `WBINTL_WEB_TURN_TIMEOUT` 只作**首次默认值**，面板设置优先
+
 - **ZCode「签到」= 发现并领取活动套餐**：ZCode 没有每日签到接口，福利是上游**不定时投放**的活动套餐。
   本系统把「签到」实现为「拉取可领计划 → 自动过阿里云无痕验证 → 逐个领取 → 汇报入账」，
   因此手动「全部签到」、定时调度、页面「立即领取全部」都会自动发现并领取（`1003 已领取` 视为幂等成功）。
@@ -59,12 +73,15 @@ ZCode（zcode.z.ai / z.ai 国际站）的 OAuth 授权添加、树状分组管�
 web-checkin/
 ├── app/
 │   ├── config.py              # 环境变量配置
+│   ├── runtime_settings.py    # 面板可改的全局运行期设置（存 meta 表；env 只是首次默认值）
 │   ├── db.py                  # SQLite 访问函数 + 版本账本迁移（init_db 执行 update.sql）
 │   ├── update.sql             # 数据库结构变更账本（-- VERSION:x.y.z 分块，改表只加块）
 │   ├── main.py                # FastAPI 装配
 │   ├── core/                  # 密码哈希/会话/SECRET_KEY
-│   ├── clients/               # WorkBuddy/Trae/Qoder/ZCode 客户端（签到/刷新/额度/设备指纹/PKCE）
+│   ├── clients/               # WorkBuddy(国内/国际)/Trae/Qoder/ZCode 客户端（签到/刷新/额度/设备指纹/PKCE）
 │   │   ├── credit_parse.py    # 额度响应解析（WorkBuddy / Trae / Qoder / ZCode 统一结构）
+│   │   ├── workbuddy_intl.py  # WorkBuddy 国际版（workbuddy.ai）协议：授权/刷新/额度/模型/每日活跃
+│   │   ├── wb_webagent.py     # 国际版每日活跃的网页会话驱动（ACP over streamable HTTP）
 │   │   ├── trae_device.py     # Trae 设备指纹确定性派生
 │   │   ├── qoder/             # Qoder cosy 签名协议（cosy/transport/fingerprint/oauth/region + baseprompt.json）
 │   │   └── zcode/             # ZCode 协议（constants/fingerprint/identity/oauth/billing + zcode_system.json）
@@ -94,7 +111,8 @@ docker compose up -d --build
 1. 首次访问显示「创建管理员账号」，设置用户名密码
 2. 管理员在「设置 → 用户管理」添加普通账号（系统不开放自主注册）
 3. 进入「账号管理」→「＋ 添加账号」
-4. 选择所属分组、填备注名，点击 **WorkBuddy 授权添加** / **Trae 授权添加**
+4. 选择所属分组、填备注名，点击 **WorkBuddy 授权添加** / **WorkBuddy 国际版 授权添加** /
+   **Trae 授权添加**（按钮文案与配色跟随所选分组所属平台）
 5. 在弹出的新窗口完成平台登录；授权成功后账号自动落入所选分组
 6. 点「▶ 全部签到」立即签到，或在「设置」里调整每日自动签到时间（每人独立）
 
@@ -146,12 +164,16 @@ docker exec web-checkin python -c "import socket;print(socket.getaddrinfo('api.t
 | `DB_PATH` | `/app/data/checkin.db` | SQLite 路径 |
 | `PROXY_ENABLED` | `true` | 是否启用 `/v1` 反代接口 |
 | `PROXY_REQUIRE_KEY` | `true` | 是否强制校验 sk- API Key（本机调试可设 `false`，但请求仍需带 Key 以确定账号归属） |
-| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`trae`/`qoder`/`zcode`） |
+| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`workbuddy-intl`/`trae`/`qoder`/`zcode`） |
 | `PROXY_TIMEOUT` | `120` | 反代上游短请求超时（秒） |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `180` | 流式请求的**空闲读超时**（秒）：不限制整条流的时长，只限制两个数据块之间的等待；上游返回 200 后静默（网关黑洞/内容过滤挂起）时按此中断，避免请求永久挂起。`0` 表示不限制 |
 | `PROXY_QODER_CONTEXT_LENGTH` | `200000` | Qoder 上游未下发 `context_config.token_count` 时的兜底上下文窗口（token）；动态拉取优先用上游真实值 |
 | `PROXY_ZCODE_CONTEXT_LENGTH` | `200000` | ZCode 上游不单独下发上下文窗口时的兜底值（token），按旗舰模型 GLM-5.3 公开窗口公告 |
 | `ZCODE_ACTIVATION_REPORT` | `true` | 领取活动套餐前是否上报激活事件（`app_launch`/`app_daily_active`），疑似活动投放的当日资格信号 |
+| `WBINTL_DAILY_WEB` | `true` | 国际版「每日活跃」是否走**网页端云 agent 会话**（只有真跑完会话才计入官方活跃奖励）的**首次默认值**，日常在面板改。关掉后退化为只发一条桌面身分对话——拿不到活跃积分，仅在沙箱链路不可用时使用 |
+| `WBINTL_WEB_TURN_TIMEOUT` | `120` | 国际版网页会话单轮等待上限（秒）的**首次默认值**，日常在面板改。接上沙箱后等 agent 把话说完，轮询到 `completed` 即提前结束 |
+| `WBINTL_DAILY_MODEL` | `deepseek-v4.1-flash` | 国际版**每日活跃（签到）**模型的**首次默认值**。日常请在「设置 → WorkBuddy 国际版（全局设置）」里改（立即生效、无需重启）；本环境变量只在该面板项未被覆盖时生效。默认是上游免费档（`credits x0.00`），不消耗积分，也是账号额度耗尽时唯一还能调通的档位——**别换成收费模型** |
+| `WBINTL_DEFAULT_MODEL` | `deepseek-v4.1-flash` | 国际版**反代默认模型**（`workbuddy-intl/auto` / 不带模型名时）的**首次默认值**，同样以面板设置为准。默认同为免费档 |
 | `ZCODE_NODE_PATH` | `node` | 验证码求解所用 Node 可执行文件 |
 | `ZCODE_CHROMIUM_PATH` | 自动探测 | Chrome/Edge/Chromium 路径（求解器用；Docker 内为 `/usr/bin/chromium`） |
 | `ZCODE_CAPTCHA_TIMEOUT` | `90` | 单次验证码求解超时（秒） |
@@ -194,7 +216,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 
 ## 平台接入说明（与 auto-checkin-master 一致）
 
-- **WorkBuddy**：`POST copilot.tencent.com/v2/plugin/auth/state` 发起 → 浏览器腾讯 SSO 登录 → 服务端轮询 `/v2/plugin/auth/token`；签到 `POST www.codebuddy.cn/v2/billing/meter/daily-checkin`（Bearer 鉴权）；刷新 `/v2/plugin/auth/token/refresh`
+- **WorkBuddy（国内版）**：`POST copilot.tencent.com/v2/plugin/auth/state` 发起 → 浏览器腾讯 SSO 登录 → 服务端轮询 `/v2/plugin/auth/token`；签到 `POST www.codebuddy.cn/v2/billing/meter/daily-checkin`（Bearer 鉴权）；刷新 `/v2/plugin/auth/token/refresh`（refreshToken 放 body）
+- **WorkBuddy（国际版）**：上游是 **`www.workbuddy.ai`**（与国内版完全独立，凭证不通用）。以下链路整体参考开源项目 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub)（详见 `后续维护参考.md` 第 5b 节）：
+  - **授权**：`POST www.workbuddy.ai/v2/plugin/auth/state?platform=CLI` → 浏览器打开 workbuddy.ai 登录页 → 服务端轮询 `GET /v2/plugin/auth/token?state=`（`code 11217` = 仍在等待）；登录后另取 `GET /v2/plugin/login/account?state=` 补昵称
+  - **刷新**：`POST /v2/plugin/auth/token/refresh`，refreshToken 走 **`X-Refresh-Token` 头**（不在 body）、`X-Auth-Refresh-Source: plugin`，响应可能多包一层 `data.data`；过期时间取新 token 的 JWT `exp`
+  - **额度**：`POST /v2/billing/meter/get-user-resource`（body 与国内版同构：`ProductCode=p_tcaca` / `Status=[0,3]` + 到期区间），响应 `data.Response.Data.Accounts[]`。国际版**没有**企业接口、免费/付费包拆分与签到状态接口
+  - **模型清单**：`GET /v2/enterprises/personal/models`（同一路径，模型挂在 `data.agents[].models` 下）。⚠️ 这个端点**面向 CLI、比桌面端窄**：实测只回 18 条，其中 5 条是桌面端档位别名（`default-model`/`fast-model`/`balanced-model`/`primary-model`/`deep-model`，不是可依赖的模型身份），而 `deepseek-v4.1-flash` / `gpt-6-astra` / `grok-4.7` / `kimi-k2.8-preview` 等**根本不在里面**。因此清单按参考实现的做法合成：**静态表打底 + live 元数据逐字段覆盖 + live 独有的新模型追加**（别名与补全通道/区域变体剔除），既不漏模型，上游上新也不用发版
+  - ⚠️ **上游强制要求首条消息是 system**：缺了直接 `HTTP 400 code 11-128 first message is not system prompt`（实测 `deepseek-v4.1-flash` / `hy3` 等一致）。反代会在首条非 system 时自动补一条中性提示（`You are a helpful assistant.`），客户端不带 system 也能用；国内版无此要求，行为未改
+  - **身份头**：除 Bearer 外需 `X-User-Id` / `X-Domain: www.workbuddy.ai` / `X-CodeBuddy-Request: 1` / `Accept-Language: en-US`，以及按 uid **稳定派生**的设备指纹 `X-Machine-ID` / `X-Session-ID`（`md5("machine:<uid>")[:36]` / `md5("session:<uid>")[:36]`，同一账号不漂移、不同账号不关联）；对话走 CLI 身分（`CLI/2.117.2 CodeBuddy/2.117.2` + `X-Product: SaaS`），计费/刷新走桌面身分（`WorkBuddy/5.5.2`）
+  - **「签到」= 每日活跃对话**（国际版无签到接口）：桌面身分轻量对话（`/v2/chat/completions`，模型默认 `deepseek-v4.1-flash`，免费档，可用 `WBINTL_DAILY_MODEL` 改）**不单独计数**；真正计数的是网页端云 agent 会话——`POST /console/as/conversations/` 建会话 → `GET .../{id}/session` 取沙箱 `link`/`token`/`sessionId` → **接上沙箱**（ACP over streamable HTTP：`GET <link>` 取 `Acp-Connection-Id`，再 `POST <link>` 发 `initialize` → `session/load` → `session/prompt`）→ 轮询 `GET .../{id}` 到 `status=completed`。只建会话不接沙箱会永远停在 CREATING 且不计活跃（见 `clients/wb_webagent.py`）。跑完写当天闸门（凭证里的 `lastDailyActivity`），当天后续调度跳过，失败不写、下次巡检重试
 - **Trae**：Trae 授权页会校验 `auth_callback_url`，**必须**使用官方回调 `http://127.0.0.1:18080/authorize`（自定义回调地址会让授权页报「网络错误」）。应用内嵌了与 `login.py` 一致的 18080 回调服务：用户登录成功 → 平台跳转本机 18080 → 服务端捕获参数并用 `ExchangeToken` 换 accessToken → 前端轮询完成添加。**Docker 部署必须映射 `18080:18080`**，且用户浏览器要能访问宿主机的 18080（本机/局域网部署默认满足）
 - 签到 `POST api.trae.cn/trae/api/v2/ug/checkin_credits/claim`（Cloud-IDE-JWT + `x-device-id` 设备去重，服务端限流 9074 自动重试 3 次）
 - **Qoder**（qoder.com.cn 国内版）：OAuth 设备授权（PKCE，`challenge_method=S256`）→ 服务端轮询 `openapi.qoder.com.cn/api/v1/deviceToken/poll` 拿 device token → `/api/v1/userinfo` 补 uid/name，也支持直接粘贴 PAT（`POST /algo/api/v3/user/jobToken` 交换）。签到走 `GET /sash/api/v1/me/campaigns` → `POST .../campaigns/{id}/claim`（仅需 device token + `cosy-clienttype: 10`，无需签名），每日 100 Credits。**额度**走普通 Bearer `GET openapi.qoder.com.cn/api/v2/quota/usage`（+ `/api/v2/user/plan`）；**模型清单/反代**走 **cosy 签名协议**（RSA+AES 会话密钥，`Authorization: Bearer COSY.<payload>.<md5sig>`，自定义 base64 编码），设备指纹按 uid 稳定派生。反代为**强制流式 SSE 信封**（`{body, statusCodeValue}`），请求体基于 `clients/qoder/baseprompt.json` 模板（含 Qoder 系统提示与工具定义）动态填充
@@ -235,6 +265,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | POST | `/api/checkin/run` `/api/checkin/run/{id}` | 全部/单账号签到 |
 | GET/DELETE | `/api/logs` | 日志查询/清空 |
 | GET/POST | `/api/settings` | **当前用户**的签到 cron / 随机偏移 / 日志保留期设置 |
+| GET/POST | `/api/settings/wbintl` | **全局**（仅管理员）：WorkBuddy 国际版运行参数（每日活跃模型 / 反代默认模型 / 网页通道 / 等待上限），存 meta 表、改完立即生效 |
+| POST | `/api/settings/wbintl/reset` | **全局**（仅管理员）：四项一起恢复默认（回到环境变量/内置默认值） |
 | GET | `/api/quota` | 本人全部账号额度缓存 + 汇总（`?refresh=1` 触发后台刷新） |
 | POST | `/api/quota/refresh` `/api/quota/refresh/{id}` | 刷新全部 / 单账号额度 |
 | POST | `/api/quota/refresh-missing` | 只补齐「无额度快照」的账号（导入后免防抖立即刷新） |
@@ -261,12 +293,13 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 
 ### 模型列表（`/v1/models`）
 
-模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`qoder/auto`、`zcode/GLM-5.3`、`opencode-zen/mimo-v2.6-flash-free`）。
-**WorkBuddy、Trae、Qoder、ZCode、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
+模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`workbuddy-intl/gpt-6-astra`、`qoder/auto`、`zcode/GLM-5.3`、`opencode-zen/mimo-v2.6-flash-free`）。
+**WorkBuddy（国内版/国际版）、Trae、Qoder、ZCode、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
 
 | 平台 | 动态来源 | 说明 |
 |---|---|---|
 | WorkBuddy | `GET copilot.tencent.com/v2/enterprises/personal/models` | Bearer 鉴权 + IDE 头，返回含 `supportsImages` / `maxInputTokens` 等能力字段 |
+| WorkBuddy 国际版 | `GET www.workbuddy.ai/v2/enterprises/personal/models` | 同一路径，模型挂在 `data.agents[].models` 下；区域独占模型（`gpt-*` / `gemini-*` / `grok-*`）只在国际版可用 |
 | Trae | `POST trae-api-cn.mchost.guru/api/ide/v1/get_detail_param` | 解析 `config_info_list[].config_name` |
 | Qoder | `GET gateway.qoder.com.cn/algo/api/v2/model/list?Encode=1` | cosy 签名鉴权，取 `assistant` 类目 `enable=true`，透传 `context_config.token_count` 为窗口 |
 | ZCode | 由账号额度快照（`billing/balance` 的 `show_name`）推导 | 上游**无独立模型目录接口**，模型由套餐余额窗口决定；名称大小写敏感（`GLM-5.3`），小写别名由 `MODEL_NAME_MAP` 归一 |
@@ -331,7 +364,7 @@ ZCode 上游不单独下发窗口，按 `PROXY_ZCODE_CONTEXT_LENGTH`（默认 20
 > ⚠️ 不要改用 `model_name=<模型>__max` 后缀：实测该写法被上游以 4023
 > 「model is unknown」拒绝；`is_max_mode` 参数写法才被接受。
 
-「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / Trae / Qoder / ZCode 分区展示，标注来源：
+「API 反代」页顶部有 **可用模型** 卡片，按 WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode 分区展示，标注来源：
 
 | 标识 | 含义 |
 |---|---|
@@ -371,7 +404,8 @@ ZCode 上游不单独下发窗口，按 `PROXY_ZCODE_CONTEXT_LENGTH`（默认 20
    - `workbuddy/glm-5.2`、`workbuddy/glm-5.3`、`workbuddy/deepseek-v4-pro` 等
    - `trae/DeepSeek-V4-Pro`、`trae/glm-5.2` 等（Trae 模型名透传，未列出的也可尝试）
    - `zcode/GLM-5.3`、`zcode/GLM-5-Turbo` 等（ZCode 走 Anthropic 上游，Plan 通道需先在「账号管理」页完成一次人机验证；无缓存时自动降级到该账号的 API Key 回退通道）
-   - `codebuddy/*`、`cbcn/*` 为 WorkBuddy 别名；不带前缀时用 `PROXY_DEFAULT_PLATFORM`
+   - `codebuddy/*`、`cbcn/*` 为 WorkBuddy（国内版）别名；`workbuddy-intl/*`、`wbintl/*`、
+     `codebuddy-ai/*` 为国际版别名；不带前缀时用 `PROXY_DEFAULT_PLATFORM`
 
 ```bash
 curl http://localhost:8765/v1/chat/completions \
@@ -391,7 +425,7 @@ curl http://localhost:8765/v1/chat/completions \
 
 ### 平台实现要点
 
-- **WorkBuddy**：上游 `copilot.tencent.com/v2/chat/completions` 本身是 OpenAI 兼容格式。强制流式（上游拒绝非流式）；自动中性化 agent 类 system prompt 以规避腾讯内容过滤；非流式请求由本地聚合。
+- **WorkBuddy**：上游 `copilot.tencent.com/v2/chat/completions`（国际版为 `www.workbuddy.ai/v2/chat/completions`）本身是 OpenAI 兼容格式。强制流式（上游拒绝非流式）；自动中性化 agent 类 system prompt 以规避内容过滤；非流式请求由本地聚合。两个区域走同一个模块，按账号平台切换 URL 与身份头（国际版额外带 `X-User-Id` / `X-Domain` / 设备指纹 `X-Machine-ID`、`X-Session-ID` 与 `Accept-Language: en-US`）。
 - **Trae SOLO**：上游 `trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 为自定义 SOLO 协议，服务端做请求改写与 SSE 事件（`output`/`token_usage`/`done`/`error`）到 OpenAI 的转换。请求携带完整客户端指纹头，设备 ID 按账号 uid 确定性派生（跨重启稳定）。模型表走同主机的 `/api/ide/v1/get_detail_param` 动态拉取（见上）。
 - **Trae Work**（Work 积分通道）：上游 `api5-normal.mchost.guru/api/agent/v3/create_agent_task` 为 Trae Work 任务原生协议，消耗 **work_credits**。请求体只接受单条用户输入（本地把对话拍平为文本），下行事件 `plan_item`/`output`/`token_usage`/`done`/`error` 转换为 OpenAI 格式（`output` 为累计式文本，本地做增量去重）。使用 Work 专属 AppID/版本与设备指纹头。**对下游透明**：普通模型请求在通用积分耗尽时自动走此通道（内部替换为 Work 默认模型），响应仍回显请求的模型名。
 - **额度查询**同样遵循上述指纹要求：Trae 额度接口（`api.trae.cn/trae/api/v2/pay/ide_user_ent_usage`）对新签发 JWT 会校验设备指纹，缺少完整指纹头会 401。
@@ -460,7 +494,8 @@ curl http://localhost:8765/v1/chat/completions \
 }
 ```
 
-- **平台映射**：WorkBuddy ↔ `codebuddy-cn`，Trae ↔ `trae`；`expiresAt` 统一为 ISO-8601。
+- **平台映射**：WorkBuddy（国内版）↔ `codebuddy-cn`，WorkBuddy（国际版）↔ `codebuddy-ai`，
+  Trae ↔ `trae`；`expiresAt` 统一为 ISO-8601。
 - 分组树、启停状态、签到时间等 9router 无对应概念的字段放在 `wcCheckin` 与 `wc*` 扩展字段里。
 - `wcCheckin.settings.schedule / scheduleOffset` 为该用户自己的签到设置。
 - 加密口令至少 6 位；同一口令两次导出因随机 salt/nonce 而密文不同。
@@ -472,11 +507,13 @@ curl http://localhost:8765/v1/chat/completions \
 1. **本系统备份（加密）**：识别到 `format=wc-checkin-encrypted-backup` 即弹出「输入解密口令」，
    解密后按 `wcCheckin` 段完整还原分组树、账号、启停状态与签到 cron 设置。
    **口令错误或文件被篡改会直接报错**（AEAD 完整性校验），且不会清空任何已有数据。
-2. **9router 备份**（明文 `providerConnections` 数组）：导入 `codebuddy-cn`（WorkBuddy）、
+2. **9router 备份**（明文 `providerConnections` 数组）：导入 `codebuddy-cn`（WorkBuddy 国内版）、
+   `codebuddy-ai` / `workbuddy-ai`（WorkBuddy 国际版）、
    `trae`（Trae）的 OAuth 连接；其它 provider（codex、gemini-cli、commandcode 等）与
    `authType=apikey` 会跳过并在结果中说明原因。明文文件无需口令。
 3. **裸凭证**（明文 `auths/*.json` 单条或数组）：按字段自动识别平台（`userId`/`deviceId` → Trae，
-   `uid`/`domain` → WorkBuddy），也可用文件名（含 `trae` / `workbuddy`）辅助判断。无需口令。
+   `uid`/`domain` → WorkBuddy，其中 `domain` 含 `workbuddy.ai` / `codebuddy.ai` 或 `realm=intl`
+   判为**国际版**），也可用文件名（含 `trae` / `workbuddy` / `workbuddy-ai` / `intl`）辅助判断。无需口令。
 
 导入选项：
 
@@ -521,6 +558,7 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 | 参考项目 | 用途 |
 |---|---|
 | [9router](https://github.com/decolua/9router) | WorkBuddy 反代参考 |
+| [workbuddy2api-hub（wb-proxy）](https://github.com/ardeyouxipianyi/workbuddy2api-hub) | WorkBuddy 国际版（workbuddy.ai）全链路参考：双区域配置、`X-Refresh-Token` 刷新、每日活跃网页会话（ACP）驱动、区域独占模型 |
 | [trae2api](https://github.com/JeffHu0912/trae2api) | Trae 反代参考 |
 | [CodeRelay-tools](https://github.com/Senguk520/CodeRelay-tools) | WorkBuddy 动态模型清单 + 图片接口参考 |
 | [WorkDaddy](https://github.com/babygoton/WorkDaddy) | WorkBuddy 额度可视化参考 |

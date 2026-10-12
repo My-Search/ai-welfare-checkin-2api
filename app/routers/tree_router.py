@@ -22,7 +22,7 @@ from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "trae", "qoder", "zcode")
+PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
 
 
 def _assert_platform(platform: str) -> None:
@@ -67,6 +67,10 @@ def _account_view(a: dict) -> dict:
         "last_checkin_at": a["last_checkin_at"],
         "last_status": a["last_status"],
         "last_credits": a["last_credits"],
+        # 真实成败布尔：前端据此上色，不按文案关键字猜（各平台文案不含统一关键字，
+        # 如国际版「每日活跃完成（网页通道 N 段输出）」）。旧数据为 NULL；
+        # 与 enabled 同约定转真布尔，别把 SQLite 的 0/1 原样丢给前端。
+        "last_ok": None if a.get("last_ok") is None else bool(a["last_ok"]),
     }
     if a["platform"] == "trae":
         full_id = device_id_of(a)

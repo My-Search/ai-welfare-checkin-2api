@@ -128,6 +128,10 @@ except ValueError:
 # 设为 0 表示使用该平台的默认值（catalog.py 内的硬编码兜底）。
 PROXY_TRAE_CONTEXT_LENGTH = int(os.environ.get("PROXY_TRAE_CONTEXT_LENGTH", "200000"))
 PROXY_WORKBUDDY_CONTEXT_LENGTH = int(os.environ.get("PROXY_WORKBUDDY_CONTEXT_LENGTH", "0"))
+# WorkBuddy 国际版（www.workbuddy.ai）：与国内版同构，上游同样下发 maxInputTokens；
+# 此处只是上游没给时的兜底（0 = 用 catalog 内默认值）。
+PROXY_WORKBUDDY_INTL_CONTEXT_LENGTH = int(
+    os.environ.get("PROXY_WORKBUDDY_INTL_CONTEXT_LENGTH", "0"))
 # OpenCode Zen：上游清单不下发窗口字段，按保守值公告（128K）——低估只让下游
 # 提前截断，虚高会让客户端塞爆被上游拒。确认真实窗口后用环境变量覆盖；
 # 设 0 退回 catalog.DEFAULT_CONTEXT_LENGTH（1M，不推荐）。
@@ -174,6 +178,29 @@ PROXY_ZCODE_CONTEXT_LENGTH = int(os.environ.get("PROXY_ZCODE_CONTEXT_LENGTH", "2
 # ZCode 激活事件上报（活动套餐投放疑似以当日激活信号为资格）。领取前
 # best-effort 上报 app_launch / app_daily_active；关闭即不上报。
 ZCODE_ACTIVATION_REPORT = _env_bool("ZCODE_ACTIVATION_REPORT", True)
+
+# ---------------------------------------------------------------------------
+# WorkBuddy 国际版（www.workbuddy.ai）
+# ---------------------------------------------------------------------------
+# 每日活跃（签到）用的对话模型。上游把它标为免费档（credits x0.00），跑它不消耗
+# 积分，也是**账号额度耗尽时唯一还能调通的档位**（实测免费额度用尽后
+# deepseek-v4.1-flash / hy3 仍 200，glm-5.2 / gpt-5.6-luna 直接 429）。
+# 所以别随便换成收费模型：换了之后没额度的账号连每日活跃都跑不动。
+# 上游改名/下线时改这个环境变量即可，不用动代码。
+WBINTL_DAILY_MODEL = os.environ.get("WBINTL_DAILY_MODEL", "deepseek-v4.1-flash").strip() \
+    or "deepseek-v4.1-flash"
+
+# 反代默认模型：客户端传 `auto` 或不带模型名时用（`workbuddy-intl/auto`）。
+# 默认同为免费档，保证账号没额度时「不指定模型」的请求也还能通。
+WBINTL_DEFAULT_MODEL = os.environ.get("WBINTL_DEFAULT_MODEL", "deepseek-v4.1-flash").strip() \
+    or "deepseek-v4.1-flash"
+
+# 国际版没有每日签到接口：它的「签到」= 每日活跃对话（官方口径 30/50 积分），
+# 且**只有真跑完一次网页端云 agent 会话**才计入活跃。关掉这个开关就退化为
+# 「只发一条桌面身分对话」——不会拿到活跃积分，仅用于沙箱链路不可用的环境。
+WBINTL_DAILY_WEB = _env_bool("WBINTL_DAILY_WEB", True)
+# 网页会话单轮等待上限（秒）：沙箱要等 agent 把话说完，官方客户端同样等得比较久。
+WBINTL_WEB_TURN_TIMEOUT = int(os.environ.get("WBINTL_WEB_TURN_TIMEOUT", "120"))
 
 # ZCode 上游额度以 **token** 计量，而其它平台以「积分」计量。为在**统计块/账号树**
 # 里与其它平台同口径展示，按「1 积分 ≈ N Token」把 token 折算成积分
