@@ -13,8 +13,10 @@
     签名（Qoder `110 Billing daily count exceeded`、ZCode 验证码挑战）属账号侧
     限制而非凭证问题，按各自类别冷却，不硬禁用。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
-- **冷却的解除只有四条出路**：① 自然到期；② 签到成功且额度刷新**刷出积分**
-  （``unfreeze_on_refill``）；③ 页面「手动恢复」``reset(aid)``；
+- **冷却的解除只有四条出路**：① 自然到期（到期时由 ``recheck_expired_cooldowns``
+  刷新额度复核：仍为 0 且平台**未**勾选「反代冷却消除」则**继续长冷却**，否则
+  放行——复核只作用于**已到期**的冷却，不会提前解冻）；② 签到成功且额度刷新
+  **刷出积分**（``unfreeze_on_refill``）；③ 页面「手动恢复」``reset(aid)``；
   ④ **平台全部冷却时的自动解冷却**（``maybe_clear_platform_cooldowns``，需管理员
   在面板勾选该平台，见 runtime_settings）。反代请求成功（``note_success``）、
   页面/定时的普通额度刷新、选号过程都**不会**把冷却中的账号重置回可用——否则
@@ -527,10 +529,10 @@ def _apply_long_cooldown(aid: str, channel: str, epoch: int) -> bool:
 
 
 def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
-    """签到成功刷出积分后解除该账号的冷却——**唯一允许的提前解冻入口**。
+    """签到完成刷出积分后解除该账号的冷却——**唯一允许的提前解冻入口**。
 
-    由 ``checkin_service.checkin_account`` 在「签到成功 + 额度刷新」后调用。
-    刷新结果 ``ok`` 且**该通道**余额 > 0 才解除该通道的冷却（``epoch`` +1
+    由 ``checkin_service.checkin_account`` 在「签到**完成**（无论成败）+ 额度刷新」
+    后调用。刷新结果 ``ok`` 且**该通道**余额 > 0 才解除该通道的冷却（``epoch`` +1
     作废在途复检——复检可能正拿着刷新前「余额为 0」的旧结论）；余额没变
     （刷新失败 / 仍是 0）就保持原冷却。登录失效（disabled）不在此列：那是
     凭证问题，等重新授权。
@@ -540,6 +542,10 @@ def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
     函数 / ``reset`` / ``maybe_clear_platform_cooldowns`` 解除。与冻结判定对称，
     用 ``_channel_remaining``（余额 > 0 才放行），
     不看快照时间戳——时间戳比的是时钟，挡不住并发刷新「先查询后落库」。
+
+    ⚠️ 只要该通道**刷出积分**就递增 ``epoch``（即便该通道当前已到期、不在冷却）：
+    到期复核（``_expiry_worker``）与失败复检都可能在途，刷新出积分的结论必须
+    作废它们手里「余额为 0」的旧结论，否则刚恢复的账号会被回溯冻成 6h。
     """
     if not isinstance(result, dict) or not result.get("ok"):
         return []
@@ -548,16 +554,18 @@ def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
     with _lock:
         for channel in _CHANNELS:
             e = _store(channel).get(aid)
-            if e is None or e["disabled"] or e["until"] <= now:
-                continue        # 没在冷却（或登录失效）：无事可做
+            if e is None or e["disabled"]:
+                continue
             if (_channel_remaining(result, platform, channel) or 0.0) <= 0:
                 continue        # 该通道仍没有积分：保持冷却
-            e["until"] = 0.0
-            e["reason"] = ""
-            e["kind"] = ""
-            e["fail_streak"] = 0
+            if e["until"] > now:            # 正在冷却：清除并解冻
+                e["until"] = 0.0
+                e["reason"] = ""
+                e["kind"] = ""
+                e["fail_streak"] = 0
+                unfrozen.append(channel)
+            # 无论是否在冷却，刷出积分都作废在途复检（见 docstring）
             e["epoch"] += 1
-            unfrozen.append(channel)
     if unfrozen:
         print(f"[pool] 签到刷出积分，解除冷却 id={aid} "
               f"channels={','.join(unfrozen)}", flush=True)
@@ -600,23 +608,27 @@ def _recheck_worker(aid: str, channel: str, epoch: int,
 
 
 def _spawn_recheck(aid: str, channel: str, epoch: int,
-                   platform: str = "", user_id: str = "") -> None:
+                   platform: str = "", user_id: str = "",
+                   worker=None) -> bool:
     """异步额度复检的去重/限流闸门：同账号在途去重 + 最小间隔 + 全局并发上限。
 
     取不到并发额度（复检太多）时本轮不排队：账号已被短冷却兜住，下次失败再试。
+    ``worker`` 缺省为失败复检 ``_recheck_worker``；冷却到期复核传
+    ``_expiry_worker``（同样的闸门与槽位归还，只是决策不同）。
+    返回是否真的投递了一个复核线程（被去重/限流拦下时 False）。
     """
     now = time.time()
     with _recheck_lock:
         if aid in _recheck_inflight:
-            return
+            return False
         if now - _recheck_last.get(aid, 0.0) < RECHECK_MIN_INTERVAL:
-            return
+            return False
         if not _recheck_sem.acquire(blocking=False):
-            return
+            return False
         _recheck_inflight.add(aid)
         _recheck_last[aid] = now
     try:
-        threading.Thread(target=_recheck_worker,
+        threading.Thread(target=worker or _recheck_worker,
                          args=(aid, channel, epoch, platform, user_id),
                          daemon=True, name="quota-recheck").start()
     except Exception:   # 线程起不来：归还额度，别把并发槽位泄漏掉
@@ -624,6 +636,99 @@ def _spawn_recheck(aid: str, channel: str, epoch: int,
             _recheck_inflight.discard(aid)
         _recheck_sem.release()
         raise
+    return True
+
+
+def _settle_expired(aid: str, channel: str, epoch: int) -> bool:
+    """冷却自然到期、且复核确认有额度（或平台已勾选冷却消除）：清掉残留冷却痕迹。
+
+    ``epoch`` 不符（期间被签到解冻 / 手动恢复 / 又被冷却）或该通道重新进入冷却
+    （``until`` 已推到未来）则放弃，避免覆盖并发写入。只清冷却与连击，不动
+    ``disabled``（登录失效是凭证问题）。返回是否确实清理。
+    """
+    with _lock:
+        e = _store(channel).get(aid)
+        if e is None or e.get("epoch") != epoch:
+            return False
+        if e["until"] > time.time():
+            return False        # 复核期间又被冷却：保持
+        e["until"] = 0.0
+        e["reason"] = ""
+        e["kind"] = ""
+        e["fail_streak"] = 0
+        return True
+
+
+def _expiry_worker(aid: str, channel: str, epoch: int,
+                   platform: str = "", user_id: str = "") -> None:
+    """**冷却自然到期**时的额度复核（由 ``recheck_expired_cooldowns`` 触发）。
+
+    与失败复检（``_recheck_worker``）同一道闸门与互斥（``checkin_service`` 执行权），
+    区别只在决策：冷却已经到期、账号本可重新入池，这里刷新一次额度**确认它是否真的
+    恢复了**——
+      - 仍为 0（``_snapshot_zero``）且平台**未**勾选「反代冷却消除」→ 继续 6h 长冷却
+        （避免刚到期就被选中、再空打上游一次）；
+      - 否则（有额度 / 平台已勾选冷却消除 / 无法确认）→ 清理残留冷却痕迹、放行。
+    登录失效（disabled）不在此列：凭证问题，等重新授权。
+    """
+    try:
+        from .. import checkin_service   # 延迟导入，避免循环依赖
+        from .. import quota_service
+        if not checkin_service.try_acquire():
+            return      # 签到/保活占用：本轮跳过，下轮再复核（保留待复核状态）
+        try:
+            acct = db.get_account_by_id(aid)
+            if not acct:
+                _settle_expired(aid, channel, epoch)   # 账号已删：清掉残留
+                return
+            plat = platform or (acct.get("platform") or "")
+            result = quota_service.refresh_account_quota(acct)
+            if _snapshot_zero(result, plat, channel) and not _cooldown_clear_platform(plat):
+                # 仍为 0 且平台未勾选「反代冷却消除」→ 继续长冷却
+                if not _apply_long_cooldown(aid, channel, epoch):
+                    _settle_expired(aid, channel, epoch)
+            else:
+                _settle_expired(aid, channel, epoch)
+        finally:
+            checkin_service.release()
+    except Exception as e:  # 复核失败不影响调度（账号已自然到期可用）
+        print(f"[pool] 冷却到期复核失败 id={aid}: {e}", flush=True)
+    finally:
+        with _recheck_lock:
+            _recheck_inflight.discard(aid)
+        _recheck_sem.release()
+
+
+def recheck_expired_cooldowns() -> int:
+    """扫描「冷却刚到期」的 (账号, 通道)，异步刷新额度复核是否真的恢复。
+
+    由调度线程周期性调用（见 scheduler.scheduler_loop）。只挑 ``until`` 已到期
+    （``0 < until <= now``）的条目——**已到期**才复核，绝不提前解冻；复核完成前
+    该账号本就已可被选中，故不影响可用性，只决定「是否要再冻回去」。
+
+    跳过登录失效（disabled）与虚拟账号（无账号平台，不在 accounts 表）。
+    返回本轮投递的复核数量（供日志）。
+    """
+    now = time.time()
+    jobs: list[tuple[str, str, int]] = []
+    with _lock:
+        for channel in _CHANNELS:
+            for aid, e in list(_store(channel).items()):
+                if aid.startswith("virtual:") or e["disabled"]:
+                    continue
+                if 0 < e["until"] <= now:
+                    jobs.append((aid, channel, e["epoch"]))
+    delivered = 0
+    for aid, channel, epoch in jobs:
+        acct = db.get_account_by_id(aid)
+        if not acct:
+            _settle_expired(aid, channel, epoch)   # 账号已删：直接清残留
+            continue
+        plat = acct.get("platform") or ""
+        uid = acct.get("user_id") or ""
+        if _spawn_recheck(aid, channel, epoch, plat, uid, worker=_expiry_worker):
+            delivered += 1
+    return delivered
 
 
 def note_error(aid: str, kind: str, channel: str = CH_SOLO,

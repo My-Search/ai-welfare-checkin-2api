@@ -26,6 +26,7 @@ from datetime import date, datetime, timedelta
 from .. import config, db
 from ..clients import credit_parse
 from . import checkin_service
+from .proxy import pool
 
 # 随机偏移上限（分钟）：±12 小时
 MAX_OFFSET_MINUTES = 720
@@ -550,6 +551,14 @@ def scheduler_loop() -> None:
     while True:
         try:
             run_due_checkin(datetime.now())
+            # 冷却到期复核：刷新额度确认账号是否真的恢复，仍为 0 且平台未勾选
+            # 「反代冷却消除」则继续长冷却（见 pool.recheck_expired_cooldowns）
+            try:
+                delivered = pool.recheck_expired_cooldowns()
+                if delivered:
+                    print(f"[scheduler] 冷却到期复核 {delivered} 个账号", flush=True)
+            except Exception as e:
+                print(f"[scheduler] 冷却到期复核异常: {e}", flush=True)
             # 每半小时清理一次过期会话、OAuth 流程与过期日志（按各用户保留期）
             if time.time() - last_purge >= 1800:
                 last_purge = time.time()
