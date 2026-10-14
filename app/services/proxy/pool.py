@@ -13,6 +13,11 @@
     签名（Qoder `110 Billing daily count exceeded`、ZCode 验证码挑战）属账号侧
     限制而非凭证问题，按各自类别冷却，不硬禁用。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
+- **额度刷新后置**（``note_quota``）：每次额度刷新（页面手动/自动、导入补齐、
+  失败复检、到期复核内部的刷新）落库后，若检查到**该通道额度确凿为 0** 且其
+  平台**未**勾选「反代冷却消除」，直接把该通道推进 ``PLAN_COOLDOWN_LONG``
+  （6h）长冷却——不必再等一次空打上游的失败。这是「额度顺序」上额度刷新的
+  后置动作，由 ``quota_service.refresh_account_quota`` 调用（见下「冷却的解除」）。
 - **冷却的解除只有四条出路**：① 自然到期（到期时由 ``recheck_expired_cooldowns``
   刷新额度复核：仍为 0 且平台**未**勾选「反代冷却消除」则**继续长冷却**，否则
   放行——复核只作用于**已到期**的冷却，不会提前解冻）；② 签到成功且额度刷新
@@ -495,6 +500,18 @@ def _channel_remaining(result, platform: str, channel: str) -> float | None:
     return None if v is None else max(0.0, v)
 
 
+def _has_quota_evidence(result) -> bool:
+    """额度结果是否带「额度结构证据」（capacity/used 至少一个非 0）。
+
+    上游字段漂移或解析降级时解析器会给出 ``ok=True, remaining=0, capacity=0,
+    used=0`` 的空壳结果；只看 ``remaining`` 会把「查不到额度」误判成「额度
+    耗尽」。真实耗尽账号是 ``remaining=0, used=500``（WorkBuddy）或
+    ``general=0, work=0``（Trae），故 ``used>0`` 能覆盖。
+    """
+    return bool((_num(result.get("capacity")) or 0.0) > 0
+                or (_num(result.get("used")) or 0.0) > 0)
+
+
 def _snapshot_zero(result, platform: str, channel: str) -> bool:
     """额度结果是否**确凿**表明该通道余额为 0（可用于升级长冷却）。
 
@@ -505,8 +522,7 @@ def _snapshot_zero(result, platform: str, channel: str) -> bool:
     rem = _channel_remaining(result, platform, channel)
     if rem is None or rem > 0:
         return False
-    return bool((_num(result.get("capacity")) or 0.0) > 0
-                or (_num(result.get("used")) or 0.0) > 0)
+    return _has_quota_evidence(result)
 
 
 def _apply_long_cooldown(aid: str, channel: str, epoch: int) -> bool:
@@ -570,6 +586,63 @@ def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
         print(f"[pool] 签到刷出积分，解除冷却 id={aid} "
               f"channels={','.join(unfrozen)}", flush=True)
     return unfrozen
+
+
+def note_quota(aid: str, platform: str, result: dict) -> list[str]:
+    """额度刷新**后置**：检查到该账号额度为 0 且平台未勾选「反代冷却消除」时，
+    直接把该通道推进 ``PLAN_COOLDOWN_LONG``（6h）长冷却。
+
+    由 ``quota_service.refresh_account_quota`` 在每次额度刷新（含页面手动/自动、
+    导入补齐、失败复检与到期复核内部的刷新）**落库之后**调用——即「额度顺序」
+    上额度刷新的后置动作。判据与 ``_snapshot_zero`` 完全一致：该通道余额确凿
+    为 0（``remaining`` 为 0 且有 ``capacity``/``used`` 结构证据）才算数，
+    「查不到额度」的空壳结果不冻结。
+
+    ``unlimited`` / ``expired``（不限量、登录失效）与虚拟账号（无账号平台，
+    不在库中）都不处理：前者不是 0，后者本就走短冷却。
+
+    与其它冷却入口的两点差异：
+    - **可覆盖既有冷却**：普通短冷却（30s/60s…）升级为 6h 是这里的目的，
+      故不走 ``_apply_long_cooldown`` 的 ``epoch`` 守卫、也不提前 return；
+      但**已 disabled（登录失效）的账号不动**——凭证问题清了也不可用。
+    - **清掉失败连击**：既然已确认额度为 0，连击递增失去意义（避免下次
+      额度恢复后仍从更高的短冷却起步）。
+
+    清除范围仅冷却本身：``disabled`` 不动、``epoch`` 自增作废在途的失败复检
+    与到期复核（否则它们手里的旧结论会把刚恢复的账号回溯冻成 6h）。
+    返回被推进长冷却的通道（供调用方记日志）。
+    """
+    if not aid or aid.startswith("virtual:"):
+        return []
+    if not isinstance(result, dict) or not result.get("ok"):
+        return []
+    if result.get("expired") or result.get("unlimited"):
+        return []
+    if _cooldown_clear_platform(platform):
+        return []       # 该平台勾选了「反代冷却消除」：不主动推进长冷却
+    now = time.time()
+    cooled: list[str] = []
+    with _lock:
+        for channel in _CHANNELS:
+            # work 是 Trae 专属通道；其它平台只走 solo，别把无关通道也冻上
+            # （account_state 合并两通道，误冻会让状态展示凭空多出一段冷却）
+            if channel == CH_WORK and platform != "trae":
+                continue
+            if not _snapshot_zero(result, platform, channel):
+                continue
+            e = _entry(aid, channel)
+            if e["disabled"]:
+                continue        # 登录失效：凭证问题，等重新授权
+            e["until"] = max(e["until"], now + PLAN_COOLDOWN_LONG)
+            e["reason"] = "权益不足（额度已用尽，长冷却）"
+            e["kind"] = ERR_PLAN_LIMIT
+            e["fail_streak"] = 0
+            e["epoch"] += 1     # 作废在途复检/到期复核的旧结论
+            cooled.append(channel)
+    if cooled:
+        print(f"[pool] 额度刷新后置：额度为 0 → 长冷却 id={aid} "
+              f"channels={','.join(cooled)}", flush=True)
+    return cooled
 
 
 def _recheck_worker(aid: str, channel: str, epoch: int,

@@ -109,6 +109,14 @@ def refresh_account_quota(account: dict) -> dict:
                              result["updated_at"])
     except Exception:
         pass
+    # 额度刷新后置：检查到该账号额度为 0、且其平台未勾选「反代冷却消除」时，
+    # 直接推进 6h 长冷却（不再等一次空打上游的失败）。放在落库之后，任何刷新
+    # 路径（页面手动/自动、导入补齐、失败复检、到期复核）都自动生效。
+    try:
+        from .proxy import pool as proxy_pool   # 延迟导入，避免循环依赖
+        proxy_pool.note_quota(aid, account.get("platform") or "", result)
+    except Exception:
+        pass
     return result
 
 
