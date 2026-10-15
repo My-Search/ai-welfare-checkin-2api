@@ -1,54 +1,178 @@
 """OpenCode Zen 免费模型 → OpenAI 兼容反代（无账号平台）。
 
-上游 ``POST https://opencode.ai/zen/v1/chat/completions`` 本身是 OpenAI 兼容
-SSE，但免费层（``*-free`` 模型）有**客户端指纹校验**，缺任一条件直接 403
-``FreeTierError``。校验条件（参考 OpenCode-Zen-free-api 的 zen_relay/zen_check
-消融实测，2026-09 复测仍有效）：
+上游匿名（keyless）推理链路 ``POST https://opencode.ai/inference/v1/chat/completions``
+是 OpenAI 兼容 SSE，但对**客户端指纹**逐字节校验，缺任一条件直接 403
+``FreeTierError``。指纹口径已按 opencode2api（``internal/gateway/upstream.go``、
+``internal/identity/request.go``、``internal/httpx/client.go``）的 **2026-10-14**
+新版门槛对齐，相较旧版（`opencode/1.18.x` + 随机 26 位 session + bash 四件套 +
+``x-opencode-request``）有以下变化：
 
-1. ``User-Agent`` 必须 ``opencode`` 且版本 **≥1.18**（**大小写不敏感**
-   ——ablate 实测 ``OpenCode/1.18.13`` 放行；1.17 → 426 而非 403；带
-   ``ai-sdk``/``runtime`` 后缀的完整官方 UA 同样放行）；
-2. ``x-opencode-session: ses_<12hex><14hex>``（必须 ``ses_`` + 26 位，UUID 格式被拒）；
-3. 请求体 ``stream: true``（false 被 403）；
-4. 请求体 ``tools`` 必须含 ``bash/glob/grep/read`` 四件套（缺一即 403）。
+1. ``User-Agent`` 必须是 ``opencode/<channel>/<version>/<name>`` 形态
+   （本侧发 ``opencode/latest/2.0.29/cli``）；旧的
+   ``opencode/1.18.18 (…)`` / ``ai-sdk/…runtime/bun/…`` 形态会被 403。
+   版本号本身不被校验，上游收紧时只改 ``CLIENT_VERSION`` 即可。
+2. 会话头 ``x-opencode-session`` 与 ``x-opencode-session-id`` 必须**同时**携带
+   **同一个** OpenCode 规范会话 id：``ses_`` + 12 位降序时间戳 hex（低 12 位落在
+   ``0xfc0``–``0xfff``，即倒数第 2 位为 ``c``–``f``）+ 14 位 Base62；随机 hex /
+   UUID 一律 403。本模块把对话信号确定性重编码为该布局（见 ``canonical_session``）。
+3. **不得**携带 ``x-opencode-request``（2026-10-14 起带即 403）。
+4. ``x-opencode-project`` 须为非规范值（官方客户端的 ``global`` 放行）；
+   ``prj_*`` 规范 id 被 403。
+5. 请求体 ``stream: true``（false 被 403；非流式由本模块强制流式后本地聚合）。
+6. ``tools`` 必须带官方核心工具（``shell/edit/glob/grep/read``）**且定义与官方
+   客户端逐字节一致**——2026-10-14 起合成 stub 亦被 403，故内嵌
+   ``opencode_tools.json`` 真定义：同名工具一律替换为真定义，缺失的核心工具补齐。
 
 所以本模块与其它通道的本质区别是：**不需要任何账号/令牌**（本平台在
 ``pool.VIRTUAL_ACCOUNTS`` 里是虚拟账号），每次请求自行注入上述指纹；
 ``access_token`` 参数仅为对齐 ``MODULES`` 统一签名而保留（恒为空）。
 
-非流式请求由上游强制成流式后本地聚合（与 codebuddy 同处理）；
-``Authorization: Bearer public`` 参考 zen_relay（可省略，带上亦通过）。
+``Authorization: Bearer public`` 为匿名凭证，**大小写敏感**（``Bearer PUBLIC`` 401）。
 """
+import hashlib
 import json
+import os
+import re
 import time
 import uuid
 
 from . import http
 
-CHAT_URL = "https://opencode.ai/zen/v1/chat/completions"
+CHAT_URL = "https://opencode.ai/inference/v1/chat/completions"
 MODELS_URL = "https://opencode.ai/zen/v1/models"
-UA = "opencode/1.18.18 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"
-# 完整官方 UA（对齐 dsh-opencode-zen 实测 429 更少）；版本必须 ≥1.18，
-# 改版本号前先跑 .verify/zen 确认上游未收紧
+# OpenCode 声称的发行版本（对齐 opencode2api httpx.clientVersion）。上游接受一段
+# 区间的版本、不校验具体数值，故只在上游开始拒绝旧版时才 bump。
+CLIENT_VERSION = "2.0.29"
+UA = f"opencode/latest/{CLIENT_VERSION}/cli"
 
-# 免费层强制要求的四件套（参数名逐个对齐 zen_relay，缺一即 403）
-FOUR_TOOLS = [
-    {"type": "function", "function": {"name": n, "description": n,
-     "parameters": {"type": "object", "properties": {p: {"type": "string"}},
-                    "required": [p]}}}
-    for n, p in (("bash", "cmd"), ("glob", "pattern"),
-                 ("grep", "pattern"), ("read", "path"))
-]
+# 免费层要求请求呈 agent 形态：这五件核心工具必须存在，且若客户端已声明同名
+# 工具，其定义会被替换为官方真定义（合成 stub 被 403）。
+CORE_TOOLS = ["shell", "edit", "glob", "grep", "read"]
+
+_TOOLS_PATH = os.path.join(os.path.dirname(__file__), "opencode_tools.json")
+with open(_TOOLS_PATH, "r", encoding="utf-8") as _f:
+    OPENCODE_TOOLS = json.load(_f)
+
+# 规范会话：ses_ + 12hex（降序时间戳）+ 14 Base62。
+_CANONICAL_RE = re.compile(r"^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$")
+_DESC_TIME_RE = re.compile(r"^[0-9a-f]{9}f[c-f][0-9a-f]$")
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _descending_time_part(hash_bytes: bytes) -> str:
+    """把 6 个哈希字节渲染成官方 ``Identifier.descending()`` 布局。
+
+    36 位时间戳移到 48 位字的高位，OR 上 counter 1，再按位取反，令低 12 位
+    读作 ``ffe``（counter 1 允许的窗口）。
+    """
+    current = ((hash_bytes[0] << 28 | hash_bytes[1] << 20 | hash_bytes[2] << 12
+                | hash_bytes[3] << 4 | hash_bytes[4] >> 4) << 12)
+    current |= 1
+    inverted = ~current & 0xFFFFFFFFFFFF
+    return "%012x" % inverted
+
+
+def _base62_fixed(data: bytes, width: int) -> str:
+    n = int.from_bytes(data, "big")
+    out = []
+    for _ in range(width):
+        n, rem = divmod(n, 62)
+        out.append(_BASE62[rem])
+    return "".join(reversed(out))
+
+
+def canonical_session(signal: str) -> str:
+    """把对话信号确定性重编码为 OpenCode 规范会话 id。
+
+    已是规范形态（含正确的降序低 12 位）时原样保留，以维持上游 prompt-cache
+    亲和；其余（UUID、外来 session、随机 hex、对话文本）哈希后重编码。
+    """
+    if _CANONICAL_RE.match(signal) and _DESC_TIME_RE.match(signal[4:16]):
+        return signal
+    digest = hashlib.sha256(b"ses\x00" + signal.encode("utf-8")).digest()
+    return "ses_" + _descending_time_part(digest[:6]) + _base62_fixed(digest[6:16], 14)
 
 
 def new_session() -> str:
-    """``ses_`` + 12hex + 14hex（共 26 位），对齐 OpenCode 客户端格式。"""
-    return "ses_" + uuid.uuid4().hex[:12] + uuid.uuid4().hex[:14]
+    """新会话 id（规范形态）：不提供对话信号时使用。"""
+    return canonical_session(uuid.uuid4().hex)
 
 
-def new_request_id() -> str:
-    """``msg_`` + 12hex + 14 大写 hex（参考 zen_relay new_request_id）。"""
-    return "msg_" + uuid.uuid4().hex[:12] + uuid.uuid4().hex[:14].upper()
+def _conversation_seed(body: dict) -> str:
+    """取对话种子（对齐 opencode2api identity.conversationSeed）。
+
+    用第一条 user 消息让多轮会话在历史增长时保持稳定、不同开场彼此分离；
+    取不到时为空（由调用方回退为随机 session）。
+    """
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for item in messages:
+            if isinstance(item, dict) and item.get("role") == "user":
+                content = item.get("content")
+                if content not in (None, "", []):
+                    return json.dumps(content, ensure_ascii=False,
+                                      separators=(",", ":"))
+    return ""
+
+
+def session_for(body: dict) -> str:
+    """按请求体推导稳定会话 id（缺对话种子时用随机规范 id）。"""
+    return canonical_session(_conversation_seed(body) or uuid.uuid4().hex)
+
+
+def _tool_name(tool) -> str:
+    fn = tool.get("function") if isinstance(tool, dict) else None
+    if isinstance(fn, dict) and fn.get("name"):
+        return fn["name"]
+    return ""
+
+
+def _genuine_tool(name: str) -> dict | None:
+    """按官方定义构造 OpenAI function 工具（未知名字返回 None）。"""
+    definition = OPENCODE_TOOLS.get(name)
+    if not definition:
+        return None
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": definition.get("description", ""),
+            "parameters": definition.get("parameters")
+            or {"type": "object", "properties": {}},
+        },
+    }
+
+
+def _ensure_tools(payload: dict) -> bool:
+    """使工具表呈 agent 形态（对齐 opencode2api ensureAnonymousTools）。
+
+    - 同名核心工具的定义一律替换为官方真定义；
+    - 缺失的核心工具补齐；客户端自定义/未知工具原样保留；
+    返回是否有改动。
+    """
+    if "tools" not in payload or payload["tools"] is None:
+        payload["tools"] = [_genuine_tool(n) for n in CORE_TOOLS]
+        return True
+    tools = payload["tools"]
+    if not isinstance(tools, list):
+        return False
+    changed = False
+    present: set[str] = set()
+    for index, tool in enumerate(tools):
+        name = _tool_name(tool)
+        if not name:
+            continue
+        present.add(name)
+        if name in OPENCODE_TOOLS:
+            tools[index] = _genuine_tool(name)
+            changed = True
+    missing = [n for n in CORE_TOOLS if n not in present]
+    if missing:
+        tools.extend(_genuine_tool(n) for n in missing)
+        changed = True
+    if changed:
+        payload["tools"] = tools
+    return changed
 
 
 def prepare_body(body: dict) -> dict:
@@ -56,36 +180,26 @@ def prepare_body(body: dict) -> dict:
 
     - 强制 ``stream=true``（false 会被 403），并补
       ``stream_options.include_usage`` 让日志拿到 usage；
-    - ``tools`` 补齐四件套（只增不删，客户端自己的工具原样保留）。
+    - ``tools`` 规整为 agent 形态（见 ``_ensure_tools``）。
     """
     out = json.loads(json.dumps(body))  # 深拷贝，避免污染调用方
     out["stream"] = True
     out["stream_options"] = {"include_usage": True}
-    tools = out.get("tools")
-    if not isinstance(tools, list):
-        tools = []
-    names = set()
-    for t in tools:
-        if isinstance(t, dict):
-            fn = t.get("function")
-            if isinstance(fn, dict) and fn.get("name"):
-                names.add(fn["name"])
-    for t in FOUR_TOOLS:  # 四件套必须存在，缺一即 403
-        if t["function"]["name"] not in names:
-            tools.append(t)
-    out["tools"] = tools
+    _ensure_tools(out)
     return out
 
 
-def _headers() -> dict:
+def _headers(session: str) -> dict:
     return {
         "User-Agent": UA,
         "Authorization": "Bearer public",
         "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "x-opencode-session": new_session(),
-        "x-opencode-request": new_request_id(),
+        "Accept": "application/json, text/event-stream",
         "x-opencode-client": "cli",
+        "x-opencode-session": session,
+        "x-opencode-session-id": session,
+        "x-session-affinity": session,
+        "X-Session-Id": session,
         "x-opencode-project": "global",
     }
 
@@ -127,7 +241,7 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     ``UpstreamError`` 交上层短冷却重试，已输出内容后注入错误帧 + [DONE]。
     """
     payload = prepare_body(body)
-    headers = _headers()
+    headers = _headers(session_for(body))
 
     emitted = False
     saw_done = False
@@ -178,7 +292,7 @@ async def stream_chat(account: dict, body: dict, access_token: str):
 async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     """非流式：上游只出流式，本地聚合为单个 chat.completion。"""
     payload = prepare_body(body)
-    headers = _headers()
+    headers = _headers(session_for(body))
 
     content: list[str] = []
     reasoning: list[str] = []

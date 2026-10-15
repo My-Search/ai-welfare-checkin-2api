@@ -328,9 +328,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | OpenCode Zen | `GET opencode.ai/zen/v1/models` | **无需账号**，实时拉取上游全部模型后只保留 `*-free`（免费层仅放行这些）；无 `context_length` 字段，按 `PROXY_ZEN_CONTEXT_LENGTH`（默认 128K 保守值）公告窗口 |
 
 > **OpenCode Zen 是无账号平台**：不走账号池（`pool.VIRTUAL_ACCOUNTS` 虚拟账号）、
-> 不出现在账号树/签到/额度/备份，调用时自行注入免费层指纹（UA/`x-opencode-session`/
-> 强制流式/`tools` 四件套），缺一即 403 `FreeTierError`。校验条件与收紧风险见
-> `后续维护参考.md` 第 6 节。
+> 不出现在账号树/签到/额度/备份，调用时自行注入免费层指纹（`opencode/latest/<ver>/cli`
+> UA、`ses_` 规范会话双头、强制流式、`tools` 核心工具官方真定义），缺一即 403
+> `FreeTierError`。推理走 `opencode.ai/inference`，模型清单仍走 `opencode.ai/zen`。
+> 校验口径与收紧风险见 `后续维护参考.md` 第 6 节。
 
 **缓存策略**（对齐 trae2api）：
 
