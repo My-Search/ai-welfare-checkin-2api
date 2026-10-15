@@ -214,3 +214,15 @@ except ValueError:
 if ZCODE_TOKENS_PER_CREDIT <= 0:
     ZCODE_TOKENS_PER_CREDIT = 31874.0
 
+# ZCode「额度为 0」的判定阈值（**token 量纲**，与上游一致）：剩余 token
+# **≤ 该值**即视为确凿耗尽，反代据此把账号推进长冷却（见 pool._snapshot_zero）。
+# 默认 0.01 ≈ 「精确为 0」的严格语义；上游按 token 计量，账户真耗尽时下发 0，
+# 而「还剩几百分之一 token」的账号通常也调不通，故留这个可调余量。
+# 面板可改（runtime_settings.zcode_zero_tokens），环境变量只是首次默认值/兜底。
+try:
+    ZCODE_ZERO_TOKENS = float(os.environ.get("ZCODE_ZERO_TOKENS", "0.01"))
+except ValueError:
+    ZCODE_ZERO_TOKENS = 0.01
+if ZCODE_ZERO_TOKENS < 0:
+    ZCODE_ZERO_TOKENS = 0.01
+

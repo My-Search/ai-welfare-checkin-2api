@@ -191,9 +191,17 @@ def normalize_balance(root: dict) -> dict:
       ``remaining_units``，缺列时按 total-used 兜底）；
     - ``plans[]`` 里 ``status == active`` 的条目 = 套餐档位（带到期时间）；
     - 余额条目用 ``plan_id`` 与套餐档位配对；配不上的归入「其他额度」。
+
+    另输出 ``quota_parsed``：**``balances`` 键是否真实存在**（list，可为空）。
+    这是「结构合法的额度响应」与「上游字段漂移/解析降级」的唯一可区分点：
+    账号真的没有额度时上游正常回 ``balances: []``（或全 0 的桶），而字段漂移时
+    该键整个缺失、被兜底成空列表——两者算出的 total/remaining 都是 0，但语义
+    完全不同。反代侧据此判断「确凿 0 额度」能否成立（见
+    ``credit_parse.parse_zcode`` 与 ``pool._has_quota_evidence``）。
     """
     balances = root.get("balances")
     plans = root.get("plans")
+    quota_parsed = isinstance(balances, list)
     balances = balances if isinstance(balances, list) else []
     plans = plans if isinstance(plans, list) else []
 
@@ -263,9 +271,13 @@ def normalize_balance(root: dict) -> dict:
         "items": [s for slot in slots for s in slot["segments"]] + loose,
         "plan_slots": slots,
         "plan_expire": plan_expire,
-        "total": round(total, 4),
-        "used": round(used, 4),
-        "remaining": round(remaining, 4),
+        "quota_parsed": quota_parsed,
+        # 总量保留**原始浮点精度**（不 round）：反代侧要按「剩余 token ≤ 阈值」
+        # 判定确凿耗尽，四舍五入会把 0.00005 这类微小余额抹成 0 造成误冻结。
+        # 展示层（credit_parse.parse_zcode）自己会 _r2，这里不替它决定精度。
+        "total": total,
+        "used": used,
+        "remaining": remaining,
     }
 
 

@@ -144,6 +144,25 @@
     <span class="muted" id="cooldown-status"></span>
   </div>
 </div>
+
+<div class="card settings-card">
+  <h3>{{ icon('gauge') }} ZCode 零额度阈值（全局设置）</h3>
+  <p class="muted">
+    ZCode 账号<strong>剩余额度不超过此值</strong>时，反代即视为「额度已用尽」，
+    在下次额度刷新后把该账号推进 <strong>6 小时长冷却</strong>（不必再等一次空打上游的失败）。<br>
+    单位是上游原生的 <strong>token</strong>（≈ <span id="zcode-unit-hint">31874</span> token = 1 积分），
+    默认 <b>0.01</b> ≈ 「精确为 0」。<br>
+    想把「只剩几百分之一积分」的账号也一并冷却、减少无谓重试时，可适当调大（如 100）；
+    调小则更保守。留空并保存 = 恢复默认值。
+  </p>
+  <div class="settings-row">
+    <label for="zcode-zero-input">零额度阈值（token）</label>
+    <input type="number" id="zcode-zero-input" min="0" step="any" style="width:160px">
+    <button class="btn btn-primary" onclick="ZcodeZero.save()">{{ icon('check-circle') }} 保存阈值</button>
+    <button class="btn" onclick="ZcodeZero.reset()">{{ icon('refresh') }} 恢复默认</button>
+    <span class="muted" id="zcode-zero-status"></span>
+  </div>
+</div>
 {% endif %}
 
 <div class="card settings-card">

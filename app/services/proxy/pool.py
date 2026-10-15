@@ -18,6 +18,10 @@
   平台**未**勾选「反代冷却消除」，直接把该通道推进 ``PLAN_COOLDOWN_LONG``
   （6h）长冷却——不必再等一次空打上游的失败。这是「额度顺序」上额度刷新的
   后置动作，由 ``quota_service.refresh_account_quota`` 调用（见下「冷却的解除」）。
+  「确凿为 0」的判据见 ``_snapshot_zero``：**不超过该平台耗尽阈值** + 有额度
+  结构证据（``_has_quota_evidence``：``capacity``/``used`` 非 0，或解析器报告
+  ``quota_parsed``）。ZCode 上游按 token 计量、账号真耗尽时下发全 0 的
+  ``balances``，与「字段漂移的空壳」数值完全相同，靠 ``quota_parsed`` 区分。
 - **冷却的解除只有四条出路**：① 自然到期（到期时由 ``recheck_expired_cooldowns``
   刷新额度复核：仍为 0 且平台**未**勾选「反代冷却消除」则**继续长冷却**，否则
   放行——复核只作用于**已到期**的冷却，不会提前解冻）；② 签到成功且额度刷新
@@ -501,26 +505,56 @@ def _channel_remaining(result, platform: str, channel: str) -> float | None:
 
 
 def _has_quota_evidence(result) -> bool:
-    """额度结果是否带「额度结构证据」（capacity/used 至少一个非 0）。
+    """额度结果是否带「额度结构证据」。
 
-    上游字段漂移或解析降级时解析器会给出 ``ok=True, remaining=0, capacity=0,
-    used=0`` 的空壳结果；只看 ``remaining`` 会把「查不到额度」误判成「额度
-    耗尽」。真实耗尽账号是 ``remaining=0, used=500``（WorkBuddy）或
-    ``general=0, work=0``（Trae），故 ``used>0`` 能覆盖。
+    三种证据任一成立即可：
+
+    1. ``capacity`` / ``used`` 至少一个非 0——上游字段漂移或解析降级时解析器会
+       给出 ``ok=True, remaining=0, capacity=0, used=0`` 的空壳结果，只看
+       ``remaining`` 会把「查不到额度」误判成「额度耗尽」。真实耗尽账号是
+       ``remaining=0, used=500``（WorkBuddy）或 ``general=0, work=0``（Trae），
+       故 ``used>0`` 能覆盖。
+    2. ``quota_parsed`` 为真——解析器明确报告「额度结构已成功解析」（ZCode：
+       ``balances`` 键真实存在）。ZCode 上游按 token 计量，账号真耗尽时下发
+       ``balances: []`` 或全 0 的桶，算出的 total/remaining 都是 0，与字段漂移
+       的空壳数值完全相同，**只能靠这个标记区分**（见
+       ``zcode.billing.normalize_balance``）。
     """
+    if result.get("quota_parsed"):
+        return True
     return bool((_num(result.get("capacity")) or 0.0) > 0
                 or (_num(result.get("used")) or 0.0) > 0)
+
+
+def _zero_threshold(platform: str) -> float:
+    """该平台「剩余 ≤ 此值即算耗尽」的阈值（token 量纲）；未配置返回 0。
+
+    只对 ZCode 生效（上游按 token 计量）。其它平台返回 0 = 「必须精确为 0」，
+    行为与历史上完全一致——阈值是 ZCode 专项，不借道改变其它平台的判据。
+    """
+    if platform != "zcode":
+        return 0.0
+    try:
+        from ... import runtime_settings
+        return max(0.0, runtime_settings.zcode_zero_tokens())
+    except Exception:
+        # 配置层异常不该影响反代主链路：按「精确为 0」处理（保守）
+        return 0.0
 
 
 def _snapshot_zero(result, platform: str, channel: str) -> bool:
     """额度结果是否**确凿**表明该通道余额为 0（可用于升级长冷却）。
 
-    要求「剩余为 0」且「有额度结构证据」（capacity/used 非 0）：上游字段漂移
-    或解析降级时解析器会给出 ``ok=True, remaining=0`` 的空壳结果，只看剩余会
-    把「查不到额度」误判成「额度耗尽」，把好账号冻结 6 小时。
+    要求「剩余不超过该平台的耗尽阈值」且「有额度结构证据」：上游字段漂移或
+    解析降级时解析器会给出 ``ok=True, remaining=0`` 的空壳结果，只看剩余会把
+    「查不到额度」误判成「额度耗尽」，把好账号冻结 6 小时。
+
+    ZCode 的阈值默认可配（``_zero_threshold``）：上游按 token 计量，账户真耗尽
+    时下发 0，「还剩几百分之一 token」的账号通常也调不通，故留可调余量；
+    其它平台恒为「精确为 0」。
     """
     rem = _channel_remaining(result, platform, channel)
-    if rem is None or rem > 0:
+    if rem is None or rem > _zero_threshold(platform):
         return False
     return _has_quota_evidence(result)
 
@@ -594,9 +628,9 @@ def note_quota(aid: str, platform: str, result: dict) -> list[str]:
 
     由 ``quota_service.refresh_account_quota`` 在每次额度刷新（含页面手动/自动、
     导入补齐、失败复检与到期复核内部的刷新）**落库之后**调用——即「额度顺序」
-    上额度刷新的后置动作。判据与 ``_snapshot_zero`` 完全一致：该通道余额确凿
-    为 0（``remaining`` 为 0 且有 ``capacity``/``used`` 结构证据）才算数，
-    「查不到额度」的空壳结果不冻结。
+    上额度刷新的后置动作。判据与 ``_snapshot_zero`` 完全一致：该通道余额不超过
+    耗尽阈值、且有额度结构证据（``capacity``/``used`` 非 0，或解析器报告
+    ``quota_parsed``）才算数，「查不到额度」的空壳结果不冻结。
 
     ``unlimited`` / ``expired``（不限量、登录失效）与虚拟账号（无账号平台，
     不在库中）都不处理：前者不是 0，后者本就走短冷却。

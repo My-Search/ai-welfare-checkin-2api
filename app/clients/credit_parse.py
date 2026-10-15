@@ -15,6 +15,7 @@
       "membership_expire": float|None,
       "membership_next_billing": float|None,
       "reset_at": float|None,        # 企业周期重置时间
+      "quota_parsed": bool,          # 额度结构是否成功解析（见 _base_result）
       "error": str
     }
 
@@ -123,6 +124,11 @@ def _base_result(**kw) -> dict:
         "segments": [],
         "membership_expire": None, "membership_next_billing": None,
         "reset_at": None, "error": "",
+        # 额度结构是否**成功解析**（默认 False）。用于区分「上游正常回空额度」
+        # 与「字段漂移/解析降级」——两者 remaining 都是 0，但前者是确凿的 0 额度，
+        # 后者是「查不到」。反代侧据此判断能否按 0 额度冻结账号（见
+        # pool._has_quota_evidence）；只有 ZCode 目前会置位。
+        "quota_parsed": False,
     }
     out.update(kw)
     return out
@@ -698,9 +704,13 @@ def parse_zcode(payload) -> dict:
                          "kind": str(seg.get("kind") or "额度")})
 
     segments = merge_segments(segments)
-    remaining = _r2(data.get("remaining") or 0)
+    # remaining 保留**原始精度**（不 _r2）：反代侧按「剩余 token ≤ 阈值」判定确凿
+    # 耗尽（见 pool._snapshot_zero），四舍五入会把微小余额抹成 0 造成误冻结。
+    # 前端展示走 fmtCredits/zcodeTokensToCredits，本就有自己的取整，不受影响。
+    remaining = _num(data.get("remaining")) or 0.0
     capacity = _r2(data.get("total") or 0)
     used = _r2(data.get("used") or 0)
+    quota_parsed = bool(data.get("quota_parsed"))
 
     # 兜底补差：剩余总量大于明细分片之和（套餐未配对等）时补「其他额度」
     seg_sum = _r2(sum(s["remaining"] for s in segments))
@@ -717,6 +727,7 @@ def parse_zcode(payload) -> dict:
         used=used,
         segments=segments,
         membership_expire=data.get("plan_expire"),
+        quota_parsed=quota_parsed,
     )
 
 

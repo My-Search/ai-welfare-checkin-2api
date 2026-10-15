@@ -23,6 +23,7 @@ K_DEFAULT_MODEL = "wbintl_default_model"
 K_DAILY_WEB = "wbintl_daily_web"
 K_WEB_TIMEOUT = "wbintl_web_turn_timeout"
 K_COOLDOWN_CLEAR = "cooldown_clear_platforms"
+K_ZCODE_ZERO_TOKENS = "zcode_zero_tokens"
 
 # 可勾选「该平台账号全部冷却时自动全部解冷却」的平台 = **有真实账号**的平台。
 # OpenCode Zen 刻意不在内：它没有账号（虚拟单通道），其冷却本就保守，
@@ -179,6 +180,65 @@ def save_cooldown_clear(platforms) -> None:
     clean = sorted({str(p).strip() for p in platforms
                     if str(p).strip() in COOLDOWN_CLEAR_CHOICES})
     _store(K_COOLDOWN_CLEAR, json.dumps(clean, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------------------
+# ZCode「额度为 0」判定阈值（token 量纲）
+# ---------------------------------------------------------------------------
+def zcode_zero_tokens() -> float:
+    """剩余 token **≤ 该值**即视为确凿耗尽（反代据此推长冷却）。
+
+    面板未设置时用环境变量/内置默认（``config.ZCODE_ZERO_TOKENS``，0.01）。
+    非法/负值一律回退默认：阈值是「是否冻结账号 6h」的判据，宁保守勿激进。
+    读取路径带进程内缓存，反代热路径可直接调用。
+    """
+    raw = _raw(K_ZCODE_ZERO_TOKENS)
+    if raw == "":
+        return config.ZCODE_ZERO_TOKENS
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return config.ZCODE_ZERO_TOKENS
+    return val if val >= 0 else config.ZCODE_ZERO_TOKENS
+
+
+def zcode_zero_snapshot() -> dict:
+    """供设置页展示：当前生效值 + 是否被面板显式覆盖过。"""
+    raw = _raw(K_ZCODE_ZERO_TOKENS)
+    return {
+        "zero_tokens": zcode_zero_tokens(),
+        "default": config.ZCODE_ZERO_TOKENS,
+        "overridden": raw != "",
+    }
+
+
+def save_zcode_zero_tokens(value) -> str:
+    """写入阈值；返回错误文案，空串表示通过。
+
+    允许留空 = 恢复默认（存空串，读取时回退环境变量/内置值），与
+    「留空并保存 = 回到默认」的说明一致。
+    """
+    if value is None:
+        return ""
+    raw = str(value).strip()
+    if not raw:
+        _store(K_ZCODE_ZERO_TOKENS, "")
+        return ""
+    try:
+        val = float(raw)
+    except ValueError:
+        return "阈值应为数字（token）"
+    if val != val or val in (float("inf"), float("-inf")):
+        return "阈值应为有限数字（token）"
+    if val < 0:
+        return "阈值不能为负"
+    _store(K_ZCODE_ZERO_TOKENS, repr(val))
+    return ""
+
+
+def reset_zcode_zero_tokens() -> None:
+    """恢复默认（清掉 meta 覆盖，回到环境变量/内置值）。"""
+    _store(K_ZCODE_ZERO_TOKENS, "")
 
 
 def validate_wbintl(payload: dict) -> str:

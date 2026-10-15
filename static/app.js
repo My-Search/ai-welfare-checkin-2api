@@ -2681,6 +2681,51 @@ const CooldownClear = {
   },
 };
 
+/* ---------- ZCode 零额度阈值（仅管理员） ----------
+ * 剩余 token ≤ 此值即视为额度已用尽，反代据此推 6h 长冷却（见 pool._snapshot_zero）。
+ * 留空保存 = 恢复默认（与其它全局设置同语义）。 */
+const ZcodeZero = {
+  async load() {
+    const input = document.getElementById("zcode-zero-input");
+    if (!input) return;   // 非管理员页面没有这块
+    const hint = document.getElementById("zcode-unit-hint");
+    if (hint) hint.textContent = fmtCredits(ZCODE_TOKENS_PER_CREDIT);
+    try {
+      const res = await api("/api/settings/zcode-zero");
+      input.value = res.zero_tokens ?? 0;
+      this.renderStatus(res);
+    } catch (e) { /* 非管理员或网络抖动：静默 */ }
+  },
+  renderStatus(res) {
+    const el = document.getElementById("zcode-zero-status");
+    if (!el) return;
+    el.textContent = res.overridden
+      ? `当前生效：${res.zero_tokens} token（面板已覆盖）`
+      : `当前生效：${res.zero_tokens} token（来自默认值）`;
+  },
+  async save() {
+    const input = document.getElementById("zcode-zero-input");
+    if (!input) return;
+    const raw = (input.value || "").trim();
+    try {
+      const res = await api("/api/settings/zcode-zero", {
+        method: "POST", body: { zero_tokens: raw },
+      });
+      this.renderStatus(res);
+      toast(raw ? "零额度阈值已保存并立即生效" : "已恢复默认阈值", "ok");
+    } catch (e) { toast(e.message, "err"); }
+  },
+  async reset() {
+    try {
+      const res = await api("/api/settings/zcode-zero/reset", { method: "POST" });
+      const input = document.getElementById("zcode-zero-input");
+      if (input) input.value = res.zero_tokens ?? 0;
+      this.renderStatus(res);
+      toast("已恢复默认阈值", "ok");
+    } catch (e) { toast(e.message, "err"); }
+  },
+};
+
 /* ---------- 页面初始化 ---------- */
 const Dashboard = {
   /** 账号管理页：并行加载账号树与顶部额度总览，随后自动查询缺失的额度。 */
@@ -2695,5 +2740,5 @@ document.addEventListener("DOMContentLoaded", () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); }
+  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); ZcodeZero.load(); }
 });
