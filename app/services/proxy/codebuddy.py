@@ -38,14 +38,15 @@ CHAT_HEADERS = {
 def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
     """按账号平台返回 (上游 URL, 请求头)。
 
-    国际版的身份头必须带设备指纹（X-Machine-ID / X-Session-ID，由 UID 稳定派生）
-    与 ``X-Domain``，否则上游按「非法客户端」拒绝；国内版沿用原样头不动。
+    国际版的身份头由 ``workbuddy_intl.chat_headers`` 单点给出（CLI 身分 + 会话
+    头族 + stainless 指纹）：缺会话头族上游直接 HTTP 400 ``code 11128``
+    「没有通过渠道校验」；国内版沿用原样头不动。
     """
     if account.get("platform") == "workbuddy-intl":
         from ...clients.workbuddy_intl import chat_headers
         cred = dict(account.get("_cred") or {})
         cred["accessToken"] = access_token
-        headers = chat_headers(cred)
+        headers = chat_headers(cred, session_key=account.get("_session_key") or "")
         headers["Accept"] = "text/event-stream"
         return INTL_CHAT_URL, headers
 

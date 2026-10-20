@@ -13,13 +13,14 @@ tool_calls / usage）。错误既可能以信封 ``statusCodeValue != 200``（41
 business / chat_context，见 ``prepare_body``。
 
 对齐 qoder2api（https://github.com/Zhengyuuuui/qoder2api，
-本地副本 ``三方项目参考/qoder2api-main/``）``internal/bridge/{bridge,chat,messages,delta}.go``；反代只暴露
+本地副本 ``三方项目参考/qoder2api/``）``internal/bridge/{bridge,chat,messages,delta}.go``；反代只暴露
 OpenAI 兼容（本项目约定），故只做 chat/completions。
 """
 import json
 import re
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 
 import httpx
@@ -41,11 +42,20 @@ _MODEL_KEY_MAP = {
     "gpt": "dmodel",
     "gemini": "gmodel",
 }
-_VALID_KEYS = {
-    "auto", "ultimate", "performance", "efficient",
-    "qmodel_38max", "qmodel_latest", "gmodel", "dmodel", "kmodel_latest",
-    "qfmodel", "qmodel_38pro",
-}
+
+
+@lru_cache(maxsize=1)
+def _valid_keys() -> frozenset[str]:
+    """本区域**真实可用**的 key 集合（单点真相源在 ``catalog.QODER_MODELS``）。
+
+    只在「判断客户端传的是不是现成 key」时用，不做白名单校验：上游对未知 key
+    回 ``invalid_model_error``，classification 归为客户端错误直接透传 4xx。
+
+    额外补 ``qmodel_38pro``：它未被 ``/model/list`` 广告，但实测可用（2026-10-20
+    返回正常 chunk），用户手工指定时不必绕路。
+    """
+    from . import catalog
+    return frozenset(catalog.QODER_MODELS) | {"qmodel_38pro"}
 
 
 def load_template() -> dict:
@@ -224,7 +234,7 @@ def _finalize_model_key(model: str) -> str:
     if not m:
         return "auto"
     low = m.lower()
-    if low in _VALID_KEYS:
+    if low in _valid_keys():
         return low
     # 长度倒序匹配，保证 sonnet 命中 claude-sonnet-4-6
     for src in sorted(_MODEL_KEY_MAP, key=len, reverse=True):

@@ -15,6 +15,9 @@
 import base64
 import hashlib
 import json
+import os
+import platform
+import secrets
 import time
 import uuid
 
@@ -32,8 +35,10 @@ WEB_ORIGIN = BASE
 
 # 身份与 UA：计费/刷新走「桌面版」身分，对话走「CLI」身分，与官方客户端一致。
 BILLING_UA = "WorkBuddy/5.5.2"
-CHAT_UA = "CLI/2.117.2 CodeBuddy/2.117.2"
-CHAT_IDE_VERSION = "2.117.2"
+# CLI 身分版本：取官方 npm 包 @tencent-ai/codebuddy-code 解包核对值
+# （参考实现 wb_identity.DEFAULT_IDE_VERSION = 2.168.2）。
+CHAT_IDE_VERSION = "2.168.2"
+CHAT_UA = f"CLI/{CHAT_IDE_VERSION} CodeBuddy/{CHAT_IDE_VERSION}"
 # 网页端会话（console）用真实浏览器 UA：沙箱通道对 UA 敏感。
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0")
@@ -87,6 +92,103 @@ def generate_request_id(uid: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 会话头族（渠道校验）
+# ---------------------------------------------------------------------------
+# 上游对「没有会话标识」的请求回 HTTP 400 ``code 11128``（displayTips：
+# 「这次调用没通过渠道校验，可能不是官方客户端发出的」）——实测缺的是
+# **整套**会话头族，只补其中一个仍 400（2026-10-20 消融：A 基线 400，
+# 单补 -Request-ID / -Message-ID / -Root-Request-ID 均 400，四个一起才 200）。
+# 官方 CLI 的语义：X-Conversation-ID 是会话 id（带连字符 UUID），
+# X-Request-ID = X-Conversation-Message-ID（每请求新生成），
+# X-Conversation-Request-ID = X-Root-Request-ID（一轮 send 内复用）。
+def uuid7() -> uuid.UUID:
+    """RFC 9562 UUIDv7（与官方客户端 id 形态一致，便于离线对拍）。"""
+    ms = int(time.time() * 1000) & ((1 << 48) - 1)
+    rand_a = int.from_bytes(os.urandom(2), "big") & 0x0FFF
+    rand_b = int.from_bytes(os.urandom(8), "big") & ((1 << 62) - 1)
+    return uuid.UUID(int=(ms << 80) | (0x7 << 76) | (rand_a << 64)
+                     | (0b10 << 62) | rand_b)
+
+
+def new_message_id() -> str:
+    """32 位无连字符 hex（X-Request-ID / -Message-ID / -Root-Request-ID 形态）。"""
+    return uuid7().hex
+
+
+def conversation_id_for(uid: str, session_key: str = "") -> str:
+    """按「账号 + 会话键」稳定派生 X-Conversation-ID（带连字符 UUID）。
+
+    官方客户端在同一会话里复用同一个会话 id；反代每次请求现生成等于把一次
+    多轮对话拆成一堆一次性会话，与人类客户端画像不符。没有会话键时按每请求
+    新生成（与官方「每次新会话」等价）。
+    """
+    key = str(session_key or "").strip()
+    if not key:
+        return str(uuid7())
+    digest = hashlib.sha256(f"{uid or ''}|{key}".encode("utf-8")).hexdigest()
+    h = list(digest[:32])
+    h[12], h[16] = "4", "a"      # UUID 版本位 / 变体位
+    h = "".join(h)
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def _identity_os() -> str:
+    return {"Windows": "Windows", "Darwin": "MacOS"}.get(
+        platform.system(), platform.system() or "Linux")
+
+
+def _identity_arch() -> str:
+    return {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64",
+            "arm64": "arm64"}.get((platform.machine() or "").lower(), "x64")
+
+
+def cli_stainless_headers() -> dict:
+    """官方 OpenAI Node SDK 6.25.0 的 ``x-stainless-*`` 指纹头（CLI 身分自带）。"""
+    return {
+        "x-stainless-lang": "js",
+        "x-stainless-package-version": "6.25.0",
+        "x-stainless-os": _identity_os(),
+        "x-stainless-arch": _identity_arch(),
+        "x-stainless-runtime": "node",
+        "x-stainless-runtime-version": "v22.21.1",
+        "x-stainless-retry-count": "0",
+        "x-stainless-timeout": "1200",
+    }
+
+
+def trace_headers() -> dict:
+    """链路头族（X-Trace-ID / traceparent / b3 / X-B3-*），CLI 身分带父 span。"""
+    trace, span, parent = new_message_id(), secrets.token_hex(8), secrets.token_hex(8)
+    return {
+        "X-Trace-ID": trace,
+        "traceparent": f"00-{trace}-{span}-01",
+        "b3": f"{trace}-{span}-1-{parent}",
+        "X-B3-TraceId": trace,
+        "X-B3-SpanId": span,
+        "X-B3-ParentSpanId": parent,
+        "X-B3-Sampled": "1",
+    }
+
+
+def session_headers(conv_id: str) -> dict:
+    """一轮对话的会话头族（``conv_id`` 由调用方按会话粘性给出）。
+
+    上游对缺这套头的请求回 400 ``code 11128``，且**四个一起**才过（实测单补
+    任一个仍 400）。语义对齐官方 CLI：``X-Request-ID`` =
+    ``X-Conversation-Message-ID``（每请求新生成）；``X-Conversation-Request-ID``
+    = ``X-Root-Request-ID``（一轮 send 内复用）。
+    """
+    turn, msg = new_message_id(), new_message_id()
+    return {
+        "X-Conversation-ID": conv_id,
+        "X-Conversation-Request-ID": turn,
+        "X-Root-Request-ID": turn,
+        "X-Conversation-Message-ID": msg,
+        "X-Request-ID": msg,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 请求头
 # ---------------------------------------------------------------------------
 def billing_headers(cred: dict, extra: dict | None = None) -> dict:
@@ -119,10 +221,24 @@ def billing_headers(cred: dict, extra: dict | None = None) -> dict:
     return headers
 
 
-def chat_headers(cred: dict, conversation_id: str = "") -> dict:
-    """对话接口的头（CLI 身分；反代与国际版活跃对话共用）。"""
+def chat_headers(cred: dict, conversation_id: str = "",
+                 session_key: str = "", enterprise: bool | None = None) -> dict:
+    """对话接口的头（CLI 身分；反代与国际版活跃对话共用）。
+
+    这一组头是**上游渠道校验**的输入：缺会话头族直接 HTTP 400 ``code 11128``
+    （「不是官方客户端发出的」），缺 ``x-stainless-*`` 也会被当成非官方 SDK，
+    故按官方 CodeBuddy CLI 2.168.2 的 wire 形态整组给出。
+
+    - ``enterprise``：None 时按凭证里有没有 ``enterpriseId`` 判定（官方语义是
+      个人号 false、企业号 true），调用方不必重复判断；
+    - 官方 CLI 的对话请求**不带** ``X-Machine-ID`` / ``X-Session-ID``（那两个
+      只用于反馈上报），带上反而是一处网关特征，故不再发送。
+    """
     uid = str(cred.get("uid") or "")
-    return {
+    conv = conversation_id or conversation_id_for(uid, session_key)
+    if enterprise is None:
+        enterprise = bool(str(cred.get("enterpriseId") or "").strip())
+    headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/plain, */*",
         "X-Requested-With": "XMLHttpRequest",
@@ -130,9 +246,10 @@ def chat_headers(cred: dict, conversation_id: str = "") -> dict:
         "Referer": WEB_ORIGIN + "/",
         "X-CodeBuddy-Request": "1",
         "Accept-Language": "en-US",
-        "X-Machine-ID": derive_id(uid, "machine"),
-        "X-Session-ID": derive_id(uid, "session"),
         "X-Agent-Intent": "craft",
+        "X-Agent-Purpose": "conversation",
+        "X-Agent-Type": "main",
+        "X-Agent-Runtime": "other",
         "X-IDE-Type": "CLI",
         "X-IDE-Name": "CLI",
         "X-IDE-Version": CHAT_IDE_VERSION,
@@ -141,10 +258,12 @@ def chat_headers(cred: dict, conversation_id: str = "") -> dict:
         "User-Agent": CHAT_UA,
         "X-User-Id": uid,
         "Authorization": f"Bearer {cred.get('accessToken') or ''}",
-        "X-Conversation-ID": conversation_id or str(uuid.uuid4()).upper(),
-        "X-Request-ID": uuid.uuid4().hex,
-        "X-Message-ID": uuid.uuid4().hex,
+        "X-Private-Data": "true" if enterprise else "false",
     }
+    headers.update(session_headers(conv))
+    headers.update(cli_stainless_headers())
+    headers.update(trace_headers())
+    return headers
 
 
 def web_headers(cred: dict) -> dict:

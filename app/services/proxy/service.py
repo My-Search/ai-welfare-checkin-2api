@@ -256,6 +256,9 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
         channel = _channel_of(account)
         tried.add(_attempt_key(platform, account))
         last_account = account
+        # 会话粘性：国际版把客户端会话标识派生成上游 X-Conversation-ID，
+        # 同一会话多轮复用同一个 id（贴近官方客户端画像，见 workbuddy_intl）。
+        account["_session_key"] = session_key
         pool.acquire(account["id"], channel)
         started = time.time()
         try:

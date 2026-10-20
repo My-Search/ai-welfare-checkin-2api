@@ -108,12 +108,17 @@ TRAE_MODELS = [
 TRAE_DEFAULT_MODEL = "glm-5.2"
 
 # Qoder 静态兜底表（动态拉取 /model/list 失败时回退）。
-# 来源：qoder2api bridge.defaultModelMapping 与 UI 推荐模型（qoder2api README）。
-# key 为上游合法 SKU；auto 为官方推荐默认档。
+# ⚠️ 只放**国内站真实可用**的 key：本项目只接 CN（qoder.com.cn），而上游的
+# ``ultimate`` / ``performance`` / ``efficient`` 是**国际站独占档位**，在 CN
+# 请求会被 ``invalid_model_error: Unsupported model`` 直接拒（2026-10-20 实测），
+# 放进兜底表只会让「静态表可用」变成假象。
+# 表内容对齐 2026-10-20 实拉 ``GET /algo/api/v2/model/list`` 的 assistant 类目
+# （14 条，见 qoder2api README「模型总表」）；上游上新由动态拉取自动带出，
+# 静态表只负责冷启动/拉取失败时的可用性。
 QODER_MODELS = [
-    "auto", "ultimate", "performance", "efficient",
-    "qmodel_38max", "qmodel_38pro", "qmodel_latest",
-    "gmodel", "dmodel", "kmodel_latest", "qfmodel",
+    "auto", "qmodel_38max", "qfmodel", "qmodel_latest", "qmodel", "q37fmodel",
+    "dmodel", "dfmodel", "gmodel", "gfmodel", "gm51model", "kmodel_latest",
+    "kmodel", "mmodel",
 ]
 
 QODER_DEFAULT_MODEL = "auto"

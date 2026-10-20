@@ -1073,6 +1073,13 @@ def classify(status: int, body: str = "") -> str:
     # Qoder 账单拦截的稳定标识：额度耗尽的响应会带 pricingUrl（引导去充值页）
     if "pricingurl" in lower:
         return ERR_PLAN_LIMIT
+    # Qoder 模型 key 不被当前区域接受：信封 ``code: invalid_model_error`` /
+    # ``message: Unsupported model "x"``（HTTP 200 信封，业务码是字符串，上面的
+    # 数字正则抓不到）。这是**请求侧**问题（模型名不对/区域独占档位），换号不会好，
+    # 必须归 client 让调用链立即终止并透传 4xx；否则会落 ERR_NONE，被当成可换号的
+    # 普通失败，把整池账号逐个试一遍再报 502。
+    if "invalid_model_error" in lower or "unsupported model" in lower:
+        return ERR_CLIENT
     # Qoder 当日计费次数上限：实测 403 + ``{"code":"110","message":"Billing
     # daily count exceeded"}``（code 已在上面按业务码识别，这里兜底报文变形）。
     # 与 pricingUrl 同一层级，必须在 403→session_dead 之前判定。

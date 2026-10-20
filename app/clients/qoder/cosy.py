@@ -1,7 +1,7 @@
 """Qoder cosy 协议：签名、会话加密、自定义 base64 编码。
 
 移植自 qoder2api（https://github.com/Zhengyuuuui/qoder2api，
-本地副本 ``三方项目参考/qoder2api-main/``）的 ``internal/cosy/{signature,session,encoding}.go``，
+本地副本 ``三方项目参考/qoder2api/``）的 ``internal/cosy/{signature,session,encoding}.go``，
 行为逐字节对齐。协议要点：
 
 1. **请求签名** ``sign_request``：MD5(payloadB64 + "\\n" + cosyKey + "\\n" +

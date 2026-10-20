@@ -1,7 +1,7 @@
 """Qoder 稳定设备指纹派生。
 
 移植自 qoder2api（https://github.com/Zhengyuuuui/qoder2api，
-本地副本 ``三方项目参考/qoder2api-main/``）的 ``internal/cosy/fingerprint.go``（与 hub
+本地副本 ``三方项目参考/qoder2api/``）的 ``internal/cosy/fingerprint.go``（与 hub
 ``qoder_fingerprint.py`` 「无盐种子」下逐字节同构）：
 
 - machineId   : md5("machine:{seed}")        → 32 位十六进制

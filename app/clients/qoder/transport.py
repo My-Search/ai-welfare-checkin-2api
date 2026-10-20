@@ -1,7 +1,7 @@
 """Qoder cosy 签名 HTTP 请求（同步，供客户端/额度/模型清单使用）。
 
 移植自 qoder2api（https://github.com/Zhengyuuuui/qoder2api，
-本地副本 ``三方项目参考/qoder2api-main/``）的 ``internal/bridge/client.go`` ``BearerClient``：
+本地副本 ``三方项目参考/qoder2api/``）的 ``internal/bridge/client.go`` ``BearerClient``：
 - 每次请求构造签名头（cosy-date / signature / authorization=Bearer COSY...）；
 - body 为自定义 base64 ``Encode`` 后的字符串（GET 时为空串参与签名）；
 - GET 用于模型清单等只读接口，POST 用于 PAT 交换等。

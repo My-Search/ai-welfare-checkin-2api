@@ -1,7 +1,7 @@
 """Qoder OAuth（设备授权 PKCE）与 PAT 交换。
 
 移植自 qoder2api（https://github.com/Zhengyuuuui/qoder2api，
-本地副本 ``三方项目参考/qoder2api-main/``）的 ``account/oauth.go`` 与 ``internal/cosy/auth.go``：
+本地副本 ``三方项目参考/qoder2api/``）的 ``account/oauth.go`` 与 ``internal/cosy/auth.go``：
 
 **OAuth 设备授权**（服务端轮询，适合服务器部署）：
   1. 生成 PKCE（verifier/challenge=S256）+ nonce；

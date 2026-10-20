@@ -1,7 +1,7 @@
 """Qoder（qoder.com.cn 国内站）客户端：签到 / 额度 / 模型清单 / token 刷新。
 
 移植自 qoder2api（https://github.com/Zhengyuuuui/qoder2api，
-本地副本 ``三方项目参考/qoder2api-main/``）的 ``checkin.go``（签到 campaigns 流程）、``account/oauth.go``
+本地副本 ``三方项目参考/qoder2api/``）的 ``checkin.go``（签到 campaigns 流程）、``account/oauth.go``
 （额度）与 ``internal/bridge/bridge.go``（模型清单）。
 
 凭证结构（落 accounts.credentials）::
