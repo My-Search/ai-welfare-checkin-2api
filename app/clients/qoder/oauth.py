@@ -219,7 +219,7 @@ def exchange_job_token(pat: str, timeout: int = 15) -> dict:
         "date": date,
         "signature": sig,
         "content-type": "application/json",
-        "user-agent": "Go-http-client/2.0",
+        "user-agent": "Qoder/3.8.0 (Windows NT 10.0; Win64; x64)",
     }
     req = urllib.request.Request(region.JOB_TOKEN_URL, data=body.encode("utf-8"),
                                  method="POST")

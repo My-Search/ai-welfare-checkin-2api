@@ -132,8 +132,8 @@ def new_uuid() -> str:
 
 
 def new_request_id() -> str:
-    """24 位十六进制请求 ID。"""
-    return _uuid.uuid4().hex[:24]
+    """32 位十六进制请求 ID（每请求纯随机，与官方客户端同形）。"""
+    return _uuid.uuid4().hex
 
 
 def new_hex_token(n: int) -> str:

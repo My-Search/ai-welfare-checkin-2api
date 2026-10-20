@@ -51,19 +51,29 @@ def _derive_id(seed: str, salt: str) -> str:
     return hashlib.md5(f"{salt}:{_salted_seed(seed)}".encode("utf-8")).hexdigest()
 
 
+def _to_uuid_shape(hex32: str) -> str:
+    """把 32 位 hex 伪造为带连字符的 UUIDv4 形状（与官方客户端 machineId 同形）。
+
+    版本位固定为 ``4``、变体位固定为 ``a``，形如
+    ``a1b2c3d4-e5f6-4a78-a9b0-c1d2e3f4a5b6``。
+    """
+    h = hex32[:12] + "4" + hex32[13:16] + "a" + hex32[17:]
+    return "%s-%s-%s-%s-%s" % (h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
+
+
 def derive_machine_id(seed: str) -> str:
-    """32 位十六进制 machineid。"""
-    return _derive_id(seed, "machine")
+    """带连字符的 UUID 形状 machineid（对齐官方客户端硬件 UUID 形态）。"""
+    return _to_uuid_shape(_derive_id(seed, "machine"))
 
 
 def derive_session_id(seed: str) -> str:
-    """会话标识（与 hub derive_id(uid,"session") 同构）。"""
-    return _derive_id(seed, "session")
+    """带连字符的 UUID 形状 session 标识（与 machine_id 同形）。"""
+    return _to_uuid_shape(_derive_id(seed, "session"))
 
 
 def derive_machine_type(seed: str) -> str:
-    """18 位 machinetype。"""
-    return _derive_id(seed, "machinetype")[:18]
+    """18 位去横线的 machinetype（cosy-machinetype 同形）。"""
+    return _derive_id(seed, "machinetype").replace("-", "")[:18]
 
 
 def derive_machine_token(seed: str) -> str:

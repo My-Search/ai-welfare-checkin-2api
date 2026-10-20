@@ -9,7 +9,7 @@ endpointsCN。本项目按用户选择
 CHECKIN_HOST = "openapi.qoder.com.cn"
 
 # 桌面端签到请求头
-CHECKIN_USER_AGENT = "Qoder"
+CHECKIN_USER_AGENT = "Qoder/3.8.0 (Windows NT 10.0; Win64; x64)"
 CHECKIN_CLIENT_TYPE = "10"
 
 # cosy 签名接口所需头

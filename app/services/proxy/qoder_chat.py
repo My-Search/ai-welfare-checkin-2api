@@ -435,7 +435,7 @@ def _sign_headers(session: cosy.Session, body_str: str, path_sig: str,
         "cosy-machineid": session.machine_id,
         "cosy-machinetoken": session.machine_token,
         "login-version": "v2",
-        "user-agent": "Go-http-client/2.0",
+        "user-agent": "Qoder/3.8.0 (Windows NT 10.0; Win64; x64)",
         "cosy-scene": "assistant",
         "cosy-business-product": "ide",
         "cosy-business-type": "agent",
@@ -489,6 +489,12 @@ def _iter_inner_chunks(line: str):
     code = inner.get("code")
     if code not in (None, 0, "0", ""):
         msg = str(inner.get("message") or inner)
+        # 队列限流（10605）透传真实上游状态，避免被 classify 误判为 session_dead
+        # 导致健康账号被硬禁用。参考 qoder2api-hub issue #69。
+        if code == 10605 or "resource_limit" in msg.lower():
+            yield {"_error": json.dumps({"code": code, "message": msg},
+                                        ensure_ascii=False), "_status": 429}
+            return
         yield {"_error": json.dumps({"code": code, "message": msg},
                                     ensure_ascii=False)}
         return

@@ -1095,6 +1095,10 @@ def classify(status: int, body: str = "") -> str:
             or "user not authenticated" in lower
             or "login required" in lower):
         return ERR_SESSION_DEAD
+    # Qoder 队列限流（10605）可能以 HTTP 403 下发，必须在 403→session_dead 之前
+    # 摘出：这是模型级排队，不是凭证失效，误判会硬禁用健康账号。
+    if code == 10605 or "retryafterseconds" in lower or "resource_limit" in lower:
+        return ERR_SOFT_RATE
     if status in (401, 403):
         return ERR_SESSION_DEAD
     if status == 429:
