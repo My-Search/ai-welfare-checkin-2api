@@ -20,6 +20,7 @@ import uuid
 import httpx
 
 from . import http
+from . import tool_contract
 
 CHAT_URL = "https://copilot.tencent.com/v2/chat/completions"
 INTL_CHAT_URL = "https://www.workbuddy.ai/v2/chat/completions"
@@ -85,6 +86,9 @@ def prepare_body(body: dict, platform: str = "workbuddy") -> dict:
     ``platform`` 只影响「是否补首条 system」：国际版上游**强制要求**首条是
     system，否则 HTTP 400 ``code 11-128 first message is not system prompt``
     （实测 deepseek-v4.1-flash / hy3 等均如此）。国内版无此要求，保持原样。
+
+    步骤：深拷贝 → 强制流式 → 中性化 system → 补首条 system（国际版）→
+    **请求契约规整** → 推理参数。各步骤职责单一，契约细节在 ``tool_contract``。
     """
     out = json.loads(json.dumps(body))  # 深拷贝，避免污染调用方
     out["stream"] = True  # 上游仅接受流式
@@ -109,6 +113,14 @@ def prepare_body(body: dict, platform: str = "workbuddy") -> dict:
         first = messages[0] if messages else None
         if not (isinstance(first, dict) and first.get("role") == "system"):
             out["messages"] = [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}] + messages
+
+    # 请求契约规整：工具调用配对自愈（11148）、arguments 序列化（11101）、
+    # tools schema 规整（11129）、developer 角色降级（11128）、stop 归一（11101）。
+    # 放在中性化之后：先让身份文本落定，再统一修结构，避免改写被后续步骤覆盖。
+    fixed = tool_contract.repair_body(out)
+    if fixed:
+        print(f"[codebuddy] 请求契约修复 platform={platform or 'workbuddy'} "
+              f"items={','.join(sorted(fixed))}", flush=True)
 
     # 推理参数：仅当客户端显式要求时带 reasoning_effort + reasoning_summary
     eff = out.get("reasoning_effort")
