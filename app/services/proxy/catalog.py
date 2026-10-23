@@ -18,7 +18,7 @@ WorkBuddy / Trae 支持**动态拉取账号真实可用模型**，失败时回�
 import threading
 import time
 
-from ... import config, runtime_settings
+from ... import config
 from . import trae_solo
 
 WORKBUDDY = "workbuddy"
@@ -92,10 +92,6 @@ _INTL_NON_CHAT_PREFIXES = ("codewise-", "completion-")
 _INTL_NON_CHAT_SUFFIXES = ("-image-alpha", "-image-alpha-edit", "-taco-completion")
 _INTL_VARIANT_SUFFIXES = ("-sg", "-x")
 
-# 国际版默认模型：客户端传 ``auto`` / 不带模型名时用。取值可在「设置」页由管理员
-# 改（存 meta 表），环境变量 ``WBINTL_DEFAULT_MODEL`` 只是首次默认值/兜底——
-# 见 ``_default_model_for()``，**按请求实时读**，改完不用重启。
-
 # Trae SOLO 静态模型表（动态拉取失败时的兜底）。
 # 来源：trae2api internal/server/handler.go staticModels
 TRAE_MODELS = [
@@ -104,8 +100,6 @@ TRAE_MODELS = [
     "glm-5", "DeepSeek-V4-Pro", "DeepSeek-V4-Flash", "kimi-k3",
     "kimi-k2.7-code", "kimi-k2.6", "minimax-m3", "qwen-3.7-plus",
 ]
-
-TRAE_DEFAULT_MODEL = "glm-5.2"
 
 # Qoder 静态兜底表（动态拉取 /model/list 失败时回退）。
 # ⚠️ 只放**国内站真实可用**的 key：本项目只接 CN（qoder.com.cn），而上游的
@@ -121,8 +115,6 @@ QODER_MODELS = [
     "kmodel", "mmodel",
 ]
 
-QODER_DEFAULT_MODEL = "auto"
-
 # OpenCode Zen 静态兜底表（动态拉取失败时的回退）。来源：2026-09 实测
 # GET https://opencode.ai/zen/v1/models 的 ``*-free`` 子集（全表 76 个模型，
 # 免费层只放行这 9 个）。模型名透传，上游上新不改表也能直接调用。
@@ -133,33 +125,15 @@ ZEN_MODELS = [
     "muse-spark-1.3-contributor-free",
 ]
 
-ZEN_DEFAULT_MODEL = "mimo-v2.6-flash-free"
-
 # ZCode 静态兜底表（账号额度快照拉不到时的回退）。
 # 上游模型名大小写敏感，取自 clients/zcode/constants.py 单一真相源。
 from ...clients.zcode import constants as _zcode_constants  # noqa: E402
 
 ZCODE_MODELS = list(_zcode_constants.ZCODE_MODELS)
-ZCODE_DEFAULT_MODEL = _zcode_constants.ZCODE_DEFAULT_MODEL
 
 _STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, WORKBUDDY_INTL: WORKBUDDY_INTL_MODELS,
                   TRAE: TRAE_MODELS,
                   QODER: QODER_MODELS, ZCODE: ZCODE_MODELS, ZEN: ZEN_MODELS}
-_DEFAULT_MODELS = {WORKBUDDY: WORKBUDDY_MODELS[0],
-                   TRAE: TRAE_DEFAULT_MODEL,
-                   QODER: QODER_DEFAULT_MODEL, ZCODE: ZCODE_DEFAULT_MODEL,
-                   ZEN: ZEN_DEFAULT_MODEL}
-
-
-def _default_model_for(platform: str) -> str:
-    """该平台的默认模型（客户端传 ``auto`` / 不带模型名时用）。
-
-    国际版走面板可改的运行期设置（按请求实时读，改完立即生效）；其余平台用
-    模块常量，与各自静态表保持同源。
-    """
-    if platform == WORKBUDDY_INTL:
-        return runtime_settings.wbintl_default_model()
-    return _DEFAULT_MODELS.get(platform, WORKBUDDY_MODELS[0])
 
 MODEL_CREATED = 1753600000
 
@@ -193,7 +167,8 @@ def resolve_model(model: str) -> tuple[str, str]:
     """解析客户端传入的模型名 → (platform, model_id)。
 
     - 带平台前缀：``workbuddy/x``、``trae/x``、``cbcn/x`` 等。
-    - 不带前缀：使用默认平台；``auto`` / 空 → 该平台默认模型。
+    - 不带前缀：使用默认平台。
+    - 空模型名返回空串，由调用方拒绝——**不做默认模型兜底**。
     """
     raw = (model or "").strip()
     platform = config.PROXY_DEFAULT_PLATFORM or WORKBUDDY
@@ -202,8 +177,6 @@ def resolve_model(model: str) -> tuple[str, str]:
         mapped = PLATFORM_ALIASES.get(prefix.strip().lower())
         if mapped:
             platform, raw = mapped, rest.strip()
-    if not raw or raw.lower() == "auto":
-        raw = _default_model_for(platform)
     return platform, raw
 
 

@@ -91,19 +91,14 @@
   <h3>{{ icon('server') }} WorkBuddy 国际版（全局设置）</h3>
   <p class="muted">
     仅管理员可改，改完<strong>立即生效、无需重启</strong>。这些值影响<strong>所有用户</strong>：
-    后台「每日活跃」用哪个模型、反代不带模型名时落到哪个模型。<br>
-    ⚠️ 两个模型都应保持<strong>免费档</strong>（上游标 <code>x0.00</code>）——账号额度耗尽后
+    后台「每日活跃」用哪个模型、是否走网页端云会话。<br>
+    ⚠️ 每日活跃模型应保持<strong>免费档</strong>（上游标 <code>x0.00</code>）——账号额度耗尽后
     只有免费档还能调通，换成收费模型会让没额度的账号连每日活跃都跑不动。<br>
-    留空并保存 = 该值回到默认；也可以直接点「恢复默认值」把四项一起复位。
+    留空并保存 = 该值回到默认；也可以直接点「恢复默认值」把三项一起复位。
   </p>
   <div class="settings-row">
     <label class="field-label" for="wbintl-daily-model">每日活跃模型</label>
     <input id="wbintl-daily-model" class="input" list="wbintl-model-list"
-           maxlength="64" autocomplete="off" style="max-width:260px">
-  </div>
-  <div class="settings-row">
-    <label class="field-label" for="wbintl-default-model">反代默认模型</label>
-    <input id="wbintl-default-model" class="input" list="wbintl-model-list"
            maxlength="64" autocomplete="off" style="max-width:260px">
   </div>
   <datalist id="wbintl-model-list"></datalist>
@@ -129,38 +124,23 @@
 <div class="card settings-card">
   <h3>{{ icon('refresh') }} 反代冷却消除（全局设置）</h3>
   <p class="muted">
-    勾选某平台后：该平台下<strong>参与反代的账号全部进入冷却</strong>时，
-    自动把该平台所有账号<strong>解冷却</strong>、恢复可用（立即生效、无需重启）。<br>
-    ⚠️ 这解决的是「上游把整个平台的账号一起限额/风控，导致反代长时间全平台不可用」；
-    代价是<strong>上游真故障时会「冷却→清除→再冷却」反复重试</strong>。
-    登录失效（凭证过期）的账号不会被清冷却——那是凭证问题，清了也不可用，请重新授权。<br>
-    默认全不勾选（保持既有行为）。
+    每个平台独立选择一种模式（改完<strong>立即生效、无需重启</strong>）。触发条件相同：
+    该平台下<strong>参与反代的账号全部进入冷却</strong>时，按所选模式处理——<br>
+    · <strong>关闭</strong>：不动冷却，保持既有行为；<br>
+    · <strong>无差别消除</strong>：把该平台所有账号<strong>全部解冷却</strong>、恢复可用。
+    ⚠️ 这解决的是「上游把整个平台的账号一起限额/风控，导致反代长时间全平台不可用」，
+    代价是<strong>上游真故障时会「冷却→清除→再冷却」反复重试</strong>；<br>
+    · <strong>有余额消除</strong>：只解<strong>额度快照仍有余额</strong>的账号；
+    额度确认为 0、或<strong>查不到额度</strong>的账号保持冷却，不会被放出来反复空打上游。<br>
+    登录失效（凭证过期）的账号在任何模式下都不会被清冷却——那是凭证问题，清了也不可用，请重新授权。<br>
+    默认全部关闭（保持既有行为）。
   </p>
   <div class="settings-row" style="flex-wrap:wrap;gap:14px">
-    <div id="cooldown-platforms" class="checkbox-group"></div>
+    <div id="cooldown-platforms" class="cooldown-mode-group"></div>
   </div>
   <div class="settings-row">
     <button class="btn btn-primary" id="cooldown-save" onclick="CooldownClear.save()">{{ icon('check-circle') }} 保存冷却消除设置</button>
     <span class="muted" id="cooldown-status"></span>
-  </div>
-</div>
-
-<div class="card settings-card">
-  <h3>{{ icon('gauge') }} ZCode 零额度阈值（全局设置）</h3>
-  <p class="muted">
-    ZCode 账号<strong>剩余额度不超过此值</strong>时，反代即视为「额度已用尽」，
-    在下次额度刷新后把该账号推进 <strong>6 小时长冷却</strong>（不必再等一次空打上游的失败）。<br>
-    单位是上游原生的 <strong>token</strong>（≈ <span id="zcode-unit-hint">31874</span> token = 1 积分），
-    默认 <b>0.01</b> ≈ 「精确为 0」。<br>
-    想把「只剩几百分之一积分」的账号也一并冷却、减少无谓重试时，可适当调大（如 100）；
-    调小则更保守。留空并保存 = 恢复默认值。
-  </p>
-  <div class="settings-row">
-    <label for="zcode-zero-input">零额度阈值（token）</label>
-    <input type="number" id="zcode-zero-input" min="0" step="any" style="width:160px">
-    <button class="btn btn-primary" onclick="ZcodeZero.save()">{{ icon('check-circle') }} 保存阈值</button>
-    <button class="btn" onclick="ZcodeZero.reset()">{{ icon('refresh') }} 恢复默认</button>
-    <span class="muted" id="zcode-zero-status"></span>
   </div>
 </div>
 {% endif %}

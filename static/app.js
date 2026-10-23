@@ -2568,7 +2568,7 @@ _logPage: 1,
 /* ---------- WorkBuddy 国际版全局设置（仅管理员可见/可改） ----------
  * 值存在后端 meta 表，读取按请求实时生效——改完不用重启服务。
  * 候选模型用 datalist 提示（来自后端缓存，不打网络），并标出免费档：
- * 两个字段都应保持免费档，否则账号额度耗尽后连每日活跃都跑不动。 */
+ * 每日活跃模型应保持免费档，否则账号额度耗尽后连每日活跃都跑不动。 */
 const WbIntl = {
   async load() {
     if (!document.getElementById("wbintl-daily-model")) return;  // 非管理员页面没有这块
@@ -2579,7 +2579,6 @@ const WbIntl = {
   apply(res) {
     if (!res) return;
     document.getElementById("wbintl-daily-model").value = res.daily_model || "";
-    document.getElementById("wbintl-default-model").value = res.default_model || "";
     document.getElementById("wbintl-daily-web").checked = !!res.daily_web;
     document.getElementById("wbintl-web-timeout").value = res.web_turn_timeout ?? "";
     this.renderModels(res.models || []);
@@ -2603,17 +2602,15 @@ const WbIntl = {
     const ov = res.overridden || {};
     const fromDefault = [];
     if (!ov.daily_model) fromDefault.push("每日活跃模型");
-    if (!ov.default_model) fromDefault.push("反代默认模型");
     if (!ov.daily_web) fromDefault.push("网页通道开关");
     if (!ov.web_turn_timeout) fromDefault.push("等待上限");
     el.textContent = fromDefault.length
       ? `未覆盖项仍用环境变量/内置默认：${fromDefault.join("、")}`
-      : "四项均由面板设置";
+      : "三项均由面板设置";
   },
   payload() {
     return {
       wbintl_daily_model: document.getElementById("wbintl-daily-model").value.trim(),
-      wbintl_default_model: document.getElementById("wbintl-default-model").value.trim(),
       wbintl_daily_web: document.getElementById("wbintl-daily-web").checked,
       wbintl_web_turn_timeout: document.getElementById("wbintl-web-timeout").value.trim(),
     };
@@ -2629,7 +2626,7 @@ const WbIntl = {
     if (btn) btn.disabled = false;
   },
   async reset() {
-    if (!confirm("把国际版四项设置全部恢复为默认值？")) return;
+    if (!confirm("把国际版三项设置全部恢复为默认值？")) return;
     try {
       this.apply(await api("/api/settings/wbintl/reset", { method: "POST", body: {} }));
       toast("已恢复默认值", "ok");
@@ -2638,7 +2635,8 @@ const WbIntl = {
 };
 
 /* ---------- 反代冷却消除（仅管理员） ----------
- * 勾选某平台后：该平台参与反代的账号「全部冷却」时自动整体解冷却。
+ * 每平台三选一：关闭（默认）/ 无差别消除 / 有余额消除。
+ * 平台参与反代的账号「全部冷却」时按所选模式解冷却，
  * 后端在冷却发生的那一刻判定并执行（见 pool.maybe_clear_platform_cooldowns）。 */
 const CooldownClear = {
   choices: [],
@@ -2648,81 +2646,47 @@ const CooldownClear = {
     try {
       const res = await api("/api/settings/cooldown");
       this.choices = res.choices || [];
-      const on = new Set(res.enabled || []);
-      box.innerHTML = this.choices.map((c) => `
-        <label class="checkbox-inline">
-          <input type="checkbox" value="${esc(c.id)}" ${on.has(c.id) ? "checked" : ""}>
-          ${esc(c.label)}
-        </label>`).join("");
+      const modes = res.modes || {};
+      const labels = res.mode_labels || { off: "关闭", any: "无差别消除", balance: "有余额消除" };
+      box.innerHTML = this.choices.map((c) => {
+        const mode = modes[c.id] || "off";
+        const opts = Object.entries(labels).map(([v, t]) =>
+          `<option value="${esc(v)}" ${v === mode ? "selected" : ""}>${esc(t)}</option>`).join("");
+        return `
+        <label class="cooldown-mode">
+          <span class="cooldown-mode-name">${esc(c.label)}</span>
+          <select class="input cooldown-mode-select" data-platform="${esc(c.id)}">${opts}</select>
+        </label>`;
+      }).join("");
       this.renderStatus(res);
     } catch (e) { /* 非管理员或网络抖动：静默 */ }
   },
   renderStatus(res) {
     const el = document.getElementById("cooldown-status");
     if (!el) return;
-    const n = (res.enabled || []).length;
-    el.textContent = n ? `已对 ${n} 个平台启用自动解冷却` : "当前未启用任何平台";
+    const modes = res.modes || {};
+    const on = Object.values(modes).filter((m) => m && m !== "off");
+    el.textContent = on.length
+      ? `已对 ${on.length} 个平台启用自动解冷却`
+      : "当前全部平台关闭（保持既有行为）";
   },
   payload() {
     const box = document.getElementById("cooldown-platforms");
-    return [...box.querySelectorAll("input[type=checkbox]:checked")].map((i) => i.value);
+    const out = {};
+    box.querySelectorAll("select[data-platform]").forEach((s) => { out[s.dataset.platform] = s.value; });
+    return out;
   },
   async save() {
     const btn = document.getElementById("cooldown-save");
     if (btn) btn.disabled = true;
     try {
       const res = await api("/api/settings/cooldown", {
-        method: "POST", body: { platforms: this.payload() },
+        method: "POST", body: { modes: this.payload() },
       });
       this.renderStatus(res);
       toast("冷却消除设置已保存并立即生效", "ok");
     } catch (e) { toast(e.message, "err"); }
     if (btn) btn.disabled = false;
-  },
-};
-
-/* ---------- ZCode 零额度阈值（仅管理员） ----------
- * 剩余 token ≤ 此值即视为额度已用尽，反代据此推 6h 长冷却（见 pool._snapshot_zero）。
- * 留空保存 = 恢复默认（与其它全局设置同语义）。 */
-const ZcodeZero = {
-  async load() {
-    const input = document.getElementById("zcode-zero-input");
-    if (!input) return;   // 非管理员页面没有这块
-    const hint = document.getElementById("zcode-unit-hint");
-    if (hint) hint.textContent = fmtCredits(ZCODE_TOKENS_PER_CREDIT);
-    try {
-      const res = await api("/api/settings/zcode-zero");
-      input.value = res.zero_tokens ?? 0;
-      this.renderStatus(res);
-    } catch (e) { /* 非管理员或网络抖动：静默 */ }
-  },
-  renderStatus(res) {
-    const el = document.getElementById("zcode-zero-status");
-    if (!el) return;
-    el.textContent = res.overridden
-      ? `当前生效：${res.zero_tokens} token（面板已覆盖）`
-      : `当前生效：${res.zero_tokens} token（来自默认值）`;
-  },
-  async save() {
-    const input = document.getElementById("zcode-zero-input");
-    if (!input) return;
-    const raw = (input.value || "").trim();
-    try {
-      const res = await api("/api/settings/zcode-zero", {
-        method: "POST", body: { zero_tokens: raw },
-      });
-      this.renderStatus(res);
-      toast(raw ? "零额度阈值已保存并立即生效" : "已恢复默认阈值", "ok");
-    } catch (e) { toast(e.message, "err"); }
-  },
-  async reset() {
-    try {
-      const res = await api("/api/settings/zcode-zero/reset", { method: "POST" });
-      const input = document.getElementById("zcode-zero-input");
-      if (input) input.value = res.zero_tokens ?? 0;
-      this.renderStatus(res);
-      toast("已恢复默认阈值", "ok");
-    } catch (e) { toast(e.message, "err"); }
   },
 };
 
@@ -2740,5 +2704,5 @@ document.addEventListener("DOMContentLoaded", () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); ZcodeZero.load(); }
+  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); }
 });

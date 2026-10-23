@@ -82,7 +82,7 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
 
     流式时返回异步生成器；非流式返回 dict。失败时按账号所在通道写入冷却。
     ``model_meta`` 为该模型在目录缓存里的元信息（Trae MAX 模式判定用）。
-    ``user_id`` 透传给 ``pool.note_error``：平台开了「全部冷却即自动解冷却」时，
+    ``user_id`` 透传给 ``pool.note_error``：平台冷却消除模式非关闭时，
     需要在冷却发生的那一刻知道是哪个用户的账号池。
     """
     module = _module_for(account)
@@ -232,6 +232,11 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
     body = dict(raw_body or {})
     stream = bool(body.get("stream"))
     platform, model = catalog.resolve_model(str(body.get("model") or ""))
+    if not model:
+        raise ProxyError(
+            "请求未指定模型：请在 model 字段填写模型名"
+            "（可带平台前缀，例如 workbuddy-intl/deepseek-v4.1-flash）",
+            status=400, code="invalid_request")
     model, prefer = _apply_work_model_policy(body, platform, model)
     body["model"] = model
 

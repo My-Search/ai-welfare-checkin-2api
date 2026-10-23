@@ -168,7 +168,7 @@ async def reset_wbintl_settings(user=Depends(auth.require_admin)):
 
 
 # ---------------------------------------------------------------------------
-# 反代冷却消除（**仅管理员**）：某平台账号全部冷却时自动解冷却
+# 反代冷却消除（**仅管理员**）：每平台三选一（关闭 / 无差别消除 / 有余额消除）
 # ---------------------------------------------------------------------------
 @router.get("/settings/cooldown")
 async def get_cooldown_settings(user=Depends(auth.require_admin)):
@@ -177,16 +177,18 @@ async def get_cooldown_settings(user=Depends(auth.require_admin)):
 
 @router.post("/settings/cooldown")
 async def save_cooldown_settings(body: dict, user=Depends(auth.require_admin)):
-    """保存启用「全部冷却即自动解冷却」的平台集合。
+    """保存各平台的冷却消除模式。
 
-    ``body.platforms`` 为平台 id 数组（白名单外的值忽略）。
+    ``body.modes`` 为 ``{平台id: off|any|balance}`` 对象；未出现的平台即为关闭
+    （前端每次提交全量字典）。白名单外的平台与非法模式由
+    ``save_cooldown_clear`` 丢弃，返回值是落库后的真实状态。
     """
-    if not isinstance(body, dict) or "platforms" not in body:
-        raise HTTPException(400, "缺少 platforms 字段")
-    platforms = body.get("platforms")
-    if not isinstance(platforms, list):
-        raise HTTPException(400, "platforms 应为平台 id 数组")
-    runtime_settings.save_cooldown_clear(platforms)
+    if not isinstance(body, dict) or "modes" not in body:
+        raise HTTPException(400, "缺少 modes 字段")
+    modes = body.get("modes")
+    if not isinstance(modes, dict):
+        raise HTTPException(400, "modes 应为 {平台id: 模式} 对象")
+    runtime_settings.save_cooldown_clear(modes)
     return {"ok": True, **runtime_settings.cooldown_clear_snapshot()}
 
 

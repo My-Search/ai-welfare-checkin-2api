@@ -190,11 +190,6 @@ ZCODE_ACTIVATION_REPORT = _env_bool("ZCODE_ACTIVATION_REPORT", True)
 WBINTL_DAILY_MODEL = os.environ.get("WBINTL_DAILY_MODEL", "deepseek-v4.1-flash").strip() \
     or "deepseek-v4.1-flash"
 
-# 反代默认模型：客户端传 `auto` 或不带模型名时用（`workbuddy-intl/auto`）。
-# 默认同为免费档，保证账号没额度时「不指定模型」的请求也还能通。
-WBINTL_DEFAULT_MODEL = os.environ.get("WBINTL_DEFAULT_MODEL", "deepseek-v4.1-flash").strip() \
-    or "deepseek-v4.1-flash"
-
 # 国际版没有每日签到接口：它的「签到」= 每日活跃对话（官方口径 30/50 积分），
 # 且**只有真跑完一次网页端云 agent 会话**才计入活跃。关掉这个开关就退化为
 # 「只发一条桌面身分对话」——不会拿到活跃积分，仅用于沙箱链路不可用的环境。

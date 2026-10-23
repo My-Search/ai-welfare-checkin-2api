@@ -14,23 +14,28 @@
     限制而非凭证问题，按各自类别冷却，不硬禁用。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
 - **额度刷新后置**（``note_quota``）：每次额度刷新（页面手动/自动、导入补齐、
-  失败复检、到期复核内部的刷新）落库后，若检查到**该通道额度确凿为 0** 且其
-  平台**未**勾选「反代冷却消除」，直接把该通道推进 ``PLAN_COOLDOWN_LONG``
+  失败复检、到期复核内部的刷新）落库后，若检查到**该通道额度确凿为 0** 且平台
+  模式**不是「无差别消除」**，直接把该通道推进 ``PLAN_COOLDOWN_LONG``
   （6h）长冷却——不必再等一次空打上游的失败。这是「额度顺序」上额度刷新的
   后置动作，由 ``quota_service.refresh_account_quota`` 调用（见下「冷却的解除」）。
-  「确凿为 0」的判据见 ``_snapshot_zero``：**不超过该平台耗尽阈值** + 有额度
-  结构证据（``_has_quota_evidence``：``capacity``/``used`` 非 0，或解析器报告
-  ``quota_parsed``）。ZCode 上游按 token 计量、账号真耗尽时下发全 0 的
-  ``balances``，与「字段漂移的空壳」数值完全相同，靠 ``quota_parsed`` 区分。
+  平台模式为**无差别消除**时跳过（0 额度账号稍后会被整平台清除，先冻结没有
+  意义）；**有余额消除**时照常冻结（0 额度账号本就不在该模式的清除范围内，
+  保持长冷却正是它的语义）。「确凿为 0」的判据见 ``_snapshot_zero``：
+  **不超过该平台耗尽阈值** + 有额度结构证据（``_has_quota_evidence``：
+  ``capacity``/``used`` 非 0，或解析器报告 ``quota_parsed``）。ZCode 上游按
+  token 计量、账号真耗尽时下发全 0 的 ``balances``，与「字段漂移的空壳」数值
+  完全相同，靠 ``quota_parsed`` 区分。
 - **冷却的解除只有四条出路**：① 自然到期（到期时由 ``recheck_expired_cooldowns``
-  刷新额度复核：仍为 0 且平台**未**勾选「反代冷却消除」则**继续长冷却**，否则
-  放行——复核只作用于**已到期**的冷却，不会提前解冻）；② 签到成功且额度刷新
-  **刷出积分**（``unfreeze_on_refill``）；③ 页面「手动恢复」``reset(aid)``；
+  刷新额度复核：仍为 0 且平台模式为**关闭或有余额消除**则**继续长冷却**
+  （有余额模式下 0 额度账号本就不该被放出来空打），模式为**无差别消除**或
+  已有额度则放行——复核只作用于**已到期**的冷却，不会提前解冻）；② 签到成功且
+  额度刷新**刷出积分**（``unfreeze_on_refill``）；③ 页面「手动恢复」``reset(aid)``；
   ④ **平台全部冷却时的自动解冷却**（``maybe_clear_platform_cooldowns``，需管理员
-  在面板勾选该平台，见 runtime_settings）。反代请求成功（``note_success``）、
-  页面/定时的普通额度刷新、选号过程都**不会**把冷却中的账号重置回可用——否则
-  并发在途请求的成功、刷新时序差异都会让「额度冷却还没到期就恢复」。状态在内存中，
-  服务重启即全部复位。
+  在面板为该平台选**无差别消除**或**有余额消除**，见 runtime_settings：
+  无差别=整平台清；有余额=只清快照确凿有余额的账号，0 额度/无快照的保持冷却）。
+  反代请求成功（``note_success``）、页面/定时的普通额度刷新、选号过程都**不会**
+  把冷却中的账号重置回可用——否则并发在途请求的成功、刷新时序差异都会让
+  「额度冷却还没到期就恢复」。状态在内存中，服务重启即全部复位。
 
 **Trae 双通道（solo / work）**：Trae 账号的积分分「通用」（general，SOLO
 ``llm_utils_chat`` 通道消耗）与「Work」（work，``create_agent_task`` 通道消耗）
@@ -51,7 +56,7 @@ import re
 import threading
 import time
 
-from ... import db
+from ... import db, runtime_settings
 
 # 错误类别
 ERR_NONE = "none"
@@ -143,16 +148,18 @@ def _entry(aid: str, channel: str = CH_SOLO) -> dict:
     return e
 
 
-def _cooldown_clear_platform(platform: str) -> bool:
-    """该平台是否开了「全部冷却即自动解冷却」（面板配置；默认全关）。"""
+def _cooldown_clear_mode(platform: str) -> str:
+    """该平台的冷却消除模式（面板配置；默认 off=关闭）。
+
+    返回 ``off``（关闭）/ ``any``（无差别消除）/ ``balance``（有余额消除）。
+    """
     if not platform:
-        return False
+        return runtime_settings.COOLDOWN_MODE_OFF
     try:
-        from ... import runtime_settings
-        return runtime_settings.cooldown_clear_enabled(platform)
+        return runtime_settings.cooldown_clear_mode(platform)
     except Exception:
-        # 配置层异常不该影响反代主链路：按「未启用」处理（保守）
-        return False
+        # 配置层异常不该影响反代主链路：按「关闭」处理（保守）
+        return runtime_settings.COOLDOWN_MODE_OFF
 
 
 def _platform_all_cooling(candidates: list[dict], now: float) -> bool:
@@ -177,22 +184,33 @@ def _platform_all_cooling(candidates: list[dict], now: float) -> bool:
 
 
 def maybe_clear_platform_cooldowns(platform: str, user_id: str) -> list[str]:
-    """面板开关打开时：该平台账号**全部冷却**则把该平台所有账号解冷却。
+    """该平台冷却消除模式**非关闭**、且账号**全部冷却**时，解冷却。
 
     触发点放在「账号刚被打冷却」之后（``note_error`` 与长冷却升级），即在冷却
     发生的那一刻就判断，而不是等请求进来发现选不出号——这样下一个请求到来时
     平台已恢复可用，不会先失败一次。
 
-    清除范围：只清**冷却**（``until``/原因/连击/错误计数），**不动 ``disabled``**
-    （登录失效是凭证问题，清了也不可用，还会掩盖真实故障）；``epoch`` 自增作废
-    在途的额度复检，否则复检回来会把刚解冷却的账号又冻成 6h 长冷却。
+    触发条件与模式无关：参与反代的账号（含登录失效排除后的口径，见
+    ``_platform_all_cooling``）**全部**不可用才动作；**清除范围**按模式分流：
 
-    ⚠️ 上游真全平台故障时会出现「冷却→清除→再冷却」循环——这是用户显式打开该
-    开关时选择的取舍（宁可反复重试，也不让整平台长时间不可用）。
+    - ``any``（无差别消除）：候选账号全部解除——含额度确凿为 0 的（管理员明知
+      「上游真故障会冷却→清除→再冷却反复重试」仍选择恢复可用）。
+    - ``balance``（有余额消除）：**逐账号**判定，只解除快照**确凿有余额**
+      （任一通道余额 > 0）的账号；余额为 0、无快照/查不到额度的保持冷却——
+      宁可保守，别把确凿 0 额度的账号放出来反复空打上游。
+
+    清除动作本身：只清**冷却**（``until``/原因/连击/错误计数），**不动
+    ``disabled``**（登录失效是凭证问题，清了也不可用，还会掩盖真实故障）；
+    ``epoch`` 自增作废在途的额度复检，否则复检回来会把刚解冷却的账号又冻成
+    6h 长冷却。
+
+    ⚠️ 上游真全平台故障时会出现「冷却→清除→再冷却」循环——这是用户显式为该
+    平台打开消除时选择的取舍（宁可反复重试，也不让整平台长时间不可用）。
 
     返回被清除的账号 id（供调用方记日志）。
     """
-    if not user_id or not _cooldown_clear_platform(platform):
+    mode = _cooldown_clear_mode(platform)
+    if not user_id or mode == runtime_settings.COOLDOWN_MODE_OFF:
         return []
     now = time.time()
     with _lock:
@@ -200,6 +218,10 @@ def maybe_clear_platform_cooldowns(platform: str, user_id: str) -> list[str]:
                       if a["platform"] == platform and a["enabled"]
                       and a.get("proxy_enabled", 1)]
         if not candidates or not _platform_all_cooling(candidates, now):
+            return []
+        if mode == runtime_settings.COOLDOWN_MODE_BALANCE:
+            candidates = [a for a in candidates if _has_balance(a)]
+        if not candidates:
             return []
         cleared: list[str] = []
         for a in candidates:
@@ -268,6 +290,26 @@ def balance_for(account: dict, channel: str = CH_SOLO) -> float:
         if general is not None:
             return max(0.0, general)
     return max(0.0, _num(q.get("remaining")) or 0.0)
+
+
+def _has_balance(account: dict) -> bool:
+    """快照里**任一通道**是否确凿还有余额（「有余额消除」的逐账号判据）。
+
+    只读账号 dict 的 ``quota_json``，不碰状态机，无需持锁。无快照 /
+    ``ok != True`` / 解析失败都按「无余额」处理——宁可保守，别把查不到额度的
+    账号当成有余额放出来空打上游；``unlimited``（不限量）当然算有余额。
+    """
+    q = _quota(account)
+    if q is None:
+        raw = account.get("quota_json")
+        try:
+            parsed = json.loads(raw) if raw else None
+        except (ValueError, TypeError):
+            parsed = None
+        return bool(isinstance(parsed, dict) and parsed.get("ok")
+                    and parsed.get("unlimited"))
+    return (balance_for(account, CH_SOLO) > 0.0
+            or balance_for(account, CH_WORK) > 0.0)
 
 
 def _channel_prefs(account: dict) -> list[str]:
@@ -623,8 +665,13 @@ def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
 
 
 def note_quota(aid: str, platform: str, result: dict) -> list[str]:
-    """额度刷新**后置**：检查到该账号额度为 0 且平台未勾选「反代冷却消除」时，
+    """额度刷新**后置**：检查到该账号额度为 0 时，按平台冷却消除模式决定是否
     直接把该通道推进 ``PLAN_COOLDOWN_LONG``（6h）长冷却。
+
+    模式分流（见 ``_cooldown_clear_mode``）：**关闭** / **有余额消除** → 照常
+    推进长冷却（有余额模式下 0 额度账号本就不在清除范围内，冻结正是它的语义）；
+    **无差别消除** → 跳过（0 额度账号稍后会被整平台无差别清除，先冻结没有
+    意义）。
 
     由 ``quota_service.refresh_account_quota`` 在每次额度刷新（含页面手动/自动、
     导入补齐、失败复检与到期复核内部的刷新）**落库之后**调用——即「额度顺序」
@@ -652,8 +699,8 @@ def note_quota(aid: str, platform: str, result: dict) -> list[str]:
         return []
     if result.get("expired") or result.get("unlimited"):
         return []
-    if _cooldown_clear_platform(platform):
-        return []       # 该平台勾选了「反代冷却消除」：不主动推进长冷却
+    if _cooldown_clear_mode(platform) == runtime_settings.COOLDOWN_MODE_ANY:
+        return []       # 无差别消除：0 额度账号会被整平台清除，先冻结没有意义
     now = time.time()
     cooled: list[str] = []
     with _lock:
@@ -747,7 +794,7 @@ def _spawn_recheck(aid: str, channel: str, epoch: int,
 
 
 def _settle_expired(aid: str, channel: str, epoch: int) -> bool:
-    """冷却自然到期、且复核确认有额度（或平台已勾选冷却消除）：清掉残留冷却痕迹。
+    """冷却自然到期、复核判定可放行后：清掉残留冷却痕迹（判定见 ``_expiry_worker``）。
 
     ``epoch`` 不符（期间被签到解冻 / 手动恢复 / 又被冷却）或该通道重新进入冷却
     （``until`` 已推到未来）则放弃，避免覆盖并发写入。只清冷却与连击，不动
@@ -773,9 +820,10 @@ def _expiry_worker(aid: str, channel: str, epoch: int,
     与失败复检（``_recheck_worker``）同一道闸门与互斥（``checkin_service`` 执行权），
     区别只在决策：冷却已经到期、账号本可重新入池，这里刷新一次额度**确认它是否真的
     恢复了**——
-      - 仍为 0（``_snapshot_zero``）且平台**未**勾选「反代冷却消除」→ 继续 6h 长冷却
-        （避免刚到期就被选中、再空打上游一次）；
-      - 否则（有额度 / 平台已勾选冷却消除 / 无法确认）→ 清理残留冷却痕迹、放行。
+      - 仍为 0（``_snapshot_zero``）且平台模式为**关闭或有余额消除** → 继续 6h
+        长冷却（避免刚到期就被选中、再空打上游一次；有余额模式下 0 额度账号
+        本就不在清除范围内，冻结正是它的语义）；
+      - 否则（有额度 / 模式为**无差别消除** / 无法确认）→ 清理残留冷却痕迹、放行。
     登录失效（disabled）不在此列：凭证问题，等重新授权。
     """
     try:
@@ -790,8 +838,10 @@ def _expiry_worker(aid: str, channel: str, epoch: int,
                 return
             plat = platform or (acct.get("platform") or "")
             result = quota_service.refresh_account_quota(acct)
-            if _snapshot_zero(result, plat, channel) and not _cooldown_clear_platform(plat):
-                # 仍为 0 且平台未勾选「反代冷却消除」→ 继续长冷却
+            mode = _cooldown_clear_mode(plat)
+            if (_snapshot_zero(result, plat, channel)
+                    and mode != runtime_settings.COOLDOWN_MODE_ANY):
+                # 仍为 0 且非「无差别消除」→ 继续长冷却
                 if not _apply_long_cooldown(aid, channel, epoch):
                     _settle_expired(aid, channel, epoch)
             else:
@@ -842,8 +892,8 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO,
                platform: str = "", user_id: str = "") -> None:
     """按错误类别更新冷却状态（按通道独立）。
 
-    ``platform`` / ``user_id`` 可选：带上时，若该平台开启了「全部冷却即自动解
-    冷却」（面板配置），在**本次冷却生效后**判断并执行（见
+    ``platform`` / ``user_id`` 可选：带上时，若该平台冷却消除模式**非关闭**
+    （面板配置），在**本次冷却生效后**判断并执行（见
     ``maybe_clear_platform_cooldowns``）。不带则只做冷却，不做自动清除——旧调用
     点不传也不会出错，只是少了自动恢复。
 
@@ -924,13 +974,14 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO,
 
 
 def _maybe_clear_and_log(platform: str, user_id: str) -> None:
-    """执行「全部冷却即自动解冷却」并记一行日志（供面板/排障看到确实发生过）。"""
+    """执行「平台全部冷却即自动解冷却」并记一行日志（供面板/排障看到确实发生过）。"""
     if not platform or not user_id:
         return
     cleared = maybe_clear_platform_cooldowns(platform, user_id)
     if cleared:
         print(f"[pool] 平台全部冷却 → 自动解冷却 platform={platform} "
-              f"accounts={len(cleared)}", flush=True)
+              f"mode={_cooldown_clear_mode(platform)} accounts={len(cleared)}",
+              flush=True)
 
 
 def reset(aid: str) -> bool:

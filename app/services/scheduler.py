@@ -551,8 +551,8 @@ def scheduler_loop() -> None:
     while True:
         try:
             run_due_checkin(datetime.now())
-            # 冷却到期复核：刷新额度确认账号是否真的恢复，仍为 0 且平台未勾选
-            # 「反代冷却消除」则继续长冷却（见 pool.recheck_expired_cooldowns）
+            # 冷却到期复核：刷新额度确认账号是否真的恢复，仍为 0 且平台冷却
+            # 消除非「无差别消除」则继续长冷却（见 pool.recheck_expired_cooldowns）
             try:
                 delivered = pool.recheck_expired_cooldowns()
                 if delivered:
