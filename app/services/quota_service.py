@@ -51,6 +51,11 @@ def _is_auth_error(payload: dict) -> bool:
     """判断响应是否为登录/鉴权失效（避免把 token 失效误当成 0 额度）。"""
     if not isinstance(payload, dict):
         return False
+    # 账号级风控（403 + 11140）的 HTTP 状态也是 403，但凭证没坏：判成失效会让
+    # 额度卡片显示「登录已失效」并把用户引向重新授权（做了也没用）。必须在
+    # `_status in (401, 403)` 之前摘出来。
+    if credit_parse.is_restricted(payload):
+        return False
     if payload.get("_status") in (401, 403):
         return True
     # 兼容 code 被 data/result 等包裹

@@ -255,6 +255,22 @@ UPSTREAM_HINTS = {
            "开通试用后再刷新额度",
 }
 
+#: 账号级风控限制（WorkBuddy HTTP 403 + ``code 11140``「账号存在异常行为，已被
+#: 限制使用」）。与「登录失效」必须分开：凭证是好的，重新授权救不了，只有等上游
+#: 解封/申诉；混判会让用户反复重登，反而加重判定。
+#: 反代（``pool.classify``）与客户端（``workbuddy_intl``）都复用这里的判据，
+#: 避免同一个结论在各链路各写一套。
+RESTRICTED_HINT = ("账号被上游风控限制（11140 账号存在异常行为），"
+                   "请勿反复重试，按官方渠道申诉，通常 1-3 个工作日自动解除")
+#: 实测到的限制用语（对齐参考实现 wb-proxy 的 ``_RESTRICTION_403_MARKERS``），
+#: 只收实测措辞、不猜，避免把普通错误误判成风控。反代侧对**文本 body** 做兜底
+#: 时也复用这份清单（见 ``pool.classify``）。
+RESTRICTED_MARKERS = ("账号存在异常行为", "已被限制",
+                      "account has been restricted",
+                      "restricted due to unusual activity")
+_RESTRICTED_TEXT_KEYS = ("msg", "message", "displayMsg", "displayTips", "error")
+
+
 #: 错误信封的常见层级。**不做全量递归下钻**——`dig` 会误命中 Accounts 等对象里
 #: 的同名键（如某个包里恰好有 ``code`` 字段），把正常响应判成错误。
 _ENVELOPE_PATHS = ((), ("data",), ("error",), ("error", "data"), ("data", "error"))
@@ -281,10 +297,33 @@ def _code_num(payload) -> int | None:
         return None
 
 
+def is_restricted(payload) -> bool:
+    """响应是否表示**账号级风控限制**（WorkBuddy 403 + ``code 11140``）。
+
+    先认业务码（走 ``_envelope_get`` 的固定层级，不用正则——避免撞上 hex
+    requestId 里的裸 ``11140``），再认实测文案（文案可能挂在 ``displayMsg``
+    对象里，故对容器值取 ``str`` 后再匹配）。
+    """
+    if not isinstance(payload, dict):
+        return False
+    if _code_num(payload) == 11140:
+        return True
+    for key in _RESTRICTED_TEXT_KEYS:
+        text = str(_envelope_get(payload, key) or "")
+        if text and any(m in text or m in text.lower()
+                        for m in RESTRICTED_MARKERS):
+            return True
+    return False
+
+
 def upstream_hint(payload) -> str:
     """已知上游业务码对应的可读原因；不认识返回空串。"""
     if not isinstance(payload, dict):
         return ""
+    # 账号级风控（11140）：额度接口同样会被拒，且必须说清「不是登录失效」，
+    # 否则额度卡片显示「登录已失效」，用户重新授权也是白做。
+    if is_restricted(payload):
+        return RESTRICTED_HINT
     num = _code_num(payload)
     if num in UPSTREAM_HINTS:
         return UPSTREAM_HINTS[num]

@@ -57,6 +57,7 @@ import threading
 import time
 
 from ... import db, runtime_settings
+from ...clients.credit_parse import RESTRICTED_MARKERS as _RESTRICTED_MARKERS
 
 # 错误类别
 ERR_NONE = "none"
@@ -66,6 +67,10 @@ ERR_SESSION_DEAD = "session_dead"  # 登录失效（401/403、Trae 1001、WorkBu
 ERR_NOT_FOUND = "not_found"        # 404
 ERR_SERVER = "server"              # 5xx
 ERR_CLIENT = "client"              # 其它 4xx
+# 账号级风控限制（WorkBuddy 403 + code 11140「账号存在异常行为，已被限制使用」）。
+# 与 ERR_SESSION_DEAD 必须分开：凭证没坏，重新授权/刷新 token 都救不了；也与
+# ERR_SOFT_RATE 不同——它不是等几十秒就能恢复的限流，而是等上游解封。
+ERR_RESTRICTED = "restricted"
 
 PLAN_COOLDOWN_LONG = 6 * 3600   # 额度复检确认该通道余额为 0：长冷却，避免反复空打上游
 SOFT_COOLDOWN = 60              # 请求侧 404：短暂冷却，避免同一坏请求反复落到同一账号
@@ -76,12 +81,19 @@ FAIL_COOLDOWN = 30
 FAIL_COOLDOWN_MAX = 4 * 60
 ERR_THRESHOLD = 3               # 请求侧错误（模型名/参数类 4xx）连续多少次才冷却账号
 ERR_COOLDOWN = 10 * 60
+# 账号级风控限制（11140）的冷却时长：参考实现 wb_proxy.RESTRICTED_403_COOLDOWN
+# 的 2h。取「等上游自动解除」的量级，而不是普通失败的 30s 重试节奏——风控期间
+# 反复探测只会加重判定。解封后自愈（自然到期 + 到期复核放行）。
+RESTRICTED_COOLDOWN = 2 * 3600
 
 # 失败原因文案：前端「冷却中：<reason>，约 X 后自动恢复」直接展示（见 app.js）
 FAIL_REASONS = {
     ERR_PLAN_LIMIT: "权益不足（短冷却重试）",
     ERR_SOFT_RATE: "限流",
     ERR_SERVER: "上游 5xx",
+    # 账号级风控：措辞要让人「别换号、别高频重试、去申诉」，否则用户会以为
+    # 重新授权能解决，反复重试反而把同设备的其它账号一起送走。
+    ERR_RESTRICTED: "上游风控限制（账号存在异常行为，请勿换号重试，等解封或申诉）",
 }
 
 # 失败后的异步额度复检：全站并发上限 + 同一账号最小间隔 + 在途去重。
@@ -171,16 +183,35 @@ def _platform_all_cooling(candidates: list[dict], now: float) -> bool:
 
     登录失效（disabled）的账号**不计入**：那是凭证问题，清冷却也依然不可用，
     算进来会让「全部冷却」永远不成立，自动解冷却形同虚设。
+    账号级风控（``ERR_RESTRICTED``）冷却中的账号同样**不计入**：它要等上游解封，
+    自动解冷却会把它立刻送回上游继续挨打（参考实现 wb-proxy #422 的连坐放大）。
+    若整池都在风控，这里返回 False（不触发自动解冷却），由选号/报错文案给出
+    「等解封或申诉」的准确结论。
     有任一账号可用 → False；一个可用账号都没有 → True。
     """
     saw_cooling = False
     for a in candidates:
         if _disabled_locked(a["id"]):
             continue
+        if _restricted_locked(a["id"]):
+            continue
         if _resolve_channel(a, now) is not None:
             return False
         saw_cooling = True
     return saw_cooling
+
+
+def _restricted_locked(aid: str) -> bool:
+    """该账号是否正处于**账号级风控冷却**中（须在持锁上下文中调用）。
+
+    只看 ``kind``，不看 ``until``：风控的价值在于「等上游解封」，到期前即使
+    ``until`` 被别处写短，也应继续按风控对待（保守）。
+    """
+    for channel in _CHANNELS:
+        e = _store(channel).get(aid)
+        if e is not None and e.get("kind") == ERR_RESTRICTED:
+            return True
+    return False
 
 
 def maybe_clear_platform_cooldowns(platform: str, user_id: str) -> list[str]:
@@ -601,6 +632,16 @@ def _snapshot_zero(result, platform: str, channel: str) -> bool:
     return _has_quota_evidence(result)
 
 
+def _is_restricted_entry(e: dict) -> bool:
+    """该状态条目是否正处于账号级风控冷却（``ERR_RESTRICTED``）。
+
+    风控冷却只能由「自然到期」或「手动恢复」结束：上游按设备指纹关联，提前放回
+    调度等于继续挨打（参考实现 wb-proxy #422 的连坐放大）。所有「提前解冻/改写
+    冷却」的入口都要先问这一句。
+    """
+    return bool(e) and e.get("kind") == ERR_RESTRICTED
+
+
 def _apply_long_cooldown(aid: str, channel: str, epoch: int) -> bool:
     """把该通道升级为 6h 长冷却（不缩短既有冷却）；``epoch`` 不符则放弃。
 
@@ -614,6 +655,8 @@ def _apply_long_cooldown(aid: str, channel: str, epoch: int) -> bool:
         e = _store(channel).get(aid)
         if e is None or e.get("epoch") != epoch or e["disabled"]:
             return False
+        if _is_restricted_entry(e):
+            return False        # 风控冷却：不升级、也不改写（等解封/手动恢复）
         e["until"] = max(e["until"], now + PLAN_COOLDOWN_LONG)
         e["reason"] = "权益不足（额度已用尽，长冷却）"
         e["kind"] = ERR_PLAN_LIMIT
@@ -635,6 +678,9 @@ def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
     用 ``_channel_remaining``（余额 > 0 才放行），
     不看快照时间戳——时间戳比的是时钟，挡不住并发刷新「先查询后落库」。
 
+    **账号级风控（``ERR_RESTRICTED``）例外**：签到刷出积分不代表上游解封（风控与
+    额度无关），提前放回调度只会继续挨打，故风控冷却保持到自然到期或手动恢复。
+
     ⚠️ 只要该通道**刷出积分**就递增 ``epoch``（即便该通道当前已到期、不在冷却）：
     到期复核（``_expiry_worker``）与失败复检都可能在途，刷新出积分的结论必须
     作废它们手里「余额为 0」的旧结论，否则刚恢复的账号会被回溯冻成 6h。
@@ -648,6 +694,8 @@ def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
             e = _store(channel).get(aid)
             if e is None or e["disabled"]:
                 continue
+            if _is_restricted_entry(e):
+                continue        # 风控冷却：与额度无关，保持到自然到期/手动恢复
             if (_channel_remaining(result, platform, channel) or 0.0) <= 0:
                 continue        # 该通道仍没有积分：保持冷却
             if e["until"] > now:            # 正在冷却：清除并解冻
@@ -913,6 +961,10 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO,
     （累计阈值 / 短冷却），换号也不会好。
 
     登录失效（``ERR_SESSION_DEAD``）与通道无关：两个通道一起禁用。
+
+    账号级风控（``ERR_RESTRICTED``，403 + 11140）单独一类：固定
+    ``RESTRICTED_COOLDOWN``（2h）冷却、不额度复检、不判登录失效——凭证是好的，
+    重新授权救不了，只有等上游解封。
     """
     if not kind or kind == ERR_NONE:
         return
@@ -936,7 +988,21 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO,
 
     now = time.time()
     cooled = False
-    if kind in FAIL_REASONS:
+    if kind == ERR_RESTRICTED:
+        # 账号级风控（11140）：固定 2h 冷却，等上游解封，**不做额度复检**。
+        # 复检会立刻再打一次上游（额度接口同样在该账号身份下发出），风控期间
+        # 每一次请求都在加重判定，而这本身也查不出「解封」——解封由时间/申诉
+        # 决定，与额度无关。不缩短既有冷却（可能已是更长的冻结），也不累加连击
+        # （风控不是「同一条请求的连续失败」，让它把后续短冷却抬高没有意义）。
+        with _lock:
+            e = _entry(aid, channel)
+            e["err"] += 1
+            e["kind"] = kind
+            e["until"] = max(e["until"], now + RESTRICTED_COOLDOWN)
+            e["reason"] = FAIL_REASONS[kind]
+            e["fail_streak"] = 0
+        cooled = True
+    elif kind in FAIL_REASONS:
         # 账号侧失败：立即短冷却 + 异步额度复检
         with _lock:
             e = _entry(aid, channel)
@@ -1018,8 +1084,10 @@ def blocking_reason(platform: str, user_id: str,
                     exclude: set | None = None) -> str:
     """池中选不出账号时，返回主要阻塞类别（供 service 映射准确的错误码）。
 
-    - 所有候选都在冷却：取优先级最高的类别（权益不足 > 限流 > 连续错误），
-      让「额度用尽」返回 429 而不是笼统的 502。类别从 solo / work 两通道合并。
+    - 所有候选都在冷却：取优先级最高的类别（风控限制 > 权益不足 > 限流 > 连续
+      错误），让「额度用尽」返回 429 而不是笼统的 502。类别从 solo / work 两通道
+      合并。**风控优先**：整池被风控若报「权益不足/限流」，用户会去充值或反复重试，
+      而正确动作是停手等解封/申诉。
     - 无候选（未启用/未勾选反代）或全部登录失效：返回 ``""``（由调用方给通用错误）。
     - 无账号平台（VIRTUAL_ACCOUNTS）：候选不在库里，直接读虚拟账号的状态条目。
     """
@@ -1031,6 +1099,8 @@ def blocking_reason(platform: str, user_id: str,
                 return ""
             # 按 kind 判定（与下方真实账号分支同语义）：连续错误等其它冷却
             # 返回 ERR_NONE → 调用方给通用 502，不要一律误报成限流 429。
+            if e.get("kind") == ERR_RESTRICTED:
+                return ERR_RESTRICTED
             if e.get("kind") == ERR_PLAN_LIMIT:
                 return ERR_PLAN_LIMIT
             if e.get("kind") == ERR_SOFT_RATE:
@@ -1053,6 +1123,8 @@ def blocking_reason(platform: str, user_id: str,
                     kinds.add(e["kind"])
                 if e["disabled"]:
                     any_disabled = True
+        if ERR_RESTRICTED in kinds:
+            return ERR_RESTRICTED
         if ERR_PLAN_LIMIT in kinds:
             return ERR_PLAN_LIMIT
         if ERR_SOFT_RATE in kinds:
@@ -1072,7 +1144,8 @@ def classify(status: int, body: str = "") -> str:
 
     业务码对齐上游：Trae ``1005/4008`` 权益不足、``4011`` 限流、``1001`` 认证失败；
     WorkBuddy ``14018`` 额度用尽（可能包在 ``error.data.code``）、``12153`` 会话失效、
-    ``11148`` 工具调用配对断裂（请求侧，换号无用）；
+    ``11148`` 工具调用配对断裂（请求侧，换号无用）、``11140`` 账号级风控限制
+    （403，凭证没坏，等解封/申诉，**不**当登录失效）；
     Qoder ``112/115`` 额度耗尽、``10605`` 队列限流（另有 ``pricingUrl`` 字段标识
     账单拦截）——Qoder 把这些包在 SSE 信封 ``statusCodeValue`` 里，HTTP 仍是 200，
     只能靠 body 判定，漏判会让额度耗尽的账号永远「可用」。
@@ -1123,6 +1196,14 @@ def classify(status: int, body: str = "") -> str:
         # 不会立刻惩罚健康账号。）
         if code == 11148:
             return ERR_CLIENT
+        # WorkBuddy 11140 = 账号级风控限制（HTTP 403，正文
+        # ``{"code":11140,"msg":"request illegal","displayMsg":{... "账号存在异常行为，
+        # 已被限制使用"}}``）。**必须**在下面 `status in (401, 403) → session_dead`
+        # 之前摘出来：凭证本身是好的，落到 session_dead 会硬禁用账号（界面显示
+        # 「登录已失效」，用户以为要重新授权，实际重新授权也没用），而且掩盖了
+        # 「上游风控」这个真实原因——参考实现 wb-proxy 的 #422 复盘就是这条。
+        if code == 11140:
+            return ERR_RESTRICTED
     # 兼容无引号/嵌套写法兜底（旧实现只认 1005 的 JSON 文本）
     if '"code":1005' in body or '"code": 1005' in body or ("1005" in body and "plan" in lower):
         return ERR_PLAN_LIMIT
@@ -1169,6 +1250,12 @@ def classify(status: int, body: str = "") -> str:
     # 上游的固定文案仍然稳定。措辞与上游一致，命中即按请求侧错误处理。
     if "tool calls and tool results do not match" in lower:
         return ERR_CLIENT
+    # WorkBuddy 11140 的文本兜底：措辞只收实测到的限制用语（清单在共用层
+    # `credit_parse.RESTRICTED_MARKERS`，额度/签到链路同源），不猜。
+    # 必须在 403→session_dead 之前。
+    if any(m in (body or "") or m in lower
+           for m in _RESTRICTED_MARKERS):
+        return ERR_RESTRICTED
     if status in (401, 403):
         return ERR_SESSION_DEAD
     if status == 429:

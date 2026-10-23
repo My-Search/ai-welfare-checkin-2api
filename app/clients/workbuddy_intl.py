@@ -22,7 +22,7 @@ import time
 import uuid
 
 from .. import runtime_settings
-from . import wb_webagent
+from . import credit_parse, wb_webagent
 from .base import BaseClient, PlatformError, http_request
 from .credit_parse import upstream_hint
 from .workbuddy import (build_credit_resource_body, normalize_model_list,
@@ -70,6 +70,12 @@ DAILY_CHAT_SYSTEM_PROMPT = "You are a helpful assistant."
 
 # 会话失效特征（与国内版同源：12153 = 会话失效）
 DEAD_MARKERS = ("Offline user session not found", "12153")
+
+# 账号级风控限制（HTTP 403 + code 11140「账号存在异常行为，已被限制使用」）。
+# 与「会话失效」必须分开：凭证是好的，重新登录救不了，只有等上游解封/申诉。
+# 漏了这条会把风控误报成「会话已失效，请重新登录」，用户反复重登反而加重判定。
+# 判据与文案统一放在 credit_parse（额度链路同源），本模块只做转发。
+RESTRICTED_HINT = credit_parse.RESTRICTED_HINT
 
 # 上游授权轮询的「仍在等待」业务码
 LOGIN_PENDING = 11217
@@ -342,9 +348,26 @@ def realm_of_credentials(cred: dict) -> str:
     return "intl"
 
 
+def is_restricted(resp: dict) -> bool:
+    """响应是否表示**账号级风控限制**（403 + code 11140）。
+
+    判据来自共用层 ``credit_parse.is_restricted``（额度链路同源），避免同一个
+    结论各处各写一套。**必须在 ``_is_dead`` 之前判**：两者的 HTTP 状态都是 403，
+    混在一起会把风控说成「会话失效」。
+    """
+    return credit_parse.is_restricted(resp)
+
+
 def _is_dead(resp: dict) -> bool:
-    """响应是否表示登录态失效。"""
+    """响应是否表示登录态失效。
+
+    ⚠️ 403 不再一律算失效：账号级风控（11140）也是 403，但它不是凭证问题
+    （重新登录没用，只有等解封）。混判会让签到状态显示「会话已失效，请重新
+    登录」，把用户引向错误动作。
+    """
     if not isinstance(resp, dict):
+        return False
+    if is_restricted(resp):
         return False
     if resp.get("_status") in (401, 403):
         return True
@@ -460,6 +483,8 @@ class WorkBuddyIntlClient(BaseClient):
         }
         resp = http_request("POST", f"{BASE}{CHAT_PATH}", chat_headers(self.cred),
                             body=body, timeout=20)
+        if is_restricted(resp):
+            raise PlatformError(RESTRICTED_HINT)
         if _is_dead(resp):
             raise PlatformError("会话已失效，请重新登录")
         status = resp.get("_status")
@@ -482,6 +507,8 @@ class WorkBuddyIntlClient(BaseClient):
         }
         resp = http_request("POST", CONVERSATIONS_URL, web_headers(self.cred),
                             body=body, timeout=30)
+        if is_restricted(resp):
+            raise PlatformError(RESTRICTED_HINT)
         if _is_dead(resp):
             raise PlatformError("会话已失效，请重新登录")
         data = resp.get("data") or {}
@@ -493,6 +520,8 @@ class WorkBuddyIntlClient(BaseClient):
     def _web_conversation_session(self, cid: str) -> dict:
         resp = http_request("GET", f"{CONVERSATIONS_URL}{cid}/session",
                             web_headers(self.cred), timeout=30)
+        if is_restricted(resp):
+            raise PlatformError(RESTRICTED_HINT)
         if _is_dead(resp):
             raise PlatformError("会话已失效，请重新登录")
         data = resp.get("data") or {}

@@ -286,15 +286,30 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
         # 请求本身被上游拒绝（如 4001 参数/模型名错误）：换号也不会好，直接返回
         if outcome.get("kind") in (pool.ERR_CLIENT, pool.ERR_NOT_FOUND):
             break
+        # 账号级风控（403 + 11140）：**立即停手**，不把同一条请求换到下一个号
+        # 继续打。上游按设备指纹关联，一条请求遍历整个池子是「一封全封」的放大器
+        # （参考实现 wb-proxy #422：7 个号在一次任务里全被限制）。该号已在
+        # _run_once 里被 note_error 打进 2h 冷却，下一次请求自然落到别的账号。
+        if outcome.get("kind") == pool.ERR_RESTRICTED:
+            break
         # 其余（含权益不足）：换号/换通道继续
         continue
 
     reason = (last_error or {}).get("error") or "没有可用账号"
     last_kind = (last_error or {}).get("kind")
+    if last_kind == pool.ERR_RESTRICTED:
+        # 风控说明必须盖掉上游原始 JSON（里面只有 requestId，用户看不懂，还会
+        # 误以为要重新授权）。措辞对齐参考实现：别换号、别高频重试、去申诉。
+        reason = ("上游对该账号做了账号级风控限制（403 / code 11140，账号存在异常行为）。"
+                  "请勿换号或高频重试（同设备账号会连坐），按官方渠道申诉，"
+                  "通常 1-3 个工作日自动解除；其它账号不受影响。")
     if not last_kind and not last_account:
         # 一个账号都没选到（都在冷却/未启用）：用池状态解释原因
         last_kind = pool.blocking_reason(platform, user_id)
-        if last_kind == pool.ERR_PLAN_LIMIT:
+        if last_kind == pool.ERR_RESTRICTED:
+            reason = ("所有账号都被上游风控限制（403 / code 11140）。请停止高频重试，"
+                      "按官方渠道申诉，通常 1-3 个工作日自动解除。")
+        elif last_kind == pool.ERR_PLAN_LIMIT:
             reason = "所有账号额度/权益不足，请稍后再试"
         elif last_kind == pool.ERR_SOFT_RATE:
             reason = "所有账号触发限流，请稍后再试"
@@ -305,7 +320,12 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
          last_error or {"error": reason if not last_account else ""})
     code = "no_healthy_account"
     status = 502
-    if last_kind == pool.ERR_SESSION_DEAD:
+    if last_kind == pool.ERR_RESTRICTED:
+        # 上游明确拒绝且不是本网关故障：429 比 502 诚实（客户端/上层会退避而不是
+        # 以为网关挂了），code 让调用方能区分「风控」与「额度用尽」。
+        code = "account_restricted"
+        status = 429
+    elif last_kind == pool.ERR_SESSION_DEAD:
         code = "account_expired"
     elif last_kind == pool.ERR_PLAN_LIMIT:
         # 全部账号额度耗尽：对客户端是「配额用尽」而非网关错误
