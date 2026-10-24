@@ -32,11 +32,13 @@ def _clean(value) -> str | None:
     return v if v and _ASCII_PRINTABLE.match(v) else None
 
 
-def identity_headers(profile: DeviceProfile | None = None) -> dict:
+def identity_headers(profile: DeviceProfile | None = None,
+                     app_version: str | None = None) -> dict:
     """构造完整身份头（保持官方字段顺序）。
 
     ``profile`` 为 None 时使用全局伪装常量（darwin-arm64），仅供无账号路径
-    （billing 自检 / 验证码配置拉取）使用。
+    （billing 自检 / 验证码配置拉取）使用。``app_version`` 覆盖
+    ``X-ZCode-App-Version``（preview 版本探测时与 URL 参数保持一致）。
     """
     if profile is None:
         plat_arch = constants.CLIENT_PLATFORM.split("-")
@@ -56,7 +58,7 @@ def identity_headers(profile: DeviceProfile | None = None) -> dict:
     headers: dict = {
         "HTTP-Referer": constants.HTTP_REFERER,
         "User-Agent": constants.USER_AGENT,
-        "X-ZCode-App-Version": constants.CLIENT_APP_VERSION,
+        "X-ZCode-App-Version": app_version or constants.CLIENT_APP_VERSION,
         "X-Title": constants.BILLING_TITLE,
         "X-ZCode-Agent": constants.X_ZCODE_AGENT,
         "X-Platform": f"{plat}-{arch}",
@@ -82,14 +84,16 @@ def _os_category(platform: str) -> str:
 
 
 def billing_headers(token: str, profile: DeviceProfile | None = None,
-                    extra: dict | None = None) -> dict:
+                    extra: dict | None = None,
+                    app_version: str | None = None) -> dict:
     """billing 族（balance/current/preview/claim）请求头。
 
     ``Authorization: Bearer <JWT>``；每次请求全新 ``x-request-id``。
+    ``app_version`` 覆盖 ``X-ZCode-App-Version``（preview 版本探测用）。
     """
     headers = {
         "Content-Type": "application/json",
-        **identity_headers(profile),
+        **identity_headers(profile, app_version=app_version),
         "Authorization": f"Bearer {token}",
         "x-request-id": str(uuid.uuid4()),
     }
@@ -114,6 +118,39 @@ def plan_trace_headers() -> dict:
         "x-request-id": str(uuid.uuid4()),
         "x-zcode-session-type": "main",
         "x-zcode-trace-id": str(uuid.uuid4()),
+    }
+
+
+# Start Plan（messages）通道：与官方 CLI「着装形态」逐项对齐（参考项目
+# D:\data\users\zhuangjie\Downloads\xfs\zcode 的 startHeaders 实证可用）。
+# 与 billing 头的差异点：
+#   - **不带 X-Device-Mid**（官方 messages 不带；设备号进 body 的 metadata）；
+#   - X-Title 为 ``Z Code@cli``、X-Release-Channel 为 ``production``；
+#   - User-Agent 带 ai-sdk 后缀；
+#   - 多 ``x-zcode-query-source: main_turn``；
+#   - **不带验证码头**（着装正确的请求不会被挑战；验证码只用于 claim）。
+def plan_source_headers(profile: DeviceProfile | None = None) -> dict:
+    plat, arch = ((profile.platform, profile.arch) if profile
+                  else ("win32", "x64"))
+    os_ver = (profile.os_version if profile else None) or "10.0.26200"
+    language = (profile.language if profile else None) or "zh-CN"
+    timezone = (profile.timezone if profile else None) or "Asia/Shanghai"
+    return {
+        "content-type": "application/json",
+        "anthropic-version": constants.ANTHROPIC_VERSION,
+        "HTTP-Referer": constants.HTTP_REFERER,
+        "User-Agent": f"ZCode/{constants.CLIENT_APP_VERSION} ai-sdk/anthropic/3.0.81",
+        "X-ZCode-App-Version": constants.CLIENT_APP_VERSION,
+        "X-Title": "Z Code@cli",
+        "X-Release-Channel": "production",
+        "X-Client-Language": _clean(language) or "unknown",
+        "X-Client-Timezone": _clean(timezone) or "unknown",
+        "X-ZCode-Agent": constants.X_ZCODE_AGENT,
+        "X-Platform": f"{plat}-{arch}",
+        "X-Os-Category": _os_category(plat),
+        "X-Os-Version": os_ver,
+        **plan_trace_headers(),
+        "x-zcode-query-source": "main_turn",
     }
 
 

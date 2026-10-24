@@ -38,12 +38,27 @@ BILLING_CLAIM_PATH = "/billing/claim"
 # ── 免鉴权客户端配置（验证码 scene/region/prefix 的来源）────────────────────
 CLIENT_CONFIGS_URL = f"{ZCODE_ORIGIN}/api/v1/client/configs"
 
+# ── 官方更新 manifest（最新版本号的权威来源）───────────────────────────────
+# 与官方桌面端检查更新同一端点（app.asar 实证：stable→channel=1、preview→3；
+# platform 形如 windows-x86_64 / darwin-aarch64）。响应 YAML 首行
+# ``version: x.y.z``。⚠️ GitHub 仓库（zai-org/ZCode）tags 落后于闭源桌面端，
+# 不能当版本源。
+RELEASES_MANIFEST_URL = f"{ZCODE_ORIGIN}/api/v1/releases/electron/manifest"
+
 # ── 激活上报（活动套餐投放的资格信号）──────────────────────────────────────
 EVENT_REPORT_URL = f"{ZCODE_ORIGIN}/api/v1/event/report"
 ACTIVATION_ELEMENTS = ("app_launch", "app_daily_active")
 
 # ── 客户端版本（单一真相源；上游按版本门槛投放活动，升版先改这里）──────────
-CLIENT_APP_VERSION = "3.14.4"
+# 2026-10-24 实证：3.14.4 的 billing/preview 恒空（「ZCode 1024 Dev Day」等新
+# 活动按版本门槛投放，3.16.3 起可见），表现为「当前无可领活动套餐」。
+# preview 侧另有 APP_VERSION_FALLBACKS 探测兜底，见 billing.preview_plans。
+CLIENT_APP_VERSION = "3.16.3"
+# preview 活动可见性按 app_version 过滤：钉死的版本迟早再落后，故在
+# preview_plans 里依次探测这些高版本兜底（TraeSign 2026-10-23 实测三档均可见
+# 1024 活动）。仅影响 preview 的 app_version 参数与对应请求头，其余调用仍用
+# CLIENT_APP_VERSION。
+APP_VERSION_FALLBACKS = ("3.30.0", "3.20.0", "3.17.0")
 USER_AGENT = f"ZCode/{CLIENT_APP_VERSION}"
 BILLING_TITLE = "Z Code@electron"
 RELEASE_CHANNEL = "stable"
@@ -59,6 +74,9 @@ CLIENT_PLATFORM = "darwin-arm64"
 # 请求头（与 claim / Plan 通道对话成对下发，缺失易 3007）
 CAPTCHA_HEADER = "X-Aliyun-Captcha-Verify-Param"
 CAPTCHA_REGION_HEADER = "X-Aliyun-Captcha-Verify-Region"
+# region 头的备用名（TraeSign 2026-10-23 在用并实测可用；两参考项目用上行主名。
+# claim 时两个名字都带上，上游读哪个都能对上）
+CAPTCHA_REGION_HEADER_ALT = "Verify-Region"
 # client/configs 拉取失败时的兜底（region 实测线上为 cn）
 CAPTCHA_DEFAULTS = {"enabled": True, "prefix": "no8xfe", "region": "cn",
                     "sceneId": "11xygtvd"}

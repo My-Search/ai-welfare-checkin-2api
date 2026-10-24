@@ -31,7 +31,10 @@ APP_CODE = "cosy"
 # base64("war, war never changes")：cosy 旧版签名的固定密钥
 SECRET_B64 = "d2FyLCB3YXIgbmV2ZXIgY2hhbmdlcw=="
 SEP = "&"
-COSY_VERSION = "1.0.10"
+# Cosy-Version：取自官方桌面 app（magpie 实证 app 0.4.8/build 79743374 为
+# 1.1.69，2026-10-14 transport config）。Cosy-ClientType 声称桌面端，版本须与
+# 桌面 app 一致；官方 app 升级后此处跟着升。
+COSY_VERSION = "1.1.69"
 
 # 服务端 RSA 公钥（cosy 会话密钥交换用），与参考项目一致
 SERVER_PUB_KEY_PEM = """-----BEGIN PUBLIC KEY-----

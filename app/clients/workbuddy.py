@@ -133,7 +133,18 @@ class WorkBuddyClient(BaseClient):
 
     # --- token 刷新 ---------------------------------------------------------
     def refresh(self) -> bool:
-        headers = {"User-Agent": UA, "Content-Type": "application/json"}
+        """刷新 accessToken（对齐 magpie 2026-10-23 实测的 wire 形态）。
+
+        refreshToken 走 **X-Refresh-Token 头**（+ X-Auth-Refresh-Source: plugin
+        + X-Domain）；body 里保留一份做旧形态兼容——两种形态服务端均接受。
+        """
+        headers = {
+            "User-Agent": UA,
+            "Content-Type": "application/json",
+            "X-Refresh-Token": str(self.cred.get("refreshToken") or ""),
+            "X-Auth-Refresh-Source": "plugin",
+            "X-Domain": str(self.cred.get("domain") or "codebuddy.cn"),
+        }
         body = {"refreshToken": self.cred.get("refreshToken")}
         try:
             data = http_request("POST", f"{AUTH_BASE}/v2/plugin/auth/token/refresh",
@@ -142,6 +153,8 @@ class WorkBuddyClient(BaseClient):
             return False
 
         d = data.get("data") or {}
+        if isinstance(d.get("data"), dict):
+            d = d["data"]
         new_access = d.get("accessToken") or d.get("access_token")
         new_refresh = d.get("refreshToken") or d.get("refresh_token") \
             or self.cred.get("refreshToken")

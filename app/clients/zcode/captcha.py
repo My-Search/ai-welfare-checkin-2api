@@ -148,7 +148,10 @@ def _evict_expired_locked(now: float) -> None:
 
 
 def peek() -> str:
-    """非阻塞取一枚未过期 token；无现货返回 ""（反代热路径用，不触发求解）。"""
+    """非阻塞取一枚未过期 token；无现货返回 ""（反代热路径用，不触发求解）。
+
+    ⚠️ 名为 peek 实为**取出**（消费池存）：只做布尔判断用 ``has_token()``。
+    """
     now = time.time()
     with _LOCK:
         _evict_expired_locked(now)
@@ -156,6 +159,14 @@ def peek() -> str:
             param, _born = _pool.popleft()
             return param
     return ""
+
+
+def has_token() -> bool:
+    """池里是否有未过期现货（**只读、不消费**；布尔判断一律用它）。"""
+    now = time.time()
+    with _LOCK:
+        _evict_expired_locked(now)
+        return bool(_pool)
 
 
 def get_param(wait: bool = True) -> str:
@@ -191,16 +202,59 @@ def get_param_with_region(wait: bool = True) -> tuple[str, str]:
 
 
 def current_region() -> str:
-    """当前求解 region（来自上游 client/configs，失败回退默认）。
+    """当前求解 region（claim/chat 取参数时应与参数成对使用的那个）。
 
-    ⚠️ 必须与 verifyParam 成对下发：缺 ``X-Aliyun-Captcha-Verify-Region`` 头时
-    上游 3007 ``captcha verify failed``（param 本身有效也过不了）。
+    优先级：3007 换区成功后记忆的 ``_region_override`` > 上游 client/configs >
+    内置默认。⚠️ 必须与 verifyParam 成对下发：region 与签发区不一致时上游
+    3007（param 本身有效也过不了）。
     """
+    if _region_override:
+        return _region_override
     try:
         cfg = billing.captcha_config()
     except Exception:
         cfg = dict(constants.CAPTCHA_DEFAULTS)
     return str(cfg.get("region") or constants.CAPTCHA_DEFAULTS["region"])
+
+
+# 3007 换区记忆（进程内）：TraeSign 2026-10-23 实测 client/configs 下发的
+# region 可能与后端实际校验区漂移（配置 cn、校验 sgp），换区成功后记下来，
+# 后续求解/取用直接走已验证的区，避免每枚参数都先撞一次 3007。
+_region_override = ""
+_ALT_REGIONS = {"cn": "sgp", "sgp": "cn"}
+
+
+def alternate_region(region: str) -> str:
+    """给定区的备用校验区（cn↔sgp；未知区兜底 sgp——TraeSign 实测首选区）。"""
+    return _ALT_REGIONS.get((region or "").strip().lower(), "sgp")
+
+
+def solve_for_region(region: str) -> str:
+    """按**指定** region 现解一枚（不走池、不读配置 region）。
+
+    3007 换区重试用：求解成功即把该区记忆为当前区并入库，后续
+    ``get_param_with_region`` / 反代取用自动跟上来（池在入库前已清空，
+    不会残留旧区参数造成 param/region 配对错乱）。
+    """
+    global _region_override, _last_error, _ever_succeeded
+    if not available():
+        raise CaptchaError(_unavailable_reason())
+    try:
+        cfg = billing.captcha_config()
+    except Exception:
+        cfg = dict(constants.CAPTCHA_DEFAULTS)
+    scene = cfg.get("sceneId") or constants.CAPTCHA_DEFAULTS["sceneId"]
+    prefix = cfg.get("prefix") or constants.CAPTCHA_DEFAULTS["prefix"]
+    param = _run_solver(scene, region, prefix)
+    if not param:
+        raise CaptchaError(_last_error or f"验证码求解失败（region={region}）")
+    _ever_succeeded = True
+    _last_error = ""
+    with _LOCK:
+        _pool.clear()
+        _region_override = region
+    _put(param)
+    return param
 
 
 def _unavailable_reason() -> str:
@@ -241,14 +295,18 @@ def _run_solver(scene: str, region: str, prefix: str) -> str | None:
 
 
 def _solve_with_retries() -> str | None:
-    """读配置 + 多次重试求解（成功缓存到池）。"""
+    """读配置 + 多次重试求解（成功缓存到池）。
+
+    region 取 ``current_region()``（含 3007 换区后的覆盖记忆）：池内参数出池
+    时与 ``current_region()`` 成对下发，两处必须同源，否则配对错乱必 3007。
+    """
     global _last_error, _ever_succeeded
     try:
         cfg = billing.captcha_config()
     except Exception:
         cfg = dict(constants.CAPTCHA_DEFAULTS)
     scene = cfg.get("sceneId") or constants.CAPTCHA_DEFAULTS["sceneId"]
-    region = cfg.get("region") or constants.CAPTCHA_DEFAULTS["region"]
+    region = current_region()
     prefix = cfg.get("prefix") or constants.CAPTCHA_DEFAULTS["prefix"]
     for attempt in range(SOLVE_RETRIES + 1):
         param = _run_solver(scene, region, prefix)

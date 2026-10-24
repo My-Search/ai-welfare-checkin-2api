@@ -17,6 +17,7 @@
 
 import time
 
+from .. import config
 from .base import BaseClient
 from .zcode import billing, captcha, constants, fingerprint, oauth
 
@@ -135,6 +136,11 @@ class ZCodeClient(BaseClient):
             return {"ok": True, "status": "当前无可领活动套餐", "credits": ""}
 
         names = "、".join(p["name"] or p["plan_id"] for p in plans)
+        if not config.ZCODE_AUTO_CLAIM:
+            return {"ok": True,
+                    "status": f"发现 {len(plans)} 个可领套餐：{names}"
+                              f"（自动领取已关闭，请到账号页领取）",
+                    "credits": ""}
         if not captcha.available():
             return {"ok": True,
                     "status": f"发现 {len(plans)} 个可领套餐：{names}"
@@ -143,15 +149,12 @@ class ZCodeClient(BaseClient):
 
         claimed, failed, granted = [], [], 0.0
         for plan in plans:
+            name = plan["name"] or plan["plan_id"]
             try:
-                # region 必须与 param 成对（缺 region 头即使 param 有效也 3007）
-                param, region = captcha.get_param_with_region()
+                result = self._claim_with_region_fallback(plan["plan_id"], profile)
             except captcha.CaptchaError as e:
-                failed.append(f"{plan['name'] or plan['plan_id']}（验证码: {e}）")
-                continue
-            try:
-                result = billing.claim_plan(self.jwt, plan["plan_id"], param,
-                                            region, profile)
+                failed.append(f"{name}（验证码: {e}）")
+                break   # 求解环节失败：后续套餐同样过不了，本轮止步
             except billing.ZCodeBillingError as e:
                 if e.code == 1003:      # 已领取过：幂等，跳过不算失败
                     continue
@@ -159,13 +162,12 @@ class ZCodeClient(BaseClient):
                     self.cred["_refresh_rejected"] = True
                     self._persist()
                     return {"ok": False, "status": "登录已失效，请重新授权", "credits": ""}
-                if e.code == 3007:
-                    captcha.invalidate()   # 验证码被拒：清池，本轮止步
-                    failed.append(f"{plan['name'] or plan['plan_id']}（验证码被拒）")
+                failed.append(f"{name}（{e.message}）")
+                if e.code == 3007:      # 换区重试后仍被拒：清池，本轮止步
+                    captcha.invalidate()
                     break
-                failed.append(f"{plan['name'] or plan['plan_id']}（{e.message}）")
-                continue
-            claimed.append(plan["name"] or plan["plan_id"])
+                continue                # 1002/1004 等终态：其余套餐或仍可领
+            claimed.append(name)
             granted += sum(float(g.get("units") or 0) for g in plan.get("grants") or [])
 
         if claimed:
@@ -179,6 +181,36 @@ class ZCodeClient(BaseClient):
                                            f"{'、'.join(failed)}", "credits": ""}
         # 全部 1003（已领取）：幂等成功
         return {"ok": True, "status": "可领套餐均已领取过", "credits": ""}
+
+    def _claim_with_region_fallback(self, plan_id: str,
+                                    profile) -> dict:
+        """领一个套餐；验证码被拒（3007）时**换备用校验区现解重试一次**。
+
+        背景（TraeSign 2026-10-23 实证）：上游 ``client/configs`` 下发的 region
+        可能与后端实际校验区漂移（配置 cn、校验 sgp），用错区签发的参数会被
+        3007 拒绝。首击用池内现货（config 区）；3007 则清池、按备用区现解，
+        成功后该区被记忆为当前区（``captcha.solve_for_region``），本轮后续
+        套餐与反代取用自动跟进，不再重复撞 3007。
+
+        求解失败抛 ``captcha.CaptchaError``；两区均 3007 抛最终
+        ``billing.ZCodeBillingError``（由调用方清池止步）。
+        """
+        param, region = captcha.get_param_with_region()
+        try:
+            return billing.claim_plan(self.jwt, plan_id, param, region, profile)
+        except billing.ZCodeBillingError as e:
+            if e.code != 3007:
+                raise
+            captcha.invalidate()   # 首击参数已可疑：清池防复用
+            alt = captcha.alternate_region(region)
+            alt_param = captcha.solve_for_region(alt)
+            try:
+                return billing.claim_plan(self.jwt, plan_id, alt_param, alt, profile)
+            except billing.ZCodeBillingError as e2:
+                if e2.code == 3007:
+                    raise billing.ZCodeBillingError(
+                        "验证码校验失败（cn/sgp 两区均已重试）", code=3007) from e2
+                raise
 
     def query_credits_only(self) -> str:
         """额度概览文案（日志用）。"""

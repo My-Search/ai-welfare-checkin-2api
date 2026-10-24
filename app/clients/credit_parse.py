@@ -267,7 +267,8 @@ RESTRICTED_HINT = ("账号被上游风控限制（11140 账号存在异常行为
 #: 时也复用这份清单（见 ``pool.classify``）。
 RESTRICTED_MARKERS = ("账号存在异常行为", "已被限制",
                       "account has been restricted",
-                      "restricted due to unusual activity")
+                      "restricted due to unusual activity",
+                      "blocked due to unusual activity")
 _RESTRICTED_TEXT_KEYS = ("msg", "message", "displayMsg", "displayTips", "error")
 
 

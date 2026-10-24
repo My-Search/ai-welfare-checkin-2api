@@ -30,8 +30,10 @@ CHAT_URL = f"{AGENT_BASE}/api/agent/v3/llm_utils_chat"
 MODELS_URL = f"{AGENT_BASE}/api/ide/v1/get_detail_param"
 
 APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
-IDE_VERSION = "0.1.52"
-IDE_VERSION_CODE = "20260811"
+# 版本门控：Trae 只把新模型提供给足够新的客户端（magpie 实证 4 月版 IDE 拿不到
+# deepseek-v4.1-flash）。0.1.69/20260917 = TRAE SOLO CN 当前版。
+IDE_VERSION = "0.1.69"
+IDE_VERSION_CODE = "20260917"
 FUNCTION = "solo_work_lite"
 DEVICE_BRAND = "Apple"
 OS_VERSION = "macOS 15.7.4"
@@ -247,6 +249,20 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
         model = "glm-5.2"
     obj["config_name"] = model
     obj["model"] = model
+
+    # reasoning_effort 档位映射：Trae 只认 light/high/extra_high，收到模型没有
+    # 的档位名会拒绝（magpie 实证）。OpenAI 常见档位归一：low→light、
+    # medium/high→high、xhigh/extra_high→extra_high；未知名直接剥掉（宁缺勿拒）。
+    effort = obj.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip():
+        low = effort.strip().lower()
+        mapped = {"light": "light", "low": "light", "medium": "high",
+                  "high": "high", "xhigh": "extra_high",
+                  "extra_high": "extra_high"}.get(low)
+        if mapped:
+            obj["reasoning_effort"] = mapped
+        else:
+            obj.pop("reasoning_effort", None)
 
     _normalize_tool_choice(obj)
     _normalize_tools(obj)

@@ -179,6 +179,12 @@ PROXY_ZCODE_CONTEXT_LENGTH = int(os.environ.get("PROXY_ZCODE_CONTEXT_LENGTH", "2
 # best-effort 上报 app_launch / app_daily_active；关闭即不上报。
 ZCODE_ACTIVATION_REPORT = _env_bool("ZCODE_ACTIVATION_REPORT", True)
 
+# ZCode 自动领取（签到/调度时发现可领套餐即自动 claim）。⚠️ 2026-10-24 实证：
+# 通过 API 领取活动套餐后，该账号的 messages 通道会被上游账号级风控立即拦截
+# （405/3012 unusual activity；billing 与官方客户端不受影响）——即「领了积分
+# 反代用不了」。设 ZCODE_AUTO_CLAIM=0 可让签到只「发现」不「领取」。
+ZCODE_AUTO_CLAIM = _env_bool("ZCODE_AUTO_CLAIM", True)
+
 # ---------------------------------------------------------------------------
 # WorkBuddy 国际版（www.workbuddy.ai）
 # ---------------------------------------------------------------------------

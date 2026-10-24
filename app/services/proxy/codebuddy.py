@@ -54,6 +54,20 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
     headers = dict(CHAT_HEADERS)
     headers["Authorization"] = f"Bearer {access_token}"
     headers["Accept"] = "text/event-stream"
+    # 国内版身份/归因/会话头族（对齐 magpie：官方客户端两个 build 都发，缺失
+    # 只会让「使用端归因」为空并加重非官方画像；此前只有国际版发）。
+    cred = dict(account.get("_cred") or {})
+    uid = str(cred.get("uid") or cred.get("userId") or "")
+    if uid:
+        headers["X-User-Id"] = uid
+    headers.setdefault("X-Domain", str(cred.get("domain") or "codebuddy.cn"))
+    headers["X-Agent-Purpose"] = "conversation"
+    headers["X-Agent-Intent"] = "craft"
+    from ...clients.workbuddy_intl import (conversation_id_for, new_message_id,
+                                           session_headers)
+    conv = conversation_id_for(uid or account.get("id") or "cn",
+                               account.get("_session_key") or "")
+    headers.update(session_headers(conv))
     return CHAT_URL, headers
 
 NEUTRAL_PROMPT = "You are a helpful AI assistant that helps with software engineering tasks."

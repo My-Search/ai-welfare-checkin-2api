@@ -12,6 +12,7 @@
 数值字段同时接受 JSON 数字与**带千分位的数字字符串**；时间戳同时接受
 秒/毫秒/ISO8601。
 """
+import re
 import time
 
 import httpx
@@ -294,12 +295,77 @@ _CLAIM_FAIL = {
 }
 
 
-def preview_plans(token: str, profile: DeviceProfile | None = None) -> list[dict]:
-    """拉取当前可领套餐（**免验证码**），按优先级降序。"""
+# ── 官方最新版本号（自动跟随，防版本门槛再杀）───────────────────────────────
+_LATEST_TIMEOUT = 10
+_latest_version_cache: dict = {"at": 0.0, "ok": False, "value": None}
+_LATEST_TTL = 6 * 3600        # 成功缓存 6 小时（版本一天至多变几次，足够新鲜）
+_LATEST_FAIL_TTL = 600        # 失败短缓存 10 分钟：端点抖动时不每轮签到都重打
+
+_PLATFORM_MAP = {"win32": "windows", "windows": "windows", "darwin": "darwin",
+                 "macos": "darwin", "linux": "linux"}
+_ARCH_MAP = {"x64": "x86_64", "x86_64": "x86_64", "amd64": "x86_64",
+             "arm64": "aarch64", "aarch64": "aarch64", "ia32": "x86", "x86": "x86"}
+
+
+def _manifest_platform(profile: DeviceProfile | None) -> str:
+    """DeviceProfile → 官方 manifest 的 platform 参数（客户端同款映射）。"""
+    plat, arch = ((profile.platform, profile.arch) if profile
+                  else ("win32", "x64"))
+    return (f"{_PLATFORM_MAP.get(plat, 'windows')}-"
+            f"{_ARCH_MAP.get(arch, 'x86_64')}")
+
+
+def latest_client_version(profile: DeviceProfile | None = None) -> str | None:
+    """官方最新桌面端版本号，取自官方检查更新端点（免鉴权）。
+
+    ``GET /api/v1/releases/electron/manifest?platform=windows-x86_64&channel=1``
+    响应 YAML 首行 ``version: x.y.z``（与官方桌面端「检查更新」同一来源，
+    app.asar 实证）。preview 活动可见性按版本门槛过滤，用它跟随官方新版，
+    避免钉死版本再度落后。
+
+    成功缓存 6 小时，失败返回 None 并短缓存 10 分钟；**任何异常都不上抛**，
+    调用方（``preview_plans``）自然回退钉定版本。⚠️ GitHub 仓库 tags 落后于
+    闭源桌面端，不要改用 GitHub 当版本源。
+    """
+    now = time.time()
+    cache = _latest_version_cache
+    if cache["ok"] and now - cache["at"] < _LATEST_TTL:
+        return cache["value"]
+    if not cache["ok"] and now - cache["at"] < _LATEST_FAIL_TTL:
+        return None
+    version = None
+    try:
+        with httpx.Client(timeout=_LATEST_TIMEOUT, trust_env=False) as client:
+            res = client.get(constants.RELEASES_MANIFEST_URL,
+                             params={"platform": _manifest_platform(profile),
+                                     "channel": "1"})
+        if res.status_code < 400:
+            m = re.search(r"^version:\s*[\"']?(\d+(?:\.\d+){1,3})", res.text,
+                          re.MULTILINE)
+            if m:
+                parts = m.group(1).split(".")
+                # 服务端只认三段版本号（TraeSign 实证四段返回空活动）
+                version = ".".join(parts[:3])
+    except (httpx.HTTPError, OSError):
+        pass
+    cache.update({"at": now, "ok": version is not None, "value": version})
+    return version
+
+
+# preview 活动可见性按 app_version 门槛过滤（2026-10-24 实证 3.14.4 看不到
+# 1024 活动），钉死的 CLIENT_APP_VERSION 迟早再落后。策略：官方最新版优先
+# （``latest_client_version``，自动跟随），命中即缓存；钉定版本与高版本兜底
+# 仅作 manifest 不可达时的降级。无活动是稳态，代价只是稳态下多 3-4 次轻量
+# GET（签到频率低，可接受）。
+_version_cache: dict = {"working": ""}
+
+
+def _preview_once(token: str, profile: DeviceProfile | None,
+                  app_version: str) -> list[dict]:
     body = _request(
         "GET", f"{constants.BILLING_BASE}{constants.BILLING_PREVIEW_PATH}",
-        identity.billing_headers(token, profile),
-        params={"app_version": constants.CLIENT_APP_VERSION,
+        identity.billing_headers(token, profile, app_version=app_version),
+        params={"app_version": app_version,
                 "platform": profile.platform_full if profile else constants.CLIENT_PLATFORM})
     data = body.get("data")
     raw_plans = (data or {}).get("plans") if isinstance(data, dict) else None
@@ -308,6 +374,31 @@ def preview_plans(token: str, profile: DeviceProfile | None = None) -> list[dict
     plans = [p for p in (parse_plan(r) for r in (raw_plans or [])) if p]
     plans.sort(key=lambda p: (-p["priority"], p["plan_id"]))
     return plans
+
+
+def preview_plans(token: str, profile: DeviceProfile | None = None) -> list[dict]:
+    """拉取当前可领套餐（**免验证码**），按优先级降序。
+
+    活动可见性按 app_version 门槛过滤：候选依次为**官方最新版**（自动跟随）
+    → 上次命中版本（缓存）→ 钉定版本 → 高版本兜底
+    （``constants.APP_VERSION_FALLBACKS``，manifest 不可达时保底），返回首个
+    非空结果并缓存该版本；全部为空才是真的无可领活动。
+    """
+    candidates: list[str] = []
+    try:
+        latest = latest_client_version(profile)
+    except Exception:   # 防御：版本解析永远不阻断签到
+        latest = None
+    for v in (latest, _version_cache["working"], constants.CLIENT_APP_VERSION,
+              *constants.APP_VERSION_FALLBACKS):
+        if v and v not in candidates:
+            candidates.append(v)
+    for v in candidates:
+        plans = _preview_once(token, profile, v)
+        if plans:
+            _version_cache["working"] = v
+            return plans
+    return []
 
 
 def parse_plan(raw) -> dict | None:
@@ -351,7 +442,11 @@ def claim_plan(token: str, plan_id: str, verify_param: str,
         raise ZCodeBillingError("缺少验证码参数，请先完成人机验证")
     extra = {constants.CAPTCHA_HEADER: param}
     if verify_region and verify_region.strip():
-        extra[constants.CAPTCHA_REGION_HEADER] = verify_region.strip()
+        region = verify_region.strip()
+        # 两个 region 头名都带：zcode2api / zcode-switch 实证主名，TraeSign
+        # （2026-10-23）用备用名 ``Verify-Region`` 且实测可用——上游读哪个都对上
+        extra[constants.CAPTCHA_REGION_HEADER] = region
+        extra[constants.CAPTCHA_REGION_HEADER_ALT] = region
     body = _request("POST", f"{constants.BILLING_BASE}{constants.BILLING_CLAIM_PATH}",
                     identity.billing_headers(token, profile, extra=extra),
                     json_body={"plan_id": plan_id})

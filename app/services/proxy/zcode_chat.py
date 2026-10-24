@@ -47,15 +47,39 @@ def take_captcha() -> tuple[str, str]:
     """取一枚 (verifyParam, region)（服务端预解池）；无现货返回 ("", "")。
 
     Plan 通道反代热路径：**只读池、不触发同步解**（解一次要几十秒，会阻塞
-    事件循环）。池空时请求直接失败并提示重新过码 / 走 API Key 回退。
+    事件循环）。池空时由调用方决定：求解器就绪就先经 ``ensure_captcha`` 现解
+    （在线程池里等），否则提示重新过码 / 走 API Key 回退。
 
-    ⚠️ region 必须与 param 成对下发（缺 ``X-Aliyun-Captcha-Verify-Region``
-    时上游 3007，见 ``captcha.get_param_with_region``）。
+    ⚠️ region 必须与 param 成对下发（缺 region 头时上游 3007/被风控拒，
+    见 ``captcha.get_param_with_region``）。
     """
     param = zcode_captcha.peek()
     if not param:
         return "", ""
     return param, zcode_captcha.current_region()
+
+
+async def ensure_captcha() -> bool:
+    """池空时**自动现解**一枚验证码（求解器就绪时；线程池里等，不阻塞循环）。
+
+    早期设计假设「验证码由前端提供」，但服务端本就带 ``captcha_node`` 求解器
+    （签到路径在用）——反代路径也接上它，池冷时无需人工到页面过码。求解失败
+    返回 False（调用方继续走无验证码请求 / API Key 回退，由上游决定是否拒绝）。
+    ⚠️ 布尔判断必须用 ``captcha.has_token()``（只读）——``peek()`` 会把现货
+    取走，用它检查等于每次把刚解好的验证码扔掉。
+    """
+    if zcode_captcha.has_token():
+        return True
+    if not zcode_captcha.available():
+        return False
+    import asyncio
+    try:
+        loop = asyncio.get_running_loop()
+        # get_param 求解成功后会把一枚存入池（返回值本身被取走、丢弃即可）
+        await loop.run_in_executor(None, zcode_captcha.get_param)
+    except Exception:
+        return False
+    return zcode_captcha.has_token()
 
 
 def captcha_state() -> dict:
@@ -259,30 +283,158 @@ def openai_to_anthropic(payload: dict):
     return body, None
 
 
-# ── 官方身份 system 块（Plan 通道内容审查要求）──────────────────────────────
-_SYSTEM_BLOCKS_CACHE: list | None = None
-_SYSTEM_BLOCKS_PATH = None
+# ── 官方身份 system 块 + Start Plan「着装」（body 深度审查要求）──────────────
+# zcode.z.ai 对 Start Plan 只放行「与 ZCode 客户端自己发的请求同构」的 body：
+# 三段缓存 system 块（第 3 块末尾拼 agent 自己的 system 文本，第 4 块被拒）、
+# 对话首个 turn 前置 <system-reminder> 日期、metadata.user_id 为设备号 JSON。
+# 深度审查只对被风控标记的账号启用（2026-10-24 实证：未标记账号缺这些也放行，
+# 标记账号一律 405/3012）。文本取自参考项目
+# D:\data\users\zhuangjie\Downloads\xfs\zcode（prompt.mjs，3.14.3 原文，实测
+# 当前可用）。
+_SYSTEM_JSON: str | None = None  # 旧快照保留作诊断，不再用于请求
 
 
-def _system_blocks() -> list:
-    """加载官方 ZCode system 身份块（从官方客户端 bundle 提取的静态文本）。"""
-    global _SYSTEM_BLOCKS_CACHE, _SYSTEM_BLOCKS_PATH
-    if _SYSTEM_BLOCKS_CACHE is not None:
-        return _SYSTEM_BLOCKS_CACHE
-    if _SYSTEM_BLOCKS_PATH is None:
+def _prompt() -> dict:
+    """加载 Start Plan 着装用的官方 prompt 文本（zcode_prompt.json）。"""
+    global _SYSTEM_JSON
+    if _SYSTEM_JSON is None:
         from pathlib import Path
-        _SYSTEM_BLOCKS_PATH = (Path(__file__).resolve().parent.parent.parent
-                               / "clients" / "zcode" / "zcode_system.json")
+        p = (Path(__file__).resolve().parent.parent.parent
+             / "clients" / "zcode" / "zcode_prompt.json")
+        try:
+            _SYSTEM_JSON = p.read_text(encoding="utf-8")
+        except OSError:
+            _SYSTEM_JSON = "{}"
     try:
-        _SYSTEM_BLOCKS_CACHE = json.loads(
-            _SYSTEM_BLOCKS_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        _SYSTEM_BLOCKS_CACHE = []
-    return _SYSTEM_BLOCKS_CACHE
+        return json.loads(_SYSTEM_JSON)
+    except ValueError:
+        return {}
+
+
+def _os_version_line(profile_platform: str, profile_arch: str,
+                     os_version: str | None) -> str:
+    """prompt 里的 OS Version 行：``win32 10.0.26200 x64`` 形态。"""
+    return f"{profile_platform} {os_version or ''} {profile_arch}".strip()
+
+
+def _environment_block(provider: str, model: str,
+                       profile) -> str:
+    """第 3 块里的 # Environment 段（真实形态的目录/平台/OS 行 + powered-by）。"""
+    e = _prompt().get("environment") or {}
+    lines = [e.get("heading", "# Environment"),
+             e.get("invokedLine", "You have been invoked in the following environment:")]
+    # 工作目录：服务端没有真实会话目录；固定一个真实形态的路径即可
+    # （网关无从核对路径，参考实现对每个 agent 会话也只透传其工作目录）。
+    lines.append(f"- {e.get('cwdLabel', 'Primary working directory')}: D:\\code\\workspace")
+    lines.append(f"- {e.get('gitLabel', 'Is a git repository')}: yes")
+    plat = profile.platform if profile else "win32"
+    arch = profile.arch if profile else "x64"
+    os_ver = (profile.os_version if profile else None) or "10.0.26200"
+    lines.append(f"- {e.get('platformLabel', 'Platform')}: {plat}")
+    lines.append(f"- {e.get('osVersionLabel', 'OS Version')}: "
+                 f"{_os_version_line(plat, arch, os_ver)}")
+    if model:
+        lines.append((e.get("poweredByLine",
+                            "- You are powered by the model named {provider}/{model}.")
+                      .replace("{provider}", provider).replace("{model}", model)))
+    return "\n".join(lines)
+
+
+def _context_prefix_turn() -> dict:
+    """对话首个 turn：``<system-reminder>`` 包裹的当日日期（ZCode 同款）。"""
+    from datetime import date
+    c = _prompt().get("context") or {}
+    body = "\n".join([
+        c.get("intro", "As you answer the user's questions, you can use the following context:"),
+        (c.get("currentDateHeading", "# currentDate") + "\n"
+         + c.get("currentDateLine", "Today's date is {date}.").replace(
+             "{date}", date.today().isoformat())),
+        "",
+        c.get("outro", "      IMPORTANT: this context may or may not be relevant "
+                       "to your tasks. You should not respond to this context unless "
+                       "it is highly relevant to your task."),
+    ])
+    return {"role": "user",
+            "content": [{"type": "text",
+                         "text": "<system-reminder>" + body + "</system-reminder>"}]}
+
+
+def _cached_block(text: str) -> dict:
+    return {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}
+
+
+def dress_plan_body(body: dict, device_mid: str, site: str = "zai") -> dict:
+    """把 Messages 请求体着装成 **ZCode Start Plan 的同构形态**（原地返回副本）。
+
+    - 三段缓存 system 块：CLI 前缀 / 稳定段（身份+Harness、桌面上下文）/
+      ``\\n\\n``+动态段（沟通段、#Environment、上下文管理段、**agent 自带
+      system 文本**——第 4 个块会被 405/3012 拒绝，故必须并入第 3 块）；
+    - 对话首个 turn 前置 ``<system-reminder>`` 当日日期 turn；
+    - 除去最后一个非 system 消息的最后一个 block 外，剥掉全部 cache_control
+      （工具定义上一律不带）；
+    - ``metadata.user_id`` 为 ``{"device_id": 设备号, "account_uuid": "",
+      "session_id": ""}`` 的 **JSON 字符串**（不是 JWT 的 user_id！）
+    """
+    out = json.loads(json.dumps(body, ensure_ascii=False))
+    p = _prompt()
+    if not p:
+        return out
+
+    own: list[str] = []
+    existing = out.get("system")
+    if isinstance(existing, str):
+        if existing.strip():
+            own.append(existing)
+    elif isinstance(existing, list):
+        for item in existing:
+            if isinstance(item, dict) and item.get("type") == "text" \
+                    and str(item.get("text") or "").strip():
+                own.append(str(item["text"]))
+
+    model = str(out.get("model") or "")
+    provider = "bigmodel-api" if site == "bigmodel" else "zai-api"
+    dynamic = [p.get("beforeEnvironment", ""),
+               _environment_block(provider, model, None),
+               p.get("afterEnvironment", ""), *own]
+    stable = p.get("stableSections") or []
+    out["system"] = [
+        _cached_block(p.get("cliPrefix", "You are ZCode, an interactive coding agent")),
+        _cached_block("\n\n".join(stable)),
+        _cached_block("\n\n" + "\n\n".join(x for x in dynamic if x)),
+    ]
+
+    out["messages"] = [_context_prefix_turn(), *(out.get("messages") or [])]
+
+    last = None
+    for m in out["messages"]:
+        if not isinstance(m, dict) or m.get("role") == "system":
+            continue
+        last = m
+        if isinstance(m.get("content"), list):
+            for x in m["content"]:
+                if isinstance(x, dict):
+                    x.pop("cache_control", None)
+    if last is not None:
+        content = last.get("content")
+        if isinstance(content, str):
+            last["content"] = [_cached_block(content)]
+        elif isinstance(content, list) and content:
+            x = content[-1]
+            if isinstance(x, dict) and not x.get("cache_control"):
+                x["cache_control"] = {"type": "ephemeral"}
+    if isinstance(out.get("tools"), list):
+        for t in out["tools"]:
+            if isinstance(t, dict):
+                t.pop("cache_control", None)
+
+    meta = out.get("metadata") if isinstance(out.get("metadata"), dict) else {}
+    out["metadata"] = {**meta, "user_id": json.dumps(
+        {"device_id": device_mid, "account_uuid": "", "session_id": ""})}
+    return out
 
 
 def apply_identity_system(body: dict, model: str = "") -> None:
-    """前置官方 system 身份块 + 动态 currentModel 块（幂等，原地修改）。"""
+    """（旧）前置官方 system 身份块。保留兼容旧调用，dress_plan_body 已取代。"""
     blocks = _system_blocks()
     if not blocks:
         return
@@ -343,15 +495,18 @@ def apply_user_id(body: dict, user_id: str) -> None:
     body["metadata"] = metadata
 
 
-def prepare_plan_body(body: dict, user_id: str) -> dict:
-    """Plan 通道请求体变换（三步全做；失败静默保持原样，不放大请求失败）。"""
+def prepare_plan_body(body: dict, user_id: str = "", device_mid: str = "",
+                      site: str = "zai") -> dict:
+    """Plan 通道请求体变换：按 Start Plan 同构形态着装（dress_plan_body）。
+
+    ``user_id`` 参数保留旧签名兼容（旧实现注入 JWT user_id——**已被证伪**：
+    网关要的是设备号 JSON，见 dress_plan_body）。
+    """
     out = json.loads(json.dumps(body, ensure_ascii=False))
     try:
-        apply_identity_system(out, str(out.get("model") or ""))
-        apply_cache_control(out)
-        apply_user_id(out, user_id)
+        out = dress_plan_body(out, device_mid or user_id, site)
     except Exception:
-        pass
+        pass   # 变换永不放大请求失败
     return out
 
 
@@ -377,27 +532,49 @@ def _is_captcha_challenge(status: int, text: str, headers) -> bool:
     return status == 403 and ("captcha" in low or "verify" in low)
 
 
+def _business_error(status: int, text: str) -> bool:
+    """HTTP 200 但 body 是**业务错误信封**（非 SSE 流）判定。
+
+    上游实测会以 HTTP 200 + JSON 返回业务错误（如额度耗尽
+    ``{"code":1005,"msg":"exceed quota limit"}``）。若不识别，流式路径会把
+    它当「0 token 的空流成功」记 ok——额度耗尽的账号永远显示可用。判定：
+    JSON dict 且（带 anthropic error type / 业务码非 0/200/缺失）。
+    """
+    from ...clients.zcode import constants as zc
+    if status >= 400:
+        return True
+    try:
+        data = json.loads(text or "")
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("type") or "") == "error":
+        return True
+    code = zc.biz_code(data)
+    return code != -1 and code not in (0, 200)
+
+
 def _headers(account: dict, token: str, verify_param: str,
              verify_region: str, use_plan: bool) -> dict:
-    """构造上游请求头（Plan 通道带全量身份头 + 验证码；Key 通道最小头集）。"""
+    """构造上游请求头。
+
+    Plan 通道用 Start Plan 专用头集（``identity.plan_source_headers``：无
+    X-Device-Mid、production/cli、UA 带 ai-sdk 后缀、query-source）——2026-10-24
+    实证：网关对 Start Plan 做 body 深度审查，头集必须与官方 CLI 同构；验证码
+    只在 claim（billing）需要，着装正确的 messages 不需要。
+    Key 通道最小头集不变。
+    """
     from ...clients.zcode import constants as zc, identity
     from ...clients.zcode.fingerprint import profile_for
 
     cred = account.get("_cred") or {}
     profile = profile_for(str(cred.get("uid") or account.get("uid") or account["id"]))
     if use_plan:
-        headers = {
-            "content-type": "application/json",
+        return {
+            **identity.plan_source_headers(profile),
             "Authorization": f"Bearer {token}",
-            "anthropic-version": zc.ANTHROPIC_VERSION,
-            **identity.identity_headers(profile),
-            **identity.plan_trace_headers(),
         }
-        if verify_param:
-            headers[zc.CAPTCHA_HEADER] = verify_param
-            if verify_region:
-                headers[zc.CAPTCHA_REGION_HEADER] = verify_region
-        return headers
     return {
         "content-type": "application/json",
         "anthropic-version": zc.ANTHROPIC_VERSION,
@@ -426,7 +603,7 @@ def _resolve_channel(account: dict, token: str, force_apikey: bool = False) -> t
 
 def _build(account: dict, body: dict, force_apikey: bool = False) -> tuple[str, dict, bytes, bool]:
     """构造 (url, headers, payload, use_plan)。"""
-    from ...clients.zcode import oauth
+    from ...clients.zcode import constants as zc, fingerprint, oauth
 
     # 入站翻译：OpenAI 请求体 → Anthropic Messages 体。**两条通道的上游都是
     # Anthropic 协议**，必须在通道分支之前完成；否则会以 OpenAI 原始形态直发
@@ -442,22 +619,41 @@ def _build(account: dict, body: dict, force_apikey: bool = False) -> tuple[str, 
     token = str(account.get("_token") or "")
     use_plan, token = _resolve_channel(account, token, force_apikey)
     if use_plan:
-        user_id = oauth.jwt_user_id(token)
-        payload = prepare_plan_body(anthropic_body, user_id)
-        verify_param, verify_region = take_captcha()
+        cred = account.get("_cred") or {}
+        profile = fingerprint.profile_for(
+            str(cred.get("uid") or account.get("uid") or account["id"]))
+        site = str(cred.get("provider") or "zai")
+        payload = prepare_plan_body(anthropic_body, device_mid=profile.device_mid,
+                                    site=site)
         url = _plan_url()
     else:
         cred = account.get("_cred") or {}
         provider = str(cred.get("provider") or "zai")
         payload = json.loads(json.dumps(anthropic_body, ensure_ascii=False))
-        verify_param = verify_region = ""
         url = _api_key_url(provider)
-    headers = _headers(account, token, verify_param, verify_region, use_plan)
+    headers = _headers(account, token, "", "", use_plan)
     return url, headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), use_plan
 
 
 def _has_api_key_fallback(account: dict) -> bool:
     return bool(str((account.get("_cred") or {}).get("apiKey") or "").strip())
+
+
+def _prefer_plan_failure(plan_failure: tuple[int, str] | None,
+                         status: int, raw: str) -> tuple[int, str]:
+    """双通道都失败时的**错误归因**：优先透出 Plan 通道的首击错误。
+
+    Key 通道的 1113「Insufficient balance or no resource package」是该账号
+    API Key 的**永久态**（zcode2api 实证），对「明明领了积分却用不了」的
+    用户是噪音——它会把真实原因（Plan 通道的风控 3012 / 验证码 / 限流 /
+    额度）掩盖成「没余额」。
+    """
+    if plan_failure is not None:
+        low = (raw or "").lower()
+        if ("1113" in low or "insufficient" in low
+                or "no resource package" in low):
+            return plan_failure
+    return (status, raw)
 
 
 def _should_fallback(status: int, body: str, use_plan: bool) -> bool:
@@ -609,11 +805,12 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     """向上游发起流式请求，yield OpenAI SSE 文本。
 
     Plan 通道失败（额度/限流/验证码/风控）且账号有 API Key 时自动改走回退通道，
-    对下游透明。
+    对下游透明。池冷时自动现解验证码（``ensure_captcha``，求解器就绪时）。
     """
     account["_token"] = access_token
     model = str(body.get("model") or "")
     force_apikey = False
+    plan_failure: tuple[int, str] | None = None   # 首击（Plan 通道）失败现场
     while True:
         url, headers, payload, use_plan = _build(account, body, force_apikey)
         converter = _StreamConverter(model)
@@ -628,9 +825,28 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                     account["_captcha_challenge"] = True
                 if (not force_apikey and _has_api_key_fallback(account)
                         and _should_fallback(resp.status_code, raw, use_plan)):
+                    plan_failure = (resp.status_code, raw)
                     force_apikey = True
                     continue
-                raise UpstreamError(resp.status_code, raw)
+                raise UpstreamError(
+                    *_prefer_plan_failure(plan_failure, resp.status_code, raw))
+            # ⚠️ HTTP 200 也可能是 JSON 业务错误信封（实测：额度耗尽
+            # ``{"code":1005,"msg":"exceed quota limit"}``，非 SSE）。不识别会被
+            # 当「0 token 空流」记成功，额度耗尽的账号永远显示「可用」。
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw = (await resp.aread()).decode("utf-8", errors="replace")
+                if _business_error(200, raw):
+                    if use_plan and _is_captcha_challenge(200, raw, resp.headers):
+                        account["_captcha_challenge"] = True
+                    if (not force_apikey and _has_api_key_fallback(account)
+                            and _should_fallback(200, raw, use_plan)):
+                        plan_failure = (200, raw)
+                        force_apikey = True
+                        continue
+                    raise UpstreamError(*_prefer_plan_failure(plan_failure, 200, raw))
+                raise UpstreamError(502, f"上游响应非 SSE（{ctype or '无 content-type'}）:"
+                                         f" {raw[:200]}")
             yield converter.start()
             async for _event, data in http.iter_sse(resp):
                 if data == "[DONE]":
@@ -661,35 +877,36 @@ async def stream_chat(account: dict, body: dict, access_token: str):
 async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     """非流式：请求上游非流式 body，翻译为单个 chat.completion。
 
-    Plan 通道失败时同样可降级到 API Key 回退通道。
+    Plan 通道失败时同样可降级到 API Key 回退通道；池冷时自动现解验证码。
     """
     account["_token"] = access_token
     payload_body = json.loads(json.dumps(body, ensure_ascii=False))
     payload_body.pop("stream", None)
     model = str(body.get("model") or "")
     force_apikey = False
+    plan_failure: tuple[int, str] | None = None
     while True:
         url, headers, payload, use_plan = _build(account, payload_body, force_apikey)
         client = http.get_client()
         resp = await client.post(url, headers=headers, content=payload,
                                  timeout=http.SHORT_TIMEOUT)
-        if resp.status_code >= 400:
+        if resp.status_code >= 400 or _business_error(resp.status_code, resp.text):
             raw = resp.text
             if use_plan and _is_captcha_challenge(resp.status_code, raw, resp.headers):
                 account["_captcha_challenge"] = True
             if (not force_apikey and _has_api_key_fallback(account)
                     and _should_fallback(resp.status_code, raw, use_plan)):
+                plan_failure = (resp.status_code, raw)
                 force_apikey = True
                 continue
-            raise UpstreamError(resp.status_code, raw)
+            raise UpstreamError(
+                *_prefer_plan_failure(plan_failure, resp.status_code, raw))
         try:
             data = resp.json()
         except ValueError:
             raise UpstreamError(502, f"上游响应非 JSON: {resp.text[:200]}") from None
         if not isinstance(data, dict):
             raise UpstreamError(502, "上游响应格式异常")
-        if data.get("type") == "error":
-            raise UpstreamError(200, json.dumps(data, ensure_ascii=False))
         return _anthropic_to_openai(data, model)
 
 

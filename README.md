@@ -634,7 +634,21 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 
 ## 后续维护参考
 
-> 📌 本仓库参考了多个开源项目。**后续做功能维护时，先到对应上游项目确认最新实现与接口行为，再改动本仓库代码**，详见 [后续维护参考.md](后续维护参考.md)。
+> ⚡ **首选参考：[magpie-community/plugins](https://github.com/magpie-community/plugins)**
+>
+> **后续做功能维护、排查上游行为变化时，第一落点就是这个仓库**：https://github.com/magpie-community/plugins
+>
+> 它是 38 个平台的 OpenCode 插件式反代合集，覆盖本项目全部平台（`packages/zcode` / `trae` / `workbuddy` / `qoder` / `zen-free`，另有 `kimi-desktop` / `kimi-work` / `kiro` / `cursor` / `minimax` / `grok` 等），**社区活跃、跟进官方变化非常及时**。本项目近年几个关键修复都直接取自它：
+>
+> - **ZCode Start Plan「着装」风控**（领取活动套餐后对话通道被 405/3012 拦）：解法照抄 `packages/zcode` 的 `dress()` / `startHeaders()` / `prompt.mjs`——三段缓存 system 块、`<system-reminder>` 日期前置 turn、`metadata.user_id` 放设备号 JSON、Start Plan 专用头集；
+> - **Qoder 错误语义**：quota/request 业务码集合、10605 队列等待重发、403+业务码不算登录失效（#98）；
+> - **Trae 签到 9074 根因**：/cloudide 刷出的 JWT 不带设备，需走 DeviceProof 设备绑定刷新；签到 Electron 指纹；
+> - **WorkBuddy 刷新形态**：refreshToken 走 `X-Refresh-Token` 头。
+>
+> **遇到「上游接口改版 / 风控收紧 / 新活动 / 凭证失效 / 模型上新」，先去 `packages/<平台>` 看最新实现再动手**，不要凭记忆硬改。老牌三方仓库（zcode2api、trae2api、qoder2api 等）更新滞后或已停更，仅作协议考古与背景对照。逐平台对齐审计与踩坑复盘见 [后续维护参考.md](后续维护参考.md)。
+
+<details>
+<summary>其余历史参考项目（更新滞后，仅作对照）</summary>
 
 | 参考项目 | 用途 |
 |---|---|
@@ -644,9 +658,12 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 | [CodeRelay-tools](https://github.com/Senguk520/CodeRelay-tools) | WorkBuddy 动态模型清单 + 图片接口参考 |
 | [WorkDaddy](https://github.com/babygoton/WorkDaddy) | WorkBuddy 额度可视化参考 |
 | [TraeWorkAssistant](https://github.com/smart-open/TraeWorkAssistant) | Trae 额度查询参考 |
-| [auto-checkin](https://github.com/iicookies/auto-checkin) | WorkBuddy / Trae 签到参考 |
+| [auto-checkin](https://github.com/iicookies/auto-checkin) | WorkBuddy / Trae 签到参考（本仓库前身） |
 | [qoder2api](https://github.com/Zhengyuuuui/qoder2api) | Qoder 签到 / 额度 / 反代 / OAuth（cosy 签名协议、SSE 信封、`baseprompt.json`）参考 |
+| [opencode2api](https://github.com/jasonxu1145/opencode2api) | OpenCode Zen 匿名免费层口径参考（2026-10-14 收紧版） |
 | [zcode2api](https://github.com/dengyie/zcode2api) | ZCode 全链路参考（CLI OAuth、业务 JWT 兑换、billing 额度/领取、阿里云无痕验证、Anthropic↔OpenAI 翻译、每账号桌面指纹） |
 | [zcode-switch](https://github.com/pjpv/zcode-switch) | ZCode 凭证/额度/领取实证参考（`credentials.json` 形状、`billing/balance` 解析、无痕验证浏览器实现、JWT `exp` 判定） |
+
+</details>
 
 常见坑位速查：模型名必须为 `平台/模型` 格式；反代 Base URL 用动态 `{{ request.base_url }}v1`（勿硬编码端口）；路由需兼容 `/v1` 前缀变体；`proxy_logs` / `checkin_logs` 只存元数据不存请求体，日志按各用户保留期自动清理（默认 1 天，「设置 → 日志清理」可改，`0` 永不清理），另有每用户每类日志最多 500 条的兜底上限；反代调用日志落库即记账号名（`proxy_logs.account_name`），「最近调用」账号列显示 `平台 + 账号名`。

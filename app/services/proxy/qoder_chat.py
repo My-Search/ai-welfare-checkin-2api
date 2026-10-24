@@ -319,73 +319,98 @@ async def stream_chat(account: dict, body: dict, access_token: str,
     """向上游发起流式请求，yield OpenAI SSE 文本（含结尾 [DONE]）。
 
     - 未输出任何内容前遇错误 → 抛 ``UpstreamError``，由 service 换号/冷却；
-    - 已输出内容后遇错误 → 注入错误帧 + [DONE]（HTTP 200 无法再改状态）。
+    - 已输出内容后遇错误 → 注入错误帧 + [DONE]（HTTP 200 无法再改状态）；
+    - 10605 排队（isQueued）→ 按 retryAfterSeconds 延时后**同 payload 重发**
+      （request_set_id 不变即可入列；每次重试重新签名，最多 10 次）。
     """
     payload = prepare_body(body, body.get("model") or "")
     model = payload.get("model_config", {}).get("key") or "auto"
     session = _build_session(account, access_token)
-
-    plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    body_str = cosy.encode(plain)
     path_sig = cosy.path_sig_from(region.CHAT_STREAM_URL)
-    headers = _sign_headers(session, body_str, path_sig, "text/event-stream",
-                            model_key=model, model_source=_model_source(payload))
 
     cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     emitted = False
     saw_done = False
     usage = None
 
+    import asyncio as _asyncio
+    attempts = 0
     client = http.get_client()
-    async with client.stream("POST", region.CHAT_STREAM_URL, content=body_str.encode("utf-8"),
-                             headers=headers, timeout=http.STREAM_TIMEOUT) as resp:
-        if resp.status_code >= 400:
-            raw = (await resp.aread()).decode("utf-8", errors="replace")
-            raise UpstreamError(resp.status_code, raw)
-        async for _event, data in http.iter_sse(resp):
-            line = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
-            for chunk in _iter_inner_chunks(line):
-                inner = chunk.get("_inner")
-                if chunk.get("_error") is not None:
-                    err = chunk["_error"]
-                    # 信封错误带真实上游状态（如 418/5xx）：透传，否则被当成 200
-                    # 业务码，可能落 ERR_NONE 而既不冷却也不复检。
-                    err_status = int(chunk.get("_status") or 200)
-                    if not emitted:
-                        raise UpstreamError(err_status, err)
-                    account["_stream_error"] = err[:300]
-                    try:
-                        from . import pool as _pool
-                        _pool.note_error(account["id"], _pool.classify(err_status, err),
-                                         platform=account.get("platform", ""),
-                                         user_id=account.get("user_id", ""))
-                    except Exception:
-                        pass
-                    yield (f'event: error\ndata: {json.dumps({"error": {"message": err}}, ensure_ascii=False)}\n\n')
-                    yield "data: [DONE]\n\n"
-                    saw_done = True
-                    break
-                if inner is None:
-                    continue
-                if inner.get("usage"):
-                    usage = inner["usage"]
-                    account["_stream_usage"] = usage
-                for choice in inner.get("choices") or []:
-                    delta = choice.get("delta") or {}
-                    if not (delta.get("content") or delta.get("reasoning_content")
-                            or delta.get("tool_calls")):
+    while True:
+        plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body_str = cosy.encode(plain)
+        headers = _sign_headers(session, body_str, path_sig, "text/event-stream",
+                                model_key=model, model_source=_model_source(payload))
+        retry_after = None
+        async with client.stream("POST", region.CHAT_STREAM_URL,
+                                 content=body_str.encode("utf-8"), headers=headers,
+                                 timeout=http.STREAM_TIMEOUT) as resp:
+            if resp.status_code >= 400:
+                raw = (await resp.aread()).decode("utf-8", errors="replace")
+                st, msg = translate_http_failure(resp.status_code, raw)
+                raise UpstreamError(st, msg)
+            async for _event, data in http.iter_sse(resp):
+                line = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+                for chunk in _iter_inner_chunks(line):
+                    inner = chunk.get("_inner")
+                    if chunk.get("_queue"):
+                        # 排队不属账号故障，不 note_error；尚未输出才可能排队
+                        if emitted:
+                            raise UpstreamError(429, chunk["_error"])
+                        attempts += 1
+                        if attempts >= 10:
+                            raise UpstreamError(503, chunk["_error"])
+                        retry_after = min(max(float(chunk.get("_retry") or 2.0),
+                                              0.5), 30.0)
+                        break
+                    if chunk.get("_error") is not None:
+                        err = chunk["_error"]
+                        # 信封错误带真实上游状态（如 418/5xx）：透传，否则被当成
+                        # 200 业务码，可能落 ERR_NONE 而既不冷却也不复检。
+                        err_status = int(chunk.get("_status") or 200)
+                        if not emitted:
+                            raise UpstreamError(err_status, err)
+                        account["_stream_error"] = err[:300]
+                        try:
+                            from . import pool as _pool
+                            _pool.note_error(account["id"],
+                                             _pool.classify(err_status, err),
+                                             platform=account.get("platform", ""),
+                                             user_id=account.get("user_id", ""))
+                        except Exception:
+                            pass
+                        yield ('event: error\ndata: '
+                               + json.dumps({"error": {"message": err}},
+                                            ensure_ascii=False) + '\n\n')
+                        yield "data: [DONE]\n\n"
+                        saw_done = True
+                        break
+                    if inner is None:
                         continue
-                    out = {"id": cid, "object": "chat.completion.chunk",
-                           "created": int(time.time()), "model": model,
-                           "choices": [{"index": 0, "delta": delta,
-                                        "finish_reason": None}]}
-                    if usage:
-                        out["usage"] = usage
-                        usage = None
-                    emitted = True
-                    yield f"data: {json.dumps(out, ensure_ascii=False)}\n\n"
-            if saw_done:
+                    if inner.get("usage"):
+                        usage = inner["usage"]
+                        account["_stream_usage"] = usage
+                    for choice in inner.get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        if not (delta.get("content") or delta.get("reasoning_content")
+                                or delta.get("tool_calls")):
+                            continue
+                        out = {"id": cid, "object": "chat.completion.chunk",
+                               "created": int(time.time()), "model": model,
+                               "choices": [{"index": 0, "delta": delta,
+                                            "finish_reason": None}]}
+                        if usage:
+                            out["usage"] = usage
+                            usage = None
+                        emitted = True
+                        yield f"data: {json.dumps(out, ensure_ascii=False)}\n\n"
+                if saw_done or retry_after is not None:
+                    break
+            if saw_done or retry_after is not None:
                 break
+        if retry_after is None:
+            return
+        await _asyncio.sleep(retry_after)
 
     if not saw_done:
         finish = "tool_calls" if not emitted else "stop"
@@ -446,7 +471,85 @@ def _sign_headers(session: cosy.Session, body_str: str, path_sig: str,
     return h
 
 
-def _iter_inner_chunks(line: str):
+# 业务码 → HTTP 状态映射（对齐 magpie packages/qoder：quota→429、request→400、
+# upstream→502）。此前这些码一律落 ERR_NONE，额度耗尽的账号既不冷却也不换号。
+_QUOTA_CODES = {110, 112, 113, 114, 115, 116, 117, 118, 119, 122}
+_REQUEST_CODES = {406, 416, 430, 80411, 80412, 100400, 100401, 100403}
+_UPSTREAM_FAILED_MARK = "error in upstream response"
+
+
+def _queue_state(inner) -> tuple[bool, float]:
+    """10605/外层包裹里的排队状态（magpie #167：message 本身是含
+    isQueued/serviceAvailable/retryAfterSeconds 的 JSON 时视为队列态）。"""
+    cands = [inner]
+    if isinstance(inner, dict) and isinstance(inner.get("message"), str):
+        try:
+            parsed = json.loads(inner["message"])
+            if isinstance(parsed, dict):
+                cands.append(parsed)
+        except (ValueError, TypeError):
+            pass
+    for c in cands:
+        if isinstance(c, dict) and ("isQueued" in c or "serviceAvailable" in c):
+            try:
+                retry = float(c.get("retryAfterSeconds") or 0)
+            except (TypeError, ValueError):
+                retry = 0.0
+            return True, retry
+    return False, 0.0
+
+
+def translate_http_failure(status: int, text: str) -> tuple[int, str]:
+    """HTTP 层失败 -> (归一状态, 文案)，语义对齐 magpie failure()。
+
+    HTTP 401/403 只要带 quota/queue/request/upstream 业务码，就按**业务码**语义
+    归类（110->429、406->400、10605->503）；只有无业务码的 401/403 才算登录失效
+    （magpie #98：排队的 10605 曾以 403 下发，被误读成「请重新登录」）。
+    """
+    status = status if 400 <= status <= 599 else 502
+    msg = (text or "").strip()
+    code = ""
+    j = None
+    try:
+        j = json.loads(msg)
+    except (ValueError, TypeError):
+        j = None
+    if isinstance(j, dict):
+        outer = j.get("code")
+        outer = "" if outer is None else str(outer)
+        queue_wait = None
+        if outer in ("", "401", "403") and isinstance(j.get("message"), str):
+            try:
+                inner = json.loads(j["message"].strip())
+                if isinstance(inner, dict) and str(inner.get("code")) == "10605":
+                    j = inner
+                    try:
+                        queue_wait = float(inner.get("retryAfterSeconds") or 0) or None
+                    except (TypeError, ValueError):
+                        queue_wait = None
+            except (ValueError, TypeError):
+                pass
+        code = "" if j.get("code") is None else str(j.get("code"))
+        _queue_retry = queue_wait
+        if j.get("message"):
+            msg = str(j["message"])
+    if code == "10605":
+        return 503, f"Qoder is busy; try again in {_queue_retry or 30:g}s"
+    if code and code.isdigit() and int(code) in _QUOTA_CODES:
+        return 429, "usage limit reached: " + msg
+    if code and code.isdigit() and int(code) in _REQUEST_CODES:
+        return 400, f"Qoder refused the request ({code}): " + msg
+    if _UPSTREAM_FAILED_MARK in msg.lower():
+        return 502, msg
+    if status in (401, 403):
+        said = f" (Qoder said {status}: {msg[:300]})" if msg else ""
+        return 401, "the sign-in lapsed - sign in again" + said
+    if status == 429 or "quota" in msg.lower():
+        return 429, "usage limit reached: " + msg
+    return status, msg
+
+
+def _iter_inner_chunks(line):
     """把一行 SSE data 解包为内层 chunk 列表。
 
     上游帧：``{"headers":{...},"body":"<内层 JSON 字符串>","statusCodeValue":200}``。
@@ -488,65 +591,98 @@ def _iter_inner_chunks(line: str):
         return
     code = inner.get("code")
     if code not in (None, 0, "0", ""):
+        try:
+            code_int = int(code)
+        except (TypeError, ValueError):
+            code_int = -1
         msg = str(inner.get("message") or inner)
-        # 队列限流（10605）透传真实上游状态，避免被 classify 误判为 session_dead
-        # 导致健康账号被硬禁用。参考 qoder2api-hub issue #69。
-        if code == 10605 or "resource_limit" in msg.lower():
-            yield {"_error": json.dumps({"code": code, "message": msg},
-                                        ensure_ascii=False), "_status": 429}
+        err = json.dumps({"code": code, "message": msg}, ensure_ascii=False)
+        # 队列限流（10605）：解析排队状态（嵌套解包，magpie #167），交给调用方
+        # 延时重发；解析不出队列态则按 429 透传（qoder2api-hub issue #69）。
+        if code_int == 10605 or "resource_limit" in msg.lower():
+            queued, retry = _queue_state(inner)
+            if queued:
+                yield {"_queue": True, "_retry": retry, "_error": err}
+            else:
+                yield {"_error": err, "_status": 429}
             return
-        yield {"_error": json.dumps({"code": code, "message": msg},
-                                    ensure_ascii=False)}
+        # 额度码 → 429（软限流：冷却 + 换号，绝不硬禁用）
+        if code_int in _QUOTA_CODES:
+            yield {"_error": err, "_status": 429}
+            return
+        # 请求造型码 → 400（客户端侧问题，换号无用，透传 4xx）
+        if code_int in _REQUEST_CODES:
+            yield {"_error": err, "_status": 400}
+            return
+        # 上游 provider 故障 → 502（服务侧短冷却）
+        if _UPSTREAM_FAILED_MARK in msg.lower():
+            yield {"_error": err, "_status": 502}
+            return
+        yield {"_error": err}
         return
     yield {"_inner": inner}
 
 
 async def collect_chat(account: dict, body: dict, access_token: str,
                        model_meta: dict | None = None) -> dict:
-    """非流式：聚合上游 SSE 为单个 chat.completion。"""
+    """非流式：聚合上游 SSE 为单个 chat.completion。含 10605 队列等待重发。"""
     payload = prepare_body(body, body.get("model") or "")
     model = payload.get("model_config", {}).get("key") or "auto"
     session = _build_session(account, access_token)
-    plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    body_str = cosy.encode(plain)
     path_sig = cosy.path_sig_from(region.CHAT_STREAM_URL)
-    headers = _sign_headers(session, body_str, path_sig, "text/event-stream",
-                            model_key=model, model_source=_model_source(payload))
 
     content, reasoning = [], []
     tool_calls: dict[int, dict] = {}
     finish_reason = "stop"
     usage = None
 
+    import asyncio as _asyncio
+    attempts = 0
     client = http.get_client()
-    async with client.stream("POST", region.CHAT_STREAM_URL,
-                             content=body_str.encode("utf-8"), headers=headers,
-                             timeout=http.STREAM_TIMEOUT) as resp:
-        if resp.status_code >= 400:
-            raw = (await resp.aread()).decode("utf-8", errors="replace")
-            raise UpstreamError(resp.status_code, raw)
-        async for _event, data in http.iter_sse(resp):
-            line = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
-            for chunk in _iter_inner_chunks(line):
-                if chunk.get("_error") is not None:
-                    raise UpstreamError(int(chunk.get("_status") or 200),
-                                        chunk["_error"])
-                inner = chunk.get("_inner")
-                if inner is None:
-                    continue
-                if inner.get("usage"):
-                    usage = inner["usage"]
-                for choice in inner.get("choices") or []:
-                    delta = choice.get("delta") or {}
-                    if delta.get("content"):
-                        content.append(delta["content"])
-                    if delta.get("reasoning_content"):
-                        reasoning.append(delta["reasoning_content"])
-                    for tc in delta.get("tool_calls") or []:
-                        if isinstance(tc, dict):
-                            _merge_tool_call(tool_calls, tc)
-                    if choice.get("finish_reason"):
-                        finish_reason = choice["finish_reason"]
+    while True:
+        plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body_str = cosy.encode(plain)
+        headers = _sign_headers(session, body_str, path_sig, "text/event-stream",
+                                model_key=model, model_source=_model_source(payload))
+        retry_after = None
+        async with client.stream("POST", region.CHAT_STREAM_URL,
+                                 content=body_str.encode("utf-8"), headers=headers,
+                                 timeout=http.STREAM_TIMEOUT) as resp:
+            if resp.status_code >= 400:
+                raw = (await resp.aread()).decode("utf-8", errors="replace")
+                st, msg = translate_http_failure(resp.status_code, raw)
+                raise UpstreamError(st, msg)
+            async for _event, data in http.iter_sse(resp):
+                line = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+                for chunk in _iter_inner_chunks(line):
+                    if chunk.get("_queue"):
+                        attempts += 1
+                        if attempts >= 10:
+                            raise UpstreamError(503, chunk["_error"])
+                        retry_after = min(max(float(chunk.get("_retry") or 2.0), 0.5), 30.0)
+                        break
+                    if chunk.get("_error") is not None:
+                        raise UpstreamError(int(chunk.get("_status") or 200),
+                                            chunk["_error"])
+                    inner = chunk.get("_inner")
+                    if inner is None:
+                        continue
+                    if inner.get("usage"):
+                        usage = inner["usage"]
+                    for choice in inner.get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        if delta.get("content"):
+                            content.append(delta["content"])
+                        if delta.get("reasoning_content"):
+                            reasoning.append(delta["reasoning_content"])
+                        for tc in delta.get("tool_calls") or []:
+                            if isinstance(tc, dict):
+                                _merge_tool_call(tool_calls, tc)
+                        if choice.get("finish_reason"):
+                            finish_reason = choice["finish_reason"]
+            if retry_after is None:
+                break
+        await _asyncio.sleep(retry_after)
 
     message = {"role": "assistant", "content": "".join(content)}
     if reasoning:

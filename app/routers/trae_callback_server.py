@@ -142,8 +142,12 @@ def build_login_url(flow_id: str) -> tuple[str, str, str]:
     """
     import secrets
 
-    device_id = secrets.token_hex(16)
-    machine_id = secrets.token_hex(16)
+    # 授权页的 device_id 必须是 **15-16 位纯数字**（Aha 形态）：回调绑定的
+    # BoundDeviceID 会写进凭证，而客户端 _resolve_device_id 只认数字形态——
+    # 旧实现发 32 位 hex，客户端判非法后另起随机号，两侧不一致触发 9004。
+    device_id = "".join([str(secrets.randbelow(9) + 1)]
+                        + [str(secrets.randbelow(10)) for _ in range(14)])
+    machine_id = device_id
 
     params = {
         "client_id": TRAE_CLIENT_ID,

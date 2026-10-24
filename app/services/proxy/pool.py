@@ -1204,6 +1204,12 @@ def classify(status: int, body: str = "") -> str:
         # 「上游风控」这个真实原因——参考实现 wb-proxy 的 #422 复盘就是这条。
         if code == 11140:
             return ERR_RESTRICTED
+        # ZCode 3012 = 账号级风控「unusual activity」（HTTP 405 承载；2026-10-24
+        # 实证：领取活动套餐后的账号在 messages 通道被拦，billing 不受影响）。
+        # 凭证是好的，重新授权也没用，等上游解封 → ERR_RESTRICTED。此前没有
+        # 专门分支，落到 ERR_CLIENT（不冷却、继续选中该账号），每个请求都白跑。
+        if code == 3012:
+            return ERR_RESTRICTED
     # 兼容无引号/嵌套写法兜底（旧实现只认 1005 的 JSON 文本）
     if '"code":1005' in body or '"code": 1005' in body or ("1005" in body and "plan" in lower):
         return ERR_PLAN_LIMIT

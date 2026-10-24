@@ -13,6 +13,7 @@
   后者会让「重置设备号」算回同一个值。详见 trae_device.py。
 """
 import time
+import secrets
 import uuid
 from pathlib import Path
 
@@ -22,6 +23,11 @@ from .trae_device import get_trae_device, new_device_id
 BASE = "https://api.trae.cn"
 AUTH_BASE = "https://api.trae.com.cn"
 UA = "Trae/0.1.43"
+# 签到（ug）接口的 Electron 形态 UA：Bun/原生 UA 实测必 9074（magpie #808/#1920）
+UG_APP_VERSION = "0.1.69"
+UG_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) TRAE-SOLO-CN/0.1.69 Chrome/120.0.6099.291 "
+         "Electron/28.2.10 Safari/537.36")
 CLIENT_ID = "en1oxy7wnw8j9n"
 
 # 额度/签到类接口（api.trae.cn）的客户端指纹 UA 与版本。
@@ -31,6 +37,12 @@ QUOTA_UA = "VSCode 1.107.1 (TRAE SOLO CN)"
 QUOTA_APP_VERSION = "0.1.45"
 
 CLAIM_RETRIES = 3
+
+# 设备绑定刷新的客户端身份（magpie 实证：先 SOLO_PC 再 IDE_PC）
+DEVICE_EXCHANGE_AS = (
+    ("en1oxy7wnw8j9n", "SOLO_PC", "0.1.64"),
+    ("ono9krqynydwx5", "IDE_PC", "3.3.99"),
+)
 
 # 历史遗留：旧版本会把本机 Trae 客户端的 Aha 设备号写进凭证，导致多账号共用。
 # 这些值在首次取用时会迁移为各自独立的随机设备号（见 TraeClient._resolve_device_id）。
@@ -84,8 +96,124 @@ class TraeClient(BaseClient):
         return current
 
     # --- token 刷新 ---------------------------------------------------------
+    def _device_keypair(self) -> tuple[str, str]:
+        """凭证里的设备 P-256 密钥对（SPKI 公钥 / PKCS8 私钥 PEM）；缺失则生成。"""
+        pub = str(self.cred.get("devicePublicKey") or "").strip()
+        priv = str(self.cred.get("devicePrivateKey") or "").strip()
+        if pub and priv:
+            return pub, priv
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        key = ec.generate_private_key(ec.SECP256R1())
+        pub = key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        priv = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()).decode()
+        self.cred["devicePublicKey"] = pub
+        self.cred["devicePrivateKey"] = priv
+        return pub, priv
+
+    def _device_bound_exchange(self) -> dict | None:
+        """客户端同款**设备绑定刷新**（magpie boundExchange 实证）。
+
+        ``POST /trae/api/v3/oauth/ExchangeToken`` + DeviceProof（ECDSA-SHA256
+        签 ``POST
+{path}
+{ClientID}
+{refreshToken}
+{ts}
+{nonce}``，逐行）。
+        ⚠️ /cloudide 路径刷出的 JWT「不带设备」，签到 claim 恒 9074（magpie #808
+        并排实测）——这是 9074 的根因。依次试 SOLO_PC、IDE_PC 两个客户端身份；
+        失败返回 None 由调用方回退旧路径。设备密钥随凭证持久化，下次同钥续签。
+        """
+        import base64 as _b64
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import (
+            encode_dss_signature)
+
+        pub, priv = self._device_keypair()
+        try:
+            key = serialization.load_pem_private_key(priv.encode(), password=None)
+        except (ValueError, TypeError):
+            self.cred.pop("devicePrivateKey", None)
+            self.cred.pop("devicePublicKey", None)
+            return None
+        refresh = self.cred.get("refreshToken", "")
+        path = "/trae/api/v3/oauth/ExchangeToken"
+        for client_id, platform_code, ide_ver in DEVICE_EXCHANGE_AS:
+            ts = int(time.time())
+            nonce = secrets.token_hex(16)
+            text = "\n".join(["POST", path, client_id, refresh,
+                              str(ts), nonce]).encode()
+            sig = key.sign(text, ec.ECDSA(hashes.SHA256()))
+            # cryptography 的 sign(data, ECDSA) 默认已输出 DER 编码
+            sig_der = sig
+            body = {
+                "ClientID": client_id,
+                "ClientSecret": "",
+                "RefreshToken": refresh,
+                "DeviceInfo": {
+                    "DeviceID": self.device_id,
+                    "MachineID": str(self.cred.get("machineId") or self.device_id),
+                    "PlatformCode": platform_code,
+                    "DeviceType": "PC",
+                    "DeviceName": "",
+                    "DeviceModel": "",
+                    "ClientVersion": ide_ver,
+                    "DevicePublicKey": pub,
+                    "DeviceBrand": "TRAE",
+                    "DeviceCPU": "AMD",
+                    "OSInfo": "Windows",
+                    "OSVersion": "10.0.22631",
+                },
+                "DeviceProof": {"Signature": _b64.b64encode(sig_der).decode(),
+                                "Timestamp": ts, "Nonce": nonce},
+                "IDEVersion": ide_ver,
+            }
+            headers = {"Content-Type": "application/json"}
+            token = str(self.cred.get("accessToken") or "").strip()
+            if token:
+                headers["Authorization"] = f"Cloud-IDE-JWT {token}"
+            try:
+                data = http_request("POST", f"{AUTH_BASE}{path}", headers, body)
+            except PlatformError:
+                continue
+            result = data.get("Result") or data.get("data") or {}
+            new_access = result.get("Token") or result.get("AccessToken")
+            if not new_access:
+                continue
+            return {
+                "token": new_access,
+                "refresh": result.get("RefreshToken") or refresh,
+                "expire_at": result.get("TokenExpireAt"),
+            }
+        return None
+
     def refresh(self) -> bool:
         self.refresh_rejected = False
+        # 先走设备绑定刷新（9074 根因修复）；被拒/未实现再回退 /cloudide。
+        # refresh_token 被拒时两种路径都会报错，统一落 refresh_rejected。
+        try:
+            bound = self._device_bound_exchange()
+        except Exception:
+            bound = None
+        if bound:
+            self.cred["accessToken"] = bound["token"]
+            self.cred["refreshToken"] = bound["refresh"]
+            expire_at = bound.get("expire_at")
+            if expire_at:
+                self.cred["expiresAt"] = expire_at / 1000 if expire_at > 1e12 else expire_at
+            else:
+                self.cred["expiresAt"] = time.time() + 3600
+            self.cred["_refresh_rejected"] = False
+            self._persist()
+            return True
+
         headers = {"Content-Type": "application/json"}
         body = {
             "ClientID": CLIENT_ID,
@@ -133,15 +261,34 @@ class TraeClient(BaseClient):
             "User-Agent": UA,
         }
 
+    def _ug_headers(self) -> dict:
+        """签到（growth/ug）接口的客户端形态（对齐 magpie ugHeaders 实证）。
+
+        旧指纹（Trae/0.1.43 裸 UA + 无设备头族）属 magpie 实测的 9074 高危形态：
+        IDE 网页端发的是 Electron UA + x-device-brand/type/os-version/app-version
+        五件套，且不带 chat 的 token/版本头。
+        """
+        return {
+            "Content-Type": "application/json",
+            "Authorization": f"Cloud-IDE-JWT {self.cred.get('accessToken', '')}",
+            "User-Agent": UG_UA,
+            "x-device-id": self.device_id,
+            "x-device-brand": "TRAE",
+            "x-device-type": "Windows",
+            "x-os-version": "10.0.22631",
+            "x-app-version": UG_APP_VERSION,
+            "X-User-Region": "CN",
+        }
+
     def check_status(self) -> dict:
         return http_request(
             "POST", f"{BASE}/trae/api/v2/ug/checkin_credits/status",
-            self._auth_headers(), body={})
+            self._ug_headers(), body={"req_source": 1})
 
     def do_claim(self) -> dict:
         return http_request(
             "POST", f"{BASE}/trae/api/v2/ug/checkin_credits/claim",
-            self._auth_headers(), body={})
+            self._ug_headers(), body={"req_source": 1})
 
     def query_credits(self) -> dict:
         return http_request(
@@ -259,11 +406,19 @@ class TraeClient(BaseClient):
                         return result
                 r = self.do_claim()
                 code = r.get("code")
-                if code == 9074 and attempt < CLAIM_RETRIES:
-                    wait = 20 * attempt
-                    status = f"服务端限流(9074)，{wait}秒后重试({attempt}/{CLAIM_RETRIES})"
-                    time.sleep(wait)
-                    continue
+                # 9074（参与用户太多）/9095（本设备今日已签）都是**当日终结态**：
+                # 9074 多为指纹/名额问题，sleep 重试无效（magpie 实证「当天不再问」）；
+                # 9095 按码判断，不再靠消息关键词。
+                if code == 9074:
+                    result["ok"] = False
+                    result["status"] = "9074 参与用户太多（当日不再重试，明日再试或到客户端签到）"
+                    self._query_credits_safe(result)
+                    return result
+                if code == 9095:
+                    result["ok"] = True
+                    result["status"] = "今日已领取（9095 本设备已签）"
+                    self._query_credits_safe(result)
+                    return result
                 if code == 1001 and not auth_retried:
                     fail = self._handle_auth_failure("领取")
                     if fail:
@@ -323,6 +478,8 @@ class TraeClient(BaseClient):
             return "领取成功"
         if code == 9074:
             return f"服务端限流，领取失败 ({msg})"
+        if code == 9095:
+            return "今日已领取 (9095 本设备已签)"
         for kw in ("已签到", "已领取", "明日再来", "already", "checked", "claimed"):
             if kw in str(msg) or kw in str(r):
                 return f"今日已领取 ({msg})"

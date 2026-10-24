@@ -426,15 +426,17 @@ def _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
     if last_kind == pool.ERR_RESTRICTED:
         # 风控说明必须盖掉上游原始 JSON（里面只有 requestId，用户看不懂，还会
         # 误以为要重新授权）。措辞对齐参考实现：别换号、别高频重试、去申诉。
-        reason = ("上游对该账号做了账号级风控限制（403 / code 11140，账号存在异常行为）。"
-                  "请勿换号或高频重试（同设备账号会连坐），按官方渠道申诉，"
-                  "通常 1-3 个工作日自动解除；其它账号不受影响。")
+        # ⚠️ 不要写死某家的业务码：WorkBuddy 是 403/11140「账号存在异常行为」，
+        # ZCode 是 405/3012「unusual activity」（2026-10-24 实证与领取活动套餐
+        # 相关），写死会误导排障。
+        reason = ("上游对该账号做了账号级风控限制（账号存在异常行为 / unusual activity）。"
+                  "请勿换号或高频重试，按官方渠道申诉或等待解除；其它账号不受影响。")
     if not last_kind and not last_account and platform:
         # 一个账号都没选到（都在冷却/未启用）：用池状态解释原因
         last_kind = pool.blocking_reason(platform, user_id)
         if last_kind == pool.ERR_RESTRICTED:
-            reason = ("所有账号都被上游风控限制（403 / code 11140）。请停止高频重试，"
-                      "按官方渠道申诉，通常 1-3 个工作日自动解除。")
+            reason = ("所有账号都被上游风控限制（unusual activity / 账号存在异常行为）。"
+                      "请停止高频重试，等待解除或按官方渠道申诉。")
         elif last_kind == pool.ERR_PLAN_LIMIT:
             reason = "所有账号额度/权益不足，请稍后再试"
         elif last_kind == pool.ERR_SOFT_RATE:
