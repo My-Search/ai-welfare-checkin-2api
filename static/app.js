@@ -72,6 +72,9 @@ const ICONS = {
   sparkle: '<path d="M12 3.5c.7 3.9 2.6 5.8 6.5 6.5-3.9.7-5.8 2.6-6.5 6.5-.7-3.9-2.6-5.8-6.5-6.5 3.9-.7 5.8-2.6 6.5-6.5z"/><path d="M18.5 15.5c.3 1.7 1.1 2.5 2.8 2.8-1.7.3-2.5 1.1-2.8 2.8-.3-1.7-1.1-2.5-2.8-2.8 1.7-.3 2.5-1.1 2.8-2.8z"/>',
   key: '<circle cx="8" cy="15.5" r="4"/><path d="m10.8 12.7 8-8"/><path d="M16.5 7l2.5 2.5M14 9.5l2.5 2.5"/>',
   gift: '<rect x="3.5" y="8.5" width="17" height="12" rx="1.5"/><path d="M3.5 12.5h17M12 8.5V20.5"/><path d="M12 8.5C12 6 10.5 4 8.5 4S6 5.5 6 7s1.5 1.5 3 1.5h3zM12 8.5C12 6 13.5 4 15.5 4S18 5.5 18 7s-1.5 1.5-3 1.5h-3z"/>',
+  // 流向图的两端：客户端用电脑，入口模型用门（「入口」的具象化）
+  desktop: '<rect x="2.5" y="4.5" width="19" height="11.5" rx="1.8"/><path d="M8.5 19.5h7M12 16v3.5"/>',
+  gateway: '<path d="M4.5 20.5V9.6c0-1.2.8-1.9 1.7-2.4L12 3.2l5.8 4c.9.5 1.7 1.2 1.7 2.4v10.9"/><path d="M9 20.5v-6h6v6"/>',
 };
 
 /* 填充风格图标：外部图标库原样引入（viewBox 非 24，靠 fill 上色）。
@@ -2525,11 +2528,22 @@ _logPage: 1,
 	        if (pag) pag.innerHTML = "";
 	        return;
 	      }
-      body.innerHTML = res.logs.map((l) => `
+      body.innerHTML = res.logs.map((l) => {
+        // 路由来源：入口模型调用才有 route_source（sticky / sticky_fallback）；
+        // 直连有 member_model 但无 route_source；老日志两者皆空。
+        let routeTag = "";
+        if (l.route_source === "sticky") {
+          routeTag = ` <span class="tag" title="粘性命中：本次会话固定使用该成员">粘性</span>`;
+        } else if (l.route_source === "sticky_fallback") {
+          routeTag = ` <span class="tag fail" title="粘性回退：命中成员失败后由组内其他成员承接">粘性回退</span>`;
+        }
+        const memberHtml = l.member_model && l.member_model !== l.model
+          ? ` <span class="muted proxy-account-name">→ ${esc(l.member_model)}</span>` : "";
+        return `
         <tr>
           <td class="muted">${fmtTime(l.created_at)}</td>
           <td>${esc(l.key_name || "—")}</td>
-          <td>${esc(l.model || "—")}</td>
+          <td>${esc(l.model || "—")}${routeTag}${memberHtml}</td>
           <td>${l.platform
             ? `<span class="tag ${l.platform}">${PLATFORM_LABEL[l.platform] || l.platform}</span>${l.account_name ? ` <span class="proxy-account-name muted">${esc(l.account_name)}</span>` : ""}`
             : "—"}</td>
@@ -2537,7 +2551,8 @@ _logPage: 1,
           <td>${l.status === "ok"
             ? `<span class="tag ok">成功${l.completion_tokens != null ? ` · ${l.completion_tokens} tok` : ""}</span>`
             : `<span class="tag fail tag-reason" title="${esc(l.error || "")}">失败${l.error ? ` · ${esc(shortText(l.error))}` : ""}</span>`}</td>
-        </tr>`).join("");
+        </tr>`;
+      }).join("");
 	      const totalPages = Math.ceil(res.total / res.page_size) || 1;
 	      if (pag) this._renderPagination(pag, res.page, totalPages);
 	    } catch (e) { body.innerHTML = `<tr><td colspan="6" class="empty">${esc(e.message)}</td></tr>`; }

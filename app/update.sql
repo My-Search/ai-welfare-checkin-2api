@@ -258,3 +258,59 @@ UPDATE accounts SET last_ok = (
     WHERE l.account_id = accounts.id AND l.ok IS NOT NULL
     ORDER BY l.created_at DESC, l.id DESC LIMIT 1
 );
+
+-- ========================================
+-- VERSION:v1.0.5
+-- 聚合路由（入口模型）：把多个「平台/模型」配置聚合到一个对外模型名下，
+-- 按顺序回退，可选会话粘性（同一会话固定成员，失败后组内回退）。
+-- 1) entry_models：入口模型本体（对外模型名 / 策略 / 粘性开关 / 启停），
+--    UNIQUE(user_id, name) 保证同一用户下对外模型名唯一。
+-- 2) entry_model_members：成员（平台 + 上游模型），按 sort_order 尝试，
+--    weight 供粘性哈希与轮询加权；UNIQUE(entry_id, platform, model) 防重复加入。
+-- 3) proxy_logs 补 route_source / member_model：调用日志能看出本次是粘性命中、
+--    粘性回退还是直连，以及实际打到的上游模型（入口模型名之外的真实去向）。
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS entry_models (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    description TEXT,
+    strategy    TEXT NOT NULL DEFAULT 'failover',
+    sticky      INTEGER NOT NULL DEFAULT 0,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL,
+    UNIQUE(user_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS entry_model_members (
+    id          TEXT PRIMARY KEY,
+    entry_id    TEXT NOT NULL,
+    user_id     TEXT NOT NULL,
+    platform    TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    weight      INTEGER NOT NULL DEFAULT 1,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  REAL NOT NULL,
+    UNIQUE(entry_id, platform, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entry_models_user ON entry_models(user_id);
+CREATE INDEX IF NOT EXISTS idx_entry_members_entry ON entry_model_members(entry_id);
+CREATE INDEX IF NOT EXISTS idx_entry_members_user ON entry_model_members(user_id);
+
+ALTER TABLE proxy_logs ADD COLUMN route_source TEXT;
+ALTER TABLE proxy_logs ADD COLUMN member_model TEXT;
+
+-- VERSION:v1.0.6
+-- 聚合路由：入口模型支持「思考强度覆盖」。配置后可统一使用指定强度，
+-- 忽略客户端在请求里传的 reasoning_effort（上游各平台对强度档位的支持
+-- 不同，集中在一处设定比让每个客户端各传各的更可控）。
+--   reasoning_effort: 目标强度（none/minimal/low/medium/high/xhigh/max），空=不配置
+--   effort_mode: off=不覆盖（默认）；force=强制覆盖，忽略请求值；
+--                fill=仅当请求未指定强度时补上（保留客户端的显式选择）
+ALTER TABLE entry_models ADD COLUMN reasoning_effort TEXT;
+ALTER TABLE entry_models ADD COLUMN effort_mode TEXT NOT NULL DEFAULT 'off';

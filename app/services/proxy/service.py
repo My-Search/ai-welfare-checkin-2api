@@ -4,6 +4,11 @@
 ``pool.pick`` 返回的 ``account["_channel"]`` 决定——solo 失败/冷却时同一请求
 可继续尝试该账号的 work 通道，对外表现为 work 积分与通用积分一样被透明消耗。
 显式请求 Work 模型（``*-Official`` / 含 ``work``）时优先调度到 work 通道。
+
+**聚合路由（入口模型）**：客户端填入口模型名时，请求先落到入口模型，再按成员
+队列依次尝试（``routing.order_members``）；开启粘性的入口模型用会话哈希固定
+首个成员，该成员失败后仍会回退到其余成员。直连 ``平台/模型`` 不经过入口模型。
+两条路径都会向 ``flow`` 事件总线发布流向，供「聚合路由」页实时观测。
 """
 import json
 import time
@@ -13,12 +18,13 @@ from fastapi.concurrency import run_in_threadpool
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
-from . import (catalog, codebuddy, pool, qoder_chat, trae_solo, trae_work,
-               zcode_chat, zen_chat)
+from . import (catalog, codebuddy, flow as flow_bus, pool, qoder_chat, routing,
+               trae_solo, trae_work, zcode_chat, zen_chat)
 
-# 单次请求的最大尝试次数（双通道下同一账号可各试一次 solo/work，
-# 3 个账号 × 最多 2 通道也兜得住）
+# 单个成员的最大尝试次数（同一成员的多个账号轮转）
 MAX_ATTEMPTS = 6
+# 整条请求的总尝试上限：入口模型可能有多个成员，逐个成员 × 6 次会放大上游压力
+TOTAL_MAX_ATTEMPTS = 12
 
 
 class ProxyError(Exception):
@@ -149,7 +155,8 @@ async def _chain(first, gen):
         yield item
 
 
-async def _logged_stream(gen, user_id, key_id, key_name, account, model):
+async def _logged_stream(gen, user_id, key_id, key_name, account, model,
+                         member_model="", route_source="", flow_rec=None):
     """包装流式生成器：流结束后按实际结果补写日志。
 
     流中途失败的场景（HTTP 200 已发出、无法换号）：模块把错误写入
@@ -174,11 +181,15 @@ async def _logged_stream(gen, user_id, key_id, key_name, account, model):
             err = "客户端在返回内容前断开"
         if err:
             _log(user_id, key_id, key_name, account, model, "error", True,
-                 {"error": _short(err, 200)})
+                 {"error": _short(err, 200)}, route_source, member_model)
+            if flow_rec is not None:
+                flow_bus.finish(user_id, flow_rec, False, _short(err, 120))
         else:
             usage = account.get("_stream_usage") or {}
             _log(user_id, key_id, key_name, account, model, "ok", True,
-                 {"result": {"usage": usage}})
+                 {"result": {"usage": usage}}, route_source, member_model)
+            if flow_rec is not None:
+                flow_bus.finish(user_id, flow_rec, True)
 
 
 async def _empty_stream():
@@ -220,6 +231,12 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
     返回 ``{"stream": async_gen}`` 或 ``{"result": dict}``；
     全部账号失败时抛 ProxyError。
     账号轮转只在 **API Key 所属用户** 的账号池内进行（多用户隔离）。
+
+    模型名解析顺序：
+
+    1. 不含 ``/`` 且命中**入口模型**（聚合路由）→ 按成员队列依次尝试；
+    2. 含平台前缀（``workbuddy/x`` 等）→ 直连该平台模型；
+    3. 其余（不含前缀且不是入口模型）→ 走默认平台，与改动前一致。
     """
     if not config.PROXY_ENABLED:
         raise ProxyError("反代功能未启用", status=403, code="proxy_disabled")
@@ -231,7 +248,30 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
 
     body = dict(raw_body or {})
     stream = bool(body.get("stream"))
-    platform, model = catalog.resolve_model(str(body.get("model") or ""))
+    requested = str(body.get("model") or "").strip()
+    if not requested:
+        raise ProxyError(
+            "请求未指定模型：请在 model 字段填写模型名"
+            "（可带平台前缀，例如 workbuddy-intl/deepseek-v4.1-flash）",
+            status=400, code="invalid_request")
+
+    session_key = _session_key(headers)
+    key_id = api_key["id"] if api_key else None
+    key_name = api_key["name"] if api_key else ""
+
+    entry = routing.find_entry(user_id, requested) if "/" not in requested else None
+    if entry:
+        return await _chat_via_entry(entry, requested, body, stream, user_id,
+                                     session_key, key_id, key_name)
+    if "/" not in requested:
+        # 名字对得上但被停用了：给出可执行的报错，别让用户以为模型名写错
+        disabled = routing.find_entry_any(user_id, requested)
+        if disabled:
+            raise ProxyError(
+                f"入口模型 {requested} 已停用（如需使用请在「聚合路由」页启用）",
+                status=503, code="entry_disabled")
+
+    platform, model = catalog.resolve_model(requested)
     if not model:
         raise ProxyError(
             "请求未指定模型：请在 model 字段填写模型名"
@@ -240,51 +280,111 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
     model, prefer = _apply_work_model_policy(body, platform, model)
     body["model"] = model
 
-    # 模型元信息（含上游下发的上下文窗口 / MAX 能力）：**只读缓存**，不打网络。
-    # 请求路径绝不能触发同步拉取（会阻塞事件循环）；冷缓存时返回 {}，
-    # Trae 退化为不带 MAX 参数的 dev 模式请求，行为与改动前一致。
-    model_meta = (catalog.cached_model_meta(user_id, platform, model)
-                  if platform == "trae" else {})
+    flow_rec = {
+        "id": flow_bus.new_flow_id(),
+        "model": requested,
+        "entry": "",
+        "mode": "direct",
+        "platform": platform,
+        "member_model": model,
+        # 直连模式只有一个「成员」（就是被直连的模型），它的 model 留空，
+        # 由前端展示账号名；route_source 空表示非粘性。
+        "members": [{"platform": platform, "model": "", "weight": 1,
+                     "state": "running", "tries": 0, "account": "", "note": "",
+                     "source": ""}],
+        "current": 0,
+        "key_name": key_name,
+        "state": "running",
+        "started": time.time(),
+    }
+    flow_bus.publish(user_id, flow_rec)
 
-    session_key = _session_key(headers)
-    tried: set = set()
-    last_error = None
-    last_account = None
-    key_id = api_key["id"] if api_key else None
-    key_name = api_key["name"] if api_key else ""
+    outcome = await _run_member(platform, model, prefer, body, stream, user_id,
+                                session_key, MAX_ATTEMPTS, flow_rec)
+    if outcome["ok"]:
+        flow_rec["members"][0]["state"] = "ok"
+        # 直连没有「入口模型 → 成员」这一层，member_model 留空（日志只记模型名）
+        return _deliver(user_id, key_id, key_name, outcome, stream,
+                        requested, "", "", flow_rec)
 
-    for _ in range(MAX_ATTEMPTS):
-        account = pool.pick(platform, session_key, user_id=user_id,
-                            exclude=tried, prefer_channel=prefer)
-        if not account:
+    flow_rec["members"][0]["state"] = "failed"
+    return _raise_all_failed(user_id, key_id, key_name, outcome, stream,
+                             requested, "", "", flow_rec)
+
+
+async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
+                          user_id: str, session_key: str, key_id, key_name):
+    """入口模型路由：按成员队列依次尝试，任一成员成功即返回。
+
+    粘性开启时首个成员由会话哈希决定（``sticky`` 标注），其后成员为回退
+    （``sticky_fallback`` 标注）；粘性只改变顺序，不改变「失败继续试」。
+    """
+    sticky = bool(entry.get("sticky"))
+    sticky_key = routing.session_sticky_key(session_key, body) if sticky else ""
+    ordered = routing.order_members(entry, sticky_key)
+    if not ordered:
+        raise ProxyError(
+            f"入口模型 {entry['name']} 没有可路由成员（请在聚合路由页添加并启用成员）",
+            status=503, code="no_member")
+
+    # 思考强度覆盖：入口模型配置了就统一整个入口模型下的所有请求，
+    # 请求侧传的强度按 effort_mode 决定是忽略还是保留。
+    effort = routing.apply_effort_override(entry, body)
+
+    flow_rec = {
+        "id": flow_bus.new_flow_id(),
+        "model": requested,
+        "entry": entry["name"],
+        "entry_id": entry["id"],
+        "mode": "entry",
+        "sticky": sticky,
+        "sticky_hit": bool(sticky and sticky_key),
+        "effort": effort,
+        "platform": "",
+        "member_model": "",
+        "members": [{"platform": m["platform"], "model": m["model"],
+                     "weight": m.get("weight") or 1, "state": "waiting",
+                     "tries": 0, "account": "", "note": "", "source": src}
+                    for m, src in ordered],
+        "current": 0,
+        "key_name": key_name,
+        "state": "running",
+        "started": time.time(),
+    }
+    flow_rec["members"][0]["state"] = "running"
+    flow_bus.publish(user_id, flow_rec)
+
+    budget = TOTAL_MAX_ATTEMPTS
+    last: dict | None = None
+    last_source = ""
+
+    for idx, (member, source) in enumerate(ordered):
+        platform = member["platform"]
+        model = member["model"]
+        model, prefer = _apply_work_model_policy(body, platform, model)
+        member_body = dict(body)
+        member_body["model"] = model
+
+        flow_rec["current"] = idx
+        flow_rec["platform"] = platform
+        flow_rec["member_model"] = model
+        flow_rec["members"][idx]["state"] = "running"
+        flow_bus.publish(user_id, flow_rec)
+
+        outcome = await _run_member(platform, model, prefer, member_body, stream,
+                                    user_id, session_key, min(MAX_ATTEMPTS, budget),
+                                    flow_rec, member_index=idx)
+        budget -= max(1, outcome.get("attempts") or 1)
+        last, last_source = outcome, source
+        if outcome["ok"]:
+            flow_rec["members"][idx]["state"] = "ok"
+            return _deliver(user_id, key_id, key_name, outcome, stream,
+                            requested, model, source, flow_rec)
+        flow_rec["members"][idx]["state"] = "failed"
+        if outcome.get("stop"):
+            # 请求级错误（参数/模型名/路径）：换成员也不会好，直接收尾
             break
-        channel = _channel_of(account)
-        tried.add(_attempt_key(platform, account))
-        last_account = account
-        # 会话粘性：国际版把客户端会话标识派生成上游 X-Conversation-ID，
-        # 同一会话多轮复用同一个 id（贴近官方客户端画像，见 workbuddy_intl）。
-        account["_session_key"] = session_key
-        pool.acquire(account["id"], channel)
-        started = time.time()
-        try:
-            outcome = await _run_once(platform, account, body, stream, model_meta,
-                                      user_id)
-        finally:
-            pool.release(account["id"], channel)
-
-        if outcome.get("ok"):
-            pool.note_success(account["id"], channel)
-            if outcome.get("stream"):
-                # 流式：日志推迟到流结束再写。若中途出现业务错误（已输出内容后
-                # 无法换号），模块会设置 account["_stream_error"]，据此记 error。
-                return {"stream": _logged_stream(outcome["stream"], user_id,
-                                                 key_id, key_name, account, model)}
-            _log(user_id, key_id, key_name, account, model, "ok", stream, outcome)
-            return {"result": outcome["result"]}
-
-        last_error = outcome
-        # 请求本身被上游拒绝（如 4001 参数/模型名错误）：换号也不会好，直接返回
-        if outcome.get("kind") in (pool.ERR_CLIENT, pool.ERR_NOT_FOUND):
+        if budget <= 0:
             break
         # 账号级风控（403 + 11140）：**立即停手**，不把同一条请求换到下一个号
         # 继续打。上游按设备指纹关联，一条请求遍历整个池子是「一封全封」的放大器
@@ -295,15 +395,41 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
         # 其余（含权益不足）：换号/换通道继续
         continue
 
-    reason = (last_error or {}).get("error") or "没有可用账号"
-    last_kind = (last_error or {}).get("kind")
+    return _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
+                             flow_rec.get("member_model") or requested,
+                             last_source, flow_rec)
+
+
+def _deliver(user_id, key_id, key_name, outcome, stream, requested, member_model,
+             route_source, flow_rec=None):
+    """把成功结果交给调用方：流式延后写日志，非流式立即写。"""
+    account = outcome.get("account")
+    if outcome.get("stream") is not None:
+        return {"stream": _logged_stream(outcome["stream"], user_id, key_id,
+                                         key_name, account, requested,
+                                         member_model, route_source, flow_rec)}
+    _log(user_id, key_id, key_name, account, requested, "ok", stream, outcome,
+         route_source, member_model)
+    if flow_rec is not None:
+        flow_bus.finish(user_id, flow_rec, True)
+    return {"result": outcome["result"]}
+
+
+def _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
+                      member_model, route_source, flow_rec=None):
+    """全部尝试失败：写错误日志并抛出带分类的 ProxyError。"""
+    last = last or {}
+    platform = last.get("platform") or ""
+    reason = last.get("error") or "没有可用账号"
+    last_kind = last.get("kind")
+    last_account = last.get("account")
     if last_kind == pool.ERR_RESTRICTED:
         # 风控说明必须盖掉上游原始 JSON（里面只有 requestId，用户看不懂，还会
         # 误以为要重新授权）。措辞对齐参考实现：别换号、别高频重试、去申诉。
         reason = ("上游对该账号做了账号级风控限制（403 / code 11140，账号存在异常行为）。"
                   "请勿换号或高频重试（同设备账号会连坐），按官方渠道申诉，"
                   "通常 1-3 个工作日自动解除；其它账号不受影响。")
-    if not last_kind and not last_account:
+    if not last_kind and not last_account and platform:
         # 一个账号都没选到（都在冷却/未启用）：用池状态解释原因
         last_kind = pool.blocking_reason(platform, user_id)
         if last_kind == pool.ERR_RESTRICTED:
@@ -315,9 +441,12 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
             reason = "所有账号触发限流，请稍后再试"
         elif last_kind == pool.ERR_SESSION_DEAD:
             reason = "所有账号登录已失效，请重新授权"
-    # 全部失败：错误日志带上最后尝试的账号（未选到号时记录原因）
-    _log(user_id, key_id, key_name, last_account, model, "error", stream,
-         last_error or {"error": reason if not last_account else ""})
+    _log(user_id, key_id, key_name, last_account, requested, "error", stream,
+         {"error": reason if not last_account else last.get("error", "")},
+         route_source, member_model)
+    if flow_rec is not None:
+        flow_bus.finish(user_id, flow_rec, False, reason)
+
     code = "no_healthy_account"
     status = 502
     if last_kind == pool.ERR_RESTRICTED:
@@ -336,12 +465,76 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
     elif last_kind in (pool.ERR_CLIENT, pool.ERR_NOT_FOUND):
         # 请求本身的问题（参数/模型名/路径）：透传上游状态码，别伪装成 502
         code = "invalid_request"
-        upstream_status = int((last_error or {}).get("status") or 400)
+        upstream_status = int(last.get("status") or 400)
         status = upstream_status if 400 <= upstream_status < 500 else 400
     raise ProxyError(reason, status=status, code=code)
 
 
-def _log(user_id, key_id, key_name, account, model, status, stream, outcome):
+async def _run_member(platform: str, model: str, prefer: str, body: dict,
+                      stream: bool, user_id: str, session_key: str,
+                      attempts: int, flow_rec: dict, member_index: int = 0) -> dict:
+    """在一个成员（平台/模型）内轮转账号，最多 ``attempts`` 次。
+
+    返回 ``{"ok": bool, "attempts": n, "account": dict|None, ...}``；
+    成功时携带 ``stream`` 或 ``result``，失败时携带 ``kind`` / ``error`` /
+    ``stop``（是否属于「换成员也不会好」的请求级错误）。
+    """
+    model_meta = (catalog.cached_model_meta(user_id, platform, model)
+                  if platform == "trae" else {})
+    tried: set = set()
+    last: dict = {"ok": False, "platform": platform, "kind": "",
+                  "error": "", "account": None, "status": 502}
+
+    for n in range(max(1, attempts)):
+        account = pool.pick(platform, session_key, user_id=user_id,
+                            exclude=tried, prefer_channel=prefer)
+        if not account:
+            break
+        channel = _channel_of(account)
+        tried.add(_attempt_key(platform, account))
+        last["account"] = account
+        # 会话粘性：国际版把客户端会话标识派生成上游 X-Conversation-ID，
+        # 同一会话多轮复用同一个 id（贴近官方客户端画像，见 workbuddy_intl）。
+        account["_session_key"] = session_key
+        if flow_rec is not None and flow_rec.get("members"):
+            slot = flow_rec["members"][member_index]
+            slot["tries"] = n + 1
+            slot["account"] = account.get("name") or ""
+            flow_bus.publish(user_id, flow_rec)
+        pool.acquire(account["id"], channel)
+        try:
+            outcome = await _run_once(platform, account, body, stream, model_meta,
+                                      user_id)
+        finally:
+            pool.release(account["id"], channel)
+
+        if outcome.get("ok"):
+            pool.note_success(account["id"], channel)
+            return {"ok": True, "attempts": n + 1, "account": account,
+                    "platform": platform, "model": model,
+                    "stream": outcome.get("stream"),
+                    "result": outcome.get("result")}
+
+        last.update({"ok": False, "platform": platform,
+                     "kind": outcome.get("kind") or "",
+                     "error": outcome.get("error") or "",
+                     "status": outcome.get("status") or 502})
+        if flow_rec is not None and flow_rec.get("members"):
+            flow_rec["members"][member_index]["note"] = _short(
+                outcome.get("error") or "", 80)
+        # 请求本身被上游拒绝（如 4001 参数/模型名错误）：换号也不会好
+        if outcome.get("kind") in (pool.ERR_CLIENT, pool.ERR_NOT_FOUND):
+            last["stop"] = True
+            return {**last, "attempts": n + 1}
+        # 其余（含权益不足）：换号/换通道继续
+        continue
+
+    last["attempts"] = max(1, len(tried))
+    return last
+
+
+def _log(user_id, key_id, key_name, account, model, status, stream, outcome,
+         route_source="", member_model=""):
     try:
         usage = {}
         if isinstance(outcome.get("result"), dict):
@@ -354,6 +547,7 @@ def _log(user_id, key_id, key_name, account, model, status, stream, outcome):
             model, status, stream,
             usage.get("prompt_tokens"), usage.get("completion_tokens"),
             _short(outcome.get("error", ""), 200),
+            route_source, member_model,
         )
     except Exception:
         pass

@@ -659,15 +659,17 @@ def add_proxy_log(user_id: str, api_key_id: str, key_name: str, account_id: str,
                   stream: bool,
                   prompt_tokens: int | None = None,
                   completion_tokens: int | None = None,
-                  error: str = "") -> None:
+                  error: str = "", route_source: str = "",
+                  member_model: str = "") -> None:
     with db() as conn:
         conn.execute(
             "INSERT INTO proxy_logs(user_id, api_key_id, key_name, account_id, "
             "account_name, platform, model, status, stream, prompt_tokens, "
-            "completion_tokens, error, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "completion_tokens, error, route_source, member_model, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (user_id, api_key_id, key_name, account_id, account_name, platform,
              model, status, 1 if stream else 0, prompt_tokens, completion_tokens,
-             error, now_ts()),
+             error, route_source or None, member_model or None, now_ts()),
         )
         # 每个用户只保留最近 500 条，避免无限增长（按天清理见 purge_expired_logs）
         conn.execute(
@@ -751,6 +753,158 @@ def purge_expired_logs(default_days: int) -> int:
                 (user["id"], cutoff))
             deleted += cur.rowcount
     return deleted
+
+
+# ---------------------------------------------------------------------------
+# 聚合路由（入口模型）：全部按用户隔离
+# ---------------------------------------------------------------------------
+def list_entry_models(user_id: str) -> list:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM entry_models WHERE user_id=? ORDER BY sort_order, created_at",
+            (user_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_entry_model(eid: str, user_id: str):
+    with db() as conn:
+        r = conn.execute("SELECT * FROM entry_models WHERE id=? AND user_id=?",
+                         (eid, user_id)).fetchone()
+        return dict(r) if r else None
+
+
+def find_entry_model_by_name(user_id: str, name: str):
+    with db() as conn:
+        r = conn.execute(
+            "SELECT * FROM entry_models WHERE user_id=? AND name=?",
+            (user_id, name)).fetchone()
+        return dict(r) if r else None
+
+
+def create_entry_model(user_id: str, name: str, description: str = "",
+                       strategy: str = "failover", sticky: int = 0,
+                       enabled: int = 1, sort_order: int = 0,
+                       eid: str | None = None,
+                       reasoning_effort: str = "",
+                       effort_mode: str = "off") -> str:
+    eid = eid or new_id()
+    ts = now_ts()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO entry_models(id, user_id, name, description, strategy, "
+            "sticky, enabled, sort_order, created_at, updated_at, "
+            "reasoning_effort, effort_mode) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (eid, user_id, name, description, strategy, 1 if sticky else 0,
+             1 if enabled else 0, sort_order, ts, ts,
+             reasoning_effort or None, effort_mode or "off"))
+    return eid
+
+
+def update_entry_model(eid: str, user_id: str, **fields) -> None:
+    if not fields:
+        return
+    allowed = {"name", "description", "strategy", "sticky", "enabled",
+               "sort_order", "reasoning_effort", "effort_mode"}
+    sets, vals = [], []
+    for k, v in fields.items():
+        if k not in allowed:
+            continue
+        sets.append(f"{k}=?")
+        vals.append(v)
+    if not sets:
+        return
+    sets.append("updated_at=?")
+    vals.append(now_ts())
+    vals.extend([eid, user_id])
+    with db() as conn:
+        conn.execute(
+            f"UPDATE entry_models SET {', '.join(sets)} WHERE id=? AND user_id=?", vals)
+
+
+def delete_entry_model(eid: str, user_id: str) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM entry_model_members WHERE entry_id=? AND user_id=?",
+                     (eid, user_id))
+        conn.execute("DELETE FROM entry_models WHERE id=? AND user_id=?", (eid, user_id))
+
+
+def list_entry_members(eid: str, user_id: str) -> list:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM entry_model_members WHERE entry_id=? AND user_id=? "
+            "ORDER BY sort_order, created_at", (eid, user_id)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def add_entry_member(eid: str, user_id: str, platform: str, model: str,
+                     weight: int = 1, sort_order: int | None = None,
+                     enabled: int = 1, mid: str | None = None) -> str:
+    """追加成员到入口模型末尾（sort_order 未指定时取当前最大值 +1）。"""
+    mid = mid or new_id()
+    with db() as conn:
+        if sort_order is None:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) AS m FROM entry_model_members "
+                "WHERE entry_id=? AND user_id=?", (eid, user_id)).fetchone()
+            sort_order = int(row["m"]) + 1
+        conn.execute(
+            "INSERT INTO entry_model_members(id, entry_id, user_id, platform, model, "
+            "weight, sort_order, enabled, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (mid, eid, user_id, platform, model, max(1, int(weight or 1)),
+             sort_order, 1 if enabled else 0, now_ts()))
+    return mid
+
+
+def update_entry_member(mid: str, user_id: str, **fields) -> None:
+    allowed = {"weight", "sort_order", "enabled", "model", "platform"}
+    sets, vals = [], []
+    for k, v in fields.items():
+        if k not in allowed:
+            continue
+        sets.append(f"{k}=?")
+        vals.append(v)
+    if not sets:
+        return
+    vals.extend([mid, user_id])
+    with db() as conn:
+        conn.execute(
+            f"UPDATE entry_model_members SET {', '.join(sets)} "
+            f"WHERE id=? AND user_id=?", vals)
+
+
+def delete_entry_member(mid: str, user_id: str) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM entry_model_members WHERE id=? AND user_id=?",
+                     (mid, user_id))
+
+
+def reorder_entry_members(eid: str, user_id: str, ordered_ids: list[str]) -> None:
+    """按给定 id 顺序重写 sort_order（不在列表里的成员保持相对顺序排在后面）。"""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id FROM entry_model_members WHERE entry_id=? AND user_id=? "
+            "ORDER BY sort_order, created_at", (eid, user_id)).fetchall()
+        existing = [r["id"] for r in rows]
+        ordered = [m for m in ordered_ids if m in existing]
+        ordered += [m for m in existing if m not in ordered]
+        for idx, mid in enumerate(ordered):
+            conn.execute(
+                "UPDATE entry_model_members SET sort_order=? WHERE id=? AND user_id=?",
+                (idx, mid, user_id))
+
+
+def reorder_entry_models(user_id: str, ordered_ids: list[str]) -> None:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id FROM entry_models WHERE user_id=? ORDER BY sort_order, created_at",
+            (user_id,)).fetchall()
+        existing = [r["id"] for r in rows]
+        ordered = [m for m in ordered_ids if m in existing]
+        ordered += [m for m in existing if m not in ordered]
+        for idx, eid in enumerate(ordered):
+            conn.execute("UPDATE entry_models SET sort_order=? WHERE id=? AND user_id=?",
+                         (idx, eid, user_id))
 
 
 # ---------------------------------------------------------------------------

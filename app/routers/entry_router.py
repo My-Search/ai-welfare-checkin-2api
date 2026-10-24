@@ -1,0 +1,328 @@
+"""聚合路由（入口模型）管理接口 + 实时流向 SSE（需登录，按用户隔离）。
+
+入口模型把多个「平台/模型」聚合成一个对外模型名：客户端填入口模型名时，
+反代按成员顺序回退，可开启会话粘性。这里只做配置 CRUD、成员拖拽排序与
+流向订阅，路由决策在 ``services/proxy/routing.py`` 与 ``service.py``。
+"""
+import asyncio
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
+
+from .. import db
+from ..core.auth import require_user
+from ..services.proxy import catalog, flow as flow_bus, routing
+
+router = APIRouter(prefix="/api/entries", dependencies=[Depends(require_user)])
+
+# 对外模型名：不含 "/"（含 "/" 会被反代当成平台前缀直连），也不允许空白
+_NAME_MAX = 64
+_STRATEGIES = {routing.STRATEGY_FAILOVER}
+
+# 平台 → 可用的前缀别名（不含规范名本身）。前端在模型清单里提示「也可以用
+# codebuddy/… 这样调用」，与反代页 README 的说明保持一致，避免用户以为只有
+# 规范前缀能填。
+_PLATFORM_ALIASES: dict[str, list[str]] = {}
+for _alias, _canon in catalog.PLATFORM_ALIASES.items():
+    if _alias != _canon:
+        _PLATFORM_ALIASES.setdefault(_canon, []).append(_alias)
+for _canon in _PLATFORM_ALIASES:
+    _PLATFORM_ALIASES[_canon].sort()
+
+
+def _validate_name(name: str, user_id: str, exclude_id: str = "") -> str:
+    name = (name or "").strip()
+    if not name:
+        raise HTTPException(400, "入口模型名不能为空")
+    if len(name) > _NAME_MAX:
+        raise HTTPException(400, f"入口模型名不能超过 {_NAME_MAX} 个字符")
+    if "/" in name or any(c.isspace() for c in name):
+        raise HTTPException(400, "入口模型名不能包含 / 或空白字符"
+                                 "（含 / 会被当作平台前缀直连）")
+    if name.lower() in catalog.PLATFORM_ALIASES:
+        # 平台别名本身不带 / 也能直连（走默认平台逻辑），与入口模型同名会让
+        # 「这次到底走入口模型还是平台」变得不可预测，直接禁掉。
+        raise HTTPException(400, f"入口模型名不能与平台前缀同名：{name}")
+    dup = db.find_entry_model_by_name(user_id, name)
+    if dup and dup["id"] != exclude_id:
+        raise HTTPException(409, "该入口模型名已存在")
+    return name
+
+
+def _validate_effort(body: dict) -> tuple[str, str]:
+    """校验入口模型的思考强度覆盖配置，返回 (effort, mode)。
+
+    两个字段是一体的：配了强度才有模式可选，没配强度时模式一律归 ``off``，
+    避免库出现「配置了 force 但没有目标强度」这种无意义组合。
+    """
+    raw_level = body.get("reasoning_effort")
+    effort = routing.normalize_effort(raw_level)
+    if raw_level not in (None, "") and not effort:
+        raise HTTPException(
+            400, f"不支持的思考强度：{raw_level}"
+                 f"（可选 {' / '.join(routing.EFFORT_LEVELS)}）")
+    mode = str(body.get("effort_mode") or routing.EFFORT_OFF).strip().lower()
+    if mode not in routing.EFFORT_MODES:
+        raise HTTPException(400, f"不支持的覆盖模式：{mode}")
+    if not effort:
+        mode = routing.EFFORT_OFF
+    return effort, mode
+
+
+def _parse_platform_model(raw: str) -> tuple[str, str]:
+    """把 ``平台/模型`` 拆成 (platform, model)，平台必须可识别。"""
+    text = (raw or "").strip()
+    prefix, sep, rest = text.partition("/")
+    if not sep or not rest.strip():
+        raise HTTPException(400, "成员格式应为 平台/模型，例如 workbuddy/glm-5.2")
+    platform = catalog.PLATFORM_ALIASES.get(prefix.strip().lower())
+    if not platform:
+        raise HTTPException(400, f"未知平台前缀：{prefix}")
+    return platform, rest.strip()
+
+
+def _member_view(m: dict) -> dict:
+    return {
+        "id": m["id"],
+        "platform": m["platform"],
+        "model": m["model"],
+        "weight": m.get("weight") or 1,
+        "sort_order": m.get("sort_order") or 0,
+        "enabled": bool(m.get("enabled")),
+        "label": f"{m['platform']}/{m['model']}",
+    }
+
+
+def _entry_view(e: dict) -> dict:
+    members = db.list_entry_members(e["id"], e["user_id"])
+    return {
+        "id": e["id"],
+        "name": e["name"],
+        "description": e.get("description") or "",
+        "strategy": e.get("strategy") or routing.STRATEGY_FAILOVER,
+        "sticky": bool(e.get("sticky")),
+        "enabled": bool(e.get("enabled")),
+        "sort_order": e.get("sort_order") or 0,
+        "reasoning_effort": e.get("reasoning_effort") or "",
+        "effort_mode": e.get("effort_mode") or routing.EFFORT_OFF,
+        "created_at": e.get("created_at"),
+        "members": [_member_view(m) for m in members],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 入口模型 CRUD
+# ---------------------------------------------------------------------------
+@router.get("")
+async def list_entries(refresh: bool = False, user=Depends(require_user)):
+    uid = user["id"]
+    entries = [_entry_view(e) for e in db.list_entry_models(uid)]
+    # 可用成员来源：该用户各平台真实/兜底模型清单（前端拖拽的「源」）。
+    # 清单可能触发上游动态拉取（同步网络 IO），必须放线程池。
+    if refresh:
+        await run_in_threadpool(catalog.refresh_all, uid)
+    catalog_groups = await run_in_threadpool(catalog.catalog_snapshot, uid)
+    # 与「API 反代」页的可用模型块保持同一套信息：来源徽章（实时拉取/内置/
+    # 拉取失败/默认列表）、更新时间、失败原因、平台可用前缀别名。
+    sources = [{
+        "platform": g["platform"],
+        "label": g["label"],
+        "source": g.get("source") or "",
+        "fetched_at": g.get("fetched_at"),
+        "error": g.get("error") or "",
+        "aliases": _PLATFORM_ALIASES.get(g["platform"], []),
+        "models": g["models"],
+    } for g in catalog_groups]
+    return {"entries": entries, "sources": sources}
+
+
+@router.post("")
+async def create_entry(body: dict, user=Depends(require_user)):
+    uid = user["id"]
+    name = _validate_name(str(body.get("name") or ""), uid)
+    strategy = str(body.get("strategy") or routing.STRATEGY_FAILOVER)
+    if strategy not in _STRATEGIES:
+        raise HTTPException(400, f"不支持的路由策略：{strategy}")
+    effort, effort_mode = _validate_effort(body)
+    eid = db.create_entry_model(
+        uid, name, str(body.get("description") or "")[:500], strategy,
+        1 if body.get("sticky") else 0, 0 if body.get("enabled") is False else 1,
+        reasoning_effort=effort, effort_mode=effort_mode)
+    routing.invalidate(uid)
+    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+
+
+@router.patch("/{eid}")
+async def update_entry(eid: str, body: dict, user=Depends(require_user)):
+    uid = user["id"]
+    entry = db.get_entry_model(eid, uid)
+    if not entry:
+        raise HTTPException(404, "入口模型不存在")
+    fields: dict = {}
+    if "name" in body:
+        fields["name"] = _validate_name(str(body["name"] or ""), uid, eid)
+    if "description" in body:
+        fields["description"] = str(body["description"] or "")[:500]
+    if "strategy" in body:
+        strategy = str(body["strategy"] or routing.STRATEGY_FAILOVER)
+        if strategy not in _STRATEGIES:
+            raise HTTPException(400, f"不支持的路由策略：{strategy}")
+        fields["strategy"] = strategy
+    if "sticky" in body:
+        fields["sticky"] = 1 if body["sticky"] else 0
+    if "enabled" in body:
+        fields["enabled"] = 1 if body["enabled"] else 0
+    if "reasoning_effort" in body or "effort_mode" in body:
+        effort, effort_mode = _validate_effort(body)
+        fields["reasoning_effort"] = effort or None
+        fields["effort_mode"] = effort_mode
+    db.update_entry_model(eid, uid, **fields)
+    routing.invalidate(uid)
+    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+
+
+@router.delete("/{eid}")
+async def delete_entry(eid: str, user=Depends(require_user)):
+    uid = user["id"]
+    if not db.get_entry_model(eid, uid):
+        raise HTTPException(404, "入口模型不存在")
+    db.delete_entry_model(eid, uid)
+    routing.invalidate(uid)
+    return {"ok": True}
+
+
+@router.post("/reorder")
+async def reorder_entries(body: dict, user=Depends(require_user)):
+    ids = body.get("ids") or []
+    if not isinstance(ids, list):
+        raise HTTPException(400, "ids 应为数组")
+    db.reorder_entry_models(user["id"], [str(x) for x in ids])
+    routing.invalidate(user["id"])
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 成员管理
+# ---------------------------------------------------------------------------
+@router.post("/{eid}/members")
+async def add_members(eid: str, body: dict, user=Depends(require_user)):
+    """批量添加成员（一次可拖入多个模型）。"""
+    uid = user["id"]
+    if not db.get_entry_model(eid, uid):
+        raise HTTPException(404, "入口模型不存在")
+    raw_items = body.get("members")
+    if raw_items is None:
+        raw_items = [body]           # 也接受单个 {"platform","model"}
+    if not isinstance(raw_items, list) or not raw_items:
+        raise HTTPException(400, "members 不能为空")
+
+    added, skipped = [], []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get("ref") or "")
+        if raw:
+            platform, model = _parse_platform_model(raw)
+        else:
+            platform = str(item.get("platform") or "").strip()
+            model = str(item.get("model") or "").strip()
+            if platform not in catalog.ALL_PLATFORMS or not model:
+                raise HTTPException(400, "成员需要合法的 platform 与 model")
+        try:
+            weight = max(1, int(item.get("weight") or 1))
+        except (TypeError, ValueError):
+            weight = 1
+        existing = {f"{m['platform']}/{m['model']}"
+                    for m in db.list_entry_members(eid, uid)}
+        if f"{platform}/{model}" in existing:
+            skipped.append(f"{platform}/{model}")
+            continue
+        db.add_entry_member(eid, uid, platform, model, weight=weight)
+        added.append(f"{platform}/{model}")
+    routing.invalidate(uid)
+    return {"added": added, "skipped": skipped,
+            "entry": _entry_view(db.get_entry_model(eid, uid))}
+
+
+@router.patch("/{eid}/members/{mid}")
+async def update_member(eid: str, mid: str, body: dict,
+                        user=Depends(require_user)):
+    uid = user["id"]
+    if not db.get_entry_model(eid, uid):
+        raise HTTPException(404, "入口模型不存在")
+    fields: dict = {}
+    if "weight" in body:
+        try:
+            fields["weight"] = max(1, int(body["weight"] or 1))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "权重应为整数")
+    if "enabled" in body:
+        fields["enabled"] = 1 if body["enabled"] else 0
+    db.update_entry_member(mid, uid, **fields)
+    routing.invalidate(uid)
+    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+
+
+@router.delete("/{eid}/members/{mid}")
+async def delete_member(eid: str, mid: str, user=Depends(require_user)):
+    uid = user["id"]
+    if not db.get_entry_model(eid, uid):
+        raise HTTPException(404, "入口模型不存在")
+    db.delete_entry_member(mid, uid)
+    routing.invalidate(uid)
+    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+
+
+@router.post("/{eid}/members/reorder")
+async def reorder_members(eid: str, body: dict, user=Depends(require_user)):
+    uid = user["id"]
+    if not db.get_entry_model(eid, uid):
+        raise HTTPException(404, "入口模型不存在")
+    ids = body.get("ids") or []
+    if not isinstance(ids, list):
+        raise HTTPException(400, "ids 应为数组")
+    db.reorder_entry_members(eid, uid, [str(x) for x in ids])
+    routing.invalidate(uid)
+    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+
+
+# ---------------------------------------------------------------------------
+# 实时流向（SSE）
+# ---------------------------------------------------------------------------
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.get("/flow/stream")
+async def flow_stream(request: Request, user=Depends(require_user)):
+    """订阅该用户的反代实时流向。
+
+    连接建立时先补发仍在飞的请求快照，之后按事件推送。前端收到 ``end`` 后
+    自己淡出；心跳注释帧（``: ping``）防止中间层断开空闲连接。
+    """
+    uid = user["id"]
+    loop = asyncio.get_running_loop()
+    sid, queue = flow_bus.subscribe(uid, loop)
+
+    async def gen():
+        try:
+            yield _sse("snapshot", {"flows": flow_bus.snapshot(uid)})
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=20)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                yield _sse(item["event"], item["flow"])
+        finally:
+            flow_bus.unsubscribe(sid)
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    })

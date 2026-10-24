@@ -12,7 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db
-from ..services.proxy import catalog, service as proxy_service
+from ..services.proxy import catalog, routing, service as proxy_service
 
 router = APIRouter(prefix="/v1")
 # 兼容不同客户端的 URL 拼接习惯：部分工具 Base URL 不含 /v1（直接拼
@@ -74,7 +74,19 @@ async def list_models(key=Depends(require_api_key)):
 def _model_list(uid: str) -> list[dict]:
     for platform in catalog.DYNAMIC_PLATFORMS:
         catalog.dynamic_models(uid, platform)
-    return catalog.openai_model_list(uid)
+    models = catalog.openai_model_list(uid)
+    # 入口模型也要出现在 /v1/models 里，否则客户端下拉里看不到聚合路由
+    for e in routing.entry_summary(uid):
+        if not e["enabled"] or not e["members"]:
+            continue
+        models.insert(0, {
+            "id": e["name"],
+            "object": "model",
+            "created": catalog.MODEL_CREATED,
+            "owned_by": "聚合路由",
+            "context_length": catalog.DEFAULT_CONTEXT_LENGTH,
+        })
+    return models
 
 
 @router.post("/chat/completions")

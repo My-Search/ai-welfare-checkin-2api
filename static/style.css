@@ -887,3 +887,400 @@ img.platform-icon { display: block; object-fit: cover; }
 /* ---- ZCode 自动领取 ---- */
 .zcode-claim-bulk { margin-bottom: 10px; }
 .zcode-claim-bulk .btn { width: 100%; }
+
+/* ===== 聚合路由（实时流向 + 入口模型配置） ===== */
+/* 流向区是「一张卡里若干条泳道」：每条泳道 = 一个入口模型，
+   左侧客户端 → 入口模型 → 成员胶囊，中间两段虚线各带流动点。
+   同一入口模型的并发请求聚合成一条泳道，点的个数表示并发、点的速度表示吞吐。 */
+.rt-card { margin-bottom: 16px; }
+.rt-flowcard { padding-bottom: 14px; }
+.rt-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.rt-head h3 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 7px; }
+.rt-head h3 .icon { color: var(--primary); width: 16px; height: 16px; }
+.rt-head-note { flex: 1 1 20em; min-width: 0; }
+/* 配置区：左边编辑成员（主区，随内容伸缩），右边模型清单（拖拽源，固定宽度、
+   内部滚动）。清单比成员列表长得多，放右侧独立滚动就不会把左边顶得很高。 */
+/* 6:4 分栏（左：成员编辑 / 右：模型清单），minmax 下限保证窄屏下两边都还能用 */
+.rt-config {
+  display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 4fr);
+  gap: 16px; margin-bottom: 16px; align-items: start;
+}
+.rt-detail-card { padding: 14px 16px 16px; }
+.rt-idle { text-align: center; padding: 22px 12px; font-size: 12.5px; border: 1px dashed var(--border); border-radius: 10px; }
+
+/* 实时连接状态点：跟在标题后面，避免在移动端被按钮行的 flex 撑到最左侧 */
+.rt-page-title { display: inline-flex; align-items: center; gap: 9px; }
+.rt-livedot { width: 8px; height: 8px; border-radius: 50%; background: #c7cedb; display: inline-block; flex-shrink: 0; }
+.rt-livedot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(22, 163, 74, .18); }
+
+/* ---- 舞台 ---- */
+.rt-stage { display: flex; flex-direction: column; gap: 8px; }
+/* 多个入口模型并排：卡片够宽时一行两条泳道，再多也不继续拆
+   ——再拆每条会窄到放不下「客户端 → 入口 → 分支」，反而难读。
+   每条泳道自身也是容器（container-type），窄了再由下面的容器查询改成两行布局。 */
+.rt-flowcard { container-type: inline-size; }
+.rt-lanes { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: start; }
+@container (min-width: 860px) {
+  .rt-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.rt-lanes > .rt-idle { grid-column: 1 / -1; }
+.rt-transient { display: flex; flex-direction: column; gap: 8px; }
+.rt-transient:empty { display: none; }
+
+/* ===== 泳道 / 直连卡片共用的骨架 ===== */
+/* 泳道：客户端 · 连线 · 入口模型 · 分支树（每个实际模型一条分支）；
+   直连卡片：客户端 · 连线 · 直连模型 · 连线 · 账号。
+   连线列固定 56px 且高度撑满，点是沿这条横线跑的。 */
+.rt-lane,
+.rt-flow {
+  position: relative; padding: 10px 14px 11px; border: 1px solid var(--border);
+  border-radius: 12px; background: #fff; transition: border-color .2s, background .2s;
+}
+.rt-lane { cursor: pointer; container-type: inline-size; position: relative; }
+.rt-lane:hover { border-color: #c9d4ea; }
+.rt-lane.active { border-color: var(--primary); }
+.rt-lane.off { opacity: .62; }
+.rt-lane.dragging { opacity: .5; }
+.rt-lane.drop-into { outline: 1.5px dashed var(--primary); outline-offset: 2px; background: #f5f8ff; }
+
+/* 状态只用左侧色条 + 底色表达，避免整块上色显得吵 */
+.rt-lane::before,
+.rt-flow::before {
+  content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px;
+  border-radius: 0 3px 3px 0; background: transparent; transition: background .25s;
+}
+.rt-lane[data-state="running"] { background: #fbfcff; }
+.rt-lane[data-state="running"]::before,
+.rt-flow[data-state="running"]::before { background: var(--primary); }
+.rt-lane[data-state="done"] { background: #fbfefc; }
+.rt-lane[data-state="done"]::before,
+.rt-flow[data-state="done"]::before { background: var(--ok); }
+.rt-lane[data-state="failed"] { background: #fefbfb; }
+.rt-lane[data-state="failed"]::before,
+.rt-flow[data-state="failed"]::before { background: var(--err); }
+
+/* ---- 泳道头部 ---- */
+.rt-lane-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.rt-lane-name { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rt-lane-tags { display: inline-flex; gap: 5px; }
+.badge-sticky { background: #eef3ff; color: var(--primary); border-radius: 999px; font-size: 10.5px; padding: 0 7px; }
+.badge-off { background: #f0f2f8; color: var(--muted); border-radius: 999px; font-size: 10.5px; padding: 0 7px; }
+.badge-effort { background: #fdf6e8; color: var(--warn); border-radius: 999px; font-size: 10.5px; padding: 0 7px; }
+.rt-lane-pills { display: inline-flex; gap: 5px; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+.rt-lane-state {
+  flex-shrink: 0; font-size: 11px; padding: 1px 9px; border-radius: 999px;
+  background: #f0f2f8; color: var(--muted); white-space: nowrap;
+}
+.rt-lane[data-state="running"] .rt-lane-state { background: #eef3ff; color: var(--primary); }
+.rt-lane[data-state="done"] .rt-lane-state { background: #e5f7eb; color: var(--ok); }
+.rt-lane[data-state="failed"] .rt-lane-state { background: #fdecec; color: var(--err); }
+.rt-pill {
+  font-size: 11px; line-height: 1.5; padding: 1px 8px; border-radius: 999px;
+  background: #f0f2f8; color: var(--muted);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.rt-pill.run { background: #eef3ff; color: var(--primary); }
+.rt-pill.ok { background: #e5f7eb; color: var(--ok); }
+.rt-pill.err { background: #fdecec; color: var(--err); }
+
+/* ---- 本体：客户端 · 连线 · 入口模型 · 连线 · 分支（一行从左到右） ---- */
+/* 三段均分铺开：客户端贴左、入口模型居中、分支贴右，
+   两段连线用 minmax(56px, 1fr) 吃掉剩余宽度，所以宽屏下连线自动变长，
+   而不是所有内容挤在左边、右侧留一大片空白。
+   文字列仍是 fit-content（上限 12em/16em），短名字不会把连线推远。 */
+.rt-lane-body,
+.rt-flow {
+  display: grid; align-items: center;
+  grid-template-columns: fit-content(12em) minmax(24px, 1fr)
+                         fit-content(16em) minmax(24px, 1fr)
+                         fit-content(46%);
+  gap: 0 4px;
+}
+.rt-flow { grid-template-columns: fit-content(12em) minmax(24px, 1fr) fit-content(16em) minmax(24px, 1fr) fit-content(14em) auto; }
+.rt-lane-body { margin-top: 8px; }
+.rt-node { min-width: 0; }
+/* 节点标题带一个类型图标：电脑=客户端，门=入口模型，一眼分清两端 */
+.rt-node b { display: flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; line-height: 1.45; }
+.rt-node b .rt-node-icon {
+  display: inline-flex; flex-shrink: 0; width: 14px; height: 14px;
+  align-items: center; justify-content: center; color: var(--muted);
+}
+.rt-node b .rt-node-icon .icon { width: 14px; height: 14px; }
+.rt-node-src b .rt-node-icon { color: #6b7a99; }
+.rt-node-entry b .rt-node-icon { color: var(--primary); }
+/* 文字部分单独负责省略，图标不跟着被裁掉 */
+.rt-node b > span:not(.rt-node-icon) {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rt-node small { display: block; font-size: 11px; line-height: 1.45; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rt-node-entry b { color: var(--text); }
+.rt-node-entry small { font-variant-numeric: tabular-nums; }
+.rt-node-account b { max-width: 100%; display: flex; }
+.rt-flow-side { display: flex; align-items: center; gap: 6px; justify-self: end; }
+.rt-flow-side .rt-lane-pills { margin-left: 0; }
+.rt-flow-state {
+  font-size: 11px; padding: 2px 9px; border-radius: 999px; white-space: nowrap;
+  background: #eef3ff; color: var(--primary);
+}
+.rt-flow[data-state="done"] .rt-flow-state { background: #e5f7eb; color: var(--ok); }
+.rt-flow[data-state="failed"] .rt-flow-state { background: #fdecec; color: var(--err); }
+.rt-flow { animation: rtflowin .28s ease-out; }
+@keyframes rtflowin { from { opacity: 0; transform: translateY(4px); } }
+.rt-flow.leaving { opacity: 0; transform: translateY(-3px); transition: opacity .38s, transform .38s; }
+
+/* ---- 流动连线 ---- */
+/* 连线只是一条水平虚线 + 箭头，本身不动；真正的「请求点」由 .rt-token 画，
+   绝对定位在泳道坐标系里、沿真实路径移动（见 entries.js 的 paintTokens）。 */
+.rt-link {
+  position: relative; height: 28px; display: flex; align-items: center;
+  min-width: 0;
+}
+.rt-link::before {
+  content: ""; position: absolute; left: 0; right: 6px; top: 50%;
+  border-top: 1px dashed #d8dfea;
+}
+.rt-link .rt-arrow {
+  position: absolute; right: 0; top: 50%; margin-top: -3.5px;
+  width: 0; height: 0; border-left: 5px solid #d8dfea;
+  border-top: 3.5px solid transparent; border-bottom: 3.5px solid transparent;
+}
+.rt-lane[data-state="running"] .rt-link::before,
+.rt-flow[data-state="running"] .rt-link::before { border-top-color: #c3d2f2; }
+.rt-lane[data-state="running"] .rt-link .rt-arrow,
+.rt-flow[data-state="running"] .rt-link .rt-arrow { border-left-color: #c3d2f2; }
+.rt-lane[data-state="done"] .rt-link::before,
+.rt-flow[data-state="done"] .rt-link::before { border-top-color: #c6e6d2; }
+.rt-lane[data-state="done"] .rt-link .rt-arrow,
+.rt-flow[data-state="done"] .rt-link .rt-arrow { border-left-color: #c6e6d2; }
+.rt-lane[data-state="failed"] .rt-link::before,
+.rt-flow[data-state="failed"] .rt-link::before { border-top-color: #efd0d0; }
+.rt-lane[data-state="failed"] .rt-link .rt-arrow,
+.rt-flow[data-state="failed"] .rt-link .rt-arrow { border-left-color: #efd0d0; }
+
+/* ---- 请求点（一条请求一颗） ---- */
+/* 点由 JS 沿「客户端 → 入口模型 → 命中成员」的真实路径平移：
+   去程蓝色（请求出去），回程绿/红（响应返回，从右往左）。
+   位置用 transform 写，不参与重排。 */
+.rt-tokens { position: absolute; inset: 0; pointer-events: none; }
+.rt-token {
+  position: absolute; left: 0; top: 0; width: 7px; height: 7px;
+  margin: -3.5px 0 0 -3.5px; border-radius: 50%;
+  background: var(--primary); box-shadow: 0 0 0 2px rgba(59, 110, 246, .16);
+  transition: opacity .18s, background .18s, box-shadow .18s;
+  will-change: transform;
+}
+.rt-token[data-state="out"] { background: var(--primary); box-shadow: 0 0 0 2px rgba(59, 110, 246, .16); }
+.rt-token[data-state="return-ok"] { background: var(--ok); box-shadow: 0 0 0 2px rgba(22, 163, 74, .18); }
+.rt-token[data-state="return-err"] { background: var(--err); box-shadow: 0 0 0 2px rgba(220, 38, 38, .18); }
+.rt-token[data-phase="done"] { opacity: 0; }
+/* 到达成员后还没返回时轻微呼吸，表明「正在等上游响应」。
+   只动 box-shadow，不动 transform —— 位置是 JS 每帧写的，改 transform 会打架。 */
+.rt-token[data-phase="out"] { animation: rttokenwait 1.6s ease-in-out infinite; }
+@keyframes rttokenwait {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(59, 110, 246, .16); }
+  50% { box-shadow: 0 0 0 4px rgba(59, 110, 246, .10); }
+}
+/* 回程用不同形状提示方向：成功是实心圆，失败换成方形（颜色之外再给一重区分） */
+.rt-token[data-state="return-err"] { border-radius: 2px; }
+
+/* ---- 图例：说明点的去程/回程语义（放在卡片底部，水平居中） ---- */
+.rt-legend {
+  display: flex; align-items: center; justify-content: center; gap: 18px;
+  flex-wrap: wrap; margin-top: 12px; font-size: 11.5px; color: var(--muted);
+}
+.rt-legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.rt-legend i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.rt-legend i.req { background: var(--primary); box-shadow: 0 0 0 2px rgba(59, 110, 246, .16); }
+.rt-legend i.ok { background: var(--ok); box-shadow: 0 0 0 2px rgba(22, 163, 74, .18); }
+.rt-legend i.err { background: var(--err); border-radius: 2px; box-shadow: 0 0 0 2px rgba(220, 38, 38, .18); }
+
+/* ---- 成员分支（入口模型 → 各实际模型） ---- */
+/* 入口模型向右分叉：一条竖脊 + 每条分支一段横向连线，分支末端就是实际模型。
+   点画在分支连线上，所以「流量落在谁身上」是逐成员可见的，而不是笼统的一条。 */
+.rt-fan { position: relative; min-width: 0; }
+.rt-branches {
+  list-style: none; margin: 0; padding: 0; position: relative;
+  display: flex; flex-direction: column; gap: 5px; min-width: 0;
+}
+/* 竖脊：只覆盖首末分支的中心点，短列表也不会拖出一条长尾巴；
+   没有成员时不留一截孤立的竖线 */
+.rt-branches::before {
+  content: ""; position: absolute; left: 0; top: 11px; bottom: 11px;
+  border-left: 1px dashed #d8dfea;
+}
+.rt-branches:has(> .rt-lane-empty)::before { display: none; }
+.rt-branches > .rt-lane-empty { margin-left: 0; }
+/* 每行「连线 + 胶囊」。连线宽度必须固定：各行的胶囊内容宽度不同
+   （有的带计数徽章、有的带「命中/回退」标签），若让连线伸缩，
+   宽内容那行会挤掉连线、把胶囊左边缘顶到更左边，几行看起来就参差不齐。
+   固定 28px 后所有分支的连线等长、胶囊左边缘严格对齐。 */
+.rt-branch { display: flex; align-items: center; min-width: 0; }
+.rt-branch-link { position: relative; flex: 0 0 28px; width: 28px; height: 22px; }
+.rt-branch .rt-lane-mem { flex: 0 1 auto; }
+.rt-branch-link::before {
+  content: ""; position: absolute; left: 0; right: 6px; top: 50%;
+  border-top: 1px dashed #d8dfea;
+}
+.rt-branch-link .rt-arrow {
+  position: absolute; right: 0; top: 50%; margin-top: -3.5px;
+  width: 0; height: 0; border-left: 5px solid #d8dfea;
+  border-top: 3.5px solid transparent; border-bottom: 3.5px solid transparent;
+}
+.rt-branch-link[data-state="running"]::before { border-top-color: #c3d2f2; }
+.rt-branch-link[data-state="running"] .rt-arrow { border-left-color: #c3d2f2; }
+.rt-branch-link[data-state="done"]::before { border-top-color: #c6e6d2; }
+.rt-branch-link[data-state="done"] .rt-arrow { border-left-color: #c6e6d2; }
+.rt-branch-link[data-state="failed"]::before { border-top-color: #efd0d0; }
+.rt-branch-link[data-state="failed"] .rt-arrow { border-left-color: #efd0d0; }
+
+/* ---- 成员胶囊 ---- */
+.rt-lane-mem {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px 3px 6px;
+  border: 1px solid var(--border); border-radius: 999px; background: #fff;
+  font-size: 11.5px; max-width: 100%; min-width: 0;
+  transition: border-color .2s, background .2s, color .2s;
+}
+.rt-lane-mem.off { opacity: .5; }
+.rt-lane-mem-idx {
+  font-size: 9.5px; color: var(--muted); width: 14px; height: 14px; border-radius: 50%;
+  background: #f0f2f8; display: inline-flex; align-items: center; justify-content: center;
+  flex-shrink: 0; font-variant-numeric: tabular-nums;
+}
+.rt-lane-mem[data-state="running"] .rt-lane-mem-idx { background: var(--primary); color: #fff; }
+.rt-lane-mem[data-state="ok"] .rt-lane-mem-idx { background: var(--ok); color: #fff; }
+.rt-lane-mem[data-state="failed"] .rt-lane-mem-idx { background: var(--err); color: #fff; }
+.rt-lane-mem code {
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 11.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 15em;
+}
+.rt-lane-mem .rt-mem-icon { display: inline-flex; flex-shrink: 0; }
+.rt-lane-mem .platform-icon { width: 14px; height: 14px; border-radius: 4px; flex-shrink: 0; }
+.rt-lane-mem .platform-icon .icon, .rt-lane-mem .platform-icon img { width: 14px; height: 14px; }
+.rt-lane-mem[data-state="running"] { border-color: #bcd3ff; background: #f4f8ff; }
+.rt-lane-mem[data-state="ok"] { border-color: #bfe5cb; background: #f6fcf8; }
+.rt-lane-mem[data-state="failed"] { border-color: #f3c9c9; background: #fdf7f7; opacity: .85; }
+.rt-lane-mem:not([data-state="running"]):not([data-state="ok"]):not([data-state="failed"]) { opacity: .72; }
+.rt-lane-mem.off { opacity: .5; }
+.rt-mem-tag.off { border-color: #dfe3ec; background: #f0f2f8; color: var(--muted); }
+.rt-lane-mem .rt-mem-counts, .rt-lane-mem .rt-mem-tags { display: inline-flex; gap: 4px; flex-shrink: 0; }
+.rt-mem-count {
+  font-size: 10.5px; line-height: 1.4; min-width: 15px; text-align: center;
+  padding: 0 5px; border-radius: 999px; background: #f0f2f8; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.rt-mem-count.run { background: var(--primary); color: #fff; }
+.rt-mem-count.ok { background: #dcf3e5; color: var(--ok); }
+.rt-mem-count.err { background: #fbe0e0; color: var(--err); }
+.rt-mem-tag {
+  font-style: normal; font-size: 10px; padding: 0 6px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+}
+.rt-mem-tag.sticky { border-color: #bcd3ff; background: #eef3ff; color: var(--primary); }
+.rt-mem-tag.fallback { border-color: #f0d5a8; background: #fdf6e8; color: var(--warn); }
+.rt-lane-empty {
+  font-size: 12px; color: #b6bdcb; border: 1px dashed var(--border);
+  border-radius: 8px; padding: 4px 10px;
+}
+
+/* ---- 成员编辑 ---- */
+.detail-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.detail-title { display: flex; align-items: center; gap: 8px; flex: 1 1 12em; min-width: 0; }
+.detail-label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.input-inline { max-width: 18em; }
+.input-mini { width: 62px; padding: 3px 7px; }
+.input-select { width: auto; min-width: 0; padding: 5px 9px; font-size: 12.5px; }
+.input-select:disabled { opacity: .55; cursor: not-allowed; background: #f5f6fa; }
+
+/* 思考强度覆盖：一行「标签 + 模式 + 档位 + 说明」 */
+.effort-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 12px; padding: 8px 10px;
+  background: #fbfcfe; border: 1px solid var(--border); border-radius: 9px;
+}
+.effort-label {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12.5px; color: var(--text); font-weight: 500; white-space: nowrap;
+}
+.effort-label .icon { width: 13px; height: 13px; color: var(--primary); }
+.effort-note { flex: 1 1 12em; min-width: 0; font-size: 11.5px; }
+.detail-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.detail-meta { margin: 6px 0 12px; font-size: 12.5px; }
+.detail-meta code { background: #eef1f7; border-radius: 5px; padding: 1px 5px; }
+.member-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 6px 0 8px; font-size: 13px; font-weight: 500; }
+.member-list { display: grid; gap: 6px; }
+.member-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  background: #fbfcfe; border: 1px solid var(--border); border-radius: 9px; flex-wrap: wrap;
+}
+.member-row.off { opacity: .6; }
+.member-row.dragging { opacity: .5; }
+.member-row.drop-before { box-shadow: 0 -2px 0 0 var(--primary); }
+.member-row.drop-after { box-shadow: 0 2px 0 0 var(--primary); }
+.member-grip { color: #b6bdcb; cursor: grab; user-select: none; font-size: 13px; line-height: 1; }
+.member-index { font-size: 11.5px; color: var(--muted); width: 16px; text-align: center; flex-shrink: 0; }
+.member-model { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; flex: 1 1 8em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.member-weight { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
+.member-row .icon-btn { margin-left: auto; }
+.checkbox-inline { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text); cursor: pointer; }
+
+/* ---- 可拖拽模型清单（与反代页「可用模型」同款信息密度） ---- */
+.rt-palette-card { padding-bottom: 14px; margin-bottom: 0; }
+/* 右栏：整张卡限高 + 内部只有清单滚动，标题与说明始终可见 */
+.rt-config .rt-palette-card {
+  position: sticky; top: 16px; display: flex; flex-direction: column;
+  max-height: min(620px, calc(100vh - 200px));
+}
+.rt-config .rt-palette-card > .muted { flex: 0 0 auto; font-size: 12px; line-height: 1.55; }
+.rt-config .model-palette {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 4px;
+}
+.model-palette { display: grid; gap: 12px; margin-top: 10px; }
+.palette-group { border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px 11px; background: #fbfcfe; }
+.palette-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.palette-head .platform-icon { width: 18px; height: 18px; }
+.palette-head .platform-icon .icon, .palette-head .platform-icon img { width: 18px; height: 18px; }
+.palette-name { font-weight: 600; font-size: 13px; }
+.palette-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.palette-chip { cursor: grab; user-select: none; }
+.palette-chip.dragging { opacity: .45; }
+.palette-alias { margin-top: 8px; font-size: 11.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.palette-alias code {
+  font-family: ui-monospace, Consolas, monospace; font-size: 11px;
+  background: #eef1f7; border-radius: 5px; padding: 1px 5px;
+}
+
+/* 泳道窄到 400px 以下（手机）才换行；双列并排时约 435~800px，
+   仍然保持单行从左到右，两段连线自己吃掉余量。 */
+@container (max-width: 400px) {
+  .rt-lane-body {
+    grid-template-columns: fit-content(12em) minmax(44px, 1fr) fit-content(16em);
+    row-gap: 9px;
+  }
+  /* 第二行从「入口模型」那一列起铺到右边，竖脊正好从它下面长出来 */
+  .rt-fan { grid-column: 3 / -1; }
+  /* 分支已换行，入口模型右边那根线会接到空处，去掉 */
+  .rt-lane-body > .rt-link-2 { display: none; }
+  .rt-branches::before { top: 0; }
+  .rt-lane-top { flex-wrap: wrap; row-gap: 4px; }
+  .rt-lane-pills { margin-left: 0; }
+}
+
+@media (max-width: 960px) {
+  /* 窄屏回到单栏，清单不再吸顶也不内部滚动 */
+  .rt-config { grid-template-columns: 1fr; }
+  /* 单栏时清单跟着页面一起滚，不要限高 + 内部滚动（否则内容会溢出卡片） */
+  .rt-config .rt-palette-card { position: static; max-height: none; }
+  .rt-config .model-palette { max-height: none; overflow: visible; padding-right: 0; }
+
+  /* 横向连线在这种情况下会挤成一条缝，直接隐藏，
+     由上下间距表达「谁流向谁」 */
+  .rt-flow,
+  .rt-lane-body { grid-template-columns: 1fr; row-gap: 5px; }
+  .rt-link { display: none; }
+  /* 单列布局下没有被分栏的列可跨，显式复位，
+     否则 grid-column: 3/-1 会凭空造出两列隐式轨道 */
+  .rt-fan { grid-column: 1 / -1; }
+  .rt-lane-top { flex-wrap: wrap; }
+  .rt-lane-pills { margin-left: 0; }
+  .rt-flow-side { justify-self: start; margin-top: 4px; }
+}

@@ -10,7 +10,7 @@ from . import config, db
 from .core import auth
 from .core.security import hash_password
 from .routers import (accounts_router, apikey_router, auth_router, backup_router,
-                      checkin_router, oauth_router, proxy_router,
+                      checkin_router, entry_router, oauth_router, proxy_router,
                       qoder_oauth_router, quota_router, tree_router,
                       zcode_router)
 from .routers.trae_callback_server import ensure_callback_server
@@ -35,6 +35,7 @@ app.include_router(checkin_router.router)
 app.include_router(quota_router.router)
 app.include_router(backup_router.router)
 app.include_router(apikey_router.router)
+app.include_router(entry_router.router)
 app.include_router(proxy_router.router)
 app.include_router(proxy_router.root_router)
 
@@ -91,6 +92,11 @@ async def logs_view(request: Request, user=Depends(auth.require_user)):
 @app.get("/proxy-view")
 async def proxy_view(request: Request, user=Depends(auth.require_user)):
     return templates.TemplateResponse(request, "proxy.html", {"user": user})
+
+
+@app.get("/entries-view")
+async def entries_view(request: Request, user=Depends(auth.require_user)):
+    return templates.TemplateResponse(request, "entries.html", {"user": user})
 
 
 @app.get("/v1/health")

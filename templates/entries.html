@@ -1,0 +1,75 @@
+{% extends "dashboard.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}聚合路由 - AI福利自动签到系统{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2 class="rt-page-title">聚合路由<span class="rt-livedot" id="rt-live-dot" title="实时连接状态"></span></h2>
+  <div class="page-actions">
+    <button class="btn btn-ghost" onclick="Entries.load()">{{ icon('refresh') }} 刷新</button>
+    <button class="btn btn-primary" onclick="Entries.openCreate()">{{ icon('plus') }} 新建入口模型</button>
+  </div>
+</div>
+
+<div class="card rt-card rt-flowcard">
+  <div class="rt-head">
+    <h3>{{ icon('zap') }} 实时流向</h3>
+    <span class="muted rt-head-note">
+      每个入口模型常驻一条泳道，点击即选中该配置；同一入口模型的并发请求合并显示。
+    </span>
+  </div>
+  <div id="rt-stage" class="rt-stage">
+    <div id="rt-lanes" class="rt-lanes">
+      <div class="rt-idle muted">加载中…</div>
+    </div>
+    <div id="rt-transient" class="rt-transient"></div>
+  </div>
+  <div class="rt-legend">
+    <span><i class="req"></i>请求 →</span>
+    <span><i class="ok"></i>响应成功 ←</span>
+    <span><i class="err"></i>响应失败 ←</span>
+  </div>
+</div>
+
+<div class="rt-config">
+  <div class="card rt-detail-card">
+    <div id="entry-detail" class="entry-detail">
+      <div class="muted">点击上方泳道选择入口模型，即可编辑成员</div>
+    </div>
+  </div>
+
+  <div class="card rt-card rt-palette-card">
+    <div class="rt-head">
+      <h3>{{ icon('sparkle') }} 可拖拽的模型配置</h3>
+      <button class="btn btn-ghost btn-sm" onclick="Entries.reloadSources(this)">{{ icon('refresh') }} 刷新模型</button>
+    </div>
+    <p class="muted">
+      把模型标签拖到左侧成员列表即可加入；清单与「API 反代」页同源，标注了来源与可用别名前缀。
+    </p>
+    <div id="model-palette" class="model-palette"><div class="muted">加载中…</div></div>
+  </div>
+</div>
+
+<!-- 新建入口模型弹窗 -->
+<div class="modal-mask" id="modal-entry" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head">
+      <h3 id="entry-modal-title">新建入口模型</h3>
+      <button class="modal-close" onclick="Entries.closeCreate()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <label class="field-label">对外模型名</label>
+      <input id="entry-name" class="input" maxlength="64" placeholder="例如：gpt-4o / my-best-model">
+      <div class="user-modal-hint">客户端在 <code>model</code> 字段填这个名字即可。不能含 <code>/</code>（含 <code>/</code> 会被当作平台前缀直连）。</div>
+      <label class="field-label" style="margin-top:12px">说明（可选）</label>
+      <input id="entry-desc" class="input" maxlength="200" placeholder="例如：主力模型，先 WorkBuddy 后 Trae">
+      <label class="field-label" style="margin-top:12px">
+        <span class="checkbox-inline"><input type="checkbox" id="entry-sticky"> 会话粘性</span>
+      </label>
+      <div class="user-modal-hint">开启后同一会话固定先用同一个成员（命中上游 prompt cache）；该成员失败时仍会自动回退到其余成员。</div>
+      <button class="btn btn-primary" style="margin-top:14px;width:100%" onclick="Entries.saveCreate()">创建</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block extra_modals %}{% endblock %}
+{% block scripts %}{{ super() }}<script src="/static/entries.js?v={{ static_ver('entries.js') }}"></script>{% endblock %}

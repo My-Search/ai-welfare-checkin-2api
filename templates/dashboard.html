@@ -8,6 +8,7 @@
     <nav class="nav">
       <a href="/dashboard" class="nav-item {% if request.url.path == '/dashboard' %}active{% endif %}">{{ icon('folder') }} 账号管理</a>
       <a href="/proxy-view" class="nav-item {% if request.url.path == '/proxy-view' %}active{% endif %}">{{ icon('server') }} API 反代</a>
+      <a href="/entries-view" class="nav-item {% if request.url.path == '/entries-view' %}active{% endif %}">{{ icon('zap') }} 聚合路由</a>
       <a href="/logs-view" class="nav-item {% if request.url.path == '/logs-view' %}active{% endif %}">{{ icon('list') }} 签到日志</a>
       <a href="/settings-view" class="nav-item {% if request.url.path == '/settings-view' %}active{% endif %}">{{ icon('cog') }} 设置</a>
     </nav>

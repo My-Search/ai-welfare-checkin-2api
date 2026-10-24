@@ -1,0 +1,1242 @@
+/* 聚合路由：入口模型配置（拖拽）+ 反代实时流向可视化。
+ *
+ * 数据来源：
+ *  - GET  /api/entries              入口模型列表 + 可拖拽的模型清单（按平台分组）
+ *  - POST/PATCH/DELETE /api/entries…  入口模型与成员的增删改
+ *  - GET  /api/entries/flow/stream  反代实时流向（SSE）
+ *
+ * 舞台的两种形态（与后端 service.chat_completions 的分支一一对应）：
+ *  - **入口模型常驻泳道**：每个入口模型固定一条泳道。同一入口模型上并发的多个
+ *    请求**聚合到这一条泳道**里展示——泳道上的流动点数量 = 并发数，点速 =
+ *    吞吐（并发越高越快），成员胶囊显示聚合后的状态与成功/失败次数。
+ *    泳道常驻，所以点击泳道即等于选中该入口模型的配置。
+ *  - **直连临时卡片**：客户端直接请求 平台/模型 时，按「平台/模型」聚合出一张
+ *    临时卡片（同一个直连模型的多个并发请求也只占一张），处理完淡出并移除。
+ */
+/** 思考强度档位（与后端 routing.EFFORT_LEVELS 对齐）。 */
+const EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_LABELS = {
+  none: "none（关闭思考）", minimal: "minimal", low: "low", medium: "medium",
+  high: "high", xhigh: "xhigh", max: "max",
+};
+/** 请求点走完单程的时长（毫秒）。去程比回程稍慢，读起来像「发出 → 返回」。 */
+const TOKEN_OUT_MS = 1400;
+const TOKEN_BACK_MS = 1100;
+
+const Entries = {
+  entries: [],
+  sources: [],
+  selectedId: "",
+  _sourcesLoaded: false,
+  _cards: new Map(),          // 直连聚合 key -> { el, flows: Map, timers, linkKey }
+  _lanes: new Map(),          // 入口模型 id -> { flows: Map, doneAt: [], failAt: [], linkKeys }
+  _es: null,
+  _dragMember: "",
+  _dragEntry: "",
+  _dragRef: "",
+  _dragY: null,
+  _scrollRaf: 0,
+  _tokens: new Map(),         // flow id -> 请求点（一条请求一颗点）
+  _tokenRaf: 0,
+
+  // ---------------------------------------------------------------- 数据加载
+  async load(forceSources = false) {
+    try {
+      const res = await api(`/api/entries${forceSources ? "?refresh=1" : ""}`);
+      this.entries = res.entries || [];
+      if (!this._sourcesLoaded || forceSources) {
+        this.sources = res.sources || [];
+        this._sourcesLoaded = true;
+      }
+      if (this.selectedId && !this.entries.some((e) => e.id === this.selectedId)) {
+        this.selectedId = "";
+      }
+      if (!this.selectedId && this.entries.length) this.selectedId = this.entries[0].id;
+      this.renderLanes();
+      this.renderDetail();
+      this.renderPalette();
+    } catch (e) {
+      const el = document.getElementById("entry-detail");
+      if (el) el.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
+    }
+  },
+
+  async reloadSources(btn) {
+    if (btn) btn.disabled = true;
+    const el = document.getElementById("model-palette");
+    if (el) el.innerHTML = `<div class="muted"><span class="spinner spinner-sm"></span> 正在拉取上游模型…</div>`;
+    try { await this.load(true); toast("模型清单已刷新", "ok"); }
+    catch (e) { toast(e.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  },
+  current() {
+    return this.entries.find((e) => e.id === this.selectedId) || null;
+  },
+
+  select(id) {
+    if (this.selectedId === id) return;
+    this.selectedId = id;
+    this.renderLanes();
+    this.renderDetail();
+  },
+
+  // ------------------------------------------------------- 拖拽时自动滚动页面
+  /* 模型清单在页面底部，入口模型在顶部；拖到窗口上下边缘时自动滚动，
+     否则跨屏拖放必须靠人手一边按住一边滚轮，实际不可用。 */
+  startDragScroll() {
+    if (this._scrollRaf) return;
+    const tick = () => {
+      const y = this._dragY;
+      this._scrollRaf = 0;
+      if (y === null || y === undefined) return;
+      const h = window.innerHeight;
+      const edge = Math.min(140, Math.max(70, h * 0.16));
+      let dy = 0;
+      if (y < edge) dy = -Math.ceil((edge - y) / 5) - 3;
+      else if (y > h - edge) dy = Math.ceil((y - (h - edge)) / 5) + 3;
+      if (dy) {
+        window.scrollBy(0, dy);
+        this._scrollRaf = requestAnimationFrame(tick);
+      }
+    };
+    this._scrollRaf = requestAnimationFrame(tick);
+  },
+  /** 右侧清单自身是可滚动的面板：拖拽到面板上下边缘时滚动它，
+      否则长清单里靠下的平台永远拖不到成员列表。 */
+  _scrollPalette(y) {
+    const box = document.querySelector(".rt-config .model-palette");
+    if (!box) return;
+    const rect = box.getBoundingClientRect();
+    if (!box.scrollHeight || box.scrollHeight <= box.clientHeight) return;
+    if (y < rect.top || y > rect.bottom) return;
+    const edge = 60;
+    if (y < rect.top + edge) {
+      box.scrollTop -= Math.ceil((rect.top + edge - y) / 3) + 2;
+    } else if (y > rect.bottom - edge) {
+      box.scrollTop += Math.ceil((y - (rect.bottom - edge)) / 3) + 2;
+    }
+  },
+
+  stopDragScroll() {
+    if (this._scrollRaf) cancelAnimationFrame(this._scrollRaf);
+    this._scrollRaf = 0;
+    this._dragY = null;
+  },
+  bindDragScroll() {
+    if (this._dragBound) return;
+    this._dragBound = true;
+    const track = (ev) => {
+      if (ev.clientY === undefined) return;
+      this._dragY = ev.clientY;
+      this._scrollPalette(ev.clientY);
+      if (!this._scrollRaf) this.startDragScroll();
+    };
+    document.addEventListener("dragover", track, true);
+    document.addEventListener("drag", track, true);
+    document.addEventListener("dragend", () => this.stopDragScroll(), true);
+    document.addEventListener("drop", () => this.stopDragScroll(), true);
+    window.addEventListener("blur", () => this.stopDragScroll());
+  },
+
+  // ======================================================= 聚合：把多条 flow 合成一个视图
+  /* 同一入口模型上的并发请求只画一条泳道，所以先把这些 flow 折叠成：
+     并发数、成功/失败数、吞吐、客户端、成员状态。 */
+  aggregate(flows, fallbackMembers) {
+    const now = Date.now() / 1000;
+    const running = flows.filter((f) => f.state === "running");
+    const done = flows.filter((f) => f.state === "done");
+    const failed = flows.filter((f) => f.state === "failed");
+
+    // 客户端：不同 Key / 会话去重，最多展示两个
+    const clients = [];
+    for (const f of running.concat(done, failed)) {
+      const n = f.key_name || "客户端";
+      if (!clients.includes(n)) clients.push(n);
+    }
+
+    // 成员：按 平台/模型 合并状态。running > ok > failed > idle；
+    // 同一成员在多次请求里的成功/失败次数单独累计，便于看出「谁在扛」。
+    const map = new Map();
+    const order = [];
+    const seen = new Set();
+    const push = (platform, model) => {
+      const key = `${platform}/${model}`;
+      if (!seen.has(key)) { seen.add(key); order.push(key); }
+      if (!map.has(key)) {
+        map.set(key, { platform, model, running: 0, ok: 0, failed: 0,
+                       sticky: 0, fallback: 0 });
+      }
+      return map.get(key);
+    };
+    // 用最近一次 flow 的成员顺序作为展示顺序（它反映当前实际尝试顺序）
+    const latest = running[0] || flows[0] || null;
+    const source = latest && latest.members && latest.members.length
+      ? latest.members : (fallbackMembers || []);
+    for (const m of source) push(m.platform, m.model);
+    for (const f of flows) {
+      (f.members || []).forEach((m) => {
+        const rec = push(m.platform, m.model);
+        if (m.state === "running") rec.running += 1;
+        else if (m.state === "ok") rec.ok += 1;
+        else if (m.state === "failed") rec.failed += 1;
+        if (m.source === "sticky") rec.sticky += 1;
+        if (m.source === "sticky_fallback") rec.fallback += 1;
+      });
+    }
+    const members = order.map((k, i) => {
+      const m = map.get(k);
+      let state = "";
+      if (m.running) state = "running";
+      else if (m.ok) state = "ok";
+      else if (m.failed) state = "failed";
+      return { ...m, state, index: i + 1 };
+    });
+
+    const oldest = running.length
+      ? Math.max(0, now - Math.min(...running.map((f) => f.started || now))) : 0;
+    const accounts = [];
+    for (const f of running) {
+      const a = (f.members || []).find((m) => m.account);
+      if (a && !accounts.includes(a.account)) accounts.push(a.account);
+    }
+    return {
+      running: running.length, done: done.length, failed: failed.length,
+      clients, members, oldest, accounts,
+      state: running.length ? "running"
+        : (failed.length && !done.length ? "failed" : (done.length ? "done" : "idle")),
+      sticky: Boolean((latest && latest.sticky) || (running[0] || {}).sticky),
+    };
+  },
+
+  /** 吞吐：近 20 秒完成的请求折算成「每分钟」。只用于展示节奏，不参与路由。 */
+  rateOf(rec) {
+    if (!rec) return 0;
+    const now = Date.now() / 1000;
+    rec.doneAt = (rec.doneAt || []).filter((t) => now - t <= 30);
+    const recent = rec.doneAt.filter((t) => now - t <= 20).length;
+    return Math.round(recent * 3);           // 20s 窗口 × 3 = 每分钟
+  },
+
+  // --------------------------------------------------------------- 流动连线（点）
+  /* 连线自身的虚线：状态靠 data-state 上色。点不再按并发数复制 ——
+     一条请求只有一颗点，由 paintTokens 沿真实路径移动。 */
+  paintLink(link, { state }) {
+    if (!link) return;
+    link.dataset.key = `0|${state}`;
+    link.dataset.state = state;
+  },
+
+  // ============================================================ 实时流向：入口泳道
+  renderLanes() {
+    const wrap = document.getElementById("rt-lanes");
+    if (!wrap) return;
+    const alive = new Set(this.entries.map((e) => e.id));
+    for (const id of [...this._lanes.keys()]) if (!alive.has(id)) this._lanes.delete(id);
+
+    if (!this.entries.length) {
+      wrap.innerHTML = `<div class="rt-idle muted">还没有入口模型。点右上角「新建入口模型」，再把右侧模型拖进来。</div>`;
+      return;
+    }
+    // 只重建骨架（entries 数量/顺序变化时）；同一入口模型的请求更新只改内容，
+    // 不动 DOM 结构，动画才不会被打断。
+    const want = this.entries.map((e) => e.id).join(",");
+    if (wrap.dataset.layout === want) {
+      this.entries.forEach((e) => this.paintLane(e.id));
+      return;
+    }
+    wrap.dataset.layout = want;
+    wrap.innerHTML = "";
+    for (const e of this.entries) {
+      const lane = document.createElement("div");
+      lane.className = "rt-lane";
+      lane.dataset.entry = e.id;
+      // 泳道同时是入口模型的「配置卡」：可拖动排序、可拖入模型、点击选中
+      lane.draggable = true;
+      lane.innerHTML = `
+        <div class="rt-lane-top">
+          <span class="rt-lane-grip" title="拖动排序">≡</span>
+          <span class="rt-lane-name"></span>
+          <span class="rt-lane-tags"></span>
+          <span class="rt-lane-pills"></span>
+          <span class="rt-lane-state"></span>
+        </div>
+        <div class="rt-lane-body">
+          <div class="rt-node rt-node-src">
+            <b class="rt-src-name"><span class="rt-node-icon">${svgIcon("desktop")}</span><span class="rt-src-text"></span></b>
+            <small class="rt-src-sub"></small>
+          </div>
+          <div class="rt-link rt-link-1"><i class="rt-arrow"></i></div>
+          <div class="rt-node rt-node-entry">
+            <b class="rt-entry-name"><span class="rt-node-icon">${svgIcon("gateway")}</span><span class="rt-entry-text"></span></b>
+            <small class="rt-entry-sub"></small>
+          </div>
+          <div class="rt-link rt-link-2"><i class="rt-arrow"></i></div>
+          <div class="rt-fan">
+            <ol class="rt-branches"></ol>
+          </div>
+          <div class="rt-tokens"></div>
+        </div>`;
+      wrap.appendChild(lane);
+      this.paintLane(e.id);
+    }
+    this.bindLanes();
+  },
+
+  laneRec(id) {
+    let rec = this._lanes.get(id);
+    if (!rec) { rec = { flows: new Map(), doneAt: [], failAt: [] }; this._lanes.set(id, rec); }
+    return rec;
+  },
+
+  paintLane(entryId) {
+    const e = this.entries.find((x) => x.id === entryId);
+    const lane = document.querySelector(`.rt-lane[data-entry="${CSS.escape(entryId)}"]`);
+    if (!e || !lane) return;
+
+    const rec = this.laneRec(entryId);
+    const now = Date.now() / 1000;
+    // 后端会回收被遗弃的活动 flow 且不广播 remove，这里按同一上限自清，
+    // 避免泳道永远停在「处理中」（正常请求最长 600s，不会误伤）。
+    for (const [fid, f] of [...rec.flows.entries()]) {
+      if (f.state === "running" && now - (f.started || now) > 900) rec.flows.delete(fid);
+    }
+    const flows = [...rec.flows.values()];
+    const agg = this.aggregate(flows, e.members.map((m) => ({
+      platform: m.platform, model: m.model, enabled: m.enabled })));
+    // 分支树要能看出「这个成员已停用」，序号也按配置顺序（回退顺序）标，
+    // 而不是按 flow 里「粘性命中者排第一」的尝试顺序。
+    const cfgByKey = new Map(e.members.map((m, i) => [`${m.platform}/${m.model}`, { ...m, pos: i + 1 }]));
+    agg.members.forEach((m) => {
+      const cfg = cfgByKey.get(`${m.platform}/${m.model}`);
+      m.enabled = !cfg || cfg.enabled !== false;
+      if (cfg) m.index = cfg.pos;
+    });
+    const rate = this.rateOf(rec);
+
+    lane.dataset.state = agg.state;
+    lane.classList.toggle("active", e.id === this.selectedId);
+    lane.classList.toggle("off", !e.enabled);
+
+    lane.querySelector(".rt-lane-name").textContent = e.name;
+    // 覆盖了思考强度时把目标档位也标在泳道头，一眼看出「这次不是客户端说了算」
+    const effortBadge = e.effort_mode && e.effort_mode !== "off" && e.reasoning_effort
+      ? `<span class="badge badge-effort" title="${esc(this.effortNote(e.effort_mode, e.reasoning_effort))}">
+           ${esc(e.reasoning_effort === "none" ? "无思考" : e.reasoning_effort)}</span>` : "";
+    lane.querySelector(".rt-lane-tags").innerHTML =
+      `${e.sticky ? `<span class="badge badge-sticky">粘性</span>` : ""}` +
+      effortBadge +
+      `${e.enabled ? "" : `<span class="badge badge-off">已停用</span>`}`;
+
+    // 右侧小药丸只放「进度」类数字（耗时 / 吞吐 / 成败计数），
+    // 「处理中」这种状态交给最右的徽章说，避免同一行重复两遍。
+    const pills = [];
+    if (agg.running && agg.oldest >= 1) {
+      pills.push(`<span class="rt-pill">${agg.oldest.toFixed(agg.oldest < 10 ? 1 : 0)}s</span>`);
+    }
+    if (rate) pills.push(`<span class="rt-pill">${rate}/分</span>`);
+    lane.querySelector(".rt-lane-pills").innerHTML = pills.join("");
+    lane.querySelector(".rt-lane-state").textContent = this.stateLabel(agg, e.id === this.selectedId);
+
+    // 第一段：客户端 → 入口模型
+    lane.querySelector(".rt-src-text").textContent =
+      agg.clients.length ? agg.clients.slice(0, 2).join(" / ") : "等待请求";
+    lane.querySelector(".rt-src-sub").textContent =
+      agg.clients.length
+        ? (agg.clients.length > 2 ? `${agg.clients.length} 个客户端` : "客户端")
+        : (e.description || "暂无请求");
+
+    // 第二段：入口模型自身
+    lane.querySelector(".rt-entry-text").textContent = e.name;
+    lane.querySelector(".rt-entry-sub").textContent =
+      agg.running ? `入口模型 · ${agg.running} 并发`
+        : `入口模型 · ${e.members.length} 个成员`;
+
+    // 连线本身只保留虚线 + 状态配色；流动的点改成「一条请求一个 token」，
+    // 由 paintTokens 沿真实路径从客户端走到成员，请求结束后同一颗点原路回流。
+    this.paintLink(lane.querySelector(".rt-link-1"), { state: agg.state });
+    this.paintLink(lane.querySelector(".rt-link-2"), { state: agg.state });
+
+    this.paintBranches(lane.querySelector(".rt-branches"), agg);
+    this.paintTokens(lane, flows);
+  },
+
+  /** 状态徽章文案：处理中带上并发数，空闲时区分「已选中」与普通空闲。 */
+  stateLabel(agg, selected) {
+    if (agg.state === "running") return agg.running > 1 ? `处理中 ×${agg.running}` : "处理中";
+    if (agg.state === "done") return agg.done > 1 ? `完成 ×${agg.done}` : "完成";
+    if (agg.state === "failed") return agg.failed > 1 ? `失败 ×${agg.failed}` : "失败";
+    return selected ? "已选中" : "空闲";
+  },
+
+  /** 分支树：入口模型向右分叉，每条分支指向一个真实模型（平台/模型）。
+      分支只画虚线和状态配色，点由 paintTokens 统一定位（一条请求一颗点）。
+      节点按成员 key 复用，否则每次 flow 事件都会重建 DOM、动画从头播放。 */
+  paintBranches(list, agg) {
+    if (!list) return;
+    const members = agg.members;
+    if (!members.length) {
+      // 成员被删空时，旧的 branch 行也要一起清掉，否则会留下悬空的分支
+      list.querySelectorAll(".rt-branch").forEach((r) => r.remove());
+      if (!list.querySelector(".rt-lane-empty")) {
+        list.innerHTML = `<li class="rt-lane-empty">还没有成员，把右侧模型拖进来</li>`;
+      }
+      return;
+    }
+    const empty = list.querySelector(".rt-lane-empty");
+    if (empty) empty.remove();
+
+    // 有请求时把活跃成员排前面，让眼睛先看到正在扛流量的那个；
+    // 序号仍用配置顺序（m.index），不随展示顺序变化。
+    const ordered = members.slice().sort((a, b) => {
+      const rank = (m) => (m.running ? 0 : m.ok ? 1 : m.failed ? 2 : 3);
+      return rank(a) - rank(b);
+    });
+    const seen = new Set();
+    let last = null;
+    for (const m of ordered) {
+      const key = `${m.platform}/${m.model}`;
+      seen.add(key);
+      let row = [...list.querySelectorAll(".rt-branch")]
+        .find((r) => r.dataset.key === key);
+      if (!row) {
+        row = document.createElement("li");
+        row.className = "rt-branch";
+        row.dataset.key = key;
+        row.innerHTML = `<span class="rt-branch-link"><i class="rt-arrow"></i></span>
+          <span class="rt-lane-mem"><span class="rt-lane-mem-idx"></span>
+            <span class="rt-mem-icon"></span>
+            <code></code>
+            <span class="rt-mem-counts"></span>
+            <span class="rt-mem-tags"></span>
+          </span>`;
+      }
+      // 保持展示顺序：按 ordered 顺序重新插入（已有的节点只是移动，不重建）
+      const at = last ? last.nextSibling : list.firstChild;
+      if (at !== row) list.insertBefore(row, at);
+      last = row;
+
+      row.dataset.state = m.state || "";
+      const mem = row.querySelector(".rt-lane-mem");
+      mem.dataset.state = m.state || "";
+      mem.classList.toggle("off", !m.enabled);
+      mem.title = `${key}${m.enabled ? "" : " · 已停用"}`;
+      row.querySelector(".rt-lane-mem-idx").textContent = m.index;
+      const icon = row.querySelector(".rt-mem-icon");
+      const iconHtml = platformIcon(m.platform);
+      if (icon.innerHTML !== iconHtml) icon.innerHTML = iconHtml;
+      row.querySelector("code").textContent = m.model || "直连";
+
+      const counts = [];
+      if (m.running) counts.push(`<span class="rt-mem-count run">${m.running}</span>`);
+      if (m.ok) counts.push(`<span class="rt-mem-count ok">${m.ok}</span>`);
+      if (m.failed) counts.push(`<span class="rt-mem-count err">${m.failed}</span>`);
+      row.querySelector(".rt-mem-counts").innerHTML = counts.join("");
+
+      const tags = [];
+      if (m.sticky) tags.push(`<i class="rt-mem-tag sticky">命中</i>`);
+      if (m.fallback) tags.push(`<i class="rt-mem-tag fallback">回退</i>`);
+      if (!m.enabled) tags.push(`<i class="rt-mem-tag off">停用</i>`);
+      row.querySelector(".rt-mem-tags").innerHTML = tags.join("");
+
+      const state = m.running ? "running" : m.ok ? "done" : m.failed ? "failed" : "idle";
+      this.paintLink(row.querySelector(".rt-branch-link"), { state });
+    }
+    for (const row of [...list.querySelectorAll(".rt-branch")]) {
+      if (!seen.has(row.dataset.key)) row.remove();
+    }
+  },
+
+  /* ======================================================================== 请求点
+     一条请求 = 一颗点。点沿真实路径移动：
+       去程（请求）：客户端 → 入口模型 → 命中成员的那条分支；
+       回程（响应）：同一颗点原路从右向左退回客户端，
+                     用颜色区分成功（绿）与失败（红）。
+     位置由元素几何算出来，所以泳道宽窄变化、分支换行都能自动贴合。 */
+  tokenEl(lane, fid) {
+    let box = lane.querySelector(".rt-tokens");
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "rt-tokens";
+      lane.querySelector(".rt-lane-body").appendChild(box);
+    }
+    let el = box.querySelector(`[data-flow="${CSS.escape(fid)}"]`);
+    if (!el) {
+      el = document.createElement("i");
+      el.className = "rt-token";
+      el.dataset.flow = fid;
+      box.appendChild(el);
+    }
+    return el;
+  },
+
+  /** 一条请求当前处在哪个阶段、该接到哪个成员分支上。
+      - out：请求已发出、还没拿到成员（连到入口模型就停一下）
+      - wait：已选中成员，正在等上游（停在分支起点，缓慢呼吸）
+      - back：已拿到响应，原路回流
+  */
+  tokenPhase(f) {
+    const members = f.members || [];
+    const hit = members.find((m) => m.state === "running")
+      || members.find((m) => m.state === "ok")
+      || members.find((m) => m.state === "failed")
+      || null;
+    const reached = members.some((m) => m.state && m.state !== "idle");
+    return { hit, reached };
+  },
+
+  /** 把「客户端 → 入口模型 → 成员」三段几何读出来，坐标相对泳道。 */
+  tokenPath(lane, memberKey) {
+    const base = lane.getBoundingClientRect();
+    // 带宽度：连线段的长度要用它算，缺了会让长度变 NaN、点直接跳到终点
+    const rel = (el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left - base.left, y: r.top - base.top + r.height / 2, w: r.width };
+    };
+    const src = lane.querySelector(".rt-node-src");
+    const link1 = lane.querySelector(".rt-link-1");
+    const entry = lane.querySelector(".rt-node-entry");
+    const fan = lane.querySelector(".rt-fan");
+    if (!src || !link1 || !entry || !fan) return null;
+
+    const sr = rel(src);
+    const lr = rel(link1);
+    const er = rel(entry);
+    // 分支已换行（窄泳道）时，第二段是从入口模型往下再往右
+    const wrapped = fan.getBoundingClientRect().top > entry.getBoundingClientRect().bottom - 4;
+    const branch = memberKey
+      ? [...lane.querySelectorAll(".rt-branch")].find((b) => b.dataset.key === memberKey) : null;
+    const link2 = lane.querySelector(".rt-link-2");
+    const l2 = link2 && link2.offsetParent ? rel(link2) : null;
+    const br = branch ? branch.querySelector(".rt-branch-link") : null;
+    const brr = br ? rel(br) : null;
+
+    return {
+      startX: sr.x + sr.w * 0.5,
+      link1: lr,
+      entryX: er.x,
+      entryY: er.y,
+      wrapped,
+      link2: l2,
+      branch: brr,
+      endX: fan.getBoundingClientRect().right - base.left,
+      // 「分叉口」在整条路径上的进度（入口模型所在处）。
+      // 回退到下一个成员时，点从分叉口重新往下走，而不是从客户端整条重走。
+      forkT: (() => {
+        const x0 = sr.x + sr.w * 0.5;
+        const x1 = brr ? brr.x : fan.getBoundingClientRect().left - base.left;
+        if (x1 <= x0 + 1) return 0;
+        return Math.min(0.95, Math.max(0.02, (er.x + er.w * 0.5 - x0) / (x1 - x0)));
+      })(),
+    };
+  },
+
+  /** 关键帧：把「走完整条路径的进度 t（0→1）」映射成泳道内坐标。
+      未换行时三段在同一行，整条路线就是一条水平线（客户端 → 入口 → 分支）；
+      换行时分支落到下一行，需要先横到竖脊再往下。
+      按各段实际长度加权，点速因此在视觉上是匀速的。 */
+  tokenPoint(path, t, wrapped) {
+    const { startX, entryY, branch } = path;
+    if (!branch) {
+      // 还没有可用的成员分支：只走到入口模型
+      const x = startX + (path.entryX - startX) * Math.min(1, t);
+      return { x, y: entryY };
+    }
+    const segs = wrapped
+      ? [{ x0: startX, y0: entryY, x1: branch.x + branch.w * 0.5, y1: branch.y }]
+      : [{ x0: startX, y0: entryY, x1: branch.x, y1: branch.y }];
+    const total = segs.reduce(
+      (s, g) => s + Math.max(1, Math.hypot(g.x1 - g.x0, g.y1 - g.y0)), 0);
+    let left = Math.min(1, Math.max(0, t)) * total;
+    for (const g of segs) {
+      const len = Math.max(1, Math.hypot(g.x1 - g.x0, g.y1 - g.y0));
+      if (left <= len) {
+        const k = left / len;
+        return { x: g.x0 + (g.x1 - g.x0) * k, y: g.y0 + (g.y1 - g.y0) * k };
+      }
+      left -= len;
+    }
+    const last = segs[segs.length - 1];
+    return { x: last.x1, y: last.y1 };
+  },
+
+  /** 请求点的统一绘制入口：为每条活动请求维护一颗点。
+      动画由 startTokenTick 的 rAF 循环按时间推进（路径依赖真实布局，
+      且分支会换行，CSS keyframes 只能沿直线跑，没法在分叉处拐弯）。 */
+  paintTokens(lane, flows) {
+    const box = lane.querySelector(".rt-tokens");
+    if (!box) return;
+    const alive = new Set();
+    const now = performance.now();
+    for (const f of flows) {
+      alive.add(f.id);
+      const { hit } = this.tokenPhase(f);
+      const key = hit ? `${hit.platform}/${hit.model}` : null;
+      let tok = this._tokens.get(f.id);
+      if (!tok) {
+        tok = { el: this.tokenEl(lane, f.id), phase: "out", t: 0, from: 0,
+                outStart: now, key, lane };
+        this._tokens.set(f.id, tok);
+      }
+      const prevKey = tok.key;
+      tok.key = key;
+      tok.lane = lane;
+
+      if (f.state === "running") {
+        if (tok.phase === "back") {
+          // 同一条请求又回到处理中（回退到下一个成员）：从当前位置重新出发
+          tok.phase = "out";
+          tok.outStart = now - tok.t * TOKEN_OUT_MS;
+        } else if (prevKey && prevKey !== key) {
+          // 换了承接成员（回退）：点已经走到分叉口，从分叉口往下一条分支走，
+          // 而不是从客户端整条重走一遍，否则看起来像一条新请求。
+          tok.t = Math.min(tok.t, this.forkProgress(lane));
+          tok.outStart = now - tok.t * TOKEN_OUT_MS;
+        }
+        tok.el.dataset.phase = "out";
+        tok.el.dataset.state = "out";
+      } else if (tok.phase !== "back") {
+        // 拿到响应：同一颗点从「当时走到哪」原路退回起点
+        tok.phase = "back";
+        tok.backStart = now;
+        tok.backFrom = tok.t;
+        tok.ok = f.state === "done";
+        tok.el.dataset.state = tok.ok ? "return-ok" : "return-err";
+        tok.el.dataset.phase = "back";
+      }
+    }
+    for (const [fid, tok] of [...this._tokens.entries()]) {
+      if (!alive.has(fid) && tok.phase !== "back") {
+        // flow 被后端回收（已经不在列表里）：让这颗点当场原路退回并淡出，
+        // 而不是突然消失。仍留在 _tokens 里，由 advanceTokens 走完回程后移除。
+        tok.phase = "back";
+        tok.backStart = now;
+        tok.backFrom = tok.t;
+        tok.ok = true;
+        tok.el.dataset.state = "return-ok";
+        tok.el.dataset.phase = "back";
+      }
+    }
+    this.startTokenTick();
+  },
+
+  /** 分叉口在整条路径上的进度（0~1）：回退换成员时从这里接着往下走。 */
+  forkProgress(lane) {
+    const path = this.tokenPath(lane, null);
+    return path ? path.forkT : 0;
+  },
+
+  /** 按当前时间推进所有点并落位。抽成独立方法：rAF 循环只负责按时调用它，
+      这样逻辑本身可以脱离动画帧单独验证。返回仍在动的点数。 */
+  advanceTokens(now) {
+    let live = 0;
+    for (const [fid, tok] of this._tokens.entries()) {
+      const lane = tok.lane;
+      if (!lane || !lane.isConnected) { tok.el.remove(); this._tokens.delete(fid); continue; }
+      if (tok.phase === "out") {
+        tok.t = Math.min(1, Math.max(0, (now - tok.outStart) / TOKEN_OUT_MS));
+      } else {
+        const k = Math.min(1, Math.max(0, (now - tok.backStart) / TOKEN_BACK_MS));
+        tok.t = tok.backFrom * (1 - k);
+        if (k >= 1) {
+          tok.el.dataset.phase = "done";
+          tok.el.remove();
+          this._tokens.delete(fid);
+          continue;
+        }
+      }
+      const path = this.tokenPath(lane, tok.key);
+      if (!path) continue;
+      const pos = this.tokenPoint(path, tok.t, path.wrapped);
+      tok.el.style.transform = `translate(${pos.x.toFixed(1)}px, ${pos.y.toFixed(1)}px)`;
+      live += 1;
+    }
+    return live;
+  },
+
+  /** 单独一个 rAF 循环推进所有点，避免每个 SSE 事件都触发重排。 */
+  startTokenTick() {
+    if (this._tokenRaf) return;
+    const tick = () => {
+      this._tokenRaf = 0;
+      if (this.advanceTokens(performance.now())) {
+        this._tokenRaf = requestAnimationFrame(tick);
+      }
+    };
+    this._tokenRaf = requestAnimationFrame(tick);
+  },
+
+  bindLanes() {
+    const wrap = document.getElementById("rt-lanes");
+    if (!wrap) return;
+    wrap.querySelectorAll(".rt-lane").forEach((lane) => {
+      const id = lane.dataset.entry;
+      lane.onclick = () => this.select(id);
+
+      // 拖泳道 = 给入口模型排序；拖模型 chip 进来 = 加成员（两个来源靠
+      // dataTransfer 的前缀区分，与之前入口卡片列表的约定一致）
+      lane.ondragstart = (ev) => {
+        this._dragEntry = id;
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", `entry:${id}`);
+        lane.classList.add("dragging");
+        this.startDragScroll();
+      };
+      lane.ondragend = () => {
+        lane.classList.remove("dragging");
+        this._dragEntry = "";
+        this.stopDragScroll();
+        wrap.querySelectorAll(".drop-into").forEach((l) => l.classList.remove("drop-into"));
+      };
+      lane.ondragover = (ev) => {
+        if (!ev.dataTransfer.types.includes("text/plain")) return;
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = this._dragEntry ? "move" : "copy";
+        lane.classList.add("drop-into");
+      };
+      lane.ondragleave = () => lane.classList.remove("drop-into");
+      lane.ondrop = async (ev) => {
+        ev.preventDefault();
+        lane.classList.remove("drop-into");
+        const ref = ev.dataTransfer.getData("text/plain");
+        if (this._dragEntry) {
+          if (this._dragEntry === id) return;
+          const ids = this.entries.map((e) => e.id).filter((x) => x !== this._dragEntry);
+          const at = ids.indexOf(id);
+          ids.splice(at < 0 ? ids.length : at, 0, this._dragEntry);
+          try {
+            await api("/api/entries/reorder", { method: "POST", body: { ids } });
+            await this.load();
+          } catch (e) { toast(e.message, "err"); }
+          return;
+        }
+        if (ref && !ref.startsWith("entry:") && !ref.startsWith("member:")) {
+          await this.addMembers(id, [ref]);
+        }
+      };
+    });
+  },
+
+  /** 收到一条入口模型 flow：并入对应泳道并重绘（泳道本身不新增、不消失）。 */
+  upsertLaneFlow(f) {
+    if (!f.entry_id) return;
+    const rec = this.laneRec(f.entry_id);
+    rec.flows.set(f.id, f);
+    if (f.state === "done" || f.state === "failed") {
+      // 记录完成时刻：既用于吞吐统计，也决定这条 flow 在泳道里保留多久
+      const at = f.ended || Date.now() / 1000;
+      if (f.state === "done") rec.doneAt.push(at); else rec.failAt.push(at);
+      setTimeout(() => {
+        if (rec.flows.get(f.id) === f) rec.flows.delete(f.id);
+        this.paintLane(f.entry_id);
+      }, 3200);
+    }
+    this.paintLane(f.entry_id);
+  },
+
+  // ============================================================ 实时流向：直连聚合卡片
+  connectFlow() {
+    if (this._es) return;
+    const dot = document.getElementById("rt-live-dot");
+    const es = new EventSource("/api/entries/flow/stream");
+    this._es = es;
+    es.onopen = () => dot && dot.classList.add("on");
+    es.onerror = () => dot && dot.classList.remove("on");
+    es.addEventListener("snapshot", (ev) => {
+      let data = {};
+      try { data = JSON.parse(ev.data); } catch (e) { return; }
+      (data.flows || []).forEach((f) => this.routeFlow(f));
+    });
+    es.addEventListener("flow", (ev) => {
+      let data = {};
+      try { data = JSON.parse(ev.data); } catch (e) { return; }
+      this.routeFlow(data);
+    });
+    es.addEventListener("remove", (ev) => {
+      let data = {};
+      try { data = JSON.parse(ev.data); } catch (e) { return; }
+      this.removeFlow(data.id);
+    });
+  },
+
+  routeFlow(f) {
+    if (!f || !f.id) return;
+    if (f.mode === "entry" && f.entry_id) this.upsertLaneFlow(f);
+    else this.upsertDirect(f);
+  },
+
+  /** 直连聚合 key：同一个「平台/模型」的并发请求合成一张卡片。 */
+  directKey(f) {
+    return `${f.platform || ""}/${f.member_model || f.model || ""}`;
+  },
+
+  upsertDirect(f) {
+    const key = this.directKey(f);
+    let card = this._cards.get(key);
+    if (!card) {
+      const stage = document.getElementById("rt-transient");
+      if (!stage) return;
+      const el = this.buildDirectEl();
+      stage.appendChild(el);
+      card = { el, flows: new Map(), timer: null };
+      this._cards.set(key, card);
+      this.trimDirect();
+    }
+    card.flows.set(f.id, f);
+    if (f.state === "done" || f.state === "failed") {
+      setTimeout(() => {
+        if (card.flows.get(f.id) === f) card.flows.delete(f.id);
+        if (!card.flows.size) this.dropDirect(key);
+        else this.paintDirect(key);
+      }, 2600);
+    }
+    this.paintDirect(key);
+  },
+
+  removeFlow(id) {
+    // 入口泳道里的 flow 被回收：摘掉它（泳道常驻）
+    for (const [eid, rec] of this._lanes.entries()) {
+      if (rec.flows.delete(id)) this.paintLane(eid);
+    }
+    // 直连卡片：摘掉后没有剩余 flow 就移除整张卡
+    for (const [key, card] of this._cards.entries()) {
+      if (card.flows.delete(id)) {
+        if (!card.flows.size) this.dropDirect(key);
+        else this.paintDirect(key);
+      }
+    }
+  },
+
+  trimDirect() {
+    if (this._cards.size <= 4) return;
+    for (const [key, card] of this._cards.entries()) {
+      if (this._cards.size <= 4) break;
+      if (![...card.flows.values()].some((f) => f.state === "running")) this.dropDirect(key);
+    }
+  },
+
+  dropDirect(key) {
+    const card = this._cards.get(key);
+    if (!card) return;
+    this._cards.delete(key);
+    if (card.timer) clearTimeout(card.timer);
+    card.el.classList.add("leaving");
+    setTimeout(() => card.el.remove(), 420);
+  },
+
+  buildDirectEl() {
+    const el = document.createElement("div");
+    el.className = "rt-flow";
+    el.innerHTML = `
+      <div class="rt-node rt-node-src">
+        <b class="rt-src-name"><span class="rt-node-icon">${svgIcon("desktop")}</span><span class="rt-src-text"></span></b>
+        <small class="rt-src-sub"></small>
+      </div>
+      <div class="rt-link rt-link-1"><i class="rt-arrow"></i></div>
+      <div class="rt-node rt-node-entry">
+        <b class="rt-entry-name"><span class="rt-node-icon">${svgIcon("server")}</span><span class="rt-entry-text"></span></b>
+        <small class="rt-entry-sub"></small>
+      </div>
+      <div class="rt-link rt-link-2"><i class="rt-arrow"></i></div>
+      <div class="rt-node rt-node-account">
+        <b class="rt-acct-name"></b>
+        <small class="rt-acct-sub"></small>
+      </div>
+      <div class="rt-flow-side">
+        <span class="rt-lane-pills"></span>
+        <span class="rt-flow-state"></span>
+      </div>`;
+    return el;
+  },
+
+  paintDirect(key) {
+    const card = this._cards.get(key);
+    if (!card) return;
+    const flows = [...card.flows.values()];
+    if (!flows.length) return;
+    const rec = { doneAt: flows.filter((f) => f.state === "done").map((f) => f.ended || 0) };
+    const agg = this.aggregate(flows, []);
+    const rate = this.rateOf(rec);
+    const el = card.el;
+    const latest = flows[flows.length - 1];
+    el.dataset.state = agg.state;
+
+    el.querySelector(".rt-src-text").textContent =
+      agg.clients.length ? agg.clients.slice(0, 2).join(" / ") : "客户端";
+    el.querySelector(".rt-src-sub").textContent =
+      agg.clients.length > 2 ? `${agg.clients.length} 个客户端` : "直连请求";
+    el.querySelector(".rt-entry-text").textContent = key;
+    el.querySelector(".rt-entry-sub").textContent =
+      agg.running > 1 ? `直连模型 · ${agg.running} 并发` : "直连模型";
+
+    const acct = agg.accounts[0]
+      || ((latest.members || [])[0] || {}).account
+      || (agg.state === "failed" ? "无可用账号" : "—");
+    el.querySelector(".rt-acct-name").textContent = acct;
+    el.querySelector(".rt-acct-sub").textContent =
+      agg.running ? (agg.accounts.length > 1 ? `${agg.accounts.length} 个账号在跑` : "账号")
+        : (agg.state === "failed" ? "请求失败" : "已处理");
+
+    const pills = [];
+    if (agg.running && agg.oldest >= 1) {
+      pills.push(`<span class="rt-pill">${agg.oldest.toFixed(agg.oldest < 10 ? 1 : 0)}s</span>`);
+    }
+    if (rate) pills.push(`<span class="rt-pill">${rate}/分</span>`);
+    el.querySelector(".rt-lane-pills").innerHTML = pills.join("");
+    el.querySelector(".rt-flow-state").textContent = this.stateLabel(agg, false);
+
+    this.paintLink(el.querySelector(".rt-link-1"), { state: agg.state });
+    this.paintLink(el.querySelector(".rt-link-2"), { state: agg.state });
+    if (latest.error) el.title = latest.error;
+  },
+
+  // ---------------------------------------------------------------- 详情面板
+  renderDetail() {
+    const el = document.getElementById("entry-detail");
+    if (!el) return;
+    const e = this.current();
+    if (!e) {
+      el.innerHTML = `<div class="muted">选择左侧入口模型查看与编辑成员</div>`;
+      return;
+    }
+    el.innerHTML = `
+      <div class="detail-head">
+        <div class="detail-title">
+          <span class="detail-label">入口模型</span>
+          <input id="entry-edit-name" class="input input-inline" maxlength="64" value="${esc(e.name)}">
+        </div>
+        <div class="detail-actions">
+          <label class="checkbox-inline" title="会话粘性：同一会话优先固定同一成员">
+            <input type="checkbox" id="entry-edit-sticky" ${e.sticky ? "checked" : ""}> 粘性
+          </label>
+          <label class="checkbox-inline" title="停用后该入口模型不再参与路由">
+            <input type="checkbox" id="entry-edit-enabled" ${e.enabled ? "checked" : ""}> 启用
+          </label>
+          <button class="btn btn-ghost btn-sm" onclick="Entries.saveDetail()">保存</button>
+          <button class="btn btn-danger-ghost btn-sm" onclick="Entries.deleteEntry()">删除</button>
+        </div>
+      </div>
+      <input id="entry-edit-desc" class="input" maxlength="200" placeholder="说明（可选）"
+             value="${esc(e.description || "")}" style="margin:8px 0 4px">
+      <div class="detail-meta muted">
+        客户端把 <code>model</code> 填成 <code>${esc(e.name)}</code> 即可路由到这里；
+        成员按顺序回退${e.sticky ? "，粘性开启时会话固定先用命中成员，失败再回退" : ""}。
+      </div>
+      ${this.effortRow(e)}
+      <div class="member-head">
+        <span>成员（按顺序尝试）</span>
+        <span class="muted">拖动手柄调整顺序 · 也可从右侧清单拖入</span>
+      </div>
+      <div id="member-list" class="member-list">
+        ${e.members.length ? e.members.map((m, i) => this.memberRow(e, m, i)).join("")
+          : `<div class="rt-idle muted">还没有成员：从右侧清单把模型拖进来。</div>`}
+      </div>`;
+    this.bindMembers(e);
+    this.bindEffort();
+  },
+
+  /** 模式切到 off 时禁用强度下拉，切回来时恢复（避免把「无意义的强度」
+     当成有效配置提交上去）。 */
+  bindEffort() {
+    const mode = document.getElementById("entry-edit-effort-mode");
+    const level = document.getElementById("entry-edit-effort");
+    if (!mode || !level) return;
+    mode.onchange = () => {
+      level.disabled = mode.value === "off";
+      const note = document.querySelector(".effort-note");
+      if (note) note.textContent = this.effortNote(mode.value, level.value);
+      if (mode.value !== "off" && !level.value) {
+        // 切换到覆盖模式但还没选档位：给个常用默认值，省一次点击
+        level.value = "medium";
+        if (note) note.textContent = this.effortNote(mode.value, level.value);
+      }
+    };
+    level.onchange = () => {
+      const note = document.querySelector(".effort-note");
+      if (note) note.textContent = this.effortNote(mode.value, level.value);
+    };
+  },
+
+  /** 思考强度覆盖：一行两个下拉——「模式」决定是否忽略请求里的强度，
+      「强度」是覆盖后统一使用的档位。模式为 off 时强度不可选。 */
+  effortRow(e) {
+    const mode = e.effort_mode || "off";
+    const level = e.reasoning_effort || "";
+    const off = mode === "off";
+    const modeOpts = [
+      ["off", "不覆盖（跟随请求）"],
+      ["force", "强制覆盖（忽略请求）"],
+      ["fill", "仅补齐（请求没传时才用）"],
+    ].map(([v, label]) =>
+      `<option value="${v}" ${mode === v ? "selected" : ""}>${label}</option>`).join("");
+    const levelOpts = [["", "未配置"]]
+      .concat(EFFORT_LEVELS.map((v) => [v, EFFORT_LABELS[v] || v]))
+      .map(([v, label]) =>
+        `<option value="${esc(v)}" ${level === v ? "selected" : ""}>${esc(label)}</option>`)
+      .join("");
+    return `<div class="effort-row">
+      <span class="effort-label">${svgIcon("zap")} 思考强度</span>
+      <select id="entry-edit-effort-mode" class="input input-select">${modeOpts}</select>
+      <select id="entry-edit-effort" class="input input-select" ${off ? "disabled" : ""}>${levelOpts}</select>
+      <span class="muted effort-note">${this.effortNote(mode, level)}</span>
+    </div>`;
+  },
+
+  effortNote(mode, level) {
+    if (mode === "off") return "请求里的 reasoning_effort 原样透传";
+    if (!level) return "选一个目标强度后才会生效";
+    if (level === "none") return "统一关闭思考，忽略请求传的强度";
+    return mode === "force"
+      ? `统一按 ${level} 处理，忽略请求传的强度`
+      : `请求未指定强度时补 ${level}，显式指定的保留`;
+  },
+
+  memberRow(e, m, index) {
+    return `<div class="member-row ${m.enabled ? "" : "off"}" data-member="${m.id}" draggable="true">
+      <span class="member-grip" title="拖动排序">≡</span>
+      <span class="member-index">${index + 1}</span>
+      ${platformIcon(m.platform)}
+      <span class="tag ${m.platform}">${esc(PLATFORM_LABEL[m.platform] || m.platform)}</span>
+      <code class="member-model">${esc(m.model)}</code>
+      <span class="member-weight" title="权重（粘性哈希 / 轮询加权）">
+        权重 <input class="input input-mini" type="number" min="1" max="1000"
+                    value="${m.weight}" data-weight="${m.id}">
+      </span>
+      <label class="checkbox-inline" title="停用后该成员不参与路由">
+        <input type="checkbox" ${m.enabled ? "checked" : ""} data-member-enabled="${m.id}"> 启用
+      </label>
+      <button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>
+    </div>`;
+  },
+
+  bindMembers(e) {
+    const list = document.getElementById("member-list");
+    if (!list) return;
+    list.querySelectorAll("[data-member]").forEach((row) => {
+      const mid = row.dataset.member;
+      row.ondragstart = (ev) => {
+        this._dragMember = mid;
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", `member:${mid}`);
+        row.classList.add("dragging");
+        this.startDragScroll();
+      };
+      row.ondragend = () => {
+        row.classList.remove("dragging");
+        this._dragMember = "";
+        this.stopDragScroll();
+        list.querySelectorAll(".drop-before,.drop-after").forEach(
+          (r) => r.classList.remove("drop-before", "drop-after"));
+      };
+      row.ondragover = (ev) => {
+        if (!ev.dataTransfer.types.includes("text/plain")) return;
+        ev.preventDefault();
+        const rect = row.getBoundingClientRect();
+        const after = ev.clientY > rect.top + rect.height / 2;
+        row.classList.toggle("drop-before", !after);
+        row.classList.toggle("drop-after", after);
+      };
+      row.ondragleave = () => row.classList.remove("drop-before", "drop-after");
+      row.ondrop = async (ev) => {
+        ev.preventDefault();
+        const after = row.classList.contains("drop-after");
+        row.classList.remove("drop-before", "drop-after");
+        const ref = ev.dataTransfer.getData("text/plain");
+        if (ref.startsWith("member:") && this._dragMember) {
+          await this.reorderMember(e, this._dragMember, mid, after);
+          return;
+        }
+        if (ref && !ref.startsWith("entry:") && !ref.startsWith("member:")) {
+          await this.addMembers(e.id, [ref], { before: mid, after });
+        }
+      };
+    });
+    list.querySelectorAll("[data-member-del]").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await api(`/api/entries/${e.id}/members/${b.dataset.memberDel}`, { method: "DELETE" });
+          toast("已移除成员", "ok");
+          await this.load();
+        } catch (err) { toast(err.message, "err"); }
+      };
+    });
+    list.querySelectorAll("[data-member-enabled]").forEach((c) => {
+      c.onchange = async () => {
+        try {
+          await api(`/api/entries/${e.id}/members/${c.dataset.memberEnabled}`,
+                    { method: "PATCH", body: { enabled: c.checked } });
+          await this.load();
+        } catch (err) { toast(err.message, "err"); }
+      };
+    });
+    list.querySelectorAll("[data-weight]").forEach((inp) => {
+      inp.onchange = async () => {
+        const w = Math.max(1, Math.min(1000, parseInt(inp.value, 10) || 1));
+        inp.value = w;
+        try {
+          await api(`/api/entries/${e.id}/members/${inp.dataset.weight}`,
+                    { method: "PATCH", body: { weight: w } });
+          await this.load();
+        } catch (err) { toast(err.message, "err"); }
+      };
+    });
+  },
+
+  async reorderMember(e, fromId, toId, after) {
+    if (fromId === toId) return;
+    const ids = e.members.map((m) => m.id).filter((x) => x !== fromId);
+    let at = ids.indexOf(toId);
+    if (at < 0) at = ids.length - 1;
+    ids.splice(after ? at + 1 : at, 0, fromId);
+    try {
+      await api(`/api/entries/${e.id}/members/reorder`, { method: "POST", body: { ids } });
+      await this.load();
+    } catch (err) { toast(err.message, "err"); }
+  },
+
+  async addMembers(eid, refs, opts = {}) {
+    try {
+      const res = await api(`/api/entries/${eid}/members`,
+                            { method: "POST", body: { members: refs.map((ref) => ({ ref })) } });
+      if (res.added && res.added.length) toast(`已加入 ${res.added.join("、")}`, "ok");
+      if (res.skipped && res.skipped.length) toast(`已存在，跳过 ${res.skipped.join("、")}`, "warn");
+      this.selectedId = eid;
+      await this.load();
+      if (opts.before || opts.after) {
+        const entry = this.current();
+        const added = entry && entry.members.find((m) => res.added.includes(m.label));
+        if (added) await this.reorderMember(entry, added.id, opts.before, !!opts.after);
+      }
+    } catch (e) { toast(e.message, "err"); }
+  },
+
+  async saveDetail() {
+    const e = this.current();
+    if (!e) return;
+    const name = document.getElementById("entry-edit-name").value.trim();
+    const desc = document.getElementById("entry-edit-desc").value.trim();
+    const sticky = document.getElementById("entry-edit-sticky").checked;
+    const enabled = document.getElementById("entry-edit-enabled").checked;
+    const effortMode = document.getElementById("entry-edit-effort-mode").value;
+    const effort = document.getElementById("entry-edit-effort").value;
+    try {
+      await api(`/api/entries/${e.id}`, {
+        method: "PATCH",
+        body: { name, description: desc, sticky, enabled,
+                effort_mode: effortMode, reasoning_effort: effort } });
+      toast("已保存", "ok");
+      await this.load();
+    } catch (err) { toast(err.message, "err"); }
+  },
+
+  async deleteEntry() {
+    const e = this.current();
+    if (!e) return;
+    if (!confirm(`确定删除入口模型「${e.name}」？使用该模型名的调用将立即失效。`)) return;
+    try {
+      await api(`/api/entries/${e.id}`, { method: "DELETE" });
+      this.selectedId = "";
+      toast("已删除", "ok");
+      await this.load();
+    } catch (err) { toast(err.message, "err"); }
+  },
+
+  // ------------------------------------------------------------ 新建入口模型
+  openCreate() {
+    document.getElementById("entry-name").value = "";
+    document.getElementById("entry-desc").value = "";
+    document.getElementById("entry-sticky").checked = false;
+    document.getElementById("modal-entry").hidden = false;
+  },
+  closeCreate() { document.getElementById("modal-entry").hidden = true; },
+  async saveCreate() {
+    const name = document.getElementById("entry-name").value.trim();
+    if (!name) { toast("请填写对外模型名", "err"); return; }
+    try {
+      const res = await api("/api/entries", {
+        method: "POST",
+        body: { name, description: document.getElementById("entry-desc").value.trim(),
+                sticky: document.getElementById("entry-sticky").checked },
+      });
+      this.selectedId = res.entry.id;
+      this.closeCreate();
+      toast("入口模型已创建", "ok");
+      await this.load();
+    } catch (e) { toast(e.message, "err"); }
+  },
+
+  // ------------------------------------------------------------ 模型清单（拖拽源）
+  /** 与「API 反代」页的可用模型块同款元信息：来源徽章 + 更新时间/失败原因 +
+     该平台可用的前缀别名（调用时 `别名/模型` 等价于 `规范名/模型`）。 */
+  sourceMeta(g) {
+    if (g.source === "dynamic") {
+      return { badge: `<span class="tag ok">实时拉取</span>`,
+               meta: g.fetched_at ? `更新于 ${fmtTime(g.fetched_at)}` : "" };
+    }
+    if (g.source === "builtin") {
+      return { badge: `<span class="tag">内置列表</span>`,
+               meta: "未接入动态清单，模型名透传" };
+    }
+    if (g.source === "static") {
+      return { badge: `<span class="tag fail">拉取失败</span>`,
+               meta: `已回退默认列表${g.error ? " · " + g.error : ""}` };
+    }
+    return { badge: `<span class="tag">默认列表</span>`,
+             meta: "点「刷新模型」获取真实可用模型" };
+  },
+
+  renderPalette() {
+    const el = document.getElementById("model-palette");
+    if (!el) return;
+    if (!this.sources.length) { el.innerHTML = `<div class="muted">暂无模型信息。</div>`; return; }
+    el.innerHTML = this.sources.map((g) => {
+      const { badge, meta } = this.sourceMeta(g);
+      const aliases = (g.aliases || []).map((a) => `<code>${esc(a)}/…</code>`).join("");
+      return `<div class="palette-group">
+        <div class="palette-head">
+          ${platformIcon(g.platform)}
+          <span class="palette-name">${esc(g.label)}</span>
+          ${badge}
+          <span class="muted">${g.models.length} 个</span>
+          ${meta ? `<span class="muted" title="${esc(meta)}">${esc(meta)}</span>` : ""}
+        </div>
+        <div class="palette-chips">
+          ${g.models.map((m) => {
+            // 后端下发的 id 已是「平台/模型」全名（与 /v1/models 一致），
+            // 直接当拖拽 ref 用；不要再拼平台前缀，否则会变成 workbuddy/workbuddy/x。
+            const ref = m.id;
+            const rate = fmtRate(m.rate);
+            const rateHtml = rate ? ` <span class="model-rate">(${esc(rate)})</span>` : "";
+            const name = (m.name && m.name !== m.id)
+              ? ` title="${esc(m.name)}${rate ? " · 消耗倍率 " + esc(rate) : ""}"` : "";
+            return `<span class="model-chip palette-chip" draggable="true"
+                      data-ref="${esc(ref)}"${name}>${esc(m.id)}${rateHtml}</span>`;
+          }).join("")}
+        </div>
+        ${aliases ? `<div class="palette-alias">别名前缀：${aliases}</div>` : ""}
+      </div>`;
+    }).join("");
+    el.querySelectorAll(".palette-chip").forEach((chip) => {
+      chip.ondragstart = (ev) => {
+        this._dragRef = chip.dataset.ref;
+        ev.dataTransfer.effectAllowed = "copy";
+        ev.dataTransfer.setData("text/plain", chip.dataset.ref);
+        chip.classList.add("dragging");
+        this.startDragScroll();
+      };
+      chip.ondragend = () => {
+        chip.classList.remove("dragging");
+        this._dragRef = "";
+        this.stopDragScroll();
+      };
+      chip.onclick = () => navigator.clipboard.writeText(chip.dataset.ref)
+        .then(() => toast(`已复制 ${chip.dataset.ref}`, "ok")).catch(() => toast("复制失败", "err"));
+    });
+  },
+};
+
+document.addEventListener("DOMContentLoaded", () => {
+  if (location.pathname !== "/entries-view") return;
+  Entries.bindDragScroll();
+  Entries.load();
+  Entries.connectFlow();
+});
