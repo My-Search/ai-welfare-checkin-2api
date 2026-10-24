@@ -27,6 +27,14 @@ const Entries = {
   entries: [],
   sources: [],
   selectedId: "",
+  /** 模型清单显示模式（id / name），与「API 反代」页共用同一偏好键。 */
+  modelMode: (() => {
+    try {
+      return localStorage.getItem(MODEL_MODE_KEY) === "name" ? "name" : "id";
+    } catch (e) {
+      return "id";
+    }
+  })(),
   _sourcesLoaded: false,
   _cards: new Map(),          // 直连聚合 key -> { el, flows: Map, timers, linkKey }
   _lanes: new Map(),          // 入口模型 id -> { flows: Map, doneAt: [], failAt: [], linkKeys }
@@ -1315,8 +1323,7 @@ const Entries = {
   },
 
   // ------------------------------------------------------------ 模型清单（拖拽源）
-  /** 与「API 反代」页的可用模型块同款元信息：来源徽章 + 更新时间/失败原因 +
-     该平台可用的前缀别名（调用时 `别名/模型` 等价于 `规范名/模型`）。 */
+  /** 与「API 反代」页的可用模型块同款元信息：来源徽章 + 更新时间/失败原因。 */
   sourceMeta(g) {
     if (g.source === "dynamic") {
       return { badge: `<span class="tag ok">实时拉取</span>`,
@@ -1340,9 +1347,6 @@ const Entries = {
     if (!this.sources.length) { el.innerHTML = `<div class="muted">暂无模型信息。</div>`; return; }
     el.innerHTML = this.sources.map((g) => {
       const { badge, meta } = this.sourceMeta(g);
-      // 每个模型都标出「换成别名前缀怎么写」，而不是只在分组底部列一次前缀：
-      // 用户拖进来的 ref 是规范名，直接改前缀就能在客户端里用，省一次换算。
-      const aliases = g.aliases || [];
       return `<div class="palette-group">
         <div class="palette-head">
           ${platformIcon(g.platform)}
@@ -1352,33 +1356,56 @@ const Entries = {
           ${meta ? `<span class="muted" title="${esc(meta)}">${esc(meta)}</span>` : ""}
         </div>
         <div class="palette-chips">
-          ${g.models.map((m) => this.paletteChip(m, aliases)).join("")}
+          ${g.models.map((m) => this.paletteChip(m)).join("")}
         </div>
       </div>`;
     }).join("");
+    this.syncModelMode();
     this.bindPalette(el);
   },
 
-  /** 单个模型标签 + 它的别名写法。
-      ref 已是「平台/模型」全名（与 /v1/models 一致），别名只把前缀换掉。 */
-  paletteChip(m, aliases) {
+  /** 与「API 反代」页同源的显示模式：ID = 调用时实际填写的模型名，
+      名称 = 上游官方显示名（缺失或占位为 "-" 时回退 ID）。
+      共用同一个 localStorage 键，两个页面的选择保持一致。 */
+  syncModelMode() {
+    for (const m of ["id", "name"]) {
+      const b = document.getElementById(`entry-model-mode-${m}`);
+      if (!b) continue;
+      const on = this.modelMode === m;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+  },
+
+  setModelMode(mode) {
+    if (mode !== "id" && mode !== "name") return;
+    this.modelMode = mode;
+    try { localStorage.setItem(MODEL_MODE_KEY, mode); } catch (e) { /* 忽略 */ }
+    this.renderPalette();
+  },
+
+  /** 该模型在当前模式下的展示文本：{ text, isName }。
+      isName 用于加等宽/提示区分「这是官方名称，不是可直接填写的 ID」。 */
+  modelLabel(m) {
+    if (this.modelMode !== "name") return { text: m.id, isName: false };
+    const name = String(m.name || "").trim();
+    // 占位名（Trae 的 sagitta/aquila 下发 "-"、空串）没有展示价值，回退 ID
+    if (!name || name === "-") return { text: m.id, isName: false };
+    return { text: name, isName: true };
+  },
+
+  /** 单个模型标签。拖拽/复制始终使用真实 ID，显示文本随模式切换。 */
+  paletteChip(m) {
     const ref = m.id;
     const rate = fmtRate(m.rate);
     const rateHtml = rate ? ` <span class="model-rate">(${esc(rate)})</span>` : "";
-    const slash = ref.indexOf("/");
-    const model = slash > 0 ? ref.slice(slash + 1) : "";
-    const aliasRefs = (model ? aliases : []).map((a) => `${a}/${model}`);
-    const name = (m.name && m.name !== m.id)
-      ? ` title="${esc(m.name)}${rate ? " · 消耗倍率 " + esc(rate) : ""}"` : "";
-    const aliasHtml = aliasRefs.length
-      ? `<span class="palette-aliases">${aliasRefs.map((a) =>
-            `<code title="点击复制 ${esc(a)}" data-alias="${esc(a)}">${esc(a)}</code>`).join("")}</span>`
-      : "";
-    return `<span class="palette-item">
-      <span class="model-chip palette-chip" draggable="true"
-            data-ref="${esc(ref)}"${name}>${esc(ref)}${rateHtml}</span>
-      ${aliasHtml}
-    </span>`;
+    const { text, isName } = this.modelLabel(m);
+    const alt = isName ? `ID：${ref}` : (m.name && m.name !== m.id ? `名称：${m.name}` : "");
+    const title = [alt, rate ? `消耗倍率 ${rate}` : "", "点击复制模型 ID"]
+      .filter(Boolean).join(" · ");
+    return `<span class="model-chip palette-chip${isName ? " is-name" : ""}"
+                  draggable="true" data-ref="${esc(ref)}"
+                  title="${esc(title)}">${esc(text)}${rateHtml}</span>`;
   },
 
   bindPalette(el) {
@@ -1397,15 +1424,6 @@ const Entries = {
       };
       chip.onclick = () => navigator.clipboard.writeText(chip.dataset.ref)
         .then(() => toast(`已复制 ${chip.dataset.ref}`, "ok")).catch(() => toast("复制失败", "err"));
-    });
-    // 别名也能直接点：复制的是带别名前缀的写法
-    el.querySelectorAll("[data-alias]").forEach((code) => {
-      code.onclick = (ev) => {
-        ev.stopPropagation();
-        navigator.clipboard.writeText(code.dataset.alias)
-          .then(() => toast(`已复制 ${code.dataset.alias}`, "ok"))
-          .catch(() => toast("复制失败", "err"));
-      };
     });
   },
 };

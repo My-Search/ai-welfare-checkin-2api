@@ -21,16 +21,6 @@ router = APIRouter(prefix="/api/entries", dependencies=[Depends(require_user)])
 _NAME_MAX = 64
 _STRATEGIES = {routing.STRATEGY_FAILOVER}
 
-# 平台 → 可用的前缀别名（不含规范名本身）。前端在模型清单里提示「也可以用
-# codebuddy/… 这样调用」，与反代页 README 的说明保持一致，避免用户以为只有
-# 规范前缀能填。
-_PLATFORM_ALIASES: dict[str, list[str]] = {}
-for _alias, _canon in catalog.PLATFORM_ALIASES.items():
-    if _alias != _canon:
-        _PLATFORM_ALIASES.setdefault(_canon, []).append(_alias)
-for _canon in _PLATFORM_ALIASES:
-    _PLATFORM_ALIASES[_canon].sort()
-
 
 def _validate_name(name: str, user_id: str, exclude_id: str = "") -> str:
     name = (name or "").strip()
@@ -125,14 +115,13 @@ async def list_entries(refresh: bool = False, user=Depends(require_user)):
         await run_in_threadpool(catalog.refresh_all, uid)
     catalog_groups = await run_in_threadpool(catalog.catalog_snapshot, uid)
     # 与「API 反代」页的可用模型块保持同一套信息：来源徽章（实时拉取/内置/
-    # 拉取失败/默认列表）、更新时间、失败原因、平台可用前缀别名。
+    # 拉取失败/默认列表）、更新时间、失败原因。
     sources = [{
         "platform": g["platform"],
         "label": g["label"],
         "source": g.get("source") or "",
         "fetched_at": g.get("fetched_at"),
         "error": g.get("error") or "",
-        "aliases": _PLATFORM_ALIASES.get(g["platform"], []),
         "models": g["models"],
     } for g in catalog_groups]
     return {"entries": entries, "sources": sources}

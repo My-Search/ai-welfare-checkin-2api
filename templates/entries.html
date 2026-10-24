@@ -40,10 +40,18 @@
   <div class="card rt-card rt-palette-card">
     <div class="rt-head">
       <h3>{{ icon('sparkle') }} 可拖拽的模型配置</h3>
+      <div class="seg-toggle" role="group" aria-label="模型显示方式">
+        <button type="button" class="seg-btn" id="entry-model-mode-id"
+                onclick="Entries.setModelMode('id')"
+                title="显示调用时实际填写的模型 ID">ID</button>
+        <button type="button" class="seg-btn" id="entry-model-mode-name"
+                onclick="Entries.setModelMode('name')"
+                title="显示上游的模型名称（无名称的模型仍显示 ID）">名称</button>
+      </div>
       <button class="btn btn-ghost btn-sm" onclick="Entries.reloadSources(this)">{{ icon('refresh') }} 刷新模型</button>
     </div>
     <p class="muted">
-      把模型标签拖到左侧成员列表即可加入；清单与「API 反代」页同源，标注了来源与可用别名前缀。
+      把模型标签拖到左侧成员列表即可加入；清单与「API 反代」页同源，标注了来源与更新时间。
     </p>
     <div id="model-palette" class="model-palette"><div class="muted">加载中…</div></div>
   </div>
