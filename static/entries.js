@@ -665,6 +665,156 @@ const Entries = {
     this._tokenRaf = requestAnimationFrame(tick);
   },
 
+  // ------------------------------------------------------------ 触摸拖拽（移动端）
+  /* HTML5 的 dragstart/dragover/drop 在触摸屏上根本不触发，所以移动端
+     必须另走一套：长按（或按住 300ms）进入拖拽，之后用 pointermove 跟手，
+     松手时用 elementFromPoint 找落点。桌面端仍走原生 drag，两套并存：
+     原生 drag 只在鼠标按下时启动，触摸不会进到那条路径，不会互相打架。 */
+  bindTouchDrag() {
+    if (this._touchBound) return;
+    this._touchBound = true;
+    const LIFT_MS = 220;       // 按住多久算「抓起」，太短会误伤滚动
+
+    document.addEventListener("pointerdown", (ev) => {
+      if (ev.pointerType === "mouse") return;   // 鼠标走原生 drag
+      const chip = ev.target.closest(".palette-chip");
+      const grip = ev.target.closest(".member-grip, .rt-lane-grip");
+      const lane = ev.target.closest(".rt-lane");
+      const memberRow = ev.target.closest(".member-row");
+      if (!chip && !grip) return;
+      // 抓手必须落在具体的泳道/成员行里，否则不知道拖的是哪一个
+      if (grip && !lane && !memberRow) return;
+
+      const kind = chip ? "ref" : (lane ? "entry" : "member");
+      const ref = chip ? chip.dataset.ref : "";
+      const entryId = lane ? lane.dataset.entry : "";
+      const memberId = memberRow ? memberRow.dataset.member : "";
+      if (kind === "entry" && !entryId) return;
+      if (kind === "member" && !memberId) return;
+
+      let started = false;
+      let ghost = null;
+      const src = chip || grip;
+      const timer = setTimeout(() => {
+        started = true;
+        this._touchDrag = { kind, ref, entryId, memberId };
+        src.classList.add("dragging");
+        ghost = this.buildGhost(chip ? chip.dataset.ref : (lane ? lane.querySelector(".rt-lane-name").textContent : memberRow.querySelector(".member-model").textContent));
+        this.moveGhost(ghost, ev.clientX, ev.clientY);
+        this.highlightDropTarget(ev.clientX, ev.clientY);
+        navigator.vibrate && navigator.vibrate(12);
+      }, LIFT_MS);
+
+      const move = (e) => {
+        if (!started) {
+          // 还没到长按阈值就移动太多 = 用户想滚动页面，取消这次拖拽
+          if (Math.abs(e.clientY - ev.clientY) > 10 || Math.abs(e.clientX - ev.clientX) > 10) {
+            clearTimeout(timer);
+            cleanup();
+          }
+          return;
+        }
+        e.preventDefault();
+        this.moveGhost(ghost, e.clientX, e.clientY);
+        this._dragY = e.clientY;
+        this._scrollPalette(e.clientY);
+        if (!this._scrollRaf) this.startDragScroll();
+        this.highlightDropTarget(e.clientX, e.clientY);
+      };
+      const up = async (e) => {
+        clearTimeout(timer);
+        // 先取出拖拽数据再 cleanup：cleanup 会把 _touchDrag 置空
+        const drag = this._touchDrag;
+        const drop = started ? this.pickDropTarget(e.clientX, e.clientY) : null;
+        cleanup();
+        if (!started || !drag) return;
+        await this.applyDrop(drop, drag);
+      };
+      const cleanup = () => {
+        document.removeEventListener("pointermove", move);
+        document.removeEventListener("pointerup", up);
+        document.removeEventListener("pointercancel", up);
+        if (ghost) { ghost.remove(); ghost = null; }
+        src.classList.remove("dragging");
+        this._touchDrag = null;
+        this.stopDragScroll();
+        document.querySelectorAll(".drop-into,.drop-before,.drop-after").forEach((el) =>
+          el.classList.remove("drop-into", "drop-before", "drop-after"));
+      };
+      document.addEventListener("pointermove", move, { passive: false });
+      document.addEventListener("pointerup", up);
+      document.addEventListener("pointercancel", up);
+    }, { passive: true });
+  },
+
+  /** 跟随手指的小标签，让「抓起了什么」可见。 */
+  buildGhost(text) {
+    const el = document.createElement("div");
+    el.className = "rt-ghost";
+    el.textContent = text || "";
+    document.body.appendChild(el);
+    return el;
+  },
+  moveGhost(ghost, x, y) {
+    if (!ghost) return;
+    ghost.style.transform = `translate(${x + 10}px, ${y - 14}px)`;
+  },
+
+  /** 手指下方最合适的落点：模型清单拖到成员列表/泳道；成员/泳道拖到泳道或成员行。 */
+  pickDropTarget(x, y) {
+    const stack = document.elementsFromPoint(x, y);
+    for (const el of stack) {
+      const memberRow = el.closest(".member-row");
+      if (memberRow) {
+        const rect = memberRow.getBoundingClientRect();
+        return { type: "member-row", el: memberRow, after: y > rect.top + rect.height / 2 };
+      }
+      const lane = el.closest(".rt-lane");
+      if (lane) return { type: "lane", el: lane };
+      const palette = el.closest(".model-palette");
+      if (palette) return { type: "palette", el: palette };
+    }
+    return null;
+  },
+
+  highlightDropTarget(x, y) {
+    const t = this.pickDropTarget(x, y);
+    document.querySelectorAll(".drop-into,.drop-before,.drop-after").forEach((el) =>
+      el.classList.remove("drop-into", "drop-before", "drop-after"));
+    if (!t) return;
+    if (t.type === "member-row") t.el.classList.add(t.after ? "drop-after" : "drop-before");
+    else if (t.type === "lane") t.el.classList.add("drop-into");
+  },
+
+  /** 把一次触摸拖放翻译成与原生 drag 相同的操作。 */
+  async applyDrop(t, drag) {
+    drag = drag || this._touchDrag;
+    if (!t || !drag) return;
+    if (t.type === "lane") {
+      const laneId = t.el.dataset.entry;
+      if (drag.kind === "ref") { await this.addMembers(laneId, [drag.ref]); return; }
+      if (drag.kind === "entry" && drag.entryId !== laneId) {
+        const ids = this.entries.map((e) => e.id).filter((x) => x !== drag.entryId);
+        const at = ids.indexOf(laneId);
+        ids.splice(at < 0 ? ids.length : at, 0, drag.entryId);
+        try {
+          await api("/api/entries/reorder", { method: "POST", body: { ids } });
+          await this.load();
+        } catch (e) { toast(e.message, "err"); }
+      }
+      return;
+    }
+    if (t.type === "member-row") {
+      const e = this.current();
+      if (!e) return;
+      const targetId = t.el.dataset.member;
+      if (drag.kind === "ref") { await this.addMembers(e.id, [drag.ref], { before: targetId, after: t.after }); return; }
+      if (drag.kind === "member" && drag.memberId !== targetId) {
+        await this.reorderMember(e, drag.memberId, targetId, t.after);
+      }
+    }
+  },
+
   bindLanes() {
     const wrap = document.getElementById("rt-lanes");
     if (!wrap) return;
@@ -1190,7 +1340,9 @@ const Entries = {
     if (!this.sources.length) { el.innerHTML = `<div class="muted">暂无模型信息。</div>`; return; }
     el.innerHTML = this.sources.map((g) => {
       const { badge, meta } = this.sourceMeta(g);
-      const aliases = (g.aliases || []).map((a) => `<code>${esc(a)}/…</code>`).join("");
+      // 每个模型都标出「换成别名前缀怎么写」，而不是只在分组底部列一次前缀：
+      // 用户拖进来的 ref 是规范名，直接改前缀就能在客户端里用，省一次换算。
+      const aliases = g.aliases || [];
       return `<div class="palette-group">
         <div class="palette-head">
           ${platformIcon(g.platform)}
@@ -1200,21 +1352,36 @@ const Entries = {
           ${meta ? `<span class="muted" title="${esc(meta)}">${esc(meta)}</span>` : ""}
         </div>
         <div class="palette-chips">
-          ${g.models.map((m) => {
-            // 后端下发的 id 已是「平台/模型」全名（与 /v1/models 一致），
-            // 直接当拖拽 ref 用；不要再拼平台前缀，否则会变成 workbuddy/workbuddy/x。
-            const ref = m.id;
-            const rate = fmtRate(m.rate);
-            const rateHtml = rate ? ` <span class="model-rate">(${esc(rate)})</span>` : "";
-            const name = (m.name && m.name !== m.id)
-              ? ` title="${esc(m.name)}${rate ? " · 消耗倍率 " + esc(rate) : ""}"` : "";
-            return `<span class="model-chip palette-chip" draggable="true"
-                      data-ref="${esc(ref)}"${name}>${esc(m.id)}${rateHtml}</span>`;
-          }).join("")}
+          ${g.models.map((m) => this.paletteChip(m, aliases)).join("")}
         </div>
-        ${aliases ? `<div class="palette-alias">别名前缀：${aliases}</div>` : ""}
       </div>`;
     }).join("");
+    this.bindPalette(el);
+  },
+
+  /** 单个模型标签 + 它的别名写法。
+      ref 已是「平台/模型」全名（与 /v1/models 一致），别名只把前缀换掉。 */
+  paletteChip(m, aliases) {
+    const ref = m.id;
+    const rate = fmtRate(m.rate);
+    const rateHtml = rate ? ` <span class="model-rate">(${esc(rate)})</span>` : "";
+    const slash = ref.indexOf("/");
+    const model = slash > 0 ? ref.slice(slash + 1) : "";
+    const aliasRefs = (model ? aliases : []).map((a) => `${a}/${model}`);
+    const name = (m.name && m.name !== m.id)
+      ? ` title="${esc(m.name)}${rate ? " · 消耗倍率 " + esc(rate) : ""}"` : "";
+    const aliasHtml = aliasRefs.length
+      ? `<span class="palette-aliases">${aliasRefs.map((a) =>
+            `<code title="点击复制 ${esc(a)}" data-alias="${esc(a)}">${esc(a)}</code>`).join("")}</span>`
+      : "";
+    return `<span class="palette-item">
+      <span class="model-chip palette-chip" draggable="true"
+            data-ref="${esc(ref)}"${name}>${esc(ref)}${rateHtml}</span>
+      ${aliasHtml}
+    </span>`;
+  },
+
+  bindPalette(el) {
     el.querySelectorAll(".palette-chip").forEach((chip) => {
       chip.ondragstart = (ev) => {
         this._dragRef = chip.dataset.ref;
@@ -1231,12 +1398,22 @@ const Entries = {
       chip.onclick = () => navigator.clipboard.writeText(chip.dataset.ref)
         .then(() => toast(`已复制 ${chip.dataset.ref}`, "ok")).catch(() => toast("复制失败", "err"));
     });
+    // 别名也能直接点：复制的是带别名前缀的写法
+    el.querySelectorAll("[data-alias]").forEach((code) => {
+      code.onclick = (ev) => {
+        ev.stopPropagation();
+        navigator.clipboard.writeText(code.dataset.alias)
+          .then(() => toast(`已复制 ${code.dataset.alias}`, "ok"))
+          .catch(() => toast("复制失败", "err"));
+      };
+    });
   },
 };
 
 document.addEventListener("DOMContentLoaded", () => {
   if (location.pathname !== "/entries-view") return;
   Entries.bindDragScroll();
+  Entries.bindTouchDrag();
   Entries.load();
   Entries.connectFlow();
 });

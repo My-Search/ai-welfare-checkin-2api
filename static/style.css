@@ -1240,14 +1240,29 @@ img.platform-icon { display: block; object-fit: cover; }
 .palette-head .platform-icon { width: 18px; height: 18px; }
 .palette-head .platform-icon .icon, .palette-head .platform-icon img { width: 18px; height: 18px; }
 .palette-name { font-weight: 600; font-size: 13px; }
-.palette-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.palette-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
+/* 每个模型是一个纵向小单元：上面是规范名（可拖拽），下面是别名写法 */
+.palette-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .palette-chip { cursor: grab; user-select: none; }
 .palette-chip.dragging { opacity: .45; }
-.palette-alias { margin-top: 8px; font-size: 11.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-.palette-alias code {
-  font-family: ui-monospace, Consolas, monospace; font-size: 11px;
-  background: #eef1f7; border-radius: 5px; padding: 1px 5px;
+/* 触摸拖拽：抓手必须自己吃掉手势，否则按住拖动会被浏览器当成页面滚动；
+   跟随手指的幽灵标签固定定位、不接收事件。 */
+.member-grip, .rt-lane-grip, .palette-chip { touch-action: none; }
+.rt-ghost {
+  position: fixed; left: 0; top: 0; z-index: 900; pointer-events: none;
+  max-width: 60vw; padding: 3px 9px; border-radius: 999px;
+  background: var(--primary); color: #fff; font-size: 11.5px;
+  box-shadow: 0 4px 14px rgba(30, 45, 80, .28);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* 别名：比模型名更淡更小，不抢主线；点击即复制该写法 */
+.palette-aliases { display: flex; flex-wrap: wrap; gap: 4px; padding-left: 2px; }
+.palette-aliases code {
+  font-family: ui-monospace, Consolas, monospace; font-size: 10.5px;
+  color: var(--muted); background: #eef1f7; border-radius: 4px; padding: 0 4px;
+  cursor: pointer; white-space: nowrap;
+}
+.palette-aliases code:hover { background: #e3e9f5; color: var(--text); }
 
 /* 泳道窄到 400px 以下（手机）才换行；双列并排时约 435~800px，
    仍然保持单行从左到右，两段连线自己吃掉余量。 */
