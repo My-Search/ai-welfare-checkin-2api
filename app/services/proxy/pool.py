@@ -142,6 +142,14 @@ def _store(channel: str) -> dict:
     return _work_entries if channel == CH_WORK else _entries
 
 
+def _blank_entry() -> dict:
+    """一条「空闲、健康」的状态条目（字段与 ``_entry`` 新建时一致）。"""
+    return {"until": 0.0, "reason": "", "err_count": 0,
+            "in_flight": 0, "last_used": 0.0,
+            "success": 0, "err": 0, "disabled": False, "kind": "",
+            "fail_streak": 0, "epoch": 0}
+
+
 def _entry(aid: str, channel: str = CH_SOLO) -> dict:
     """取（或建）某账号在某通道的状态条目。
 
@@ -152,10 +160,7 @@ def _entry(aid: str, channel: str = CH_SOLO) -> dict:
     store = _store(channel)
     e = store.get(aid)
     if e is None:
-        e = {"until": 0.0, "reason": "", "err_count": 0,
-             "in_flight": 0, "last_used": 0.0,
-             "success": 0, "err": 0, "disabled": False, "kind": "",
-             "fail_streak": 0, "epoch": 0}
+        e = _blank_entry()
         store[aid] = e
     return e
 
@@ -557,22 +562,40 @@ def _fail_cooldown(streak: int) -> float:
 
 
 def _channel_remaining(result, platform: str, channel: str) -> float | None:
-    """从额度结果里取**该通道**的剩余量；无法判定返回 None。
+    """从额度结果里取**该通道**的剩余量；**无法确认该通道存在额度**时返回 None。
 
     Trae 双通道各取各的池（通用 / Work）；其余平台用总量 ``remaining``。
     与 ``balance_for`` 的区别：这里对 ``unlimited`` / 解析失败返回 None
     （「不限量」不等于 0，不能拿它去做「额度耗尽」的判定）。
+
+    ⚠️ Trae 还要看「该池本次是否真的下发了额度包」（``general_parsed`` /
+    ``work_parsed``）：Trae 免费账号只有通用积分包、**从不下发 Work 池**，
+    算出来的 ``work`` 同样是 0，与「Work 池有包、已用尽」数值完全相同。
+    只看数值会把前者判成「Work 通道确凿耗尽」→ 每次额度刷新都冻 work 通道
+    6h，界面显示「权益不足（额度已用尽）」而余额明明还在（用户报障根因）。
+    故该池没有包时返回 None（查不到 = 不参与耗尽判定）。
+
+    ``parsed`` 标记为 None 表示旧格式/非本解析器产出（历史快照）：通用池回退
+    总量 ``remaining``（历史行为），Work 池按「无法确认」处理——保守方向是
+    **不冻结**，宁可多试一次也不误伤有余额的账号。
     """
     if not isinstance(result, dict) or not result.get("ok"):
         return None
     if result.get("expired") or result.get("unlimited"):
         return None
     if platform == "trae":
-        key = "work" if channel == CH_WORK else "general"
-        v = _num(result.get(key))
-        if v is None and channel == CH_SOLO:
+        if channel == CH_WORK:
+            v = _num(result.get("work"))
+            if v is None or result.get("work_parsed") is not True:
+                return None     # 没有 Work 池（或旧格式）：不是「用尽」
+            return max(0.0, v)
+        v = _num(result.get("general"))
+        if v is None:
             v = _num(result.get("remaining"))    # 旧格式快照无 general
-        return None if v is None else max(0.0, v)
+            return None if v is None else max(0.0, v)
+        if result.get("general_parsed") is False:
+            return None         # 本次没有通用池：不是「用尽」
+        return max(0.0, v)
     v = _num(result.get("remaining"))
     return None if v is None else max(0.0, v)
 
@@ -1293,8 +1316,9 @@ def classify(status: int, body: str = "") -> str:
     return ERR_NONE
 
 
-def _state_of(e: dict, now: float) -> dict:
+def _state_of(e: dict, now: float, channel: str = CH_SOLO) -> dict:
     return {
+        "channel": channel,
         "healthy": _healthy(e, now),
         "cooling": e["until"] > now,
         "cooldown_until": e["until"] or None,
@@ -1304,41 +1328,75 @@ def _state_of(e: dict, now: float) -> dict:
     }
 
 
+def _idle_state() -> dict:
+    """无状态条目的账号：空闲可用（字段与 ``_merge_state`` 输出保持一致）。"""
+    return {"healthy": True, "cooling": False, "cooldown_until": None,
+            "reason": "", "disabled": False, "in_flight": 0,
+            "cooling_channels": [], "usable_channels": [], "partial": False}
+
+
 def _merge_state(states: list[dict]) -> dict:
-    """合并多通道状态：disabled / 冷却取更严重者，冷却截止取最晚。"""
+    """合并多通道状态：disabled / 冷却取更严重者，冷却截止取最晚。
+
+    另给出**按通道**的明细（``cooling_channels`` / ``usable_channels`` /
+    ``partial``）：Trae 的 solo 与 work 是两套独立积分池与冷却，一侧冷却时
+    另一侧仍能服务请求。只报「冷却中」会让用户以为账号整体不可用（余额明明
+    还在），故单列「部分通道冷却」这个状态供前端区分文案。
+    """
     current = {"healthy": True, "cooling": False, "cooldown_until": None,
-               "reason": "", "disabled": False, "in_flight": 0}
+               "reason": "", "disabled": False, "in_flight": 0,
+               "cooling_channels": [], "usable_channels": [], "partial": False}
     for st in states:
         current["in_flight"] += st["in_flight"]
         if st["disabled"]:
             current["disabled"] = True
             current["reason"] = current["reason"] or st["reason"]
+            continue        # 登录失效：两通道都不可用，不算「可服务通道」
         if st["cooling"]:
             current["cooling"] = True
             if (current["cooldown_until"] or 0) < (st["cooldown_until"] or 0):
                 current["cooldown_until"] = st["cooldown_until"]
             current["reason"] = current["reason"] or st["reason"]
+            current["cooling_channels"].append(st["channel"])
+        else:
+            current["usable_channels"].append(st["channel"])
     current["healthy"] = not current["disabled"] and not current["cooling"]
     if not current["cooling"]:
         current["cooldown_until"] = None
+    # 部分通道冷却 = 有通道在冷却、但仍有通道可服务（仅 Trae 双池可能出现）
+    current["partial"] = bool(current["cooling_channels"]
+                              and current["usable_channels"])
     return current
 
 
-def account_state(aid: str, now: float | None = None) -> dict:
+def account_state(aid: str, now: float | None = None, platform: str = "") -> dict:
     """单个账号的反代运行态（树视图等使用）；无请求记录的账号返回默认空闲态。
 
-    solo / work 两通道状态合并展示（disabled / 冷却取更严重者）。
+    solo / work 两通道状态合并展示（disabled / 冷却取更严重者），并给出按通道
+    的明细（``cooling_channels`` / ``usable_channels`` / ``partial``）。
+
+    ``platform`` 用于确定**该账号实际有几个通道**：Trae 有 solo + work 两池，
+    其余平台只有 solo。不传时按「已有状态条目的通道」推断（保守、与旧行为一致）；
+    传了 ``trae`` 才会把**尚无状态条目**的 work 通道也算作「可服务」——调度器
+    视缺失条目为健康（``_entry`` 懒建即空闲），状态展示必须同口径，否则会出现
+    「只有一个池枯竭」却被报成整个账号不可用（用户报障的观感问题）。
     """
     now = now if now is not None else time.time()
+    if platform:
+        channels = _CHANNELS if platform == "trae" else (CH_SOLO,)
+    else:
+        channels = _CHANNELS
     with _lock:
         states = []
-        for channel in _CHANNELS:
+        for channel in channels:
             e = _store(channel).get(aid)
-            if e is not None:
-                states.append(_state_of(e, now))
+            if e is None:
+                if not platform:
+                    continue        # 平台未知：不对缺失通道表态
+                e = _blank_entry()  # 缺失条目 = 空闲健康（与 _entry 懒建同口径）
+            states.append(_state_of(e, now, channel))
         if not states:
-            return {"healthy": True, "cooling": False, "cooldown_until": None,
-                    "reason": "", "disabled": False, "in_flight": 0}
+            return _idle_state()
         return _merge_state(states)
 
 
@@ -1349,7 +1407,7 @@ def status(user_id: str) -> list[dict]:
     for a in db.list_accounts(user_id):
         if not a.get("proxy_enabled", 1):
             continue
-        st = account_state(a["id"], now)
+        st = account_state(a["id"], now, a.get("platform") or "")
         st["healthy"] = st["healthy"] and bool(a["enabled"])
         out.append({
             "id": a["id"], "name": a["name"], "platform": a["platform"],

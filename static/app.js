@@ -315,8 +315,19 @@ function fmtRate(rate) {
   return `x${Number(rate).toFixed(2)}`;
 }
 
+/** 反代通道名（与后端 pool.CH_SOLO / CH_WORK 对齐）。 */
+const PROXY_CHANNEL_LABEL = { solo: "通用积分", work: "Work 积分" };
+
+/** 通道数组 → 「通用积分」「Work 积分 · 通用积分」文案。 */
+function proxyChannelsText(list) {
+  const names = (Array.isArray(list) ? list : []).map((c) => PROXY_CHANNEL_LABEL[c] || c);
+  return names.join(" · ");
+}
+
 /** 账号反代运行态（与 API 反代页账号池同源）：
-    cls 同 account-status 配色（ok/fail/warn/off），short 供行内徽章，long 供悬浮与展开面板。 */
+    cls 同 account-status 配色（ok/fail/warn/off），short 供行内徽章，long 供悬浮与展开面板。
+    Trae 双积分池：一侧冷却时另一侧仍可服务（px.partial），此时不能报「账号不可用」
+    ——余额还在却显示「冷却中：额度已用尽」会让用户以为账号废了（真实报障）。 */
 function proxyStateOf(a) {
   const px = a.proxy || {};
   if (!a.enabled) return { cls: "off", short: "已停用", long: "已停用（不参与反代）" };
@@ -324,8 +335,17 @@ function proxyStateOf(a) {
   if (px.disabled) return { cls: "fail", short: "登录失效", long: `登录失效：${px.reason || "凭证无效"}，反代不再调度该账号` };
   if (px.cooling) {
     const left = px.cooldown_until ? fmtDuration(px.cooldown_until - Date.now() / 1000) : "";
+    const cool = proxyChannelsText(px.cooling_channels);
+    const usable = proxyChannelsText(px.usable_channels);
+    if (px.partial) {
+      return { cls: "ok", short: "部分可用",
+               long: `${cool || "部分通道"}冷却中：${px.reason || "未知原因"}`
+                     + `${left ? `，约 ${left} 后自动恢复` : ""}；`
+                     + `${usable || "其余通道"}仍可正常反代` };
+    }
     return { cls: "warn", short: "冷却中",
-             long: `冷却中：${px.reason || "未知原因"}${left ? `，约 ${left} 后自动恢复` : ""}` };
+             long: `冷却中：${px.reason || "未知原因"}${cool ? `（${cool}）` : ""}`
+                   + `${left ? `，约 ${left} 后自动恢复` : ""}` };
   }
   const busy = px.in_flight > 0 ? `，进行中请求 ${px.in_flight}` : "";
   return { cls: "ok", short: "可用", long: `反代可用${busy}` };

@@ -11,6 +11,8 @@
       "used": float,                 # 已用（可为 0 表示未知）
       "general": float | None,       # Trae：通用积分
       "work": float | None,          # Trae：Work 积分
+      "general_parsed": bool|None,   # Trae：本次响应里是否有「通用积分」额度包
+      "work_parsed": bool|None,      # Trae：本次响应里是否有「Work 积分」额度包
       "segments": [ {remaining,total,expires_at,source,kind,package_code} ],
       "membership_expire": float|None,
       "membership_next_billing": float|None,
@@ -121,6 +123,14 @@ def _base_result(**kw) -> dict:
         "ok": True, "expired": False, "unlimited": False,
         "remaining": 0.0, "capacity": 0.0, "used": 0.0,
         "general": None, "work": None,
+        # Trae 双积分池的「结构证据」：本次响应里是否真的下发了该池的额度包。
+        # None = 非 Trae / 旧结果（不表态，由调用方保守处理）。
+        # 为什么必须有：不带 credits_limit 的包会被跳过，于是「Work 池没有包」
+        # 与「Work 池有包但已用尽」算出来都是 work=0，靠数值无法区分。而
+        # Trae 免费账号本来就只有通用积分包、**从不下发 Work 池**——若把
+        # work=0 当成「该通道确凿耗尽」，每次额度刷新都会把 work 通道冻 6h，
+        # 界面就显示「权益不足（额度已用尽）」但余额明明还有（用户报障根因）。
+        "general_parsed": None, "work_parsed": None,
         "segments": [],
         "membership_expire": None, "membership_next_billing": None,
         "reset_at": None, "error": "",
@@ -525,6 +535,9 @@ def parse_trae(payload) -> dict:
 
     now = time.time()
     total = general = work = 0.0
+    # 各池是否**真的**下发了额度包（见 general_parsed 的说明）。只有见到该池的
+    # 包，"剩余 0" 才是「用尽了」而不是「本来就没有这个池」。
+    saw_general = saw_work = False
     used_sum = 0.0
     earliest_expire = None
     membership_expire = None
@@ -560,9 +573,11 @@ def parse_trae(payload) -> dict:
         product_id = _num(base.get("product_id")) or 0
         if int(product_id) == _TRAE_WORK_PRODUCT_ID:
             work += remaining
+            saw_work = True      # 该池确实下发了额度包（0 也是「用尽」而非「没有」）
             kind = "Work"
         else:
             general += remaining
+            saw_general = True
             kind = "通用"
 
         expire = _num(pack.get("expire_time"))
@@ -595,6 +610,7 @@ def parse_trae(payload) -> dict:
     return _base_result(
         remaining=_r2(total), capacity=_r2(total + used_sum), used=_r2(used_sum),
         general=_r2(general), work=_r2(work),
+        general_parsed=saw_general, work_parsed=saw_work,
         segments=segments,
         membership_expire=membership_expire,
         membership_next_billing=membership_next,

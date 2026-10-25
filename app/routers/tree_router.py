@@ -87,7 +87,8 @@ def _account_view(a: dict) -> dict:
         exp = zcode_oauth.jwt_expiry(cred.get("zcodejwttoken") or "")
         view["zcode_jwt_expires_at"] = exp or cred.get("expiresAt") or None
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
-    view["proxy"] = proxy_pool.account_state(a["id"])
+    # 带 platform：Trae 有 solo + work 两池，状态展示需按双通道判定「部分冷却」
+    view["proxy"] = proxy_pool.account_state(a["id"], platform=a["platform"])
     view.update(quota_service.account_quota_view(a))
     return view
 
