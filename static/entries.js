@@ -355,7 +355,12 @@ const Entries = {
     }
     if (rate) pills.push(`<span class="rt-pill">${rate}/分</span>`);
     lane.querySelector(".rt-lane-pills").innerHTML = pills.join("");
-    lane.querySelector(".rt-lane-state").textContent = this.stateLabel(agg, e.id === this.selectedId);
+    // 状态徽章：空闲时「已选中」要能和普通「空闲」区分开，否则两个灰底
+    // 徽章长得一模一样，选中态只能靠边框颜色去猜。
+    const stateEl = lane.querySelector(".rt-lane-state");
+    const selected = e.id === this.selectedId;
+    stateEl.textContent = this.stateLabel(agg, selected);
+    stateEl.classList.toggle("selected", selected && agg.state === "idle");
 
     // 第一段：客户端 → 入口模型
     lane.querySelector(".rt-src-text").textContent =

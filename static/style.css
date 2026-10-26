@@ -907,8 +907,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .rt-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .rt-head h3 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 7px; }
 .rt-head h3 .icon { color: var(--primary); width: 16px; height: 16px; }
-.rt-head-note { flex: 1 1 20em; min-width: 0; }
-/* 配置区：左边编辑成员（主区，随内容伸缩），右边模型清单（拖拽源，固定宽度、
+/* 配置区：左边编辑成员（主区，随内容伸缩），右边模型清单（拖拽源、固定宽度、
    内部滚动）。清单比成员列表长得多，放右侧独立滚动就不会把左边顶得很高。 */
 /* 6:4 分栏（左：成员编辑 / 右：模型清单），minmax 下限保证窄屏下两边都还能用 */
 .rt-config {
@@ -984,6 +983,9 @@ img.platform-icon { display: block; object-fit: cover; }
 .rt-lane[data-state="running"] .rt-lane-state { background: #eef3ff; color: var(--primary); }
 .rt-lane[data-state="done"] .rt-lane-state { background: #e5f7eb; color: var(--ok); }
 .rt-lane[data-state="failed"] .rt-lane-state { background: #fdecec; color: var(--err); }
+/* 空闲且当前选中：实心主色，和旁边泳道的灰色「空闲」一眼分开。
+   只在 idle 时生效——处理中/完成的颜色表达的是这次请求的结果，不该被选中态盖掉。 */
+.rt-lane-state.selected { background: var(--primary); color: #fff; }
 .rt-pill {
   font-size: 11px; line-height: 1.5; padding: 1px 8px; border-radius: 999px;
   background: #f0f2f8; color: var(--muted);

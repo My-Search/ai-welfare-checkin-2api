@@ -72,6 +72,8 @@ const ICONS = {
   sparkle: '<path d="M12 3.5c.7 3.9 2.6 5.8 6.5 6.5-3.9.7-5.8 2.6-6.5 6.5-.7-3.9-2.6-5.8-6.5-6.5 3.9-.7 5.8-2.6 6.5-6.5z"/><path d="M18.5 15.5c.3 1.7 1.1 2.5 2.8 2.8-1.7.3-2.5 1.1-2.8 2.8-.3-1.7-1.1-2.5-2.8-2.8 1.7-.3 2.5-1.1 2.8-2.8z"/>',
   key: '<circle cx="8" cy="15.5" r="4"/><path d="m10.8 12.7 8-8"/><path d="M16.5 7l2.5 2.5M14 9.5l2.5 2.5"/>',
   gift: '<rect x="3.5" y="8.5" width="17" height="12" rx="1.5"/><path d="M3.5 12.5h17M12 8.5V20.5"/><path d="M12 8.5C12 6 10.5 4 8.5 4S6 5.5 6 7s1.5 1.5 3 1.5h3zM12 8.5C12 6 13.5 4 15.5 4S18 5.5 18 7s-1.5 1.5-3 1.5h-3z"/>',
+  // 「?」帮助图标：把解释收进气泡，界面上只留一个图标
+  help: '<circle cx="12" cy="12" r="8.5"/><path d="M9.7 9.4a2.4 2.4 0 0 1 4.6.9c0 1.6-2.3 1.9-2.3 3.4"/><path d="M12 16.6h.01"/>',
   // 流向图的两端：客户端用电脑，入口模型用门（「入口」的具象化）
   desktop: '<rect x="2.5" y="4.5" width="19" height="11.5" rx="1.8"/><path d="M8.5 19.5h7M12 16v3.5"/>',
   gateway: '<path d="M4.5 20.5V9.6c0-1.2.8-1.9 1.7-2.4L12 3.2l5.8 4c.9.5 1.7 1.2 1.7 2.4v10.9"/><path d="M9 20.5v-6h6v6"/>',
@@ -387,7 +389,9 @@ function quotaDetailHtml(a) {
     ${segs ? `<ul class="quota-seg-list">${segs}</ul>` : ""}`;
 }
 
-/* 额度 tooltip：事件委托，position:fixed 跟随鼠标 */
+/* 通用 tooltip（原额度专用，现由 `data-tip` 全站共用）：事件委托，
+   position:fixed 跟随指针。鼠标悬停即显示；触屏没有 hover，改成点按
+   「?」图标就地弹出、点别处收起——否则移动端这些说明根本读不到。 */
 const CreditTooltip = {
   el: null,
   init() {
@@ -397,30 +401,62 @@ const CreditTooltip = {
     this.el.hidden = true;
     document.body.appendChild(this.el);
     document.addEventListener("pointerover", (ev) => {
+      if (ev.pointerType === "touch") return;   // 触屏走下面的点按逻辑
       const target = ev.target.closest?.("[data-tip]");
       if (!target) return;
-      this.el.textContent = target.dataset.tip;
-      this.el.hidden = false;
-      this.move(ev);
+      this.show(target, ev);
     });
     document.addEventListener("pointermove", (ev) => {
-      if (!this.el.hidden) this.move(ev);
+      if (this.el.hidden) return;
+      if (ev.pointerType === "touch") return;
+      this.move(ev.clientX, ev.clientY);
     });
     document.addEventListener("pointerout", (ev) => {
+      if (ev.pointerType === "touch") return;
       if (ev.target.closest?.("[data-tip]")) this.el.hidden = true;
     });
+    // 触屏：点「?」展开 / 再点收起；点空白处收起。
+    // 触屏的 click 没有可靠的 clientX/Y，锚点改用图标自身的位置。
+    document.addEventListener("click", (ev) => {
+      if (ev.pointerType === "mouse" || ev.pointerType === undefined) return;
+      const target = ev.target.closest?.("[data-tip]");
+      if (!target) { this.el.hidden = true; return; }
+      if (!this.el.hidden) { this.el.hidden = true; return; }
+      const r = target.getBoundingClientRect();
+      this.show(target, null, r);
+    });
   },
-  move(ev) {
+  show(target, ev, anchorRect) {
+    const text = target.dataset.tip;
+    if (!text) return;
+    this.el.textContent = text;
+    this.el.hidden = false;
+    const rect = anchorRect || target.getBoundingClientRect();
+    this.move(ev ? ev.clientX : rect.x + rect.width / 2,
+              ev ? ev.clientY : rect.bottom);
+  },
+  /** 把气泡摆到 (x, y) 的右下方；越界时翻到另一侧，并始终留在视口内。 */
+  move(x0, y0) {
     const pad = 14;
     const rect = this.el.getBoundingClientRect();
-    let x = ev.clientX + pad;
-    let y = ev.clientY + pad;
-    if (x + rect.width > window.innerWidth - 8) x = ev.clientX - rect.width - pad;
-    if (y + rect.height > window.innerHeight - 8) y = ev.clientY - rect.height - pad;
-    this.el.style.left = `${Math.max(4, x)}px`;
-    this.el.style.top = `${Math.max(4, y)}px`;
+    let x = x0 + pad;
+    let y = y0 + pad;
+    if (x + rect.width > window.innerWidth - 8) x = x0 - rect.width - pad;
+    if (y + rect.height > window.innerHeight - 8) y = y0 - rect.height - pad;
+    x = Math.min(Math.max(4, x), Math.max(4, window.innerWidth - rect.width - 4));
+    y = Math.min(Math.max(4, y), Math.max(4, window.innerHeight - rect.height - 4));
+    this.el.style.left = `${x}px`;
+    this.el.style.top = `${y}px`;
   },
 };
+
+/** 「?」帮助图标：说明放在气泡里（data-tip），界面只留一个可聚焦的小图标。
+    桌面端悬停看、移动端点按看；title 兜底给读屏和键盘用户。 */
+function helpTip(text, extraCls = "") {
+  return `<span class="help-tip${extraCls ? " " + extraCls : ""}" role="button" tabindex="0"
+                data-tip="${esc(text)}" title="${esc(text)}"
+                aria-label="${esc(text)}">${svgIcon("help")}</span>`;
+}
 
 /* 同步账号签到状态：行内徽章（桌面端显示）+ 展开面板「签到状态」行（移动端收纳处）。
    行内徽章在触屏/窄屏由 CSS 隐藏，避免挤占账号名；状态文案统一走这里更新。 */
@@ -2752,6 +2788,9 @@ const Dashboard = {
 };
 
 document.addEventListener("DOMContentLoaded", () => {
+  // 「?」气泡与额度条共用同一套 tooltip：全站初始化一次，
+  // 否则聚合路由页的说明图标点了没反应。
+  CreditTooltip.init();
   const path = location.pathname;
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
