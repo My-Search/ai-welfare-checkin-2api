@@ -230,7 +230,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .account-proxy.fail { background: #fdecec; color: var(--err); }
 .account-proxy.warn { background: #fdf3e0; color: var(--warn); }
 .account-proxy.off { background: #f0f2f8; color: var(--muted); }
-/* 账号级「先使用我」徽章：与签到/反代状态同排，颜色取品牌蓝以示「调度优先级」 */
+/* 账号级「优先使用该账号」徽章：与签到/反代状态同排，颜色取品牌蓝以示「调度优先级」 */
 .account-first {
   font-size: 11px; border-radius: 10px; padding: 2px 8px; flex-shrink: 0;
   background: #e8effe; color: var(--primary); white-space: nowrap;

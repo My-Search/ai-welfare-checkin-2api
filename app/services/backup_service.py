@@ -164,7 +164,7 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
         "wcLastStatus": acct.get("last_status"),
         "wcLastCredits": acct.get("last_credits"),
         "wcLastCheckinAt": acct.get("last_checkin_at"),
-        # 账号级「先使用我」（9router 会忽略）：往返时保留，别在导出/导入间丢标记
+        # 账号级「优先使用该账号」（9router 会忽略）：往返时保留，别在导出/导入间丢标记
         "wcUseFirst": bool(acct.get("use_first")),
     }
     if platform == "trae":

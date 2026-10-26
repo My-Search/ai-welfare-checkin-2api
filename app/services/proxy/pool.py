@@ -13,7 +13,7 @@
     签名（Qoder `110 Billing daily count exceeded`、ZCode 验证码挑战）属账号侧
     限制而非凭证问题，按各自类别冷却，不硬禁用。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
-- **账号级「先使用我」**（``accounts.use_first``，见 ``_prefer_first``）：勾选后
+- **账号级「优先使用该账号」**（``accounts.use_first``，见 ``_prefer_first``）：勾选后
   该账号在**所属平台内**优先被使用——选号先只在「勾选且可用」的账号里挑，
   勾选账号全部不可用（停用 / 不反代 / 冷却中 / 凭证失效 / 额度**确凿**为 0）
   才回落到未勾选账号，勾选账号恢复可用后自动切回。这是**账号级**而非平台级
@@ -423,7 +423,7 @@ def _candidates(platform: str, user_id: str) -> list[dict]:
 
 
 def _quota_exhausted(account: dict, channel: str) -> bool:
-    """该账号在 ``channel`` 上是否**确凿**已把额度用完（「先使用我」的回落判据）。
+    """该账号在 ``channel`` 上是否**确凿**已把额度用完（「优先使用该账号」的回落判据）。
 
     与 ``note_quota`` 升级长冷却同口径（``_snapshot_zero``）：剩余不超过该平台
     耗尽阈值 + 存在额度结构证据。**查不到额度**（无快照 / ``ok`` 非真 / 登录
@@ -442,7 +442,7 @@ def _quota_exhausted(account: dict, channel: str) -> bool:
 
 def _prefer_first(all_accounts: list[dict], cands: list[dict],
                   check_quota: bool = True) -> list[dict]:
-    """账号级「先使用我」硬分层：返回本轮真正参与评分的候选集。
+    """账号级「优先使用该账号」硬分层：返回本轮真正参与评分的候选集。
 
     语义（按平台独立，且是**账号级**而非平台级）：
 
@@ -527,7 +527,7 @@ def pick(platform: str, session_key: str = "", user_id: str = "",
                 continue
             a["_channel"] = channel
             cands.append(a)
-        # 账号级「先使用我」：只在勾选账号里挑，全不可用才回落（见 _prefer_first）。
+        # 账号级「优先使用该账号」：只在勾选账号里挑，全不可用才回落（见 _prefer_first）。
         # 放在粘性之前——优先账号可用时，已绑定普通账号的会话也要改绑过去，
         # 否则「先用完勾选账号」会被既有粘性绕过。拉清单（ignore_cooldown）不看
         # 额度：不吃额度的请求不该因「快照 0」把一个账号从清单里抹掉。

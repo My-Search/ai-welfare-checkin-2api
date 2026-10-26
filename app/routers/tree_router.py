@@ -63,7 +63,7 @@ def _account_view(a: dict) -> dict:
         "uid": a["uid"],
         "enabled": bool(a["enabled"]),
         "proxy_enabled": bool(a.get("proxy_enabled", 1)),
-        # 账号级「先使用我」：该平台有勾选账号时，反代只在勾选账号里挑，
+        # 账号级「优先使用该账号」：该平台有勾选账号时，反代只在勾选账号里挑，
         # 全不可用才回落（见 proxy_pool._prefer_first）。0/1 转真布尔给前端。
         "use_first": bool(a.get("use_first")),
         "created_at": a["created_at"],

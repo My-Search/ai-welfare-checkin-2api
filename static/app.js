@@ -538,10 +538,10 @@ const Tree = {
     // 反代状态：与 API 反代页账号池同源；桌面端行内显示短徽章，完整原因/剩余时间在悬浮提示与展开面板
     const ps = proxyStateOf(a);
     const psBadge = `<span class="account-proxy ${ps.cls}" title="反代状态：${esc(ps.long)}">${esc(ps.short)}</span>`;
-    // 账号级「先使用我」：该平台优先只用勾选账号，全不可用才回落其它账号。
+    // 账号级「优先使用该账号」：该平台优先只用勾选账号，全不可用才回落其它账号。
     // 只在真正会生效时显示徽章（参与反代），勾着但不反代的状态没有意义。
     const firstBadge = (a.use_first && a.proxy_enabled !== false && a.enabled)
-      ? `<span class="account-first" title="先使用我：本平台优先只调度该账号；它冷却 / 停用 / 额度用尽后才使用其它账号">先用</span>`
+      ? `<span class="account-first" title="优先使用该账号：本平台优先只调度该账号；它冷却 / 停用 / 额度用尽后才使用其它账号">优先</span>`
       : "";
     const toggleIcon = a.enabled ? svgIcon("pause") : svgIcon("power");
     const qs = quotaState(a.quota, a.platform);
@@ -558,7 +558,7 @@ const Tree = {
       : "";
     metaRows.push(`<div class="account-meta-row account-meta-proxy" title="API 反代状态"><span class="account-meta-label">反代状态</span><span class="account-meta-value meta-status ${ps.cls}">${esc(ps.long)}</span>${proxyRestoreBtn}</div>`);
     if (a.use_first) {
-      metaRows.push(`<div class="account-meta-row" title="账号级「先使用我」"><span class="account-meta-label">调度优先级</span><span class="account-meta-value">先使用我（${a.proxy_enabled === false ? "但未参与反代，暂不生效" : "本平台优先用它，不可用时才轮到其它账号"}）</span></div>`);
+      metaRows.push(`<div class="account-meta-row" title="账号级「优先使用该账号」"><span class="account-meta-label">调度优先级</span><span class="account-meta-value">优先使用该账号（${a.proxy_enabled === false ? "但未参与反代，暂不生效" : "本平台优先用它，不可用时才轮到其它账号"}）</span></div>`);
     }
     if (a.uid) {
       metaRows.push(`<div class="account-meta-row account-meta-uid" title="账号 UID"><span class="account-meta-label">UID</span><code>${esc(a.uid)}</code></div>`);
@@ -1570,7 +1570,7 @@ const RenameModal = {
       document.getElementById("rename-proxy").checked = this.proxyEnabled;
       document.getElementById("rename-usefirst").checked =
         !!(this.account && this.account.use_first);
-      // 先使用我不能脱离反代：不参与反代的账号不能勾（避免「勾了却没效果」的困惑）
+      // 该开关不能脱离反代：不参与反代的账号不能勾（避免「勾了却没效果」的困惑）
       document.getElementById("rename-usefirst").disabled = !this.proxyEnabled;
     }
 
