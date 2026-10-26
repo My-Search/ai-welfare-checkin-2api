@@ -13,6 +13,14 @@
     签名（Qoder `110 Billing daily count exceeded`、ZCode 验证码挑战）属账号侧
     限制而非凭证问题，按各自类别冷却，不硬禁用。
 - 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
+- **账号级「先使用我」**（``accounts.use_first``，见 ``_prefer_first``）：勾选后
+  该账号在**所属平台内**优先被使用——选号先只在「勾选且可用」的账号里挑，
+  勾选账号全部不可用（停用 / 不反代 / 冷却中 / 凭证失效 / 额度**确凿**为 0）
+  才回落到未勾选账号，勾选账号恢复可用后自动切回。这是**账号级**而非平台级
+  语义：勾的是「这个账号先用完」，不是「整个平台先用完」。一个平台下没有
+  任何账号勾选时行为与历史完全一致（``_prefer_first`` 原样返回候选集）。
+  多个勾选账号之间沿用下面的评分。分层是**硬过滤**而非评分加分：否则高额度
+  的普通账号会抢走优先账号，「先把勾选账号用完」的目标就废了。
 - **额度刷新后置**（``note_quota``）：每次额度刷新（页面手动/自动、导入补齐、
   失败复检、到期复核内部的刷新）落库后，若检查到**该通道额度确凿为 0** 且平台
   模式**不是「无差别消除」**，直接把该通道推进 ``PLAN_COOLDOWN_LONG``
@@ -414,6 +422,57 @@ def _candidates(platform: str, user_id: str) -> list[dict]:
     return out
 
 
+def _quota_exhausted(account: dict, channel: str) -> bool:
+    """该账号在 ``channel`` 上是否**确凿**已把额度用完（「先使用我」的回落判据）。
+
+    与 ``note_quota`` 升级长冷却同口径（``_snapshot_zero``）：剩余不超过该平台
+    耗尽阈值 + 存在额度结构证据。**查不到额度**（无快照 / ``ok`` 非真 / 登录
+    失效 / 不限量）一律返回 False —— 「不知道」不等于「用完」，优先账号仍应
+    先被尝试（推荐口径：0=不可用，未知=可用）。
+
+    为什么要单独判一次而不是只靠冷却：冷却状态在内存里，**服务重启即全部
+    复位**，而 ``quota_json`` 是落库的。重启后一个已耗尽的优先账号没有冷却
+    记录，只靠冷却会让它再空打一次上游。
+    """
+    q = _quota(account)
+    if q is None:
+        return False
+    return _snapshot_zero(q, account.get("platform") or "", channel)
+
+
+def _prefer_first(all_accounts: list[dict], cands: list[dict],
+                  check_quota: bool = True) -> list[dict]:
+    """账号级「先使用我」硬分层：返回本轮真正参与评分的候选集。
+
+    语义（按平台独立，且是**账号级**而非平台级）：
+
+    1. 该平台**没有任何**账号勾选 ``use_first`` → 原样返回，行为与历史完全一致；
+    2. 有勾选 → 只保留勾选账号；勾选账号全部不可用（已在冷却 / 停用 / 不反代 /
+       凭证失效 / 额度确凿为 0，这些在 ``cands`` 里本就被过滤掉或在这里被滤掉）
+       才回落到其它账号；
+    3. 勾选账号恢复可用后，下一次选号自动切回。
+
+    分层是**硬过滤**而不是评分加分：评分里的额度占比会让高额度普通账号压过
+    优先账号，「先把勾选账号用完」就失效了。
+
+    ``all_accounts`` 用**未过滤**的参与账号（``_candidates`` 结果），这样「勾选
+    账号正在冷却」也算「该平台配置了优先级」，从而仍按两层语义回落；若只看
+    过滤后的候选集，勾选账号冷却时会被误判成「没有勾选」，与普通账号混排。
+
+    额度确凿为 0 的账号两层都剔除（它们已经「用完了」，再选只是空打上游）；
+    但若剔除后一个都不剩，则退回未剔除集合（快照可能过期，上游也许已回充，
+    宁可多试一次也别让平台彻底不可用）。``check_quota=False`` 供模型清单拉取
+    使用——拉清单不吃额度，0 额度账号也该能返回真实模型表。
+    """
+    if not any(a.get("use_first") for a in all_accounts):
+        return cands
+    usable = ([a for a in cands if not _quota_exhausted(a, a["_channel"])]
+              if check_quota else cands)
+    pool_ = usable or cands
+    preferred = [a for a in pool_ if a.get("use_first")]
+    return preferred or pool_
+
+
 def _virtual_pick(platform: str, user_id: str, exclude: set,
                   ignore_cooldown: bool) -> dict | None:
     """无账号平台的「选号」：返回虚拟账号模板（冷却态仍生效）。"""
@@ -455,8 +514,9 @@ def pick(platform: str, session_key: str = "", user_id: str = "",
         return _virtual_pick(platform, user_id, exclude, ignore_cooldown)
     now = time.time()
     with _lock:
+        all_accounts = _candidates(platform, user_id)
         cands = []
-        for a in _candidates(platform, user_id):
+        for a in all_accounts:
             if a["id"] in exclude:
                 continue
             if ignore_cooldown and _disabled_locked(a["id"]):
@@ -467,6 +527,12 @@ def pick(platform: str, session_key: str = "", user_id: str = "",
                 continue
             a["_channel"] = channel
             cands.append(a)
+        # 账号级「先使用我」：只在勾选账号里挑，全不可用才回落（见 _prefer_first）。
+        # 放在粘性之前——优先账号可用时，已绑定普通账号的会话也要改绑过去，
+        # 否则「先用完勾选账号」会被既有粘性绕过。拉清单（ignore_cooldown）不看
+        # 额度：不吃额度的请求不该因「快照 0」把一个账号从清单里抹掉。
+        cands = _prefer_first(all_accounts, cands,
+                              check_quota=not ignore_cooldown)
         if not cands:
             return None
 

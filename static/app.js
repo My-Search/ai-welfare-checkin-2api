@@ -538,6 +538,11 @@ const Tree = {
     // 反代状态：与 API 反代页账号池同源；桌面端行内显示短徽章，完整原因/剩余时间在悬浮提示与展开面板
     const ps = proxyStateOf(a);
     const psBadge = `<span class="account-proxy ${ps.cls}" title="反代状态：${esc(ps.long)}">${esc(ps.short)}</span>`;
+    // 账号级「先使用我」：该平台优先只用勾选账号，全不可用才回落其它账号。
+    // 只在真正会生效时显示徽章（参与反代），勾着但不反代的状态没有意义。
+    const firstBadge = (a.use_first && a.proxy_enabled !== false && a.enabled)
+      ? `<span class="account-first" title="先使用我：本平台优先只调度该账号；它冷却 / 停用 / 额度用尽后才使用其它账号">先用</span>`
+      : "";
     const toggleIcon = a.enabled ? svgIcon("pause") : svgIcon("power");
     const qs = quotaState(a.quota, a.platform);
     const isZcode = a.platform === "zcode";
@@ -552,6 +557,9 @@ const Tree = {
       ? `<button class="icon-btn meta-proxy-reset" title="${pxNow.disabled ? "手动恢复：清除登录失效标记（若凭证仍失效会被再次禁用；建议先重新授权）" : "手动恢复：清除冷却，立即重新参与反代调度"}" data-proxy-reset="${a.id}">${svgIcon("refresh")}</button>`
       : "";
     metaRows.push(`<div class="account-meta-row account-meta-proxy" title="API 反代状态"><span class="account-meta-label">反代状态</span><span class="account-meta-value meta-status ${ps.cls}">${esc(ps.long)}</span>${proxyRestoreBtn}</div>`);
+    if (a.use_first) {
+      metaRows.push(`<div class="account-meta-row" title="账号级「先使用我」"><span class="account-meta-label">调度优先级</span><span class="account-meta-value">先使用我（${a.proxy_enabled === false ? "但未参与反代，暂不生效" : "本平台优先用它，不可用时才轮到其它账号"}）</span></div>`);
+    }
     if (a.uid) {
       metaRows.push(`<div class="account-meta-row account-meta-uid" title="账号 UID"><span class="account-meta-label">UID</span><code>${esc(a.uid)}</code></div>`);
     }
@@ -582,6 +590,7 @@ const Tree = {
           ${a.uid ? `<span class="tree-uid" title="${esc(a.uid)}">${esc(a.uid)}</span>` : ""}
 </span>
         ${stHtml}
+        ${firstBadge}
         ${psBadge}
         <span class="account-quota">
           ${qs.bar}
@@ -1541,6 +1550,7 @@ const RenameModal = {
     this.quotaExpired = false;
     document.getElementById("rename-title").textContent = isAccount ? "账号设置" : "分组设置";
     document.getElementById("rename-proxy-label").hidden = !isAccount;
+    document.getElementById("rename-usefirst-label").hidden = !isAccount;
     // 取当前值
     let currentName = "";
     try {
@@ -1548,17 +1558,21 @@ const RenameModal = {
       const walk = (node) => {
         if (node.id === id) {
           currentName = node.name;
-          if (isAccount) {
-            this.account = node;
-            this.proxyEnabled = node.proxy_enabled !== false;
-          }
+          if (isAccount) this.account = node;
         }
         for (const c of node.children || []) walk(c);
       };
       for (const p of data.platforms) walk(p);
     } catch (e) {}
     document.getElementById("rename-input").value = currentName;
-    if (isAccount) document.getElementById("rename-proxy").checked = this.proxyEnabled !== false;
+    if (isAccount) {
+      this.proxyEnabled = this.account ? this.account.proxy_enabled !== false : true;
+      document.getElementById("rename-proxy").checked = this.proxyEnabled;
+      document.getElementById("rename-usefirst").checked =
+        !!(this.account && this.account.use_first);
+      // 先使用我不能脱离反代：不参与反代的账号不能勾（避免「勾了却没效果」的困惑）
+      document.getElementById("rename-usefirst").disabled = !this.proxyEnabled;
+    }
 
     // 登录失效提示 + 重新授权入口（仅账号，且额度快照标记为失效时展示）
     this.renderReauthEntry();
@@ -1635,7 +1649,10 @@ const RenameModal = {
       if (this.type === "account") {
         await api(`/api/tree/account/${this.id}`, { method: "PATCH", body: {
           name, group_id: target,
-          proxy_enabled: document.getElementById("rename-proxy").checked } });
+          proxy_enabled: document.getElementById("rename-proxy").checked,
+          // 不参与反代时标记无意义，一并关掉，避免「勾着但没效果」的状态残留
+          use_first: document.getElementById("rename-proxy").checked
+            && document.getElementById("rename-usefirst").checked } });
       } else {
         await api(`/api/tree/group/${this.id}`, { method: "PATCH", body: { name, parent_id: target } });
       }

@@ -63,6 +63,9 @@ def _account_view(a: dict) -> dict:
         "uid": a["uid"],
         "enabled": bool(a["enabled"]),
         "proxy_enabled": bool(a.get("proxy_enabled", 1)),
+        # 账号级「先使用我」：该平台有勾选账号时，反代只在勾选账号里挑，
+        # 全不可用才回落（见 proxy_pool._prefer_first）。0/1 转真布尔给前端。
+        "use_first": bool(a.get("use_first")),
         "created_at": a["created_at"],
         "last_checkin_at": a["last_checkin_at"],
         "last_status": a["last_status"],
@@ -236,6 +239,8 @@ async def update_account(aid: str, body: dict, user=Depends(require_user)):
         fields["enabled"] = 1 if body["enabled"] else 0
     if "proxy_enabled" in body:
         fields["proxy_enabled"] = 1 if body["proxy_enabled"] else 0
+    if "use_first" in body:
+        fields["use_first"] = 1 if body["use_first"] else 0
     if "group_id" in body:
         gid = body["group_id"]
         if gid in (None, "") or str(gid).startswith("root:"):

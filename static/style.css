@@ -230,6 +230,16 @@ img.platform-icon { display: block; object-fit: cover; }
 .account-proxy.fail { background: #fdecec; color: var(--err); }
 .account-proxy.warn { background: #fdf3e0; color: var(--warn); }
 .account-proxy.off { background: #f0f2f8; color: var(--muted); }
+/* 账号级「先使用我」徽章：与签到/反代状态同排，颜色取品牌蓝以示「调度优先级」 */
+.account-first {
+  font-size: 11px; border-radius: 10px; padding: 2px 8px; flex-shrink: 0;
+  background: #e8effe; color: var(--primary); white-space: nowrap;
+}
+/* 弹窗里复选框下方的说明行（比 field-label 更轻） */
+.field-hint-inline {
+  display: block; font-size: 11.5px; line-height: 1.5; color: var(--muted);
+  margin-top: 4px;
+}
 .account-credits { font-size: 12px; color: var(--muted); flex-shrink: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dragging { opacity: .4; }
 

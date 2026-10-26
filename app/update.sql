@@ -314,3 +314,15 @@ ALTER TABLE proxy_logs ADD COLUMN member_model TEXT;
 --                fill=仅当请求未指定强度时补上（保留客户端的显式选择）
 ALTER TABLE entry_models ADD COLUMN reasoning_effort TEXT;
 ALTER TABLE entry_models ADD COLUMN effort_mode TEXT NOT NULL DEFAULT 'off';
+
+-- ========================================
+-- VERSION:v1.0.7
+-- 账号级「先使用我」：accounts 加 use_first（0=普通，1=优先）。
+-- 语义是**账号级**、按平台独立生效：某平台内有账号勾选时，反代选号只在
+-- 「勾选且可用」的账号里挑；勾选账号全部不可用（停用 / 不反代 / 冷却中 /
+-- 凭证失效 / 额度确凿为 0）才回落到未勾选账号，恢复可用后自动切回。
+-- 一个平台下没有任何账号勾选时，行为与历史完全一致（纯向后兼容）。
+-- 多个勾选账号之间沿用既有评分（额度占比 / 闲置时间 / 成功率）。
+-- ========================================
+
+ALTER TABLE accounts ADD COLUMN use_first INTEGER NOT NULL DEFAULT 0;

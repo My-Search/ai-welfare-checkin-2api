@@ -164,6 +164,8 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
         "wcLastStatus": acct.get("last_status"),
         "wcLastCredits": acct.get("last_credits"),
         "wcLastCheckinAt": acct.get("last_checkin_at"),
+        # 账号级「先使用我」（9router 会忽略）：往返时保留，别在导出/导入间丢标记
+        "wcUseFirst": bool(acct.get("use_first")),
     }
     if platform == "trae":
         conn["userId"] = cred.get("userId") or uid
@@ -228,6 +230,7 @@ def export_backup(user_id: str) -> dict:
             "uid": a["uid"],
             "enabled": int(a["enabled"]),
             "proxy_enabled": int(a.get("proxy_enabled", 1)),
+            "use_first": int(a.get("use_first") or 0),
             "created_at": a["created_at"],
             "last_checkin_at": a["last_checkin_at"],
             "last_status": a["last_status"],
@@ -374,7 +377,8 @@ class _Importer:
                     group_id: str | None, enabled: bool = True,
                     created_at: float | None = None,
                     source_name: str = "", provider: str = "",
-                    proxy_enabled: bool = True) -> bool:
+                    proxy_enabled: bool = True,
+                    use_first: bool = False) -> bool:
         if uid and (platform, str(uid)) in self.existing:
             self.report.skip(source_name or name, provider, "账号已存在（UID 重复）")
             return False
@@ -393,8 +397,14 @@ class _Importer:
             self.user_id, platform, label, uid or "", credentials, group_id,
             created_at=created_at, enabled=1 if enabled else 0,
         )
+        # 两个开关都只在非默认时落库，减少一次无谓 UPDATE
+        switches = {}
         if not proxy_enabled:
-            db.update_account(aid, self.user_id, proxy_enabled=0)
+            switches["proxy_enabled"] = 0
+        if use_first:
+            switches["use_first"] = 1
+        if switches:
+            db.update_account(aid, self.user_id, **switches)
         if uid:
             self.existing.add((platform, str(uid)))
         self.report.imported += 1
@@ -652,6 +662,7 @@ def _import_native(wc: dict, imp: _Importer) -> None:
             source_name=a.get("name") or "",
             provider=PLATFORM_TO_PROVIDER.get(platform, platform),
             proxy_enabled=bool(a.get("proxy_enabled", 1)),
+            use_first=bool(a.get("use_first") or 0),
         )
 
     sch = (wc.get("settings") or {}).get("schedule")
@@ -696,6 +707,7 @@ def _import_connections(conns: list, imp: _Importer) -> None:
             enabled=bool(conn.get("isActive", True)),
             created_at=_to_epoch(conn.get("createdAt")) or None,
             source_name=name, provider=provider,
+            use_first=bool(conn.get("wcUseFirst") or 0),
         )
 
 
@@ -750,6 +762,7 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
             enabled=bool(cred.get("enabled", 1)),
             source_name=cred.get("name") or uid,
             provider=PLATFORM_TO_PROVIDER.get(platform, platform),
+            use_first=bool(cred.get("use_first") or 0),
         )
 
 
