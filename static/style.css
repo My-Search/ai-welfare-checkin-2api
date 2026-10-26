@@ -1072,6 +1072,19 @@ img.platform-icon { display: block; object-fit: cover; }
    去程蓝色（请求出去），回程绿/红（响应返回，从右往左）。
    位置用 transform 写，不参与重排。 */
 .rt-tokens { position: absolute; inset: 0; pointer-events: none; }
+/* 窄屏堆叠布局的竖干：一条贯穿「客户端 → 入口模型 → 分支」的虚线，
+   位置/长度由 JS 按真实几何写入（paintRail），点顺着它往下走。
+   宽屏仍是横向两段连线，这个元素保持 hidden。 */
+.rt-rail {
+  position: absolute; width: 0; border-left: 1px dashed #d8dfea;
+  display: block;
+}
+.rt-rail[hidden] { display: none; }
+.rt-lane[data-state="running"] .rt-rail { border-left-color: #c3d2f2; }
+.rt-lane[data-state="done"] .rt-rail { border-left-color: #c6e6d2; }
+.rt-lane[data-state="failed"] .rt-rail { border-left-color: #efd0d0; }
+/* 竖干已经覆盖全段，分支树自己的那截竖脊会重复画（虚线错位显脏），堆叠时收起 */
+.rt-lane.stacked .rt-branches::before { display: none; }
 .rt-token {
   position: absolute; left: 0; top: 0; width: 7px; height: 7px;
   margin: -3.5px 0 0 -3.5px; border-radius: 50%;
@@ -1299,3 +1312,23 @@ img.platform-icon { display: block; object-fit: cover; }
   .rt-lane-pills { margin-left: 0; }
   .rt-flow-side { justify-self: start; margin-top: 4px; }
 }
+
+/* 单列堆叠（.stacked 由 entries.js 的 paintRail 按真实几何判定）：
+   「客户端 → 入口模型 → 成员」竖排，横向连线已隐藏，左边补一条竖干把三段
+   串起来，请求点顺着它往下走，到成员那一行再拐进胶囊。没有这条线，点只能
+   斜穿中间的空白区，看起来悬在半空。 */
+.rt-lane.stacked .rt-lane-body { padding-left: 28px; }
+/* 节点与竖干之间的短横线：让「这一行挂在主干上」看得出来，
+   否则竖干只是贴在左侧的一条孤立虚线，点和节点看起来没有关系。
+   接在标题行（b）上而不是整个节点上：节点是「标题 + 副标题」两行，
+   取 50% 会落在两行之间，接不上图标。 */
+.rt-lane.stacked .rt-node b { position: relative; }
+.rt-lane.stacked .rt-node b::before {
+  content: ""; position: absolute; left: -28px; width: 28px; top: 50%;
+  border-top: 1px dashed #d8dfea;
+}
+.rt-lane.stacked[data-state="running"] .rt-node b::before { border-top-color: #c3d2f2; }
+.rt-lane.stacked[data-state="done"] .rt-node b::before { border-top-color: #c6e6d2; }
+.rt-lane.stacked[data-state="failed"] .rt-node b::before { border-top-color: #efd0d0; }
+/* 分支行左移 28px：短横线正好从竖干出发，胶囊仍与上方文字左对齐 */
+.rt-lane.stacked .rt-fan { margin-left: -28px; }

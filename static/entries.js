@@ -144,6 +144,18 @@ const Entries = {
     document.addEventListener("dragend", () => this.stopDragScroll(), true);
     document.addEventListener("drop", () => this.stopDragScroll(), true);
     window.addEventListener("blur", () => this.stopDragScroll());
+    // 换横竖屏 / 拉窗口宽度会改变单行还是堆叠布局：竖干位置、点的路径都依赖
+    // 真实几何，静置时不会再有 SSE 事件来触发重绘，必须自己重算一次。
+    // 用 rAF 合并连续 resize，避免拖动窗口时每帧都重排。
+    let raf = 0;
+    window.addEventListener("resize", () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        for (const e of this.entries) this.paintLane(e.id);
+        this.startTokenTick();
+      });
+    });
   },
 
   // ======================================================= 聚合：把多条 flow 合成一个视图
@@ -282,7 +294,7 @@ const Entries = {
           <div class="rt-fan">
             <ol class="rt-branches"></ol>
           </div>
-          <div class="rt-tokens"></div>
+          <div class="rt-tokens"><i class="rt-rail" hidden></i></div>
         </div>`;
       wrap.appendChild(lane);
       this.paintLane(e.id);
@@ -365,7 +377,48 @@ const Entries = {
     this.paintLink(lane.querySelector(".rt-link-2"), { state: agg.state });
 
     this.paintBranches(lane.querySelector(".rt-branches"), agg);
+    this.paintRail(lane);
     this.paintTokens(lane, flows);
+  },
+
+  /** 窄屏（单列堆叠）时，三段节点竖排，横向连线已被 CSS 隐藏：
+      补一条从客户端中线贯通到最后一条分支中线的竖干，让请求点有「线」可顺。
+      位置按真实几何写入（与 tokenPath 同一坐标系），所以点和线严格重合；
+      宽屏仍是原来的横向虚线，竖干直接收起。 */
+  paintRail(lane) {
+    const rail = lane.querySelector(".rt-rail");
+    if (!rail) return;
+    const box = lane.querySelector(".rt-tokens");
+    const src = lane.querySelector(".rt-node-src");
+    const entry = lane.querySelector(".rt-node-entry");
+    const fan = lane.querySelector(".rt-fan");
+    if (!box || !src || !entry || !fan) { rail.hidden = true; return; }
+
+    // 先判定布局并切换 class，再量几何：.stacked 会改变分支行的左边距，
+    // 若反过来（先量后切）写进去的位置会与随后画点的坐标差 28px。
+    const base = box.getBoundingClientRect();
+    const sr0 = src.getBoundingClientRect();
+    const er0 = entry.getBoundingClientRect();
+    const stacked = er0.top - base.top >= sr0.bottom - base.top - 4;
+    lane.classList.toggle("stacked", stacked);
+    if (!stacked) { rail.hidden = true; return; }
+
+    const rect = (el) => el.getBoundingClientRect();
+    const fr = rect(fan);
+    const rows = [...lane.querySelectorAll(".rt-branch")];
+    const last = rows.length ? rect(rows[rows.length - 1]) : rect(entry);
+    const x = Math.round(fr.left - base.left);
+    // 顶端接「客户端」标题行、底端接最后一条分支行的中线：
+    // 与 tokenPath 的起终点及 CSS 的短横线同高，点和线才严丝合缝。
+    const topRow = rect(src.querySelector("b") || src);
+    const top = topRow.top - base.top + topRow.height / 2;
+    const bottom = last.top - base.top + last.height / 2;
+    rail.hidden = false;
+    // 竖干用 1px 左边框画，视觉中心在 left+0.5；tokenPath 里的 railX 也按
+    // round+0.5 算，两边严格重合（差 0.5px 时点会看起来「贴边」）。
+    rail.style.left = `${x}px`;
+    rail.style.top = `${top}px`;
+    rail.style.height = `${Math.max(1, bottom - top)}px`;
   },
 
   /** 状态徽章文案：处理中带上并发数，空闲时区分「已选中」与普通空闲。 */
@@ -492,79 +545,98 @@ const Entries = {
     return { hit, reached };
   },
 
-  /** 把「客户端 → 入口模型 → 成员」三段几何读出来，坐标相对泳道。 */
+  /** 把「客户端 → 入口模型 → 成员」读成一条真实折线（坐标相对 `.rt-tokens`，
+      也就是泳道的 padding box——点就是画在这个坐标系里的）。
+      宽屏时三段在同一行，路线是「横向 → 竖脊 → 分支横线」；
+      窄屏（单列堆叠）时三段纵向排列，路线是「沿左列主干往下 → 分支横线」。
+      点必须贴着这些虚线走：直接连一条斜线会穿过中间的空白区，看起来悬在半空。 */
   tokenPath(lane, memberKey) {
-    const base = lane.getBoundingClientRect();
-    // 带宽度：连线段的长度要用它算，缺了会让长度变 NaN、点直接跳到终点
+    const box = lane.querySelector(".rt-tokens");
+    const base = (box || lane).getBoundingClientRect();
     const rel = (el) => {
       const r = el.getBoundingClientRect();
-      return { x: r.left - base.left, y: r.top - base.top + r.height / 2, w: r.width };
+      return { x: r.left - base.left, y: r.top - base.top, w: r.width, h: r.height,
+               cy: r.top - base.top + r.height / 2 };
     };
     const src = lane.querySelector(".rt-node-src");
-    const link1 = lane.querySelector(".rt-link-1");
     const entry = lane.querySelector(".rt-node-entry");
     const fan = lane.querySelector(".rt-fan");
-    if (!src || !link1 || !entry || !fan) return null;
+    if (!src || !entry || !fan) return null;
 
     const sr = rel(src);
-    const lr = rel(link1);
     const er = rel(entry);
-    // 分支已换行（窄泳道）时，第二段是从入口模型往下再往右
-    const wrapped = fan.getBoundingClientRect().top > entry.getBoundingClientRect().bottom - 4;
+    const fr = rel(fan);
+    // 单列堆叠（手机/窄屏）：入口模型被排到客户端下面一行，整条流向变成竖的
+    const stacked = er.y >= sr.y + sr.h - 4;
     const branch = memberKey
       ? [...lane.querySelectorAll(".rt-branch")].find((b) => b.dataset.key === memberKey) : null;
-    const link2 = lane.querySelector(".rt-link-2");
-    const l2 = link2 && link2.offsetParent ? rel(link2) : null;
-    const br = branch ? branch.querySelector(".rt-branch-link") : null;
-    const brr = br ? rel(br) : null;
+    const br = branch ? rel(branch.querySelector(".rt-branch-link")) : null;
 
-    return {
-      startX: sr.x + sr.w * 0.5,
-      link1: lr,
-      entryX: er.x,
-      entryY: er.y,
-      wrapped,
-      link2: l2,
-      branch: brr,
-      endX: fan.getBoundingClientRect().right - base.left,
-      // 「分叉口」在整条路径上的进度（入口模型所在处）。
-      // 回退到下一个成员时，点从分叉口重新往下走，而不是从客户端整条重走。
-      forkT: (() => {
-        const x0 = sr.x + sr.w * 0.5;
-        const x1 = brr ? brr.x : fan.getBoundingClientRect().left - base.left;
-        if (x1 <= x0 + 1) return 0;
-        return Math.min(0.95, Math.max(0.02, (er.x + er.w * 0.5 - x0) / (x1 - x0)));
-      })(),
+    // 主干 x：与分支竖脊同列。取整规则必须与 paintRail 相同（都是相对
+    // .rt-tokens 的 left 再 round + 0.5），否则点会与竖干差半个像素。
+    const railX = Math.round(fr.x) + 0.5;
+    const branchY = br ? br.cy : er.cy;
+    const pts = [];
+    const push = (x, y) => {
+      const last = pts[pts.length - 1];
+      if (last && Math.abs(last.x - x) < 0.5 && Math.abs(last.y - y) < 0.5) return;
+      pts.push({ x, y });
     };
+
+    const srcHead = rel(src.querySelector("b") || src);
+    if (stacked) {
+      // 竖干从「客户端」标题行那个接点一路往下（接点就是标题行中线，
+      // 与 CSS 里那条短横线同高），穿过入口模型到命中成员那一行
+      push(railX, srcHead.cy);
+      push(railX, branchY);
+    } else {
+      // 横线从客户端走到入口模型、再到分支竖脊
+      push(sr.x + sr.w * 0.5, sr.cy);
+      push(railX, sr.cy);
+    }
+    if (!branch) {
+      // 还没有可用的成员分支：走到入口模型那一行就停
+      push(stacked ? railX : er.x + er.w * 0.5, er.cy);
+    } else {
+      // 分支不一定与客户端同高（宽屏下分支竖向排列）：先沿竖脊走到那一行，
+      // 再横进胶囊。少了这个拐点，点会从连线末端斜穿到胶囊上。
+      push(railX, branchY);
+      push(br.x + br.w - 6, branchY);
+    }
+
+    // 按各段实际长度累加，点沿折线走时视觉上仍是匀速的
+    const cum = [0];
+    for (let i = 1; i < pts.length; i += 1) {
+      cum.push(cum[i - 1] + Math.max(1, Math.hypot(
+        pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)));
+    }
+    const total = cum[cum.length - 1];
+    // 「分叉口」= 入口模型所在处的进度。回退换成员时点退回这里、再沿新分支
+    // 往下走，而不是从客户端整条重走（那看起来像一条新请求），也不是直接
+    // 跳到新分支那一行（那看起来像瞬移）。
+    const forkLen = stacked
+      ? Math.max(0, er.cy - srcHead.cy)
+      : Math.max(0, er.x + er.w * 0.5 - (sr.x + sr.w * 0.5));
+    return { pts, cum, total,
+             forkT: total > 0 ? Math.min(0.95, forkLen / total) : 0 };
   },
 
-  /** 关键帧：把「走完整条路径的进度 t（0→1）」映射成泳道内坐标。
-      未换行时三段在同一行，整条路线就是一条水平线（客户端 → 入口 → 分支）；
-      换行时分支落到下一行，需要先横到竖脊再往下。
-      按各段实际长度加权，点速因此在视觉上是匀速的。 */
-  tokenPoint(path, t, wrapped) {
-    const { startX, entryY, branch } = path;
-    if (!branch) {
-      // 还没有可用的成员分支：只走到入口模型
-      const x = startX + (path.entryX - startX) * Math.min(1, t);
-      return { x, y: entryY };
-    }
-    const segs = wrapped
-      ? [{ x0: startX, y0: entryY, x1: branch.x + branch.w * 0.5, y1: branch.y }]
-      : [{ x0: startX, y0: entryY, x1: branch.x, y1: branch.y }];
-    const total = segs.reduce(
-      (s, g) => s + Math.max(1, Math.hypot(g.x1 - g.x0, g.y1 - g.y0)), 0);
+  /** 关键帧：把「走完整条折线的进度 t（0→1）」映射成泳道内坐标。 */
+  tokenPoint(path, t) {
+    const { pts, cum, total } = path;
+    if (!pts.length) return { x: 0, y: 0 };
     let left = Math.min(1, Math.max(0, t)) * total;
-    for (const g of segs) {
-      const len = Math.max(1, Math.hypot(g.x1 - g.x0, g.y1 - g.y0));
-      if (left <= len) {
-        const k = left / len;
-        return { x: g.x0 + (g.x1 - g.x0) * k, y: g.y0 + (g.y1 - g.y0) * k };
+    for (let i = 1; i < pts.length; i += 1) {
+      const seg = cum[i] - cum[i - 1];
+      if (left <= seg || i === pts.length - 1) {
+        const k = seg > 0 ? Math.min(1, left / seg) : 1;
+        return { x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * k,
+                 y: pts[i - 1].y + (pts[i].y - pts[i - 1].y) * k };
       }
-      left -= len;
+      left -= seg;
     }
-    const last = segs[segs.length - 1];
-    return { x: last.x1, y: last.y1 };
+    const last = pts[pts.length - 1];
+    return { x: last.x, y: last.y };
   },
 
   /** 请求点的统一绘制入口：为每条活动请求维护一颗点。
@@ -597,7 +669,7 @@ const Entries = {
         } else if (prevKey && prevKey !== key) {
           // 换了承接成员（回退）：点已经走到分叉口，从分叉口往下一条分支走，
           // 而不是从客户端整条重走一遍，否则看起来像一条新请求。
-          tok.t = Math.min(tok.t, this.forkProgress(lane));
+          tok.t = Math.min(tok.t, this.forkProgress(lane, key));
           tok.outStart = now - tok.t * TOKEN_OUT_MS;
         }
         tok.el.dataset.phase = "out";
@@ -627,9 +699,10 @@ const Entries = {
     this.startTokenTick();
   },
 
-  /** 分叉口在整条路径上的进度（0~1）：回退换成员时从这里接着往下走。 */
-  forkProgress(lane) {
-    const path = this.tokenPath(lane, null);
+  /** 分叉口在整条路径上的进度（0~1）：回退换成员时从这里接着往下走。
+      必须用「新成员」的分支几何算，否则拿不到那条分支的位置。 */
+  forkProgress(lane, key) {
+    const path = this.tokenPath(lane, key);
     return path ? path.forkT : 0;
   },
 
@@ -654,7 +727,7 @@ const Entries = {
       }
       const path = this.tokenPath(lane, tok.key);
       if (!path) continue;
-      const pos = this.tokenPoint(path, tok.t, path.wrapped);
+      const pos = this.tokenPoint(path, tok.t);
       tok.el.style.transform = `translate(${pos.x.toFixed(1)}px, ${pos.y.toFixed(1)}px)`;
       live += 1;
     }
