@@ -408,10 +408,10 @@ const Entries = {
     const rows = [...lane.querySelectorAll(".rt-branch")];
     const last = rows.length ? rect(rows[rows.length - 1]) : rect(entry);
     const x = Math.round(fr.left - base.left);
-    // 顶端接「客户端」标题行、底端接最后一条分支行的中线：
-    // 与 tokenPath 的起终点及 CSS 的短横线同高，点和线才严丝合缝。
-    const topRow = rect(src.querySelector("b") || src);
-    const top = topRow.top - base.top + topRow.height / 2;
+    // 顶端接「客户端」图标中心、底端接最后一条分支行中线：与 tokenPath 的
+    // 起终点同高，点和线才严丝合缝（图标坐在干上，所以顶端就是源点）。
+    const topIcon = rect(src.querySelector(".rt-node-icon") || src.querySelector("b") || src);
+    const top = topIcon.top - base.top + topIcon.height / 2;
     const bottom = last.top - base.top + last.height / 2;
     rail.hidden = false;
     // 竖干用 1px 左边框画，视觉中心在 left+0.5；tokenPath 里的 railX 也按
@@ -521,6 +521,9 @@ const Entries = {
       lane.querySelector(".rt-lane-body").appendChild(box);
     }
     let el = box.querySelector(`[data-flow="${CSS.escape(fid)}"]`);
+    // 同一个 flow id 在淡出期间又收到事件：那颗正在淡出的点不能再复用，
+    // 否则新请求会顶着 opacity:0 的旧元素跑（看起来「不显示」）。
+    if (el && el.dataset.phase === "done") { el.remove(); el = null; }
     if (!el) {
       el = document.createElement("i");
       el.className = "rt-token";
@@ -583,25 +586,29 @@ const Entries = {
       pts.push({ x, y });
     };
 
-    const srcHead = rel(src.querySelector("b") || src);
+    // 堆叠布局里两个节点图标就坐在竖干上（CSS 把图标绝对定位到干上），
+    // 所以源点/终点直接用图标中心；宽屏图标仍在文字行内，用节点中线。
+    const srcIcon = rel(src.querySelector(".rt-node-icon") || src);
+    const entryIcon = rel(entry.querySelector(".rt-node-icon") || entry);
     if (stacked) {
-      // 竖干从「客户端」标题行那个接点一路往下（接点就是标题行中线，
-      // 与 CSS 里那条短横线同高），穿过入口模型到命中成员那一行
-      push(railX, srcHead.cy);
-      push(railX, branchY);
+      // 源点就是「客户端」图标本身 → 沿竖干下行。只画竖干、不从图标出发的话，
+      // 点会凭空出现在干上，回程也会走到干顶就消失，而不是拐回客户端图标。
+      push(railX, srcIcon.cy);
     } else {
-      // 横线从客户端走到入口模型、再到分支竖脊
-      push(sr.x + sr.w * 0.5, sr.cy);
+      // 宽屏：三段在同一行，横线从客户端节点左边缘出发，经入口模型到分支竖脊
+      push(sr.x, sr.cy);
       push(railX, sr.cy);
     }
-    if (!branch) {
-      // 还没有可用的成员分支：走到入口模型那一行就停
-      push(stacked ? railX : er.x + er.w * 0.5, er.cy);
-    } else {
-      // 分支不一定与客户端同高（宽屏下分支竖向排列）：先沿竖脊走到那一行，
-      // 再横进胶囊。少了这个拐点，点会从连线末端斜穿到胶囊上。
+    if (branch) {
+      // 走到成员那一行，再横进胶囊。少了这个拐点，点会从连线末端斜穿到胶囊上。
       push(railX, branchY);
       push(br.x + br.w - 6, branchY);
+    } else if (stacked) {
+      // 还没有命中成员（或成员全被禁用）：沿竖干走到入口模型图标就停
+      push(railX, entryIcon.cy);
+    } else {
+      // 宽屏且无成员：停在入口模型节点
+      push(er.x + er.w * 0.5, er.cy);
     }
 
     // 按各段实际长度累加，点沿折线走时视觉上仍是匀速的
@@ -615,8 +622,8 @@ const Entries = {
     // 往下走，而不是从客户端整条重走（那看起来像一条新请求），也不是直接
     // 跳到新分支那一行（那看起来像瞬移）。
     const forkLen = stacked
-      ? Math.max(0, er.cy - srcHead.cy)
-      : Math.max(0, er.x + er.w * 0.5 - (sr.x + sr.w * 0.5));
+      ? Math.max(0, entryIcon.cy - srcIcon.cy)
+      : Math.max(0, er.x + er.w * 0.5 - sr.x);
     return { pts, cum, total,
              forkT: total > 0 ? Math.min(0.95, forkLen / total) : 0 };
   },
@@ -653,6 +660,10 @@ const Entries = {
       const key = hit ? `${hit.platform}/${hit.model}` : null;
       let tok = this._tokens.get(f.id);
       if (!tok) {
+        // 已经结束的请求不再补点。结束的 flow 会在泳道里多留约 3 秒，期间每次
+        // 重绘都会走到这里；若补一颗新点，它会以 t=0 停在源点、随即淡出，
+        // 看起来就像「回程走到源点后凭空冒个点又消失」。
+        if (f.state !== "running") continue;
         tok = { el: this.tokenEl(lane, f.id), phase: "out", t: 0, from: 0,
                 outStart: now, key, lane };
         this._tokens.set(f.id, tok);
@@ -719,8 +730,19 @@ const Entries = {
         const k = Math.min(1, Math.max(0, (now - tok.backStart) / TOKEN_BACK_MS));
         tok.t = tok.backFrom * (1 - k);
         if (k >= 1) {
+          // 回程走完：先落到起点（客户端节点）再淡出，别在离终点还有几像素的
+          // 位置直接 remove —— 那样看起来像「走到半路就消失」。
+          const path = this.tokenPath(lane, tok.key);
+          if (path) {
+            const pos = this.tokenPoint(path, 0);
+            tok.el.style.transform =
+              `translate(${pos.x.toFixed(1)}px, ${pos.y.toFixed(1)}px)`;
+          }
           tok.el.dataset.phase = "done";
-          tok.el.remove();
+          // 交给 CSS 的 opacity 过渡淡出，过一会儿再摘掉节点；
+          // 立即 remove 会让「落位」这一帧根本没机会画出来。
+          const el = tok.el;
+          setTimeout(() => el.remove(), 220);
           this._tokens.delete(fid);
           continue;
         }
@@ -1134,35 +1156,111 @@ const Entries = {
         <div class="detail-title">
           <span class="detail-label">入口模型</span>
           <input id="entry-edit-name" class="input input-inline" maxlength="64" value="${esc(e.name)}">
+          ${helpTip(`客户端把 model 填成「${e.name}」即可路由到这里；填 平台/模型 则直连该平台。`)}
         </div>
         <div class="detail-actions">
-          <label class="checkbox-inline" title="会话粘性：同一会话优先固定同一成员">
-            <input type="checkbox" id="entry-edit-sticky" ${e.sticky ? "checked" : ""}> 粘性
-          </label>
-          <label class="checkbox-inline" title="停用后该入口模型不再参与路由">
-            <input type="checkbox" id="entry-edit-enabled" ${e.enabled ? "checked" : ""}> 启用
-          </label>
+          <span class="toggle-group">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="entry-edit-sticky" ${e.sticky ? "checked" : ""}> 粘性
+            </label>
+            ${helpTip("同一会话优先固定使用命中的成员（便于命中上游 prompt cache）；该成员失败时仍按顺序回退。")}
+          </span>
+          <span class="toggle-group">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="entry-edit-enabled" ${e.enabled ? "checked" : ""}> 启用
+            </label>
+            ${helpTip("停用后该入口模型不再参与路由，使用该模型名的调用会直接失败。")}
+          </span>
           <button class="btn btn-ghost btn-sm" onclick="Entries.saveDetail()">保存</button>
           <button class="btn btn-danger-ghost btn-sm" onclick="Entries.deleteEntry()">删除</button>
         </div>
       </div>
-      <input id="entry-edit-desc" class="input" maxlength="200" placeholder="说明（可选）"
-             value="${esc(e.description || "")}" style="margin:8px 0 4px">
-      <div class="detail-meta muted">
-        客户端把 <code>model</code> 填成 <code>${esc(e.name)}</code> 即可路由到这里；
-        成员按顺序回退${e.sticky ? "，粘性开启时会话固定先用命中成员，失败再回退" : ""}。
-      </div>
+      <input id="entry-edit-desc" class="input entry-desc" maxlength="200" placeholder="说明（可选）"
+             value="${esc(e.description || "")}">
       ${this.effortRow(e)}
       <div class="member-head">
         <span>成员（按顺序尝试）</span>
-        <span class="muted">拖动手柄调整顺序 · 也可从右侧清单拖入</span>
+        <span class="muted rt-drag-hint">拖动手柄调整顺序 · 也可从右侧清单拖入</span>
+        <span class="muted rt-add-hint">用 ↑↓ 调整顺序</span>
       </div>
+      ${this.addMemberBar(e)}
       <div id="member-list" class="member-list">
         ${e.members.length ? e.members.map((m, i) => this.memberRow(e, m, i)).join("")
-          : `<div class="rt-idle muted">还没有成员：从右侧清单把模型拖进来。</div>`}
+          : `<div class="rt-idle muted">还没有成员：从右侧清单拖入，或在上方下拉选择添加。</div>`}
       </div>`;
     this.bindMembers(e);
+    this.bindAddBar(e);
     this.bindEffort();
+  },
+
+  // ------------------------------------------------------- 移动端：下拉添加成员
+  /* 触摸屏上没有可用的拖拽源（右侧清单在移动端不显示），所以移动端改为
+     「平台 → 模型」两级下拉 + 添加按钮。入口模型名与权重等仍照旧编辑。
+     桌面端这块整块隐藏（.rt-add-mobile），拖拽方式保持不变。 */
+  addMemberBar(e) {
+    const groups = (this.sources || []).filter((g) => (g.models || []).length);
+    if (!groups.length) {
+      return `<div class="rt-add-mobile"><span class="muted">模型清单还没加载出来，点「刷新」后再试。</span>
+        <button class="btn btn-ghost btn-sm" onclick="Entries.reloadSources(this)">${svgIcon("refresh")} 刷新</button></div>`;
+    }
+    const pf = this._addPlatform && groups.some((g) => g.platform === this._addPlatform)
+      ? this._addPlatform : groups[0].platform;
+    // 平台一行、模型一行：手机上把两个下拉挤在同一行时，模型名连
+    // 「workbuddy/」都显示不全，等于没得选。
+    return `<div class="rt-add-mobile">
+      <div class="rt-add-row">
+        <select id="entry-add-platform" class="input input-select" aria-label="选择平台">
+          ${groups.map((g) => `<option value="${esc(g.platform)}" ${g.platform === pf ? "selected" : ""}>${esc(g.label)}（${g.models.length}）</option>`).join("")}
+        </select>
+        <button class="btn btn-ghost btn-sm rt-add-refresh" onclick="Entries.reloadSources(this)"
+                title="重新拉取上游模型" aria-label="重新拉取上游模型">${svgIcon("refresh")}</button>
+      </div>
+      <div class="rt-add-row">
+        <select id="entry-add-model" class="input input-select" aria-label="选择模型">
+          ${this.addModelOptions(pf)}
+        </select>
+        <button class="btn btn-primary btn-sm" onclick="Entries.addFromPicker()">${svgIcon("plus")} 添加</button>
+      </div>
+    </div>`;
+  },
+
+  /** 某一平台下可添加的模型选项：已加入的标出来并禁用，避免白点一次。 */
+  addModelOptions(platform) {
+    const e = this.current();
+    const group = (this.sources || []).find((g) => g.platform === platform);
+    const models = (group && group.models) || [];
+    if (!models.length) return `<option value="">该平台暂无模型</option>`;
+    const exist = new Set((e ? e.members : []).map((m) => `${m.platform}/${m.model}`));
+    const opts = models.map((m) => {
+      const { text } = this.modelLabel(m);
+      const rate = fmtRate(m.rate);
+      const added = exist.has(m.id);
+      const label = `${added ? "已添加 · " : ""}${text}${rate ? ` (${rate})` : ""}`;
+      return `<option value="${esc(m.id)}" ${added ? "disabled" : ""}>${esc(label)}</option>`;
+    });
+    // 默认选中第一个还没加入的，省掉「展开再找」这一步
+    const firstFree = models.findIndex((m) => !exist.has(m.id));
+    if (firstFree > 0) opts[firstFree] = opts[firstFree].replace("<option ", "<option selected ");
+    return opts.join("");
+  },
+
+  bindAddBar(e) {
+    const pfSel = document.getElementById("entry-add-platform");
+    const mSel = document.getElementById("entry-add-model");
+    if (!pfSel || !mSel) return;
+    pfSel.onchange = () => {
+      this._addPlatform = pfSel.value;
+      mSel.innerHTML = this.addModelOptions(pfSel.value);
+    };
+  },
+
+  /** 下拉选中的模型加入当前入口模型（等价于桌面端把标签拖进成员列表）。 */
+  async addFromPicker() {
+    const e = this.current();
+    const sel = document.getElementById("entry-add-model");
+    if (!e) { toast("请先选择一个入口模型", "err"); return; }
+    if (!sel || !sel.value) { toast("该平台没有可添加的模型", "warn"); return; }
+    await this.addMembers(e.id, [sel.value]);
   },
 
   /** 模式切到 off 时禁用强度下拉，切回来时恢复（避免把「无意义的强度」
@@ -1170,25 +1268,31 @@ const Entries = {
   bindEffort() {
     const mode = document.getElementById("entry-edit-effort-mode");
     const level = document.getElementById("entry-edit-effort");
+    const tip = document.querySelector(".effort-tip");
     if (!mode || !level) return;
+    // 说明不占版面：写进「?」气泡，随选择的模式/档位实时更新
+    const syncTip = () => {
+      if (!tip) return;
+      const text = this.effortNote(mode.value, level.value);
+      tip.dataset.tip = text;
+      tip.title = text;
+      tip.setAttribute("aria-label", text);
+    };
     mode.onchange = () => {
       level.disabled = mode.value === "off";
-      const note = document.querySelector(".effort-note");
-      if (note) note.textContent = this.effortNote(mode.value, level.value);
       if (mode.value !== "off" && !level.value) {
         // 切换到覆盖模式但还没选档位：给个常用默认值，省一次点击
         level.value = "medium";
-        if (note) note.textContent = this.effortNote(mode.value, level.value);
       }
+      syncTip();
     };
-    level.onchange = () => {
-      const note = document.querySelector(".effort-note");
-      if (note) note.textContent = this.effortNote(mode.value, level.value);
-    };
+    level.onchange = syncTip;
+    syncTip();
   },
 
   /** 思考强度覆盖：一行两个下拉——「模式」决定是否忽略请求里的强度，
-      「强度」是覆盖后统一使用的档位。模式为 off 时强度不可选。 */
+      「强度」是覆盖后统一使用的档位。模式为 off 时强度不可选。
+      两种模式的差别写在模式旁的「?」里，当前行为的说明写在档位旁。 */
   effortRow(e) {
     const mode = e.effort_mode || "off";
     const level = e.reasoning_effort || "";
@@ -1204,11 +1308,14 @@ const Entries = {
       .map(([v, label]) =>
         `<option value="${esc(v)}" ${level === v ? "selected" : ""}>${esc(label)}</option>`)
       .join("");
+    const modeTip = "不覆盖：请求里的 reasoning_effort 原样透传。"
+      + "强制覆盖：一律用下面的档位，忽略请求传的强度。"
+      + "仅补齐：请求没传才用下面的档位，显式指定的保留。";
     return `<div class="effort-row">
-      <span class="effort-label">${svgIcon("zap")} 思考强度</span>
+      <span class="effort-label">${svgIcon("zap")} 思考强度${helpTip(modeTip)}</span>
       <select id="entry-edit-effort-mode" class="input input-select">${modeOpts}</select>
       <select id="entry-edit-effort" class="input input-select" ${off ? "disabled" : ""}>${levelOpts}</select>
-      <span class="muted effort-note">${this.effortNote(mode, level)}</span>
+      ${helpTip(this.effortNote(mode, level), "effort-tip")}
     </div>`;
   },
 
@@ -1222,20 +1329,29 @@ const Entries = {
   },
 
   memberRow(e, m, index) {
+    const last = e.members.length - 1;
     return `<div class="member-row ${m.enabled ? "" : "off"}" data-member="${m.id}" draggable="true">
-      <span class="member-grip" title="拖动排序">≡</span>
-      <span class="member-index">${index + 1}</span>
-      ${platformIcon(m.platform)}
-      <span class="tag ${m.platform}">${esc(PLATFORM_LABEL[m.platform] || m.platform)}</span>
-      <code class="member-model">${esc(m.model)}</code>
-      <span class="member-weight" title="权重（粘性哈希 / 轮询加权）">
-        权重 <input class="input input-mini" type="number" min="1" max="1000"
-                    value="${m.weight}" data-weight="${m.id}">
+      <span class="member-main">
+        <span class="member-grip" title="拖动排序">≡</span>
+        <span class="member-index">${index + 1}</span>
+        <span class="member-move">
+          <button class="icon-btn" title="上移" data-member-up="${m.id}" ${index === 0 ? "disabled" : ""}>${svgIcon("chevron-down", "flip")}</button>
+          <button class="icon-btn" title="下移" data-member-down="${m.id}" ${index === last ? "disabled" : ""}>${svgIcon("chevron-down")}</button>
+        </span>
+        ${platformIcon(m.platform)}
+        <span class="tag ${m.platform}">${esc(PLATFORM_LABEL[m.platform] || m.platform)}</span>
+        <code class="member-model">${esc(m.model)}</code>
       </span>
-      <label class="checkbox-inline" title="停用后该成员不参与路由">
-        <input type="checkbox" ${m.enabled ? "checked" : ""} data-member-enabled="${m.id}"> 启用
-      </label>
-      <button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>
+      <span class="member-ops">
+        <span class="member-weight" title="分摊请求的权重：数值越大，被选中（粘性哈希 / 加权轮询）的机会越多，默认 1。">
+          权重 <input class="input input-mini" type="number" min="1" max="1000"
+                      value="${m.weight}" data-weight="${m.id}">
+        </span>
+        <label class="checkbox-inline">
+          <input type="checkbox" ${m.enabled ? "checked" : ""} data-member-enabled="${m.id}"> 启用
+        </label>
+        <button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>
+      </span>
     </div>`;
   },
 
@@ -1286,6 +1402,23 @@ const Entries = {
         try {
           await api(`/api/entries/${e.id}/members/${b.dataset.memberDel}`, { method: "DELETE" });
           toast("已移除成员", "ok");
+          await this.load();
+        } catch (err) { toast(err.message, "err"); }
+      };
+    });
+    // 移动端没有拖拽，用上下按钮调顺序（桌面端这两个按钮隐藏）
+    list.querySelectorAll("[data-member-up],[data-member-down]").forEach((b) => {
+      b.onclick = async () => {
+        const mid = b.dataset.memberUp || b.dataset.memberDown;
+        const up = Boolean(b.dataset.memberUp);
+        const at = e.members.findIndex((m) => m.id === mid);
+        const to = e.members[at + (up ? -1 : 1)];
+        if (at < 0 || !to) return;
+        const ids = e.members.map((m) => m.id).filter((x) => x !== mid);
+        ids.splice(ids.indexOf(to.id) + (up ? 0 : 1), 0, mid);
+        try {
+          await api(`/api/entries/${e.id}/members/reorder`,
+                    { method: "POST", body: { ids } });
           await this.load();
         } catch (err) { toast(err.message, "err"); }
       };

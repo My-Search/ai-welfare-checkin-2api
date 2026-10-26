@@ -1213,8 +1213,27 @@ img.platform-icon { display: block; object-fit: cover; }
 .input-mini { width: 62px; padding: 3px 7px; }
 .input-select { width: auto; min-width: 0; padding: 5px 9px; font-size: 12.5px; }
 .input-select:disabled { opacity: .55; cursor: not-allowed; background: #f5f6fa; }
+.entry-desc { margin: 8px 0 12px; }
 
-/* 思考强度覆盖：一行「标签 + 模式 + 档位 + 说明」 */
+/* 「?」帮助图标：说明收进气泡（data-tip），界面上只留一个小图标。
+   桌面端悬停 / 键盘聚焦查看，移动端点按查看（见 app.js 的 CreditTooltip）。 */
+.help-tip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; flex-shrink: 0; vertical-align: middle;
+  color: #a9b2c3; cursor: help; border-radius: 50%;
+  transition: color .15s;
+}
+.help-tip .icon { width: 13px; height: 13px; }
+.help-tip:hover, .help-tip:focus-visible { color: var(--primary); }
+.help-tip:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(59,110,246,.15); }
+/* 触屏没有 hover：图标放大到能稳稳点中 */
+@media (hover: none) {
+  .help-tip { width: 20px; height: 20px; }
+  .help-tip .icon { width: 16px; height: 16px; }
+  .credit-tooltip { max-width: min(280px, 74vw); }
+}
+
+/* 思考强度覆盖：一行「标签 + 模式 + 档位 + ?」，说明不占版面 */
 .effort-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   margin: 0 0 12px; padding: 8px 10px;
@@ -1225,16 +1244,22 @@ img.platform-icon { display: block; object-fit: cover; }
   font-size: 12.5px; color: var(--text); font-weight: 500; white-space: nowrap;
 }
 .effort-label .icon { width: 13px; height: 13px; color: var(--primary); }
-.effort-note { flex: 1 1 12em; min-width: 0; font-size: 11.5px; }
 .detail-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.detail-meta { margin: 6px 0 12px; font-size: 12.5px; }
-.detail-meta code { background: #eef1f7; border-radius: 5px; padding: 1px 5px; }
+/* 一个控件 + 它自己的「?」贴成一组：两个开关并排时，说明图标才不会
+   看起来属于右边那个。 */
+.toggle-group { display: inline-flex; align-items: center; gap: 3px; }
 .member-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 6px 0 8px; font-size: 13px; font-weight: 500; }
+.member-head > span:not(.rt-add-hint):not(.rt-drag-hint) { display: inline-flex; align-items: center; gap: 5px; }
 .member-list { display: grid; gap: 6px; }
+/* 成员行：两段式——第一段「序号 / 平台 / 模型名」占满可用宽度，
+   第二段「权重 / 启用 / 删除」贴右。窄屏时第二段整段换行，不会把
+   权重输入框压成半截，也不会把模型名挤到自己一行。 */
 .member-row {
   display: flex; align-items: center; gap: 8px; padding: 7px 10px;
-  background: #fbfcfe; border: 1px solid var(--border); border-radius: 9px; flex-wrap: wrap;
+  background: #fbfcfe; border: 1px solid var(--border); border-radius: 9px;
+  flex-wrap: wrap;
 }
+.member-main { display: flex; align-items: center; gap: 8px; flex: 1 1 14em; min-width: 0; }
 .member-row.off { opacity: .6; }
 .member-row.dragging { opacity: .5; }
 .member-row.drop-before { box-shadow: 0 -2px 0 0 var(--primary); }
@@ -1243,8 +1268,22 @@ img.platform-icon { display: block; object-fit: cover; }
 .member-index { font-size: 11.5px; color: var(--muted); width: 16px; text-align: center; flex-shrink: 0; }
 .member-model { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; flex: 1 1 8em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .member-weight { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
-.member-row .icon-btn { margin-left: auto; }
+/* 权重 / 启用 / 删除打包成一组：宽屏时整体贴右，窄屏时整组换到第二行，
+   避免「权重输入框被 1px 挤得只剩半个」那种半截换行。 */
+.member-ops { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
+.member-ops .icon-btn { margin-left: auto; }
 .checkbox-inline { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text); cursor: pointer; }
+/* 移动端排序按钮（桌面端拖拽即可，不占位） */
+.member-move { display: none; gap: 2px; flex-shrink: 0; }
+.member-move .icon-btn { padding: 2px 3px; }
+.member-move .icon-btn:disabled { opacity: .3; cursor: default; }
+.member-move .icon-btn:disabled:hover { background: transparent; color: var(--muted); }
+.icon.flip { transform: rotate(180deg); }
+/* 移动端「下拉选择添加」：桌面端隐藏，拖拽清单才是主路径。
+   选择器带 .member-head 前缀，否则会被上面的 `.member-head > span`
+   （display:inline-flex）盖掉，两条提示会同时显示。 */
+.rt-add-mobile { display: none; }
+.member-head > .rt-add-hint { display: none; }
 
 /* ---- 可拖拽模型清单（与反代页「可用模型」同款信息密度） ---- */
 .rt-palette-card { padding-bottom: 14px; margin-bottom: 0; }
@@ -1313,22 +1352,83 @@ img.platform-icon { display: block; object-fit: cover; }
   .rt-flow-side { justify-self: start; margin-top: 4px; }
 }
 
+/* ===== 移动端：拖拽改为下拉选择 =====
+   触摸屏上按住拖动与页面滚动天然打架（长按 220ms 才抓起、拖到边缘还得
+   自己滚），把模型从长清单里拖进成员列表实际很难用。这里整块收起右侧
+   拖拽源，改成「平台 → 模型」两级下拉 + 添加；成员顺序改用上下按钮。
+   桌面端（有 hover 且宽度足够）不受影响，仍走拖拽。 */
+@media (max-width: 720px), (hover: none) {
+  .rt-config .rt-palette-card { display: none; }
+  .rt-add-mobile {
+    display: flex; flex-direction: column; gap: 8px;
+    margin: 0 0 10px; padding: 8px 10px;
+    background: #fbfcfe; border: 1px solid var(--border); border-radius: 9px;
+  }
+  .rt-add-mobile .rt-add-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .rt-add-mobile select { flex: 1 1 auto; min-width: 0; }
+  .rt-add-mobile .btn { flex: 0 0 auto; }
+  .rt-add-mobile .rt-add-refresh { padding: 5px 8px; }
+  .rt-add-mobile .rt-add-refresh .icon { width: 15px; height: 15px; }
+  .member-head > .rt-drag-hint { display: none; }
+  .member-head > .rt-add-hint { display: inline-flex; }
+  .member-grip { display: none; }
+  .member-move { display: inline-flex; }
+  .member-row .member-move .icon-btn { margin-left: 0; }
+  .member-row .member-move + .platform-icon { margin-left: -2px; }
+  /* 触摸没有 hover，按钮给足够大的点按面积 */
+  .member-move .icon-btn { padding: 4px 5px; }
+  .member-move .icon-btn .icon { width: 16px; height: 16px; }
+
+  /* 成员行固定两行：第一行「序号 / 平台 / 模型名」，第二行「权重 / 启用 / 删除」。
+     窄屏下让权重和模型名挤在同一行会把权重输入框压成半截，模型名还会被
+     挤到自己单独一行。用单列 grid 而不是 flex 折行：flex 的 basis:100%
+     在收缩时按内容算最小宽度，会把整行撑出卡片（出现横向滚动条）。 */
+  .member-row { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 5px; }
+  /* 平台文字标签与左侧图标重复，窄屏省下宽度给模型名 */
+  .member-row > .member-main > .tag { display: none; }
+  .member-main { width: auto; min-width: 0; }
+  .member-model { flex: 1 1 auto; }
+  .member-ops {
+    margin-left: 0; padding-left: 30px;   /* 与第一行的平台图标左边缘对齐 */
+    min-width: 0;
+  }
+  .member-ops .icon-btn { padding: 4px 5px; }
+  .member-ops .icon-btn .icon { width: 16px; height: 16px; }
+}
+
 /* 单列堆叠（.stacked 由 entries.js 的 paintRail 按真实几何判定）：
    「客户端 → 入口模型 → 成员」竖排，横向连线已隐藏，左边补一条竖干把三段
-   串起来，请求点顺着它往下走，到成员那一行再拐进胶囊。没有这条线，点只能
-   斜穿中间的空白区，看起来悬在半空。 */
-.rt-lane.stacked .rt-lane-body { padding-left: 28px; }
-/* 节点与竖干之间的短横线：让「这一行挂在主干上」看得出来，
-   否则竖干只是贴在左侧的一条孤立虚线，点和节点看起来没有关系。
-   接在标题行（b）上而不是整个节点上：节点是「标题 + 副标题」两行，
-   取 50% 会落在两行之间，接不上图标。 */
+   串起来，请求点顺着它往下走，到成员那一行再拐进胶囊。
+   两个节点图标直接坐在竖干上（上下对齐成一条线），文字留在右侧一列：
+   这样「源点」就是图标本身，请求点从图标出发、回程也落回图标。
+   左侧留出内边距，让竖干与卡片边框之间有呼吸空间（否则图标会贴边）。 */
+.rt-lane.stacked { padding-left: 24px; }
+.rt-lane.stacked .rt-lane-body { padding-left: 18px; }
 .rt-lane.stacked .rt-node b { position: relative; }
+/* 竖干在 b 左侧 18px 处（= body 的左内边距）；图标宽 14，故 left=-25 让
+   图标中心正好压在干上。底色与泳道同色，把穿过去的虚线遮掉，否则虚线会
+   从字形里透出来显脏。 */
+.rt-lane.stacked .rt-node .rt-node-icon {
+  position: absolute; left: -25px; top: 50%; transform: translateY(-50%);
+  z-index: 1; background: #fff; border-radius: 4px;
+  box-shadow: 0 0 0 2px #fff;
+}
+.rt-lane.stacked[data-state="running"] .rt-node .rt-node-icon {
+  background: #fbfcff; box-shadow: 0 0 0 2px #fbfcff;
+}
+.rt-lane.stacked[data-state="done"] .rt-node .rt-node-icon {
+  background: #fbfefc; box-shadow: 0 0 0 2px #fbfefc;
+}
+.rt-lane.stacked[data-state="failed"] .rt-node .rt-node-icon {
+  background: #fefbfb; box-shadow: 0 0 0 2px #fefbfb;
+}
+/* 图标与文字之间的短引导线，别让标签孤零零飘在右边 */
 .rt-lane.stacked .rt-node b::before {
-  content: ""; position: absolute; left: -28px; width: 28px; top: 50%;
+  content: ""; position: absolute; left: -11px; width: 11px; top: 50%;
   border-top: 1px dashed #d8dfea;
 }
 .rt-lane.stacked[data-state="running"] .rt-node b::before { border-top-color: #c3d2f2; }
 .rt-lane.stacked[data-state="done"] .rt-node b::before { border-top-color: #c6e6d2; }
 .rt-lane.stacked[data-state="failed"] .rt-node b::before { border-top-color: #efd0d0; }
-/* 分支行左移 28px：短横线正好从竖干出发，胶囊仍与上方文字左对齐 */
-.rt-lane.stacked .rt-fan { margin-left: -28px; }
+/* 分支行左移 18px：短横线正好从竖干出发，胶囊仍与上方文字左对齐 */
+.rt-lane.stacked .rt-fan { margin-left: -18px; }
