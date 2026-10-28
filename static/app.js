@@ -77,6 +77,9 @@ const ICONS = {
   // 流向图的两端：客户端用电脑，入口模型用门（「入口」的具象化）
   desktop: '<rect x="2.5" y="4.5" width="19" height="11.5" rx="1.8"/><path d="M8.5 19.5h7M12 16v3.5"/>',
   gateway: '<path d="M4.5 20.5V9.6c0-1.2.8-1.9 1.7-2.4L12 3.2l5.8 4c.9.5 1.7 1.2 1.7 2.4v10.9"/><path d="M9 20.5v-6h6v6"/>',
+  // 主题切换（与 _icons.html 的 moon/sun 保持一致）
+  moon: '<path d="M20 14.2A8.2 8.2 0 0 1 9.8 4a8.5 8.5 0 1 0 10.2 10.2z"/>',
+  sun: '<circle cx="12" cy="12" r="4.2"/><path d="M12 2.8v2.2M12 19v2.2M2.8 12h2.2M19 12h2.2M5.5 5.5l1.6 1.6M16.9 16.9l1.6 1.6M18.5 5.5l-1.6 1.6M7.1 16.9l-1.6 1.6"/>',
 };
 
 /* 填充风格图标：外部图标库原样引入（viewBox 非 24，靠 fill 上色）。
@@ -497,6 +500,10 @@ const Tree = {
   data: null,
   expanded: new Set(),
   detailOpen: new Set(),   // 展开额度详情的账号 id
+  /* 正在查询额度的账号 id：点「刷新额度」后到后端真正返回之间，行内要能看得出
+     「正在刷新」——否则只有一个 2.6s 就消失的 toast，用户会以为按钮没反应。
+     这个集合既驱动行内转圈，也驱动轮询的退出条件。 */
+  refreshing: new Set(),
   async load() {
     if (!document.getElementById("tree")) return;   // 非账号管理页无需渲染
     try {
@@ -582,6 +589,7 @@ const Tree = {
     const toggleIcon = a.enabled ? svgIcon("pause") : svgIcon("power");
     const qs = quotaState(a.quota, a.platform);
     const isZcode = a.platform === "zcode";
+    const refreshing = this.refreshing.has(a.id);
     const detailOpen = this.detailOpen.has(a.id);
     // 次要信息统一收纳进账号行展开面板；移动端 UID/签到状态也放这里（行内不再显示）
     const metaRows = [];
@@ -628,10 +636,10 @@ const Tree = {
         ${stHtml}
         ${firstBadge}
         ${psBadge}
-        <span class="account-quota">
+        <span class="account-quota ${refreshing ? "is-refreshing" : ""}">
           ${qs.bar}
-          <span class="account-quota-text ${qs.cls}" title="${isZcode && qs.tokens ? esc(`${qs.tokens} token · ${ZCODE_UNIT_HINT}`) : "额度"}">${esc(qs.text)}</span>
-          <button class="icon-btn quota-refresh" title="刷新额度" data-quota-refresh="${a.id}">${svgIcon("refresh-fill")}</button>
+          <span class="account-quota-text ${qs.cls}" title="${isZcode && qs.tokens ? esc(`${qs.tokens} token · ${ZCODE_UNIT_HINT}`) : "额度"}">${refreshing ? "查询中…" : esc(qs.text)}</span>
+          <button class="icon-btn quota-refresh" title="${refreshing ? "正在查询额度…" : "刷新额度"}" data-quota-refresh="${a.id}" ${refreshing ? "disabled aria-busy=\"true\"" : ""}>${svgIcon("refresh-fill")}</button>
         </span>
         <span class="tree-actions">
           <button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>
@@ -665,11 +673,18 @@ const Tree = {
       el.onclick = async (ev) => {
         ev.stopPropagation();
         const aid = el.dataset.quotaRefresh;
+        if (this.refreshing.has(aid)) return;      // 已在查询中，忽略重复点击
+        // 先进入「查询中」再发请求：结果要等上游，不能让用户对着没反应的按钮干等
+        this.refreshing.add(aid);
+        this.paintRefresh(aid);
         try {
           await api(`/api/quota/refresh/${aid}`, { method: "POST" });
-          toast("正在刷新额度…");
           this.pollQuota(aid);
-        } catch (e) { toast(e.message, "err"); }
+        } catch (e) {
+          this.refreshing.delete(aid);
+          this.paintRefresh(aid);
+          toast(e.message, "err");
+        }
       };
     });
 
@@ -825,18 +840,86 @@ const Tree = {
       };
     });
   },
+  /** 只重绘某个账号的额度区块（不动整棵树）：
+      整树重绘会重建 DOM，打断滚动与展开状态，而额度刷新只需要更新
+      那一个「剩余 X / 查询中…」。 */
+  paintRefresh(accountId) {
+    const row = document.querySelector(`[data-row-account="${CSS.escape(accountId)}"]`);
+    const host = row && row.querySelector(".account-quota");
+    if (!host) { this.render(); return; }   // 行没找到（例如被折叠）：退回整树重绘
+    const account = this.findAccount(accountId);
+    if (!account) return;
+    const qs = quotaState(account.quota, account.platform);
+    const refreshing = this.refreshing.has(accountId);
+    const isZcode = account.platform === "zcode";
+    host.classList.toggle("is-refreshing", refreshing);
+    const text = host.querySelector(".account-quota-text");
+    if (text) {
+      text.className = `account-quota-text ${qs.cls}`;
+      text.textContent = refreshing ? "查询中…" : qs.text;
+    }
+    const btn = host.querySelector("[data-quota-refresh]");
+    if (btn) {
+      btn.disabled = refreshing;
+      btn.title = refreshing ? "正在查询额度…" : "刷新额度";
+      if (refreshing) btn.setAttribute("aria-busy", "true");
+      else btn.removeAttribute("aria-busy");
+    }
+    // 展开面板里的额度详情也一起更新（它由后端快照渲染，刷新完成后才有新值）
+    const detail = row.parentElement && row.parentElement.querySelector(".tree-account-detail");
+    if (detail && !refreshing) {
+      const card = detail.querySelector(".quota-card, .quota-card-hint");
+      if (card) card.outerHTML = quotaDetailHtml(account);
+    }
+    if (isZcode && text) {
+      text.title = qs.tokens ? `${qs.tokens} token · ${ZCODE_UNIT_HINT}` : "额度";
+    }
+  },
+  findAccount(accountId) {
+    let found = null;
+    const walk = (node) => {
+      if (found) return;
+      if (node.type === "account") {
+        if (node.id === accountId) found = node;
+        return;
+      }
+      (node.children || []).forEach(walk);
+    };
+    ((this.data && this.data.platforms) || []).forEach(walk);
+    return found;
+  },
+  /** 全量刷新期间把每个账号行都标成「查询中」——后端是一起发起的，
+      只给顶部总览转圈会让下面每行的旧余额看起来像没在刷。 */
+  markAllRefreshing(on) {
+    const ids = [];
+    const walk = (node) => {
+      if (node.type === "account") { ids.push(node.id); return; }
+      (node.children || []).forEach(walk);
+    };
+    ((this.data && this.data.platforms) || []).forEach(walk);
+    if (on) ids.forEach((id) => this.refreshing.add(id));
+    else ids.forEach((id) => this.refreshing.delete(id));
+    if (!document.querySelector("[data-row-account]")) return;
+    ids.forEach((id) => this.paintRefresh(id));
+  },
   async pollQuota(accountId) {
     const deadline = Date.now() + 60000;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 2500));
-      try {
-        const res = await api(`/api/quota/status`);
-        if ((res.refreshing || []).includes(accountId)) continue;
-        this.load();
-        return;
-      } catch (e) { /* 忽略轮询失败 */ }
+    try {
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 2500));
+        try {
+          const res = await api(`/api/quota/status`);
+          if ((res.refreshing || []).includes(accountId)) continue;
+          await this.load();          // 拿到新快照：整树 + 顶部总览一起更新
+          return;
+        } catch (e) { /* 忽略轮询失败 */ }
+      }
+      await this.load();
+    } finally {
+      // 无论成功、超时还是异常，都要退出刷新态，否则按钮会一直转
+      this.refreshing.delete(accountId);
+      this.paintRefresh(accountId);
     }
-    this.load();
   },
   async pollAccount(accountId, node, oldText, oldCls) {
     const deadline = Date.now() + 180000;  // 最多等 3 分钟
@@ -2256,6 +2339,7 @@ const Backup = {
 const Quota = {
   accounts: [],        // 最近一次 /api/quota 返回的账号列表
   _autoPulled: false,  // 本次会话是否已尝试过自动刷新
+  refreshing: false,   // 是否有全量刷新在进行（决定总览的「刷新中」外观）
   async load() {
     const summaryEl = document.getElementById("quota-summary");
     if (!summaryEl) return null;
@@ -2268,6 +2352,12 @@ const Quota = {
       summaryEl.innerHTML = `<div class="quota-stat stat-total"><div class="stat-bg">${svgIcon("stat-points")}</div><div class="quota-stat-label">可用总积分</div><div class="quota-stat-value quota-stat-value-sm">${esc(e.message)}</div></div>`;
       return null;
     }
+  },
+  /** 总览的「刷新中」外观：整块加个类，某个正在查询的账号所在平台块转圈。 */
+  setRefreshing(on) {
+    this.refreshing = on;
+    const el = document.getElementById("quota-summary");
+    if (el) el.classList.toggle("is-refreshing", on);
   },
   renderSummary(s) {
     const el = document.getElementById("quota-summary");
@@ -2330,6 +2420,9 @@ const Quota = {
     const now = Date.now() / 1000;
     const hasMissing = this.accounts.length > 0 && tsList.length !== this.accounts.length;
     if (!hasMissing && now - newest <= this._FRESH_MS / 1000) return; // 数据足够新
+    // 进入「刷新中」：总览块立刻给出反馈，不必等第一个 3s 轮询回来
+    this.setRefreshing(true);
+    Tree.markAllRefreshing(true);
     try {
       await api("/api/quota/refresh", { method: "POST" });
     } catch (e) { /* 已有刷新在执行（409）或网络抖动：继续轮询等待 */ }
@@ -2337,19 +2430,25 @@ const Quota = {
   },
   async pollUntilDone() {
     const deadline = Date.now() + 180000;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 3000));
-      try {
-        const st = await api("/api/quota/status");
-        const res = await this.load();
-        if (!(st.refreshing || []).length) {
-          if (res) Tree.load();
-          return;
-        }
-      } catch (e) { /* 网络抖动忽略 */ }
+    try {
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 3000));
+        try {
+          const st = await api("/api/quota/status");
+          const res = await this.load();
+          if (!(st.refreshing || []).length) {
+            if (res) Tree.load();
+            return;
+          }
+        } catch (e) { /* 网络抖动忽略 */ }
+      }
+      await this.load();
+      Tree.load();
+    } finally {
+      // 退出刷新态：无论正常结束、超时还是异常，都不该一直转圈
+      this.setRefreshing(false);
+      Tree.markAllRefreshing(false);
     }
-    await this.load();
-    Tree.load();
   },
 };
 

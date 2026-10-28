@@ -15,7 +15,13 @@
     <div class="sidebar-foot">
       <div class="me" title="{{ user['username'] }}">
         <span class="me-name">{{ icon('user') }} <span class="me-name-text">{{ user['username'] }}</span></span>
-        <form method="post" action="/logout"><button class="logout-btn" type="submit" title="退出登录" aria-label="退出登录">{{ icon('logout') }}</button></form>
+        <span class="me-actions">
+          <button class="theme-toggle" type="button" data-theme-toggle
+                  aria-label="切换主题" title="切换主题">
+            {{ icon('sun', 'icon-sun') }}{{ icon('moon', 'icon-moon') }}
+          </button>
+          <form method="post" action="/logout"><button class="logout-btn" type="submit" title="退出登录" aria-label="退出登录">{{ icon('logout') }}</button></form>
+        </span>
       </div>
     </div>
   </aside>

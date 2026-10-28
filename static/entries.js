@@ -1165,18 +1165,22 @@ const Entries = {
         </div>
         <div class="detail-actions">
           <span class="toggle-group">
-            <label class="checkbox-inline">
-              <input type="checkbox" id="entry-edit-sticky" ${e.sticky ? "checked" : ""}> 粘性
+            <label class="switch">
+              <input type="checkbox" id="entry-edit-sticky" ${e.sticky ? "checked" : ""}>
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-text">粘性</span>
             </label>
             ${helpTip("同一会话优先固定使用命中的成员（便于命中上游 prompt cache）；该成员失败时仍按顺序回退。")}
           </span>
           <span class="toggle-group">
-            <label class="checkbox-inline">
-              <input type="checkbox" id="entry-edit-enabled" ${e.enabled ? "checked" : ""}> 启用
+            <label class="switch">
+              <input type="checkbox" id="entry-edit-enabled" ${e.enabled ? "checked" : ""}>
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-text">启用</span>
             </label>
             ${helpTip("停用后该入口模型不再参与路由，使用该模型名的调用会直接失败。")}
           </span>
-          <button class="btn btn-ghost btn-sm" onclick="Entries.saveDetail()">保存</button>
+          <span id="entry-autosave" class="autosave-state" aria-live="polite"></span>
           <button class="btn btn-danger-ghost btn-sm" onclick="Entries.deleteEntry()">删除</button>
         </div>
       </div>
@@ -1195,7 +1199,8 @@ const Entries = {
       </div>`;
     this.bindMembers(e);
     this.bindAddBar(e);
-    this.bindEffort();
+    this.bindEffort(e);
+    this.bindAutosave(e);
   },
 
   // ------------------------------------------------------- 移动端：下拉添加成员
@@ -1270,7 +1275,7 @@ const Entries = {
 
   /** 模式切到 off 时禁用强度下拉，切回来时恢复（避免把「无意义的强度」
      当成有效配置提交上去）。 */
-  bindEffort() {
+  bindEffort(e) {
     const mode = document.getElementById("entry-edit-effort-mode");
     const level = document.getElementById("entry-edit-effort");
     const tip = document.querySelector(".effort-tip");
@@ -1290,9 +1295,22 @@ const Entries = {
         level.value = "medium";
       }
       syncTip();
+      this.commitEffort(e);
     };
-    level.onchange = syncTip;
+    level.onchange = () => { syncTip(); this.commitEffort(e); };
     syncTip();
+  },
+
+  /** 思考强度的两个字段必须成对提交（后端会一起校验），
+      所以模式/档位任一变化都提交同一份组合。 */
+  commitEffort(e) {
+    const modeEl = document.getElementById("entry-edit-effort-mode");
+    const levelEl = document.getElementById("entry-edit-effort");
+    if (!modeEl || !levelEl) return;
+    const patch = { effort_mode: modeEl.value, reasoning_effort: levelEl.value };
+    if (patch.effort_mode === (e.effort_mode || "off")
+        && patch.reasoning_effort === (e.reasoning_effort || "")) return;
+    this.submitDetail(e, patch).catch(() => {});
   },
 
   /** 思考强度覆盖：一行两个下拉——「模式」决定是否忽略请求里的强度，
@@ -1352,8 +1370,10 @@ const Entries = {
           权重 <input class="input input-mini" type="number" min="1" max="1000"
                       value="${m.weight}" data-weight="${m.id}">
         </span>
-        <label class="checkbox-inline">
-          <input type="checkbox" ${m.enabled ? "checked" : ""} data-member-enabled="${m.id}"> 启用
+        <label class="switch" title="停用后该成员不参与路由，请求按顺序跳过它">
+          <input type="checkbox" ${m.enabled ? "checked" : ""} data-member-enabled="${m.id}">
+          <span class="switch-track" aria-hidden="true"></span>
+          <span class="switch-text">启用</span>
         </label>
         <button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>
       </span>
@@ -1478,23 +1498,96 @@ const Entries = {
     } catch (e) { toast(e.message, "err"); }
   },
 
-  async saveDetail() {
-    const e = this.current();
-    if (!e) return;
-    const name = document.getElementById("entry-edit-name").value.trim();
-    const desc = document.getElementById("entry-edit-desc").value.trim();
-    const sticky = document.getElementById("entry-edit-sticky").checked;
-    const enabled = document.getElementById("entry-edit-enabled").checked;
-    const effortMode = document.getElementById("entry-edit-effort-mode").value;
-    const effort = document.getElementById("entry-edit-effort").value;
+  // ------------------------------------------------------------ 详情面板自动保存
+  /* 详情面板不再有「保存」按钮：改动即保存，避免填完忘了点。
+     文本输入（名称/说明）用防抖 + 失焦/回车立即提交；开关与下拉即时提交。
+     保存成功后不调用 load()——重新渲染详情面板会让正在输入的光标丢焦点，
+     这里只原地更新本地数据并重绘泳道（徽章会跟着变）。 */
+  _detailSeq: 0,
+  _detailApplied: 0,
+  _savedFade: 0,
+
+  setAutosaveState(state, msg) {
+    const el = document.getElementById("entry-autosave");
+    if (!el) return;
+    clearTimeout(this._savedFade);
+    el.dataset.state = state;
+    el.textContent = state === "saving" ? "保存中…"
+      : state === "dirty" ? "待保存…"
+      : state === "err" ? (msg || "保存失败")
+      : state === "saved" ? "已自动保存"
+      : "";
+    if (state === "saved") {
+      this._savedFade = setTimeout(() => {
+        if (el.dataset.state === "saved") { el.textContent = ""; el.dataset.state = ""; }
+      }, 1600);
+    }
+  },
+
+  /** 提交详情面板的一处改动。串行编号保证「后发先至」的响应不会把
+      更新的数据盖回旧值（同一字段的连续改动由调用方防抖合并）。 */
+  async submitDetail(e, patch) {
+    const seq = ++this._detailSeq;
+    const active = () => this.current() && this.current().id === e.id;
+    if (active()) this.setAutosaveState("saving");
     try {
-      await api(`/api/entries/${e.id}`, {
-        method: "PATCH",
-        body: { name, description: desc, sticky, enabled,
-                effort_mode: effortMode, reasoning_effort: effort } });
-      toast("已保存", "ok");
-      await this.load();
-    } catch (err) { toast(err.message, "err"); }
+      const res = await api(`/api/entries/${e.id}`, { method: "PATCH", body: patch });
+      if (seq >= this._detailApplied) {
+        this._detailApplied = seq;
+        Object.assign(e, res.entry);
+        this.renderLanes();
+      }
+      if (active() && seq === this._detailSeq) this.setAutosaveState("saved");
+    } catch (err) {
+      if (active() && seq === this._detailSeq) this.setAutosaveState("err", err.message);
+      throw err;
+    }
+  },
+
+  bindAutosave(e) {
+    const nameEl = document.getElementById("entry-edit-name");
+    const descEl = document.getElementById("entry-edit-desc");
+    const stickyEl = document.getElementById("entry-edit-sticky");
+    const enabledEl = document.getElementById("entry-edit-enabled");
+
+    const bindText = (el, field) => {
+      if (!el) return;
+      let timer = 0;
+      const commit = () => {
+        clearTimeout(timer);
+        if (!el.isConnected) return;   // 面板已重绘，别把旧值提交上去
+        const value = el.value.trim();
+        if (value === (e[field] || "")) return;
+        this.submitDetail(e, { [field]: value }).catch(() => {
+          // 名称被后端拒绝（空 / 重名 / 含非法字符）时回填原值，
+          // 免得输入框停在一个从未生效的名字上
+          if (field === "name") el.value = e.name;
+        });
+      };
+      el.addEventListener("input", () => {
+        if (this.current() !== e) return;
+        this.setAutosaveState("dirty");
+        clearTimeout(timer);
+        timer = setTimeout(commit, 600);
+      });
+      el.addEventListener("blur", commit);
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") { ev.preventDefault(); commit(); el.blur(); }
+      });
+    };
+    bindText(nameEl, "name");
+    bindText(descEl, "description");
+
+    const bindToggle = (el, field) => {
+      if (!el) return;
+      el.addEventListener("change", () => {
+        this.submitDetail(e, { [field]: el.checked }).catch(() => {
+          el.checked = Boolean(e[field]);
+        });
+      });
+    };
+    bindToggle(stickyEl, "sticky");
+    bindToggle(enabledEl, "enabled");
   },
 
   async deleteEntry() {
