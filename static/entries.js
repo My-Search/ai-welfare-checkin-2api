@@ -176,6 +176,10 @@ const Entries = {
 
     // 成员：按 平台/模型 合并状态。running > ok > failed > idle；
     // 同一成员在多次请求里的成功/失败次数单独累计，便于看出「谁在扛」。
+    // 「命中 / 回退」不是成员属性而是**这一刻的请求归属**：后端在发请求前就
+    // 把命中者标 sticky、其余成员全标 sticky_fallback，若照搬就会一上来同时
+    // 显示「命中 + 回退」。这里只统计正在 running 的那个成员，命中者失败、
+    // 回退成员接手后，命中标注随 running 消失，回退标注才出现。
     const map = new Map();
     const order = [];
     const seen = new Set();
@@ -199,8 +203,13 @@ const Entries = {
         if (m.state === "running") rec.running += 1;
         else if (m.state === "ok") rec.ok += 1;
         else if (m.state === "failed") rec.failed += 1;
-        if (m.source === "sticky") rec.sticky += 1;
-        if (m.source === "sticky_fallback") rec.fallback += 1;
+        // 只有「此刻正在被这条请求使用」的成员才带命中/回退标注：
+        // 后端给整条成员队列都预置了 source，直接用会把还没轮到的成员
+        // 也画成「回退」，且命中者失败后仍然挂着「命中」。
+        if (m.state === "running") {
+          if (m.source === "sticky") rec.sticky += 1;
+          if (m.source === "sticky_fallback") rec.fallback += 1;
+        }
       });
     }
     const members = order.map((k, i) => {
@@ -499,8 +508,10 @@ const Entries = {
       row.querySelector(".rt-mem-counts").innerHTML = counts.join("");
 
       const tags = [];
+      // 命中 / 回退互斥：同一个成员在同一时刻只可能是其中一种身份。
+      // （aggregate 已只统计 running 的成员，正常情况下也只会有一个计数）
       if (m.sticky) tags.push(`<i class="rt-mem-tag sticky">命中</i>`);
-      if (m.fallback) tags.push(`<i class="rt-mem-tag fallback">回退</i>`);
+      else if (m.fallback) tags.push(`<i class="rt-mem-tag fallback">回退</i>`);
       if (!m.enabled) tags.push(`<i class="rt-mem-tag off">停用</i>`);
       row.querySelector(".rt-mem-tags").innerHTML = tags.join("");
 
