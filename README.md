@@ -8,6 +8,8 @@ ZCode（zcode.z.ai / z.ai 国际站）、OfficeAce 果办（华为云 OfficeClaw
 的账号添加、树状分组管理、手动/定时自动签到、活动福利领取与额度可视化。
 
 > ⚠️ 第三方逆向接口，与官方无关，可能违反服务条款，接口随时可能失效。请自行评估风险。
+>
+> 📚 **后续维护只看两个参考仓库**：[magpie-community/plugins](https://github.com/magpie-community/plugins)（多平台反代合集，更新及时）与 [aimod-cc/Agent2API](https://github.com/aimod-cc/Agent2API)（OfficeAce / 小浣熊 / AutoClaw 的直接移植来源，含完整 Rust 服务端实现）。其余三方仓库仅作单平台补充，详见 [后续维护参考.md](后续维护参考.md)。
 
 ## 功能
 
@@ -282,14 +284,14 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
   - ⚠️ **验证码（阿里云无痕）需真浏览器**：服务端用 `captcha_node/solver.js`（puppeteer-core + 系统 Chrome/Edge/Chromium）自动求解，Docker 镜像**已内置 Node + Chromium**；本机部署需 `captcha_node` 下 `npm install` 且装有 Chrome/Edge。**缺依赖时自动降级**为「只发现、页面过码领取」，平台功能不会不可用。⚠️ 领取请求必须同时带 `X-Aliyun-Captcha-Verify-Region`（缺该头即使 verifyParam 有效也 3007）
   - ⚠️ **反代 Plan 通道复用同一验证码池**：反代每次请求从池里取一枚（只读、不阻塞）；池空时 Plan 通道请求提示重新过码，或自动降级到该账号的 API Key 回退通道（无需干预）
   - ⚠️ **版本门槛**：上游疑似按客户端版本门槛投放活动套餐，钉旧版会让 `billing/preview` 恒空。`app/clients/zcode/constants.py` 的 `CLIENT_APP_VERSION` 是唯一真相源，发现 preview 恒空先核对它是否落后于官方现行版
-- **OfficeAce 果办**（华为云 OfficeClaw / jiuwenclaw，参考 Agent2API `providers/officeace`）：凭证分两层——**网关凭据** `baseUrl` + `modelAppKey`/`modelAppSecret`（Basic 头，不过期，用于转发与模型清单 `GET {base}/v2/models`），以及**控制面凭据**（临时 AK/SK + `securityToken` + `projectId`，约 2 小时过期，用于额度与签到）。额度 `GET /v1/subscription`、签到 `POST /v1/subscription/bonus/claim`（body `{}`，幂等）都挂在网关根并用 **V11-HMAC-SHA256** 签名；签到 = 一次领取当天所有奖励（含新手礼）。只有网关凭据时账号仍可反代，额度/签到会提示「未配置控制面凭据」
+- **OfficeAce 果办**（华为云 OfficeClaw / jiuwenclaw，参考 [Agent2API](https://github.com/aimod-cc/Agent2API) `providers/officeace`）：凭证分两层——**网关凭据** `baseUrl` + `modelAppKey`/`modelAppSecret`（Basic 头，不过期，用于转发与模型清单 `GET {base}/v2/models`），以及**控制面凭据**（临时 AK/SK + `securityToken` + `projectId`，约 2 小时过期，用于额度与签到）。额度 `GET /v1/subscription`、签到 `POST /v1/subscription/bonus/claim`（body `{}`，幂等）都挂在网关根并用 **V11-HMAC-SHA256** 签名；签到 = 一次领取当天所有奖励（含新手礼）。只有网关凭据时账号仍可反代，额度/签到会提示「未配置控制面凭据」
   - **反代**：上游本身就是 OpenAI 兼容的 `POST {base}/v2/chat/completions`，Basic 鉴权。⚠️ 上游把 `max_tokens` 当「推理 + 正文」总预算，小值会让正文为空——反代会自动追加 1024
   - **模型倍率**：`GET /v1/model-token-rates`（控制面，V11 签名）的 `cost_coefficient` 会作为 `rate` 显示在「API 反代 → 可用模型」里（如 `x0.30`）；只有网关 Basic、没有控制面 AK/SK 的账号不显示倍率
   - **OAuth 登录**：`POST /v1/claw/auth/state` → 华为云授权页（PKCE，`client_id=pdp5_for_agentarts`，回调指向云端）→ 服务端轮询 `GET /v1/claw/auth/code?state=` → STS `POST /v1/oauth2/tokens`（表单 + DPoP ES256 proof）→ `client-permission-validate`（SDK-HMAC）→ 必要时 `client-subscription` 自动开通 → 解出网关 Basic 凭据。OAuth 登录会同时落盘 `refreshToken` + DPoP 私钥，控制面临时 AK/SK 到期前自动续期（每轮 `refresh_token` 轮换并落库）
   - 手工导入（只给网关 Basic）仍可用，但额度/签到会提示「未配置控制面凭据」
-- **商汤小浣熊**（xiaohuanxiong.com，参考 Agent2API `providers/raccoon`）：额度 `GET /api/web/points/v1/balance`（`available_points` + 四个钱包字段）；**签到 = 桌面端登录积分链路**——`GET /api/web/office/v3/setting_info`（按天幂等发放）→ `GET /api/web/points/v1/bills` 核对今日入账（按**北京时间**自然日）。**续期** `POST {auth}/refresh`（body `{"refresh_token": ...}`）；模型清单 `GET {llmBase}/model_catalog`；反代 `POST {llmBase}/chat/completions`（Bearer，body 原样透传）
+- **商汤小浣熊**（xiaohuanxiong.com，参考 [Agent2API](https://github.com/aimod-cc/Agent2API) `providers/raccoon`）：额度 `GET /api/web/points/v1/balance`（`available_points` + 四个钱包字段）；**签到 = 桌面端登录积分链路**——`GET /api/web/office/v3/setting_info`（按天幂等发放）→ `GET /api/web/points/v1/bills` 核对今日入账（按**北京时间**自然日）。**续期** `POST {auth}/refresh`（body `{"refresh_token": ...}`）；模型清单 `GET {llmBase}/model_catalog`；反代 `POST {llmBase}/chat/completions`（Bearer，body 原样透传）
   - **网页登录**：`GET {main}/code/authorize?login_source=desktop&appname=办公小浣熊客户端&state=…&desktop_callback=loopback&redirect=http://127.0.0.1:18080/auth/callback` → 登录后跳回 loopback 回调（带 `code`/`state`）→ 服务端校验 state 后 `POST {auth}/login_with_authorization_code` 换 token。本机部署由内置 18080 回调服务自动完成；服务器部署收不到用户本机回调，前端提供「粘贴回调链接」入口
-- **AutoClaw**（智谱 autoglm，国内版 / 国际版，参考 Agent2API `providers/autoclaw`）：两地是**两套域名**（国内 `autoglm-acceleration-api.zhipuai.cn` / 国际 `autoglm-api.autoglm.ai`），在系统里是两个并列平台根。所有 userapi 请求带客户端指纹头 `X-Auth-Sign = MD5("{appId}&{ts}&{appKey}")`（秒级时间戳）；**签到** `POST /autoclaw-proxy/proxy/autoclaw-task-complete` body `{"task_id":"daily_signin"}`（`already_completed` = 今天已签）；**额度** `GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw`（v2 失败回退 v1 `wallet-instances`）；**续期** `POST /userapi/v1/refresh`，`400002` 时降级 `/userapi/v1/agent-refresh`；签到后会额外打一次 `POST /userapi/v1/user-info` 触发官方「登录活跃」活动福利（幂等、失败不影响签到结论）
+- **AutoClaw**（智谱 autoglm，国内版 / 国际版，参考 [Agent2API](https://github.com/aimod-cc/Agent2API) `providers/autoclaw`）：两地是**两套域名**（国内 `autoglm-acceleration-api.zhipuai.cn` / 国际 `autoglm-api.autoglm.ai`），在系统里是两个并列平台根。所有 userapi 请求带客户端指纹头 `X-Auth-Sign = MD5("{appId}&{ts}&{appKey}")`（秒级时间戳）；**签到** `POST /autoclaw-proxy/proxy/autoclaw-task-complete` body `{"task_id":"daily_signin"}`（`already_completed` = 今天已签）；**额度** `GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw`（v2 失败回退 v1 `wallet-instances`）；**续期** `POST /userapi/v1/refresh`，`400002` 时降级 `/userapi/v1/agent-refresh`；签到后会额外打一次 `POST /userapi/v1/user-info` 触发官方「登录活跃」活动福利（幂等、失败不影响签到结论）
   - **国际版 OAuth**：`POST /userapi/overseasv1/oauth-captcha-config` 取阿里云验证码配置 →
   浏览器内加载阿里云 SDK 完成**滑块/人机验证**（官方强制风控，服务端无痕求解不可靠）→
   `.../{zai|google}-oauth-url` 取授权页 → 登录后回
@@ -686,21 +688,21 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 
 ## 后续维护参考
 
-> ⚡ **首选参考：[magpie-community/plugins](https://github.com/magpie-community/plugins)**
+> ⚡ **主维护参考只有两个仓库**（上游改接口 / 加风控 / 换模型时，先看这两个）：
 >
-> **后续做功能维护、排查上游行为变化时，第一落点就是这个仓库**：https://github.com/magpie-community/plugins
->
-> 它是 38 个平台的 OpenCode 插件式反代合集，覆盖本项目全部平台（`packages/zcode` / `trae` / `workbuddy` / `qoder` / `zen-free`，另有 `kimi-desktop` / `kimi-work` / `kiro` / `cursor` / `minimax` / `grok` 等），**社区活跃、跟进官方变化非常及时**。本项目近年几个关键修复都直接取自它：
+> 1. **[magpie-community/plugins](https://github.com/magpie-community/plugins)** —— 50+ 个平台的 OpenCode 插件式反代合集，社区活跃、跟进官方变化非常及时，覆盖本项目全部平台（`packages/zcode` / `trae` / `workbuddy` / `qoder` / `zen-free` / `raccoon` / `autoclaw`，另有 `kimi-desktop` / `kimi-work` / `kiro` / `cursor` / `minimax` / `grok` 等）。本项目近年几个关键修复都直接取自它：
 >
 > - **ZCode Start Plan「着装」风控**（领取活动套餐后对话通道被 405/3012 拦）：解法照抄 `packages/zcode` 的 `dress()` / `startHeaders()` / `prompt.mjs`——三段缓存 system 块、`<system-reminder>` 日期前置 turn、`metadata.user_id` 放设备号 JSON、Start Plan 专用头集；
 > - **Qoder 错误语义**：quota/request 业务码集合、10605 队列等待重发、403+业务码不算登录失效（#98）；
 > - **Trae 签到 9074 根因**：/cloudide 刷出的 JWT 不带设备，需走 DeviceProof 设备绑定刷新；签到 Electron 指纹；
 > - **WorkBuddy 刷新形态**：refreshToken 走 `X-Refresh-Token` 头。
 >
-> **遇到「上游接口改版 / 风控收紧 / 新活动 / 凭证失效 / 模型上新」，先去 `packages/<平台>` 看最新实现再动手**，不要凭记忆硬改。老牌三方仓库（zcode2api、trae2api、qoder2api 等）更新滞后或已停更，仅作协议考古与背景对照。逐平台对齐审计与踩坑复盘见 [后续维护参考.md](后续维护参考.md)。
+> 2. **[aimod-cc/Agent2API](https://github.com/aimod-cc/Agent2API)** —— **OfficeAce 果办 / 商汤小浣熊 / AutoClaw（国内 + 国际）三个平台的直接移植来源**，其桌面端 Rust 服务端（`desktop-tauri/src-tauri/server/src/server/core/providers/`）对这三家给出完整实现与逐条实测注释（签名夹具、业务码表、OAuth 轮询语义、system 白名单、模型倍率/可用性探测等）。改这三个平台前先读对应 `providers/<平台>/` 目录。
+>
+> **遇到「上游接口改版 / 风控收紧 / 新活动 / 凭证失效 / 模型上新」，先去这两个仓库看最新实现再动手**，不要凭记忆硬改。老牌三方仓库（zcode2api、trae2api、qoder2api 等）更新滞后或已停更，**仅作对应单个平台的补充与协议考古**。逐平台对齐审计、Agent2API 目录映射与本仓库尚未移植的差距清单见 [后续维护参考.md](后续维护参考.md)（第 9 节）。
 
 <details>
-<summary>其余历史参考项目（更新滞后，仅作对照）</summary>
+<summary>各单平台补充参考（非主维护对象，仅对应平台出问题时查阅）</summary>
 
 | 参考项目 | 用途 |
 |---|---|
