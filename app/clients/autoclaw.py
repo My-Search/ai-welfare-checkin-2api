@@ -1,0 +1,338 @@
+"""AutoClaw（智谱 autoglm）客户端：国内版 / 国际版。
+
+* **userapi 域**（账号、积分、签到、刷新都在这里）：
+  - 国内：``https://autoglm-acceleration-api.zhipuai.cn``
+  - 国际：``https://autoglm-api.autoglm.ai``
+* **LLM 代理**：``{userapi}/autoclaw-proxy/proxy/autoclaw/chat/completions``。
+* **鉴权头**：``X-Auth-Appid`` / ``X-Auth-TimeStamp``（秒）/
+  ``X-Auth-Sign = MD5("{appId}&{ts}&{appKey}")``，外加品牌头与
+  ``Authorization: Bearer``。这是客户端指纹（appId/appKey 内嵌在官方客户端里）。
+* **签到**：``POST /autoclaw-proxy/proxy/autoclaw-task-complete``
+  body ``{"task_id": "daily_signin"}``；「今天已签」回 ``already_completed``。
+* **额度**：``GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw``
+  （v2 失败回退 v1 ``wallet-instances``）。
+* **续期**：``POST /userapi/v1/refresh``，400002 时降级 ``/userapi/v1/agent-refresh``。
+
+参考：Agent2API ``providers/autoclaw``。
+"""
+import hashlib
+import os
+import time
+import uuid
+
+from .base import BaseClient, PlatformError, http_request
+from . import jwt_util
+
+AUTH_APP_ID = "100003"
+AUTH_APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5"
+CLIENT_VERSION = "1.18.5"
+REFRESH_FALLBACK_CODE = 400002
+AUTH_EXPIRED_CODES = (410000, 400000)
+
+REGION_BASES = {
+    "cn": {
+        "userapi": "https://autoglm-acceleration-api.zhipuai.cn",
+        "upstream": ("https://autoglm-acceleration-api.zhipuai.cn"
+                     "/autoclaw-proxy/proxy/autoclaw"),
+    },
+    "intl": {
+        "userapi": "https://autoglm-api.autoglm.ai",
+        "upstream": "https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw",
+    },
+}
+
+#: 静态模型路由表：目录 id → 完整路由 id / 展示名
+MODEL_ROUTES = (
+    ("glm-5.3", "zaicoding_glm-5.3", "GLM-5.3"),
+    ("glm-5.3-flash", "zai_glm-5.3-flash", "GLM-5.3-Flash"),
+)
+DEFAULT_ROUTE = "zai_auto"
+_KNOWN_ROUTE_PREFIXES = ("zaicoding_", "zai_")
+
+
+def userapi_base(region: str = "cn") -> str:
+    env = ("AUTOCLAW_INTL_USERAPI_BASE_URL" if region == "intl"
+           else "AUTOCLAW_USERAPI_BASE_URL")
+    return (_base_from_env(env) or REGION_BASES.get(region, REGION_BASES["cn"])["userapi"])
+
+
+def upstream_base(region: str = "cn") -> str:
+    env = ("AUTOCLAW_INTL_UPSTREAM_BASE_URL" if region == "intl"
+           else "AUTOCLAW_UPSTREAM_BASE_URL")
+    return (_base_from_env(env) or REGION_BASES.get(region, REGION_BASES["cn"])["upstream"])
+
+
+def _base_from_env(name: str) -> str:
+    return (os.environ.get(name) or "").strip().rstrip("/")
+
+
+def signed_auth_headers(token: str) -> dict:
+    """userapi 域的签名头（刷新 / 积分 / 签到 / 模型目录共用）。"""
+    timestamp = str(int(time.time()))
+    sign = hashlib.md5(f"{AUTH_APP_ID}&{timestamp}&{AUTH_APP_KEY}".encode()).hexdigest()
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "X-Version": CLIENT_VERSION,
+        "X-Product": "autoclaw",
+        "X-Client-Type": "pc",
+        "X-Harness-Type": "zcode",
+        "X-Tm": "win",
+        "X-Lang": "zh-CN",
+        "X-Channel": "official",
+        "X-Auth-Appid": AUTH_APP_ID,
+        "X-Auth-TimeStamp": timestamp,
+        "X-Auth-Sign": sign,
+        "X-Trace-Id": uuid.uuid4().hex[:16],
+    }
+    token = jwt_util.strip_bearer(token)
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _is_route_id(value: str) -> bool:
+    """合法路由 ID：``[a-z][a-z0-9]*_[A-Za-z0-9._:-]{1,127}``。"""
+    if not value or not value[0].islower():
+        return False
+    head, sep, tail = value.partition("_")
+    if not sep or not head or not head.isalnum() or not head.islower():
+        return False
+    if not tail or len(tail) > 127:
+        return False
+    return all(ch.isalnum() or ch in "._:-" for ch in tail)
+
+
+def strip_route_prefix(route_id: str) -> str:
+    for prefix in _KNOWN_ROUTE_PREFIXES:
+        if route_id.startswith(prefix):
+            return route_id[len(prefix):]
+    return route_id
+
+
+def resolve_route(raw_model: str) -> tuple[str, str]:
+    """客户端模型名 → ``(X-Request-Model 路由 id, body.model)``。"""
+    name = str(raw_model or "").strip()
+    if not name:
+        return DEFAULT_ROUTE, strip_route_prefix(DEFAULT_ROUTE)
+    lowered = name.lower()
+    for mid, route_id, display in MODEL_ROUTES:
+        if lowered in (mid.lower(), display.lower(), route_id.lower()):
+            return route_id, strip_route_prefix(route_id)
+    for prefix in _KNOWN_ROUTE_PREFIXES:
+        if name.startswith(prefix):
+            return name, strip_route_prefix(name)
+    if _is_route_id(name):
+        return name, strip_route_prefix(name)
+    return DEFAULT_ROUTE, strip_route_prefix(DEFAULT_ROUTE)
+
+
+def _num(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if num == num and abs(num) != float("inf") else None
+
+
+class AutoClawClient(BaseClient):
+    platform = "autoclaw"
+    display_name = "AutoClaw 国内版"
+    region = "cn"
+
+    def __init__(self, credentials: dict, on_credentials_change=None):
+        super().__init__(credentials, on_credentials_change)
+        token = jwt_util.strip_bearer(
+            str(self.cred.get("accessToken") or self.cred.get("token") or ""))
+        if token:
+            self.cred["accessToken"] = token
+        if not self.cred.get("uid") and token:
+            claims = jwt_util.decode_claims(token) or {}
+            uid = str(claims.get("user_id") or claims.get("userId") or "").strip()
+            if uid:
+                self.cred["uid"] = uid
+
+    @property
+    def token(self) -> str:
+        return str(self.cred.get("accessToken") or "")
+
+    def primary_token(self) -> str:
+        return self.token
+
+    def _device_id(self) -> str:
+        return str(self.cred.get("deviceId") or self.cred.get("device_id") or "")
+
+    # --- token 刷新 --------------------------------------------------------
+    def refresh(self) -> bool:
+        refresh_token = str(self.cred.get("refreshToken") or "").strip()
+        if not refresh_token:
+            return False
+        body = {"refresh_token": jwt_util.strip_bearer(refresh_token),
+                "source_id": "autoclaw"}
+        if self._device_id():
+            body["device_id"] = self._device_id()
+        try:
+            resp = self._post("/userapi/v1/refresh", body, timeout=30)
+            data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+            code = _num(resp.get("code"))
+            if code == REFRESH_FALLBACK_CODE:
+                resp = self._post("/userapi/v1/agent-refresh", body, timeout=30)
+                data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        except PlatformError:
+            return False
+
+        access = jwt_util.strip_bearer(str(data.get("access_token") or ""))
+        if not access:
+            code = _num(resp.get("code"))
+            if resp.get("_status") in (401, 403) or code in AUTH_EXPIRED_CODES \
+                    or code == 401:
+                self.mark_refresh_rejected(True)
+            return False
+        next_refresh = jwt_util.strip_bearer(str(data.get("refresh_token") or "")) \
+            or refresh_token
+        self.cred["accessToken"] = access
+        self.cred["refreshToken"] = next_refresh
+        self.cred["expiresAt"] = jwt_util.expiry_seconds(access, self.expires_at)
+        self.cred["_refresh_rejected"] = False
+        return True
+
+    # --- userapi 封装 ------------------------------------------------------
+    def _post(self, path: str, body: dict, timeout: int = 20) -> dict:
+        return http_request("POST", f"{userapi_base(self.region)}{path}",
+                            signed_auth_headers(self.token), body=body, timeout=timeout)
+
+    def _get(self, path: str, timeout: int = 20) -> dict:
+        return http_request("GET", f"{userapi_base(self.region)}{path}",
+                            signed_auth_headers(self.token), timeout=timeout)
+
+    @staticmethod
+    def _code(resp: dict) -> int | None:
+        value = _num(resp.get("code"))
+        return int(value) if value is not None else None
+
+    def _auth_expired(self, resp: dict) -> bool:
+        return resp.get("_status") == 401 or self._code(resp) in AUTH_EXPIRED_CODES
+
+    # --- 额度 --------------------------------------------------------------
+    def query_credits_detail(self) -> dict:
+        path = "/agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw"
+        try:
+            resp = self._get(path)
+        except PlatformError:
+            raise
+        code = self._code(resp)
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        if self._auth_expired(resp):
+            resp["_status"] = 401
+            return resp
+        wallets = data.get("wallets")
+        if code != 0 or not isinstance(wallets, list):
+            legacy = self._get(
+                "/agent-assetmgr/api/v1/wallet-instances"
+                "?wallet_type=all&wallet_scope=all")
+            if self._auth_expired(legacy):
+                legacy["_status"] = 401
+                return legacy
+            if self._code(legacy) == 0 and isinstance(legacy.get("data"), dict):
+                resp = legacy
+        try:
+            expiring = self._get("/agent-assetmgr/api/v1/points/expiring"
+                                 "?biz_app_id=autoclaw")
+            resp["_expiring"] = expiring
+        except PlatformError:
+            resp["_expiring"] = None
+        return resp
+
+    def query_credits_only(self) -> str:
+        try:
+            resp = self.query_credits_detail()
+        except PlatformError:
+            return ""
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        total = _num(data.get("total_balance"))
+        return f"当前积分: {int(total)}" if total is not None else ""
+
+    # --- 签到 --------------------------------------------------------------
+    def run_checkin(self) -> dict:
+        result = {"platform": self.platform, "uid": self.cred.get("uid", "")}
+        if not self.token:
+            result.update(ok=False, status="凭证缺少 accessToken")
+            return result
+        if not self.ensure_token():
+            result.update(ok=False, status="登录态已过期，请重新授权")
+            return result
+
+        try:
+            resp = self._post("/autoclaw-proxy/proxy/autoclaw-task-complete",
+                              {"task_id": "daily_signin"})
+        except PlatformError as e:
+            result.update(ok=False, status=f"签到请求失败: {e}")
+            return result
+        if self._auth_expired(resp):
+            result.update(ok=False, status="登录态已过期，请重新授权")
+            return result
+        code = self._code(resp)
+        if code not in (None, 0):
+            msg = str(resp.get("msg") or resp.get("message") or "签到失败")
+            result.update(ok=False, status=msg)
+            return result
+
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        already = bool(data.get("already_completed"))
+        reported = bool(data.get("success"))
+        points = int(_num(data.get("reward_points")) or 0)
+        if points > 0 or (reported and not already):
+            result["ok"] = True
+            result["status"] = (f"签到成功，获得 {points} 积分" if points > 0
+                                else "签到成功")
+        elif already:
+            result["ok"] = True
+            result["status"] = "今天已签到"
+        else:
+            result["ok"] = False
+            result["status"] = "签到未领取"
+
+        # 活动福利（Weekly Perks / 登录奖励）挂在「登录」动作上：补一次 user-info
+        # 让服务端把当天福利发出来（幂等；失败不影响签到结论）。
+        try:
+            body = {"source_id": "autoclaw"}
+            if self._device_id():
+                body["device_id"] = self._device_id()
+            self._post("/userapi/v1/user-info", body, timeout=15)
+        except PlatformError:
+            pass
+
+        try:
+            resp = self.query_credits_detail()
+            data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+            total = _num(data.get("total_balance"))
+            result["credits"] = f"当前积分: {int(total)}" if total is not None else ""
+        except PlatformError:
+            result["credits"] = ""
+        return result
+
+    # --- 模型清单 ----------------------------------------------------------
+    def fetch_models(self) -> list[dict]:
+        return [{"id": mid, "name": display} for mid, _route, display in MODEL_ROUTES]
+
+    def to_cred(self) -> dict:
+        out = {
+            "accessToken": self.token,
+            "refreshToken": str(self.cred.get("refreshToken") or ""),
+            "deviceId": self._device_id(),
+            "expiresAt": self.cred.get("expiresAt", 0),
+            "uid": self.cred.get("uid", ""),
+            "region": self.region,
+        }
+        for key in ("name", "email"):
+            if self.cred.get(key):
+                out[key] = self.cred[key]
+        return out
+
+
+class AutoClawIntlClient(AutoClawClient):
+    platform = "autoclaw-intl"
+    display_name = "AutoClaw 国际版"
+    region = "intl"

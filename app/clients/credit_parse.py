@@ -788,6 +788,202 @@ def parse_zcode(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# OfficeAce 果办（华为云 OfficeClaw）
+# ---------------------------------------------------------------------------
+def parse_officeace(payload) -> dict:
+    """解析 ``GET /v1/subscription`` 响应（套餐 skus + 奖励 bonus_skus）。"""
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("OfficeAce 控制面凭据已失效，请重新登录/导入",
+                            expired=True)
+    if payload.get("_status") and payload["_status"] != 200:
+        return error_result(str(payload.get("_error")
+                                or f"额度接口返回 HTTP {payload['_status']}"))
+    if not (isinstance(payload.get("skus"), list)
+            or isinstance(payload.get("bonus_skus"), list)):
+        return error_result("额度响应缺少 skus/bonus_skus（控制面凭据可能未配置）")
+
+    from .officeace import summarize_subscription
+    summary = summarize_subscription(payload)
+    return _base_result(
+        remaining=summary["remaining"],
+        capacity=summary["capacity"],
+        used=summary["used"],
+        segments=_sort_segments(summary["segments"]),
+        membership_expire=summary["plan_expire"],
+        quota_parsed=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 商汤小浣熊（xiaohuanxiong.com）
+# ---------------------------------------------------------------------------
+_RACCOON_WALLETS = (("daily_points", "每日积分"), ("monthly_points", "每月会员积分"),
+                    ("reward_points", "奖励积分"), ("topup_points", "充值积分"))
+
+
+def parse_raccoon(payload) -> dict:
+    """解析 ``GET /api/web/points/v1/balance``（``{code, data:{...}}``）。"""
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新授权", expired=True)
+    if payload.get("code") not in (None, 0, "0"):
+        return error_result(str(payload.get("message") or payload.get("msg")
+                                or f"额度接口返回 code={payload.get('code')}"))
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return error_result("额度响应格式异常")
+
+    available = _num(data.get("available_points"))
+    segments, wallet_sum, seen_any = [], 0.0, False
+    for key, label in _RACCOON_WALLETS:
+        balance = _num(data.get(key))
+        if balance is None:
+            continue
+        seen_any = True
+        wallet_sum += balance
+        if balance > 0:
+            segments.append({
+                "remaining": _r2(balance), "total": _r2(balance),
+                "expires_at": None, "source": label, "kind": "",
+                "package_code": key,
+            })
+    if available is None and not seen_any:
+        return error_result("额度响应缺少 available_points")
+
+    remaining = _r2(available if available is not None else wallet_sum)
+    capacity = _r2(max(wallet_sum, remaining))
+    return _base_result(
+        remaining=remaining,
+        capacity=capacity,
+        used=_r2(max(0.0, capacity - remaining)),
+        segments=_sort_segments(segments),
+        quota_parsed=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# AutoClaw（智谱 autoglm，国内版 / 国际版）
+# ---------------------------------------------------------------------------
+_AUTOCLAW_AUTH_CODES = (410000, 400000)
+_AUTOCLAW_SCOPE_LABELS = {"daily": "赠送积分", "monthly": "订阅积分",
+                          "long_term": "通用积分", "annual": "通用积分",
+                          "campaign": "活动积分"}
+
+
+def _autoclaw_v2_wallets(data: dict) -> tuple[float, list[dict]]:
+    wallets = data.get("wallets")
+    if not isinstance(wallets, list):
+        return 0.0, []
+    rows = []
+    for wallet in wallets:
+        if not isinstance(wallet, dict) or not wallet.get("display"):
+            continue
+        try:
+            priority = int(wallet.get("priority"))
+        except (TypeError, ValueError):
+            priority = 1 << 62
+        balance = _num(wallet.get("balance"))
+        name = str(wallet.get("display_name") or "").strip() \
+            or str(wallet.get("public_wallet_type") or "").strip() or "积分"
+        rows.append((priority, name, wallet.get("public_wallet_type"), balance))
+    rows.sort(key=lambda r: r[0])
+    segments, total = [], 0.0
+    for _priority, name, kind, balance in rows:
+        if balance is not None:
+            total += balance
+        if balance is not None and balance > 0:
+            segments.append({
+                "remaining": _r2(balance), "total": _r2(balance),
+                "expires_at": None, "source": name,
+                "kind": str(kind or ""), "package_code": "",
+            })
+    return total, segments
+
+
+def _autoclaw_v1_wallets(data: dict) -> tuple[float, list[dict]]:
+    instances = data.get("wallet_instances")
+    if not isinstance(instances, list):
+        return 0.0, []
+    merged: dict[str, float] = {}
+    for instance in instances:
+        if not isinstance(instance, dict):
+            continue
+        status = str(instance.get("status") or "").lower()
+        if status != "active" or not instance.get("display"):
+            continue
+        scope = str(instance.get("wallet_scope") or "").lower()
+        scope = scope.replace("wallet_scope_", "") or "other"
+        balance = _num(instance.get("balance")) or 0.0
+        merged[scope] = merged.get(scope, 0.0) + balance
+    segments, total = [], 0.0
+    for scope, balance in merged.items():
+        total += balance
+        if balance > 0:
+            segments.append({
+                "remaining": _r2(balance), "total": _r2(balance),
+                "expires_at": None,
+                "source": _AUTOCLAW_SCOPE_LABELS.get(scope, "其他积分"),
+                "kind": scope, "package_code": "",
+            })
+    return total, segments
+
+
+def parse_autoclaw(payload) -> dict:
+    """解析 AutoClaw 积分钱包（v2 ``wallets`` / v1 ``wallet_instances``）。"""
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新授权", expired=True)
+    code = payload.get("code")
+    try:
+        code_num = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        code_num = None
+    if code_num in _AUTOCLAW_AUTH_CODES:
+        return error_result("登录已失效，请重新授权", expired=True)
+    if code_num not in (None, 0):
+        return error_result(str(payload.get("msg") or payload.get("message")
+                                or f"额度接口返回 code={code}"))
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return error_result("额度响应格式异常")
+
+    total, segments = _autoclaw_v2_wallets(data)
+    raw_total = _num(data.get("total_balance"))
+    if not segments and isinstance(data.get("wallet_instances"), list):
+        total, segments = _autoclaw_v1_wallets(data)
+        raw_total = _num(data.get("total_balance")) or raw_total
+    if not segments and raw_total is None:
+        return error_result("额度响应缺少 wallets/wallet_instances")
+
+    # 「即将过期」是附加信息：非正数不写（没有可写的读数）
+    expiring = payload.get("_expiring")
+    if isinstance(expiring, dict):
+        exp_data = expiring.get("data") if isinstance(expiring.get("data"), dict) else {}
+        points_left = _num(exp_data.get("expiring_points"))
+        if points_left is not None and points_left > 0:
+            segments.append({
+                "remaining": _r2(points_left), "total": _r2(points_left),
+                "expires_at": None, "source": "即将过期", "kind": "",
+                "package_code": str(exp_data.get("expiring_points_text") or ""),
+            })
+
+    remaining = _r2(raw_total if raw_total is not None else total)
+    capacity = _r2(max(total, remaining))
+    return _base_result(
+        remaining=remaining,
+        capacity=capacity,
+        used=_r2(max(0.0, capacity - remaining)),
+        segments=_sort_segments(segments),
+        quota_parsed=True,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 路由分发
 # ---------------------------------------------------------------------------
 def parse(platform: str, payload, enterprise: bool = False) -> dict:
@@ -800,4 +996,10 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_qoder(payload)
     if platform == "zcode":
         return parse_zcode(payload)
+    if platform == "officeace":
+        return parse_officeace(payload)
+    if platform == "raccoon":
+        return parse_raccoon(payload)
+    if platform in ("autoclaw", "autoclaw-intl"):
+        return parse_autoclaw(payload)
     return error_result(f"未知平台: {platform}")

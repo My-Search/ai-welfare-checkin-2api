@@ -70,11 +70,17 @@
   --trae: #c93c3c;
   --qoder: #7c3aed;
   --zcode: #4d8bff;
+  --officeace: #0b8f6a;
+  --raccoon: #e8781f;
+  --autoclaw: #7b61ff;
   --workbuddy-fg: #6ea1ff;
   --workbuddy-intl-fg: #46d3a6;
   --qoder-fg: #ae92ff;
   --zcode-fg: #7aa8ff;
   --trae-fg: #3ddc8c;
+  --officeace-fg: #33d6a6;
+  --raccoon-fg: #ffab5e;
+  --autoclaw-fg: #a996ff;
   /* 语义浅底（徽章 / 提示条 / 状态） */
   --tint-blue-bg: #1c2a45;
   --tint-blue-bg-2: #1b2740;
@@ -200,11 +206,17 @@ html[data-theme="light"] {
   --trae: #c93c3c;
   --qoder: #7c3aed;
   --zcode: #4d8bff;
+  --officeace: #0b8f6a;
+  --raccoon: #e8781f;
+  --autoclaw: #7b61ff;
   --workbuddy-fg: #0f6bff;
   --workbuddy-intl-fg: #0dbd8b;
   --qoder-fg: #7c3aed;
   --zcode-fg: #4d8bff;
   --trae-fg: #2ccf7a;
+  --officeace-fg: #0b8f6a;
+  --raccoon-fg: #e8781f;
+  --autoclaw-fg: #7b61ff;
   --tint-blue-bg: #e8f0ff;
   --tint-blue-bg-2: #eef3ff;
   --tint-blue-fg: #2563eb;
@@ -425,12 +437,15 @@ html.theme-changing .rt-lane-mem {
 .btn-danger-ghost { background: var(--tint-red-bg); color: var(--err); }
 .btn-danger-ghost:hover { background: var(--tint-red-bg-2); }
 .btn-sm { padding: 5px 10px; font-size: 12.5px; }
-.btn-workbuddy, .btn-workbuddy-intl, .btn-trae, .btn-qoder, .btn-zcode { color: var(--on-accent); flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.btn-workbuddy, .btn-workbuddy-intl, .btn-trae, .btn-qoder, .btn-zcode, .btn-officeace, .btn-raccoon, .btn-autoclaw { color: var(--on-accent); flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .btn-workbuddy { background: var(--workbuddy); }
 .btn-workbuddy-intl { background: var(--workbuddy-intl); }
 .btn-trae { background: var(--trae); }
 .btn-qoder { background: var(--qoder); }
 .btn-zcode { background: var(--zcode); }
+.btn-officeace { background: var(--officeace); }
+.btn-raccoon { background: var(--raccoon); }
+.btn-autoclaw { background: var(--autoclaw); }
 .btn .icon { width: 14px; height: 14px; }
 
 /* ---- tree ---- */
@@ -479,6 +494,9 @@ img.platform-icon { display: block; object-fit: cover; }
 .platform-icon.workbuddy-intl { color: var(--workbuddy-intl-fg); }
 .platform-icon.qoder { color: var(--qoder-fg); }
 .platform-icon.zcode { color: var(--zcode-fg); }
+.platform-icon.officeace { color: var(--officeace-fg); }
+.platform-icon.raccoon { color: var(--raccoon-fg); }
+.platform-icon.autoclaw, .platform-icon.autoclaw-intl { color: var(--autoclaw-fg); }
 .platform-icon.group { background: var(--platform-group); color: var(--on-accent); }
 .platform-icon.group .icon { width: 13px; height: 13px; }
 .group-count { font-size: 11px; color: var(--muted); background: var(--surface-2); border-radius: 10px; padding: 1px 8px; }
@@ -611,6 +629,9 @@ img.platform-icon { display: block; object-fit: cover; }
 .stat-trae .quota-stat-label .icon { color: var(--trae-fg); }  /* Trae 实心 logo 用品牌绿，避免默认主题蓝走样 */
 /* Qoder 统计块右侧水印也用浅色 logo 文件（与标题同款字形），不用内联紫色字形 */
 .stat-qoder .quota-stat-label img.stat-logo { display: block; width: 14px; height: 14px; flex-shrink: 0; }
+.stat-officeace .quota-stat-label img.stat-logo,
+.stat-raccoon .quota-stat-label img.stat-logo,
+.stat-autoclaw .quota-stat-label img.stat-logo { display: block; width: 14px; height: 14px; flex-shrink: 0; }
 .stat-zcode .stat-bg { color: var(--zcode-fg); }
 .stat-expire .stat-bg { color: var(--primary); }  /* 最近到期：沿用默认主题蓝 */
 .quota-stat-label { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
@@ -814,6 +835,12 @@ img.platform-icon { display: block; object-fit: cover; }
 .modal-close:hover { background: var(--surface-2); color: var(--text); }
 .modal-body { padding: 16px 20px 20px; }
 .add-actions { display: flex; gap: 10px; margin-top: 16px; }
+.add-vendor-row { margin-top: 10px; }
+.add-vendor-row .input { width: 100%; }
+#reauth-autoclaw-vendor { flex: 0 0 auto; min-width: 96px; }
+#add-sms .input { margin-top: 8px; }
+.aliyun-captcha-box { min-height: 48px; margin: 10px 0; }
+.aliyun-captcha-box iframe { max-width: 100%; }
 
 .field-label { display: block; font-size: 12.5px; color: var(--muted); margin: 12px 0 6px; }
 .input {

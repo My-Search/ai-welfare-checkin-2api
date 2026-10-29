@@ -28,7 +28,9 @@ from ..core import backup_crypto
 # 平台 → 9router provider 名
 PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "workbuddy-intl": "codebuddy-ai",
                         "trae": "trae",
-                        "qoder": "qoder", "zcode": "zcode"}
+                        "qoder": "qoder", "zcode": "zcode",
+                        "officeace": "officeace", "raccoon": "raccoon",
+                        "autoclaw": "autoclaw", "autoclaw-intl": "autoclaw-intl"}
 PROVIDER_TO_PLATFORM = {
     "codebuddy-cn": "workbuddy",
     "codebuddy": "workbuddy",
@@ -49,13 +51,25 @@ PROVIDER_TO_PLATFORM = {
     "zcode-cn": "zcode",
     "zai": "zcode",
     "bigmodel": "zcode",
+    "officeace": "officeace",
+    "office-ace": "officeace",
+    "officeclaw": "officeace",
+    "raccoon": "raccoon",
+    "xiaohuanxiong": "raccoon",
+    "autoclaw": "autoclaw",
+    "autoglm": "autoclaw",
+    "autoclaw-intl": "autoclaw-intl",
+    "autoglm-intl": "autoclaw-intl",
 }
 PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版",
                   "trae": "Trae",
-                  "qoder": "Qoder", "zcode": "ZCode"}
+                  "qoder": "Qoder", "zcode": "ZCode",
+                  "officeace": "OfficeAce 果办", "raccoon": "商汤小浣熊",
+                  "autoclaw": "AutoClaw 国内版", "autoclaw-intl": "AutoClaw 国际版"}
 
 # 导入/导出支持的全部平台
-SUPPORTED_PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
+SUPPORTED_PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
+                       "officeace", "raccoon", "autoclaw", "autoclaw-intl")
 
 EXPORT_VERSION = 1
 
@@ -193,6 +207,17 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
             "name": cred.get("name", ""),
             "email": cred.get("email", ""),
             "apiKey": cred.get("apiKey", ""),
+        }
+        conn["wcCredentials"] = dict(cred)
+    elif platform in ("officeace", "raccoon", "autoclaw", "autoclaw-intl"):
+        # 新平台没有 9router 对应字段，凭证完整放进 wcCredentials 往返；
+        # accessToken 槽位只填能代表「登录态」的那一个（OfficeAce 用网关 key）。
+        conn["uid"] = uid
+        conn["accessToken"] = (cred.get("accessToken") or cred.get("modelAppKey") or "")
+        conn["providerSpecificData"] = {
+            "baseUrl": cred.get("baseUrl", ""),
+            "deviceId": cred.get("deviceId", ""),
+            "region": cred.get("region", ""),
         }
         conn["wcCredentials"] = dict(cred)
     else:  # workbuddy（国内版 / 国际版）
@@ -477,6 +502,37 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
         cred["domain"] = domain or "codebuddy.cn"
         return cred, uid
 
+    if platform in ("officeace", "raccoon", "autoclaw", "autoclaw-intl"):
+        wc_cred = conn.get("wcCredentials")
+        if isinstance(wc_cred, dict) and wc_cred:
+            cred = dict(wc_cred)
+            uid = str(conn.get("wcUid") or cred.get("uid") or "")
+            cred["uid"] = uid
+            return cred, uid
+        psd = conn.get("providerSpecificData") or {}
+        if not isinstance(psd, dict):
+            psd = {}
+        uid = str(conn.get("wcUid") or conn.get("uid") or "")
+        cred = {
+            "accessToken": access,
+            "refreshToken": refresh,
+            "expiresAt": exp,
+            "uid": uid,
+        }
+        if platform == "officeace":
+            cred.update({
+                "baseUrl": psd.get("baseUrl") or "",
+                "modelAppKey": psd.get("modelAppKey") or "",
+                "modelAppSecret": psd.get("modelAppSecret") or "",
+                "accessKeyId": psd.get("accessKeyId") or "",
+                "secretAccessKey": psd.get("secretAccessKey") or "",
+                "securityToken": psd.get("securityToken") or "",
+                "projectId": psd.get("projectId") or "",
+            })
+        else:
+            cred["deviceId"] = psd.get("deviceId") or ""
+        return cred, uid
+
     if platform == "qoder":
         uid = str(conn.get("wcUid") or conn.get("uid") or "")
         psd = conn.get("providerSpecificData") or {}
@@ -556,6 +612,15 @@ def _looks_intl(cred: dict, token: str = "") -> bool:
 def _guess_platform(cred: dict, hint: str = "") -> str | None:
     """识别裸凭证属于哪个平台（含文件名提示）。"""
     token = cred.get("accessToken") or ""
+    # OfficeAce：网关凭据是一对 modelAppKey/modelAppSecret（或 baseUrl + 二者）
+    if cred.get("modelAppKey") or (cred.get("baseUrl") and cred.get("modelAppSecret")):
+        return "officeace"
+    # 文件名提示优先识别小浣熊 / AutoClaw（两家都没有可区分的固定字段）
+    low = (hint or "").lower()
+    if "raccoon" in low or "xiaohuanxiong" in low or "xhx" in low:
+        return "raccoon"
+    if "autoclaw" in low or "autoglm" in low:
+        return "autoclaw-intl" if ("intl" in low or "海外" in low) else "autoclaw"
     # zcode 凭证固定含 zcodejwttoken（业务 JWT）或 provider=zai/bigmodel
     if "zcodejwttoken" in cred or cred.get("provider") in ("zai", "bigmodel"):
         return "zcode"

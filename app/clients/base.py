@@ -16,6 +16,7 @@ from .. import config
 # 会走代理并报 10061「目标计算机积极拒绝」，这里强制直连避免该问题。
 # 如确需经代理访问平台，可设环境变量 CHECKIN_FORCE_PROXY=http://127.0.0.1:7890
 _direct_opener: urllib.request.OpenerDirector | None = None
+_env_proxy_opener: urllib.request.OpenerDirector | None = None
 
 
 def _get_opener() -> urllib.request.OpenerDirector:
@@ -33,16 +34,43 @@ def _get_opener() -> urllib.request.OpenerDirector:
     return _direct_opener
 
 
+def _get_env_proxy_opener() -> urllib.request.OpenerDirector:
+    """使用系统/环境代理（HTTP_PROXY / HTTPS_PROXY）的 opener。
+
+    少数上游（如 AutoClaw 国际站）在当前网络下直连会被边缘风控返回 405，
+    走环境代理才正常；需要时由调用方显式选择，不影响默认直连行为。
+    """
+    global _env_proxy_opener
+    if _env_proxy_opener is None:
+        _env_proxy_opener = urllib.request.build_opener()
+    return _env_proxy_opener
+
+
 class PlatformError(Exception):
     """平台接口调用失败。"""
 
 
-def http_request(method: str, url: str, headers: dict, body: dict | None = None,
-                 timeout: int = 30) -> dict:
-    """极简 urllib 封装，统一返回 dict。网络失败抛 PlatformError。"""
+def http_request(method: str, url: str, headers: dict, body: dict | bytes | None = None,
+                 timeout: int = 30, include_status: bool = False,
+                 use_env_proxy: bool = False) -> dict:
+    """极简 urllib 封装，统一返回 dict。网络失败抛 PlatformError。
+
+    ``body`` 支持 dict（自动 JSON 序列化）或 bytes（用于需要按字节签名的平台，
+    见 OfficeAce 的 V11 签名——签名覆盖的载荷哈希必须与实际发出的字节一致）。
+
+    ``include_status=True`` 时**成功响应也带** ``_status``。默认关闭是为了不改变
+    既有调用方语义（很多地方用「有 _status 且非 200」判错误）；需要区分 2xx
+    具体状态（如 OfficeAce 轮询的 202 = 用户还没登完）的调用方显式打开。
+
+    ``use_env_proxy=True`` 改走系统/环境代理（默认直连，忽略系统代理）。
+    """
     data = None
     hdrs = dict(headers)
-    if body is not None:
+    if isinstance(body, (bytes, bytearray)):
+        data = bytes(body)
+        hdrs.setdefault("Content-Type", "application/json")
+        hdrs.setdefault("Content-Length", str(len(data)))
+    elif body is not None:
         data = json.dumps(body).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
         hdrs.setdefault("Content-Length", str(len(data)))
@@ -52,12 +80,19 @@ def http_request(method: str, url: str, headers: dict, body: dict | None = None,
         req.add_header(k, v)
 
     try:
-        with _get_opener().open(req, timeout=timeout) as resp:
+        opener = _get_env_proxy_opener() if use_env_proxy else _get_opener()
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             try:
-                return json.loads(raw) if raw else {}
+                result = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 return {"_raw": raw, "_status": resp.status}
+            if include_status:
+                if isinstance(result, dict):
+                    result.setdefault("_status", resp.status)
+                    return result
+                return {"_data": result, "_status": resp.status}
+            return result
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
         try:
@@ -72,6 +107,11 @@ def http_request(method: str, url: str, headers: dict, body: dict | None = None,
         # credit_parse/quota_service 的失效判定）会把它当成正常业务响应，
         # 表现为「活动列表格式异常」这类误报而不是「登录已失效」。
         body["_status"] = e.code
+        # 重定向（301/302/303/307/308）时把 Location 带出去：urllib 不会自动
+        # 跟随 POST 的 307/308（会抛 HTTPError），调用方需要自己重发。
+        location = e.headers.get("Location") if e.headers else None
+        if location:
+            body["_location"] = location
         return body
     except urllib.error.URLError as e:
         raise PlatformError(f"网络请求失败: {e.reason}") from e

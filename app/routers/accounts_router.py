@@ -9,6 +9,8 @@ from fastapi.concurrency import run_in_threadpool
 
 from .. import db
 from ..clients.base import PlatformError
+from ..clients import jwt_util
+from ..clients.raccoon import user_id_of_token as raccoon_uid
 from ..clients.trae_device import device_id_of, mask_device_id, reset_trae_device
 from ..core.auth import require_user
 from ..services import checkin_service, quota_service
@@ -16,20 +18,25 @@ from ..services.proxy import pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
+PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
+             "officeace", "raccoon", "autoclaw", "autoclaw-intl")
 
 # 历史脏数据里 uid 列被写成平台名本身（当年没有真实用户 ID），这类值不参与去重判定
-PLACEHOLDER_UIDS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
+PLACEHOLDER_UIDS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
+                    "officeace", "raccoon", "autoclaw", "autoclaw-intl")
 
 # 凭证中一定属于「本次授权结果」的字段：重新授权时整体替换这些键，
 # 其余历史字段（如企业 ID、设备指纹等）保留，避免授权后丢信息。
 AUTH_CREDENTIAL_KEYS = ("accessToken", "refreshToken", "expiresAt", "domain",
                         "uid", "name", "email")
 
-# 各平台的主鉴权字段（校验凭证是否可用）：多数为 accessToken，Qoder 为 deviceToken。
+# 各平台的主鉴权字段（校验凭证是否可用）：多数为 accessToken，Qoder 为 deviceToken，
+# OfficeAce 用网关 key（签到/额度另需控制面 AK/SK）。
 _TOKEN_FIELD = {"workbuddy": "accessToken", "workbuddy-intl": "accessToken",
                 "trae": "accessToken",
-                "qoder": "deviceToken", "zcode": "zcodejwttoken"}
+                "qoder": "deviceToken", "zcode": "zcodejwttoken",
+                "officeace": "modelAppKey", "raccoon": "accessToken",
+                "autoclaw": "accessToken", "autoclaw-intl": "accessToken"}
 
 
 def _has_primary_token(platform: str, credentials: dict) -> bool:
@@ -37,10 +44,24 @@ def _has_primary_token(platform: str, credentials: dict) -> bool:
     return bool((credentials or {}).get(field))
 
 
-def _pick_uid(credentials: dict, uid: str = "") -> str:
+def _uid_from_credentials(platform: str, credentials: dict) -> str:
+    """凭证里没有显式 uid 时，从小浣熊 / AutoClaw 的 JWT 中提取。"""
+    token = str((credentials or {}).get("accessToken") or "").strip()
+    if not token:
+        return ""
+    if platform == "raccoon":
+        return raccoon_uid(token)
+    if platform in ("autoclaw", "autoclaw-intl"):
+        claims = jwt_util.decode_claims(token) or {}
+        return str(claims.get("user_id") or claims.get("userId") or "").strip()
+    return ""
+
+
+def _pick_uid(credentials: dict, uid: str = "", platform: str = "") -> str:
     """从显式 uid 或凭证中提取用户 ID。"""
-    return str(uid or credentials.get("uid") or credentials.get("userId")
-               or credentials.get("screenName") or "")
+    explicit = str(uid or credentials.get("uid") or credentials.get("userId")
+                   or credentials.get("screenName") or "")
+    return explicit or _uid_from_credentials(platform, credentials)
 
 
 def _conflict_with_other_account(platform: str, uid: str, self_id: str,
@@ -69,7 +90,7 @@ async def create_account(body: dict, user=Depends(require_user)):
     if not _has_primary_token(platform, credentials):
         raise HTTPException(400, f"凭证缺少{_TOKEN_FIELD.get(platform, 'accessToken')}")
 
-    acc_uid = _pick_uid(credentials, str(body.get("uid") or ""))
+    acc_uid = _pick_uid(credentials, str(body.get("uid") or ""), platform)
 
     # 同一用户同平台下已存在相同用户 ID 则拒绝，避免 OAuth 重复添加（手动回调/重复提交场景）
     if acc_uid and acc_uid.strip().lower() not in PLACEHOLDER_UIDS \
@@ -115,7 +136,8 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
     if not _has_primary_token(a["platform"], credentials):
         raise HTTPException(400, f"凭证缺少{_TOKEN_FIELD.get(a['platform'], 'accessToken')}")
 
-    acc_uid = _pick_uid(credentials, str(body.get("uid") or "")).strip()
+    acc_uid = _pick_uid(credentials, str(body.get("uid") or ""),
+                        a["platform"]).strip()
 
     # 同一用户下 uid 已被别的账号占用：说明这次授权登的是另一个号，
     # 直接覆盖会造成两个账号指向同一用户，故拒绝并提示。

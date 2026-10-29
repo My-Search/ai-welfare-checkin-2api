@@ -18,8 +18,8 @@ from fastapi.concurrency import run_in_threadpool
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
-from . import (catalog, codebuddy, flow as flow_bus, pool, qoder_chat, routing,
-               trae_solo, trae_work, zcode_chat, zen_chat)
+from . import (catalog, codebuddy, flow as flow_bus, openai_compat, pool,
+               qoder_chat, routing, trae_solo, trae_work, zcode_chat, zen_chat)
 
 # 单个成员的最大尝试次数（同一成员的多个账号轮转）
 MAX_ATTEMPTS = 6
@@ -37,7 +37,9 @@ class ProxyError(Exception):
 
 MODULES = {"workbuddy": codebuddy, "workbuddy-intl": codebuddy,
            "trae": trae_solo,
-           "qoder": qoder_chat, "zcode": zcode_chat, "opencode-zen": zen_chat}
+           "qoder": qoder_chat, "zcode": zcode_chat, "opencode-zen": zen_chat,
+           "officeace": openai_compat, "raccoon": openai_compat,
+           "autoclaw": openai_compat, "autoclaw-intl": openai_compat}
 
 
 def _module_for(account: dict):

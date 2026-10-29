@@ -1,10 +1,11 @@
-# Web Auto Checkin — WorkBuddy（国内版/国际版）/ Trae / Qoder / ZCode 自动签到平台
+# Web Auto Checkin — WorkBuddy（国内版/国际版）/ Trae / Qoder / ZCode / OfficeAce / 小浣熊 / AutoClaw 自动签到平台
 
 参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**：在网页上完成
 WorkBuddy（腾讯 CodeBuddy 国内版 `codebuddy.cn`、国际版 `workbuddy.ai`）、
 Trae（字节 Trae Work 国内版）、Qoder（qoder.com.cn 国内版）、
-ZCode（zcode.z.ai / z.ai 国际站）的 OAuth 授权添加、树状分组管理、手动/定时自动签到、
-活动福利领取与额度可视化。
+ZCode（zcode.z.ai / z.ai 国际站）、OfficeAce 果办（华为云 OfficeClaw）、
+商汤小浣熊（xiaohuanxiong.com）、AutoClaw（国内版 `autoglm` / 国际版 `autoglm.ai`）
+的账号添加、树状分组管理、手动/定时自动签到、活动福利领取与额度可视化。
 
 > ⚠️ 第三方逆向接口，与官方无关，可能违反服务条款，接口随时可能失效。请自行评估风险。
 
@@ -21,7 +22,17 @@ ZCode（zcode.z.ai / z.ai 国际站）的 OAuth 授权添加、树状分组管�
   - Qoder：设备授权流程（PKCE，服务端轮询 `deviceToken/poll`），也支持直接粘贴 PAT
   - ZCode：CLI 服务端中介流程（`oauth/cli/init` → 浏览器登录 → 服务端轮询 `cli/poll`），
     登录同时自动兑换 API Key（额度用尽时的回退通道）
-- **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode）→ 任意层级分组 → 账号
+  - OfficeAce 果办：**华为云 OAuth**（PKCE + DPoP，服务端轮询授权码，首次登录自动开通果办服务），
+    也支持粘贴网关/控制面凭证
+  - 商汤小浣熊：**网页登录**（官方登录页 → `desktop_callback=loopback` 回调到
+    `http://127.0.0.1:18080/auth/callback`；本机部署由内置回调服务自动接住，
+    服务器部署时浏览器打不开该地址属正常，复制地址栏链接粘贴回来即可换码），也支持粘贴 token
+  - AutoClaw 国际版：**Google / Zai OAuth**（浏览器内完成阿里云人机验证，
+    再用验证参数换授权地址；Google 回调走内置 18080，本机部署自动完成，
+    服务器部署粘贴地址栏链接换码。默认 Google，Zai 上游当前常返回 405）
+  - AutoClaw 国内版：上游**没有 OAuth**（`oauth-captcha-config` 返回 `enabled:false`），
+    支持**手机验证码登录**（`agent-send-code` → `agent-login`）与直接粘贴凭证
+- **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode / OfficeAce 果办 / 商汤小浣熊 / AutoClaw 国内版 / AutoClaw 国际版）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除。**停用只表示不参与 API 反代**：
     定时/手动签到、token 续期、额度刷新都照常执行
@@ -109,11 +120,14 @@ web-checkin/
 │   ├── update.sql             # 数据库结构变更账本（-- VERSION:x.y.z 分块，改表只加块）
 │   ├── main.py                # FastAPI 装配
 │   ├── core/                  # 密码哈希/会话/SECRET_KEY
-│   ├── clients/               # WorkBuddy(国内/国际)/Trae/Qoder/ZCode 客户端（签到/刷新/额度/设备指纹/PKCE）
-│   │   ├── credit_parse.py    # 额度响应解析（WorkBuddy / Trae / Qoder / ZCode 统一结构）
+│   ├── clients/               # WorkBuddy(国内/国际)/Trae/Qoder/ZCode/OfficeAce/小浣熊/AutoClaw 客户端
+│   │   ├── credit_parse.py    # 额度响应解析（全部平台统一结构）
 │   │   ├── workbuddy_intl.py  # WorkBuddy 国际版（workbuddy.ai）协议：授权/刷新/额度/模型/每日活跃
 │   │   ├── wb_webagent.py     # 国际版每日活跃的网页会话驱动（ACP over streamable HTTP）
 │   │   ├── trae_device.py     # Trae 设备指纹确定性派生
+│   │   ├── officeace.py       # OfficeAce 果办：V11/SDK 签名、订阅额度、奖励领取、模型清单
+│   │   ├── raccoon.py         # 商汤小浣熊：JWT、桌面登录积分签到、积分/权益、模型目录
+│   │   ├── autoclaw.py        # AutoClaw 国内版/国际版：客户端指纹签名、签到、钱包、续期
 │   │   ├── qoder/             # Qoder cosy 签名协议（cosy/transport/fingerprint/oauth/region + baseprompt.json）
 │   │   └── zcode/             # ZCode 协议（constants/fingerprint/identity/oauth/billing + zcode_system.json）
 │   ├── routers/               # auth/tree/accounts/oauth/qoder_oauth/zcode/checkin/quota/apikey/proxy 路由
@@ -121,7 +135,7 @@ web-checkin/
 │       ├── checkin_service.py # 签到执行
 │       ├── quota_service.py   # 额度刷新与汇总
 │       ├── scheduler.py       # cron 调度线程 + token 保活巡检（含禁用账号）
-│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work/qoder_chat/zcode_chat）
+│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work/qoder_chat/zcode_chat/openai_compat）
 ├── templates/                 # 登录/仪表盘/额度/反代/日志/设置
 ├── static/                    # style.css / app.js
 ├── data/                      # SQLite 数据库 + SECRET_KEY（挂载卷）
@@ -268,7 +282,26 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
   - ⚠️ **验证码（阿里云无痕）需真浏览器**：服务端用 `captcha_node/solver.js`（puppeteer-core + 系统 Chrome/Edge/Chromium）自动求解，Docker 镜像**已内置 Node + Chromium**；本机部署需 `captcha_node` 下 `npm install` 且装有 Chrome/Edge。**缺依赖时自动降级**为「只发现、页面过码领取」，平台功能不会不可用。⚠️ 领取请求必须同时带 `X-Aliyun-Captcha-Verify-Region`（缺该头即使 verifyParam 有效也 3007）
   - ⚠️ **反代 Plan 通道复用同一验证码池**：反代每次请求从池里取一枚（只读、不阻塞）；池空时 Plan 通道请求提示重新过码，或自动降级到该账号的 API Key 回退通道（无需干预）
   - ⚠️ **版本门槛**：上游疑似按客户端版本门槛投放活动套餐，钉旧版会让 `billing/preview` 恒空。`app/clients/zcode/constants.py` 的 `CLIENT_APP_VERSION` 是唯一真相源，发现 preview 恒空先核对它是否落后于官方现行版
-- Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加（ZCode 见上：JWT 可自动续期，无需频繁重授权）
+- **OfficeAce 果办**（华为云 OfficeClaw / jiuwenclaw，参考 Agent2API `providers/officeace`）：凭证分两层——**网关凭据** `baseUrl` + `modelAppKey`/`modelAppSecret`（Basic 头，不过期，用于转发与模型清单 `GET {base}/v2/models`），以及**控制面凭据**（临时 AK/SK + `securityToken` + `projectId`，约 2 小时过期，用于额度与签到）。额度 `GET /v1/subscription`、签到 `POST /v1/subscription/bonus/claim`（body `{}`，幂等）都挂在网关根并用 **V11-HMAC-SHA256** 签名；签到 = 一次领取当天所有奖励（含新手礼）。只有网关凭据时账号仍可反代，额度/签到会提示「未配置控制面凭据」
+  - **反代**：上游本身就是 OpenAI 兼容的 `POST {base}/v2/chat/completions`，Basic 鉴权。⚠️ 上游把 `max_tokens` 当「推理 + 正文」总预算，小值会让正文为空——反代会自动追加 1024
+  - **模型倍率**：`GET /v1/model-token-rates`（控制面，V11 签名）的 `cost_coefficient` 会作为 `rate` 显示在「API 反代 → 可用模型」里（如 `x0.30`）；只有网关 Basic、没有控制面 AK/SK 的账号不显示倍率
+  - **OAuth 登录**：`POST /v1/claw/auth/state` → 华为云授权页（PKCE，`client_id=pdp5_for_agentarts`，回调指向云端）→ 服务端轮询 `GET /v1/claw/auth/code?state=` → STS `POST /v1/oauth2/tokens`（表单 + DPoP ES256 proof）→ `client-permission-validate`（SDK-HMAC）→ 必要时 `client-subscription` 自动开通 → 解出网关 Basic 凭据。OAuth 登录会同时落盘 `refreshToken` + DPoP 私钥，控制面临时 AK/SK 到期前自动续期（每轮 `refresh_token` 轮换并落库）
+  - 手工导入（只给网关 Basic）仍可用，但额度/签到会提示「未配置控制面凭据」
+- **商汤小浣熊**（xiaohuanxiong.com，参考 Agent2API `providers/raccoon`）：额度 `GET /api/web/points/v1/balance`（`available_points` + 四个钱包字段）；**签到 = 桌面端登录积分链路**——`GET /api/web/office/v3/setting_info`（按天幂等发放）→ `GET /api/web/points/v1/bills` 核对今日入账（按**北京时间**自然日）。**续期** `POST {auth}/refresh`（body `{"refresh_token": ...}`）；模型清单 `GET {llmBase}/model_catalog`；反代 `POST {llmBase}/chat/completions`（Bearer，body 原样透传）
+  - **网页登录**：`GET {main}/code/authorize?login_source=desktop&appname=办公小浣熊客户端&state=…&desktop_callback=loopback&redirect=http://127.0.0.1:18080/auth/callback` → 登录后跳回 loopback 回调（带 `code`/`state`）→ 服务端校验 state 后 `POST {auth}/login_with_authorization_code` 换 token。本机部署由内置 18080 回调服务自动完成；服务器部署收不到用户本机回调，前端提供「粘贴回调链接」入口
+- **AutoClaw**（智谱 autoglm，国内版 / 国际版，参考 Agent2API `providers/autoclaw`）：两地是**两套域名**（国内 `autoglm-acceleration-api.zhipuai.cn` / 国际 `autoglm-api.autoglm.ai`），在系统里是两个并列平台根。所有 userapi 请求带客户端指纹头 `X-Auth-Sign = MD5("{appId}&{ts}&{appKey}")`（秒级时间戳）；**签到** `POST /autoclaw-proxy/proxy/autoclaw-task-complete` body `{"task_id":"daily_signin"}`（`already_completed` = 今天已签）；**额度** `GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw`（v2 失败回退 v1 `wallet-instances`）；**续期** `POST /userapi/v1/refresh`，`400002` 时降级 `/userapi/v1/agent-refresh`；签到后会额外打一次 `POST /userapi/v1/user-info` 触发官方「登录活跃」活动福利（幂等、失败不影响签到结论）
+  - **国际版 OAuth**：`POST /userapi/overseasv1/oauth-captcha-config` 取阿里云验证码配置 →
+  浏览器内加载阿里云 SDK 完成**滑块/人机验证**（官方强制风控，服务端无痕求解不可靠）→
+  `.../{zai|google}-oauth-url` 取授权页 → 登录后回
+  `http://127.0.0.1:18080/auth/callback-google`（Google，本机部署由内置回调服务自动接住；
+  服务器部署把地址栏链接粘贴回来）→ 服务端 `.../{zai|google}-oauth-login` 换 token。
+  默认使用 **Google**；Zai 端点实测常被上游边缘风控拦成 HTTP 405，可改用 Google 或粘贴凭证。
+  ⚠️ 若直连国际站返回 405，请给服务设置 `HTTPS_PROXY`（走代理后实测 200）
+  - **国内版**：`oauth-captcha-config` 返回 `enabled:false`（上游没有 OAuth），登录走
+  手机验证码 `POST /userapi/v1/agent-send-code` → `POST /userapi/v1/agent-login/`
+  （`platform:"web"`；验证码字段必须是 JSON 数字），也支持粘贴凭证
+  - **反代**：`POST {userapi}/autoclaw-proxy/proxy/autoclaw/chat/completions`。认证头是 **`X-Authorization`**（不是 `Authorization`），`X-Request-Model` 填完整路由 ID（如 `zaicoding_glm-5.3`），body.model 填裸模型名。⚠️ 上游有两道闸：`max_tokens` 取 30~8192 的小正整数会被 406 拒收（网关已归一到 10000）；system 首句必须**以 `You are a personal assistant running inside OpenClaw.` 开头并带 `## Tooling` 段**，网关会自动前置身份前缀并改写外来 harness 身份句
+- Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加（ZCode 见上：JWT 可自动续期，无需频繁重授权；OfficeAce 控制面 AK/SK 约 2 小时过期，需重新粘贴凭据）
 
 ## API 一览（均需登录，Cookie 会话；数据按用户隔离）
 
@@ -527,6 +560,7 @@ curl http://localhost:8765/v1/chat/completions \
 - **Trae SOLO**：上游 `trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 为自定义 SOLO 协议，服务端做请求改写与 SSE 事件（`output`/`token_usage`/`done`/`error`）到 OpenAI 的转换。请求携带完整客户端指纹头，设备 ID 按账号 uid 确定性派生（跨重启稳定）。模型表走同主机的 `/api/ide/v1/get_detail_param` 动态拉取（见上）。
 - **Trae Work**（Work 积分通道）：上游 `api5-normal.mchost.guru/api/agent/v3/create_agent_task` 为 Trae Work 任务原生协议，消耗 **work_credits**。请求体只接受单条用户输入（本地把对话拍平为文本），下行事件 `plan_item`/`output`/`token_usage`/`done`/`error` 转换为 OpenAI 格式（`output` 为累计式文本，本地做增量去重）。使用 Work 专属 AppID/版本与设备指纹头。**对下游透明**：普通模型请求在通用积分耗尽时自动走此通道（内部替换为 Work 默认模型），响应仍回显请求的模型名。
 - **额度查询**同样遵循上述指纹要求：Trae 额度接口（`api.trae.cn/trae/api/v2/pay/ide_user_ent_usage`）对新签发 JWT 会校验设备指纹，缺少完整指纹头会 401。
+- **OfficeAce / 小浣熊 / AutoClaw**：三家上游本身就是 OpenAI `chat/completions` 协议，走同一个通用透传模块 `services/proxy/openai_compat.py`（HTTP/2 直连、SSE 透传、非流式本地聚合）。差异只在端点与头：OfficeAce Basic + `Chat-Id`/`Session-Id`、小浣熊 Bearer、AutoClaw `X-Authorization` + `X-Request-Model`（路由 ID）。AutoClaw 出站前还会把 `max_tokens` 小值归一到 10000、给 system 补 OpenClaw 身份前缀并改写外来身份句（见上「平台接入说明」）。
 
 > 反代为本地进程内实现，凭证只在本机内存/数据库中流转；请勿将 8765 端口直接暴露到公网。
 

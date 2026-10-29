@@ -31,12 +31,28 @@ CALLBACK_URL_DISPLAY = f"http://127.0.0.1:{config.TRAE_CALLBACK_PORT}/authorize"
 _bridge_lock = threading.Lock()
 _pending: dict[str, dict] = {}
 _stateless: list[dict] = []
+# 小浣熊 loopback 回调：/auth/callback?code=…&state=…（state 为 64 位十六进制）
+_raccoon_pending: dict[str, dict] = {}
+# AutoClaw 国际版：/auth/callback-google|zai?code=…&state=…
+_autoclaw_pending: dict[str, dict] = {}
 
 
 def take_callback(state: str) -> dict | None:
     """取走指定 state 的回调参数（一次性）。"""
     with _bridge_lock:
         return _pending.pop(state, None)
+
+
+def take_raccoon_callback(state: str) -> dict | None:
+    """取走小浣熊 loopback 回调（一次性）。"""
+    with _bridge_lock:
+        return _raccoon_pending.pop(state, None)
+
+
+def take_autoclaw_callback(state: str) -> dict | None:
+    """取走 AutoClaw 国际版 loopback 回调（一次性）。"""
+    with _bridge_lock:
+        return _autoclaw_pending.pop(state, None)
 
 
 def take_stateless() -> dict | None:
@@ -63,6 +79,34 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         query = {k: (v[0] if v else "") for k, v in
                  urllib.parse.parse_qs(parsed.query).items()}
+
+        # AutoClaw 国际版：/auth/callback-google 或 /auth/callback-zai
+        if (parsed.path or "").startswith("/auth/callback-"):
+            vendor = parsed.path.rsplit("-", 1)[-1].strip().lower()
+            code = query.get("code") or ""
+            state = query.get("state", "")
+            if code and state:
+                with _bridge_lock:
+                    _autoclaw_pending[state] = query
+                print(f"[autoclaw-callback] 捕获 {vendor} 回调（state={state[:8]}…）",
+                      flush=True)
+                self._respond_ok("AutoClaw 登录成功，已捕获授权码")
+            else:
+                self._respond_ok("回调参数不完整，请从原页面重新发起登录", ok=False)
+            return
+
+        # 小浣熊：授权页 desktop_callback=loopback 会跳到这里
+        if (parsed.path or "").rstrip("/") == "/auth/callback":
+            code = query.get("code") or query.get("authorization_code") or ""
+            state = query.get("state", "")
+            if code and state:
+                with _bridge_lock:
+                    _raccoon_pending[state] = query
+                print(f"[raccoon-callback] 捕获回调（state={state[:8]}…）", flush=True)
+                self._respond_ok("小浣熊登录成功，已捕获授权码")
+            else:
+                self._respond_ok("回调参数不完整，请从原页面重新发起登录", ok=False)
+            return
 
         state = query.get("state", "")
         has_token = bool(query.get("refreshToken") or query.get("refresh_token")
@@ -93,6 +137,23 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             "<div style='font-size:44px'>&#9989;</div>"
             "<h2>登录成功，已捕获凭证</h2>"
             "<p style='color:#888'>可关闭此窗口，回到原页面查看结果。</p>" + hint +
+            "</div></body></html>"
+        )
+        self.wfile.write(html.encode("utf-8"))
+
+    def _respond_ok(self, message: str, ok: bool = True) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        icon = "&#9989;" if ok else "&#9888;&#65039;"
+        html = (
+            "<html><body style='font-family:system-ui,sans-serif;text-align:center;"
+            "padding:60px;background:#f6f7fb'>"
+            "<div style='display:inline-block;background:#fff;padding:40px 56px;"
+            "border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,.08)'>"
+            f"<div style='font-size:44px'>{icon}</div>"
+            f"<h2>{message}</h2>"
+            "<p style='color:#888'>可关闭此窗口，回到原页面查看结果。</p>"
             "</div></body></html>"
         )
         self.wfile.write(html.encode("utf-8"))

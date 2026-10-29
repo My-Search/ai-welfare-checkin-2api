@@ -326,3 +326,13 @@ ALTER TABLE entry_models ADD COLUMN effort_mode TEXT NOT NULL DEFAULT 'off';
 -- ========================================
 
 ALTER TABLE accounts ADD COLUMN use_first INTEGER NOT NULL DEFAULT 0;
+
+-- ========================================
+-- VERSION:v1.0.8
+-- OAuth 流程上下文：OfficeAce 的 PKCE verifier / DPoP 私钥、AutoClaw 的
+-- vendor / device_id / navigate_uri 都要在「发起 → 回调/轮询」之间保留。
+-- 旧表只有 state/device_id，塞 JSON 会与既有语义冲突，故单独加一列（TEXT，
+-- 存 JSON 字符串；NULL = 该流程不需要上下文）。
+-- ========================================
+
+ALTER TABLE oauth_flows ADD COLUMN context TEXT;

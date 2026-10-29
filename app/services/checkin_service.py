@@ -4,8 +4,11 @@ import threading
 import time
 
 from .. import db
+from ..clients.autoclaw import AutoClawClient, AutoClawIntlClient
 from ..clients.base import BaseClient
+from ..clients.officeace import OfficeAceClient
 from ..clients.qoder_client import QoderClient
+from ..clients.raccoon import RaccoonClient
 from ..clients.trae import TraeClient
 from ..clients.workbuddy import WorkBuddyClient
 from ..clients.workbuddy_intl import WorkBuddyIntlClient
@@ -20,7 +23,9 @@ _account_states: dict[str, dict] = {}
 _state_lock = threading.Lock()
 
 CLIENTS = {"workbuddy": WorkBuddyClient, "workbuddy-intl": WorkBuddyIntlClient,
-           "trae": TraeClient, "qoder": QoderClient, "zcode": ZCodeClient}
+           "trae": TraeClient, "qoder": QoderClient, "zcode": ZCodeClient,
+           "officeace": OfficeAceClient, "raccoon": RaccoonClient,
+           "autoclaw": AutoClawClient, "autoclaw-intl": AutoClawIntlClient}
 
 
 def account_checking(account_id: str) -> bool:

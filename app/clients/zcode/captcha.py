@@ -128,6 +128,30 @@ def status() -> dict:
     }
 
 
+def solve_param(scene: str, region: str, prefix: str) -> str:
+    """通用阿里云无痕验证求解（供 AutoClaw 的 OAuth 风控复用同一求解器）。
+
+    与 ZCode 的区别只在**配置来源**：scene/region/prefix 由调用方传入
+    （AutoClaw 从 ``oauth-captcha-config`` 取），其余（真浏览器、子进程、
+    重试）完全一致。失败抛 ``CaptchaError``。
+    """
+    scene = str(scene or "").strip()
+    region = str(region or "").strip()
+    prefix = str(prefix or "").strip()
+    if not scene:
+        raise CaptchaError("缺少验证码 scene 参数")
+    if not available():
+        raise CaptchaError("验证码求解器不可用（需 Node + puppeteer-core + Chrome/Edge）")
+    for attempt in range(SOLVE_RETRIES + 1):
+        param = _run_solver(scene, region, prefix)
+        if param:
+            return param
+        if attempt < SOLVE_RETRIES:
+            print(f"[captcha] 第 {attempt + 1}/{SOLVE_RETRIES + 1} 次求解未果，重试…",
+                  flush=True)
+    raise CaptchaError("验证码求解失败（多次重试无结果）")
+
+
 def invalidate() -> None:
     """清空整池（上游拒绝验证码时调用；避免继续复用可疑 token）。"""
     with _LOCK:

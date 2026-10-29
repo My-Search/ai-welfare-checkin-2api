@@ -33,13 +33,18 @@ K_ZCODE_ZERO_TOKENS = "zcode_zero_tokens"
 # 自动清除会持续空打上游免费层，与那段特判的设计意图相悖。
 # 标签在此本地定义而非复用 catalog.PLATFORM_LABELS——catalog 反向 import 本模块，
 # 引它会成环；两处都是平台展示名，增删平台时一并改。
-COOLDOWN_CLEAR_CHOICES = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
+COOLDOWN_CLEAR_CHOICES = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
+                          "officeace", "raccoon", "autoclaw", "autoclaw-intl")
 COOLDOWN_CLEAR_LABELS = {
     "workbuddy": "WorkBuddy",
     "workbuddy-intl": "WorkBuddy 国际版",
     "trae": "Trae",
     "qoder": "Qoder",
     "zcode": "ZCode",
+    "officeace": "OfficeAce 果办",
+    "raccoon": "商汤小浣熊",
+    "autoclaw": "AutoClaw 国内版",
+    "autoclaw-intl": "AutoClaw 国际版",
 }
 
 # 冷却消除的三态模式（每个平台独立选择，默认 off）

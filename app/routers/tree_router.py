@@ -22,7 +22,11 @@ from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode")
+PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
+             "officeace", "raccoon", "autoclaw", "autoclaw-intl")
+
+# 凭证形态相近的平台：展示 accessToken 掩码即可
+_TOKEN_MASK_PLATFORMS = ("raccoon", "autoclaw", "autoclaw-intl")
 
 
 def _assert_platform(platform: str) -> None:
@@ -89,6 +93,18 @@ def _account_view(a: dict) -> dict:
         cred = _cred_of(a)
         exp = zcode_oauth.jwt_expiry(cred.get("zcodejwttoken") or "")
         view["zcode_jwt_expires_at"] = exp or cred.get("expiresAt") or None
+    elif a["platform"] in _TOKEN_MASK_PLATFORMS:
+        # 小浣熊 / AutoClaw：accessToken 掩码 + 到期时间（JWT exp）
+        from ..clients.qoder_client import mask_token
+        cred = _cred_of(a)
+        view["token_masked"] = mask_token(cred.get("accessToken") or "")
+        view["token_expires_at"] = cred.get("expiresAt") or None
+    elif a["platform"] == "officeace":
+        # OfficeAce：网关 key 掩码；控制面临时 AK/SK 约 2 小时过期
+        from ..clients.qoder_client import mask_token
+        cred = _cred_of(a)
+        view["token_masked"] = mask_token(cred.get("modelAppKey") or "")
+        view["token_expires_at"] = cred.get("expiresAt") or None
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
     # 带 platform：Trae 有 solo + work 两池，状态展示需按双通道判定「部分冷却」
     view["proxy"] = proxy_pool.account_state(a["id"], platform=a["platform"])

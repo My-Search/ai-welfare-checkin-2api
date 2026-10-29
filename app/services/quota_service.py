@@ -274,7 +274,9 @@ def summary(user_id: str) -> dict:
     total = general = work = 0.0
     by_platform: dict[str, float] = {"workbuddy": 0.0, "workbuddy-intl": 0.0,
                                      "trae": 0.0,
-                                     "qoder": 0.0, "zcode": 0.0}
+                                     "qoder": 0.0, "zcode": 0.0,
+                                     "officeace": 0.0, "raccoon": 0.0,
+                                     "autoclaw": 0.0, "autoclaw-intl": 0.0}
     earliest = None
     unlimited_count = 0
     expired_count = 0
@@ -317,6 +319,10 @@ def summary(user_id: str) -> dict:
         "qoder": round(by_platform.get("qoder", 0.0), 2),
         "zcode": round(by_platform.get("zcode", 0.0), 2),        # 已折算积分
         "zcode_tokens": round(zcode_tokens, 2),                    # 原始 token（副显）
+        "officeace": round(by_platform.get("officeace", 0.0), 2),
+        "raccoon": round(by_platform.get("raccoon", 0.0), 2),
+        "autoclaw": round(by_platform.get("autoclaw", 0.0), 2),
+        "autoclaw_intl": round(by_platform.get("autoclaw-intl", 0.0), 2),
         "general": round(general, 2),
         "work": round(work, 2),
         "earliest_expire": earliest,

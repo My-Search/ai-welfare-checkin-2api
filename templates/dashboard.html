@@ -56,6 +56,42 @@
         <input id="add-name" class="input" placeholder="例如：WorkBuddy-主号 / Trae-测试号 / Qoder-主号">
         <div class="add-actions">
           <button class="btn btn-workbuddy" id="add-oauth-btn" onclick="AddModal.startOAuth()">{{ icon('plus') }} <span id="add-oauth-label">WorkBuddy 授权添加</span></button>
+          <button class="btn btn-ghost btn-sm" id="add-paste-toggle" onclick="AddModal.togglePaste()" hidden>或粘贴凭证添加</button>
+        </div>
+        <div class="add-vendor-row" id="add-vendor-row" hidden>
+          <label class="field-label">AutoClaw 国际版登录方式</label>
+          <select id="add-autoclaw-vendor" class="input">
+            <option value="google" selected>Google</option>
+            <option value="zai">Zai（当前上游不稳定）</option>
+          </select>
+        </div>
+        <!-- 无 OAuth 平台（OfficeAce / 小浣熊 / AutoClaw）：粘贴凭证添加 -->
+        <div class="oauth-manual" id="add-manual" hidden>
+          <div class="oauth-manual-tip" id="add-manual-tip"></div>
+          <textarea id="add-manual-input" class="input oauth-manual-input" rows="6"
+            placeholder=""></textarea>
+          <div class="oauth-manual-actions">
+            <button class="btn btn-primary btn-sm" id="add-manual-btn"
+              onclick="AddModal.submitManual()">{{ icon('key') }} 保存凭证并添加</button>
+          </div>
+        </div>
+        <!-- AutoClaw 国内版：手机验证码登录（上游没有 OAuth） -->
+        <div class="oauth-manual" id="add-sms" hidden>
+          <div class="oauth-manual-tip">
+            AutoClaw 国内版上游没有 OAuth。可用<b>手机验证码登录</b>，或直接粘贴客户端凭证。
+          </div>
+          <input id="add-sms-phone" class="input" inputmode="numeric"
+            placeholder="11 位中国大陆手机号">
+          <div class="oauth-manual-actions">
+            <button class="btn btn-ghost btn-sm" id="add-sms-send"
+              onclick="AddModal.sendSmsCode()">{{ icon('key') }} 发送验证码</button>
+          </div>
+          <input id="add-sms-code" class="input" inputmode="numeric"
+            placeholder="6 位短信验证码">
+          <div class="oauth-manual-actions">
+            <button class="btn btn-primary btn-sm" id="add-sms-login"
+              onclick="AddModal.loginSms()">{{ icon('check-circle') }} 登录并添加</button>
+          </div>
         </div>
       </div>
       <div id="add-step2" hidden>
@@ -65,7 +101,7 @@
           <button class="btn btn-ghost btn-sm" onclick="AddModal.copyLink()">{{ icon('copy') }} 复制链接</button>
         </div>
         <div class="oauth-manual" id="oauth-manual" hidden>
-          <div class="oauth-manual-tip">
+          <div class="oauth-manual-tip" id="oauth-manual-tip">
             没有自动添加？当应用部署在服务器上时，Trae 会把浏览器先重定向到你<em>本机</em>的
             <code>127.0.0.1:18080</code>，服务器收不到回调。请复制浏览器地址栏中
             <code>127.0.0.1:18080/authorize?...</code> 的<em>完整链接</em>粘贴到下面并提交。
@@ -73,7 +109,8 @@
           <textarea id="oauth-manual-input" class="input oauth-manual-input" rows="2"
             placeholder="http://127.0.0.1:18080/authorize?isRedirect=true&scope=solo&data=...&refreshToken=..."></textarea>
           <div class="oauth-manual-actions">
-            <button class="btn btn-primary btn-sm" id="oauth-manual-btn" onclick="AddModal.submitManualCallback()">{{ icon('key') }} 手动提交回调</button>
+            <button class="btn btn-ghost btn-sm" onclick="AddModal.pasteCallbackFromClipboard()">从剪贴板粘贴</button>
+            <button class="btn btn-primary btn-sm" id="oauth-manual-btn" onclick="AddModal.submitManualCallback()">{{ icon('key') }} 提交回调完成添加</button>
           </div>
         </div>
         <div class="oauth-status" id="oauth-status">
@@ -127,7 +164,21 @@
       <div class="reauth-account" id="reauth-account"></div>
       <div class="oauth-hint" id="reauth-tip"></div>
       <div class="reauth-actions">
+        <select id="reauth-autoclaw-vendor" class="input" hidden>
+          <option value="google" selected>Google</option>
+          <option value="zai">Zai（当前上游不稳定）</option>
+        </select>
         <button class="btn btn-primary" id="reauth-btn" onclick="ReauthModal.start()">{{ icon('key') }} 开始重新授权</button>
+      </div>
+      <!-- 无 OAuth 平台：粘贴新凭证覆盖 -->
+      <div class="oauth-manual" id="reauth-cred" hidden>
+        <div class="oauth-manual-tip" id="reauth-cred-tip"></div>
+        <textarea id="reauth-cred-input" class="input oauth-manual-input" rows="6"
+          placeholder=""></textarea>
+        <div class="oauth-manual-actions">
+          <button class="btn btn-primary btn-sm" id="reauth-cred-btn"
+            onclick="ReauthModal.submitCred()">{{ icon('key') }} 更新凭证</button>
+        </div>
       </div>
       <div class="oauth-link-row" id="reauth-link-row" hidden>
         <a id="reauth-link" class="oauth-link" target="_blank" rel="noopener">打开授权页面</a>
@@ -142,7 +193,8 @@
         <textarea id="reauth-manual-input" class="input oauth-manual-input" rows="2"
           placeholder="http://127.0.0.1:18080/authorize?isRedirect=true&scope=solo&data=...&refreshToken=..."></textarea>
         <div class="oauth-manual-actions">
-          <button class="btn btn-primary btn-sm" id="reauth-manual-btn" onclick="ReauthModal.submitManualCallback()">{{ icon('key') }} 手动提交回调</button>
+          <button class="btn btn-ghost btn-sm" onclick="ReauthModal.pasteCallbackFromClipboard()">从剪贴板粘贴</button>
+          <button class="btn btn-primary btn-sm" id="reauth-manual-btn" onclick="ReauthModal.submitManualCallback()">{{ icon('key') }} 提交回调完成授权</button>
         </div>
       </div>
       <div class="oauth-status" id="reauth-status" hidden>
@@ -173,6 +225,33 @@
   </div>
 </div>
 
+<!-- AutoClaw 风控滑块（官方要求，需用户在浏览器里完成） -->
+<div class="modal-mask" id="modal-autoclaw-captcha" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head">
+      <h3>AutoClaw 风控验证</h3>
+      <button class="modal-close" onclick="AutoClawCaptcha.cancel()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <div class="oauth-hint">
+        官方要求先完成滑块验证（与官方客户端相同的风控步骤）。完成后会自动继续登录。
+      </div>
+      <div id="aliyun-captcha-element" class="aliyun-captcha-box"></div>
+      <div class="oauth-manual-actions" style="justify-content:flex-start">
+        <button id="aliyun-captcha-start" class="btn btn-primary btn-sm" type="button"
+          disabled onclick="AutoClawCaptcha.begin()">开始验证</button>
+      </div>
+      <div class="oauth-status" id="autoclaw-captcha-status">
+        <span class="spinner"></span> <span id="autoclaw-captcha-status-text">正在加载验证码…</span>
+      </div>
+      <div class="oauth-manual-actions">
+        <button class="btn btn-ghost btn-sm" type="button"
+          onclick="AutoClawCaptcha.cancel()">取消验证</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast-box"></div>
 {% endblock %}
 {% block scripts %}<script>window.STATIC_VER = {
@@ -181,6 +260,9 @@
   qoder: "{{ static_ver('logos/qoder.svg') }}",
   "qoder-light": "{{ static_ver('logos/qoder-light.svg') }}",
   zcode: "{{ static_ver('logos/zcode.svg') }}",
+  officeace: "{{ static_ver('logos/officeace.png') }}",
+  raccoon: "{{ static_ver('logos/raccoon.png') }}",
+  autoclaw: "{{ static_ver('logos/autoclaw.png') }}",
   "opencode-zen": "{{ static_ver('logos/opencode.svg') }}",
 };
 /* ZCode token→积分 折算比：唯一真相源在后端 config，注入前端避免两侧漂移 */

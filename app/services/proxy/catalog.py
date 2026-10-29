@@ -26,6 +26,10 @@ WORKBUDDY_INTL = "workbuddy-intl"   # WorkBuddy 国际版（www.workbuddy.ai）
 TRAE = "trae"
 QODER = "qoder"
 ZCODE = "zcode"        # ZCode（zcode.z.ai）：Anthropic Messages 上游 + 验证码通道
+OFFICEACE = "officeace"   # OfficeAce 果办（华为云 OfficeClaw）：OpenAI 兼容网关
+RACCOON = "raccoon"       # 商汤小浣熊（xiaohuanxiong.com）：OpenAI 兼容
+AUTOCLAW = "autoclaw"     # AutoClaw 国内版（智谱 autoglm）
+AUTOCLAW_INTL = "autoclaw-intl"  # AutoClaw 国际版（autoglm.ai）
 ZEN = "opencode-zen"   # 无账号平台：免费层按客户端指纹校验，不走账号池（见 pool.VIRTUAL_ACCOUNTS）
 
 PLATFORM_ALIASES = {
@@ -48,6 +52,17 @@ PLATFORM_ALIASES = {
     "zai": ZCODE,
     "bigmodel": ZCODE,
     "glm": ZCODE,
+    "officeace": OFFICEACE,
+    "office-ace": OFFICEACE,
+    "officeclaw": OFFICEACE,
+    "guoban": OFFICEACE,
+    "raccoon": RACCOON,
+    "xiaohuanxiong": RACCOON,
+    "xhx": RACCOON,
+    "autoclaw": AUTOCLAW,
+    "autoglm": AUTOCLAW,
+    "autoclaw-intl": AUTOCLAW_INTL,
+    "autoglm-intl": AUTOCLAW_INTL,
     "opencode-zen": ZEN,
     "zen": ZEN,
     "opencode": ZEN,
@@ -55,10 +70,13 @@ PLATFORM_ALIASES = {
 
 PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", WORKBUDDY_INTL: "WorkBuddy 国际版",
                    TRAE: "Trae", QODER: "Qoder",
-                   ZCODE: "ZCode", ZEN: "OpenCode Zen"}
+                   ZCODE: "ZCode", OFFICEACE: "OfficeAce 果办",
+                   RACCOON: "商汤小浣熊", AUTOCLAW: "AutoClaw 国内版",
+                   AUTOCLAW_INTL: "AutoClaw 国际版", ZEN: "OpenCode Zen"}
 
 # 全部平台（/v1/models、目录快照、管理页遍历的唯一来源）
-ALL_PLATFORMS = (WORKBUDDY, WORKBUDDY_INTL, TRAE, QODER, ZCODE, ZEN)
+ALL_PLATFORMS = (WORKBUDDY, WORKBUDDY_INTL, TRAE, QODER, ZCODE,
+                 OFFICEACE, RACCOON, AUTOCLAW, AUTOCLAW_INTL, ZEN)
 
 # WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
@@ -131,9 +149,25 @@ from ...clients.zcode import constants as _zcode_constants  # noqa: E402
 
 ZCODE_MODELS = list(_zcode_constants.ZCODE_MODELS)
 
+# OfficeAce 果办：网关模型随账号套餐变化，静态表故意留空（由动态 /models 拉取）。
+OFFICEACE_MODELS = []
+
+# 商汤小浣熊：静态兜底（参考实现 FALLBACK_MODELS 的 5 条）。
+RACCOON_MODELS = [
+    "raccoon-8c4485", "raccoon-19b265", "raccoon-405a1c",
+    "raccoon-chat-ml-5-5", "sn-sensenova-6-8-flash-lite",
+]
+
+# AutoClaw：官方客户端模型选择器当前提供 GLM-5.3 与 GLM-5.3-Flash。
+# 路由前缀（zaicoding_ / zai_）由代理层解析，对外只暴露裸模型名。
+AUTOCLAW_MODELS = ["glm-5.3", "glm-5.3-flash"]
+
 _STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, WORKBUDDY_INTL: WORKBUDDY_INTL_MODELS,
                   TRAE: TRAE_MODELS,
-                  QODER: QODER_MODELS, ZCODE: ZCODE_MODELS, ZEN: ZEN_MODELS}
+                  QODER: QODER_MODELS, ZCODE: ZCODE_MODELS, ZEN: ZEN_MODELS,
+                  OFFICEACE: OFFICEACE_MODELS, RACCOON: RACCOON_MODELS,
+                  AUTOCLAW: AUTOCLAW_MODELS,
+                  AUTOCLAW_INTL: AUTOCLAW_MODELS}
 
 MODEL_CREATED = 1753600000
 
@@ -150,7 +184,8 @@ FAIL_COOLDOWN = 300
 # OpenCode Zen 无需账号：`_fetch_dynamic` 对它特判直调 zen_chat.fetch_models()
 # （GET /zen/v1/models 只需 UA），不走 pool.pick 选号。
 # Qoder 走账号池（cosy 签名 GET /model/list）。
-DYNAMIC_PLATFORMS = (WORKBUDDY, WORKBUDDY_INTL, TRAE, QODER, ZCODE, ZEN)
+DYNAMIC_PLATFORMS = (WORKBUDDY, WORKBUDDY_INTL, TRAE, QODER, ZCODE,
+                     OFFICEACE, RACCOON, AUTOCLAW, AUTOCLAW_INTL, ZEN)
 
 _cache_lock = threading.Lock()
 # (user_id, platform) -> {"models": [...], "fetched": ts}
@@ -160,7 +195,10 @@ _last_fail: dict[tuple[str, str], dict] = {}
 
 
 def _static_models(platform: str) -> list[dict]:
-    return [{"id": m, "name": ""} for m in _STATIC_TABLES.get(platform, WORKBUDDY_MODELS)]
+    table = _STATIC_TABLES.get(platform)
+    if table is None:
+        return []
+    return [{"id": m, "name": ""} for m in table]
 
 
 def resolve_model(model: str) -> tuple[str, str]:
@@ -434,6 +472,16 @@ def _context_length_for(platform: str, model: dict) -> int:
         # 上游清单无窗口字段：保守配置值（默认 128K），0 才退回 DEFAULT
         if config.PROXY_ZEN_CONTEXT_LENGTH > 0:
             return config.PROXY_ZEN_CONTEXT_LENGTH
+    elif platform in (OFFICEACE, RACCOON):
+        val = model.get("max_input_tokens") or model.get("context_length")
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    elif platform in (AUTOCLAW, AUTOCLAW_INTL):
+        # AutoClaw 官方目录：GLM-5.3 窗口 1M（与客户端设置页一致）
+        val = model.get("context_length") or model.get("max_input_tokens")
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+        return 1_048_576
     return DEFAULT_CONTEXT_LENGTH
 
 
