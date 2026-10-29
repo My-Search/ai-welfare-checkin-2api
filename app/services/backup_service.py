@@ -407,7 +407,8 @@ class _Importer:
         if uid and (platform, str(uid)) in self.existing:
             self.report.skip(source_name or name, provider, "账号已存在（UID 重复）")
             return False
-        token_field = {"qoder": "deviceToken"}.get(platform, "accessToken")
+        token_field = {"qoder": "deviceToken",
+                       "officeace": "modelAppKey"}.get(platform, "accessToken")
         if not credentials.get(token_field):
             self.report.skip(source_name or name, provider,
                              f"缺少 {token_field}，无法签到")
@@ -811,6 +812,23 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
             }
             if platform == "workbuddy-intl":
                 normalized["realm"] = "intl"
+        elif platform == "officeace":
+            # 网关 Basic +（可选）控制面 AK/SK；字段原样保留
+            normalized = dict(cred)
+            uid = str(cred.get("uid") or "")
+        elif platform in ("raccoon", "autoclaw", "autoclaw-intl"):
+            uid = str(cred.get("uid") or "")
+            normalized = {
+                "accessToken": cred.get("accessToken") or cred.get("token") or "",
+                "refreshToken": cred.get("refreshToken") or "",
+                "expiresAt": _normalize_transfer(cred.get("expiresAt")),
+                "deviceId": cred.get("deviceId") or "",
+                "region": cred.get("region") or (
+                    "intl" if platform == "autoclaw-intl" else "cn"),
+            }
+            for key in ("name", "email"):
+                if cred.get(key):
+                    normalized[key] = cred[key]
         else:
             uid = str(cred.get("userId") or "")
             normalized = {
