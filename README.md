@@ -86,9 +86,12 @@ ZCode（zcode.z.ai / z.ai 国际站）、OfficeAce 果办（华为云 OfficeClaw
   **每个用户可在「设置」页配置自己的签到时间**。签到完成后端即刷新额度快照（无论成败），
   若刷出积分还会解除该账号的反代冷却、恢复可用；
   前端在签到完成（全部签到 / 单账号签到轮询结束）后**自动重拉额度展示**
-- **token 自动维护**：临期前 24h 自动刷新并持久化；**停用账号也定时保活**（后台巡检默认
-  每 6 小时，临期才发请求），重新启用时登录状态仍然有效；refreshToken 被平台拒绝的账号
-  标记「登录已失效，请重新授权」，重新授权后自动恢复保活
+- **token 自动维护**：按平台临期窗口自动刷新并持久化（多数平台 24h；AutoClaw 的
+  accessToken 寿命恰好 24h，窗口收窄为 5 分钟，并每小时主动轮换一次 refreshToken）；
+  **停用账号也定时保活**（后台每 10 分钟巡检，健康账号零请求），重新启用时登录状态仍然
+  有效；凭证并发刷新走「同账号互斥 + 比较-再写」，失效快照会在凭证变化后自动重核；
+  只有 refreshToken 被平台明确拒绝、且当前 accessToken 已过期，才标记「登录已失效，
+  请重新授权」，重新授权后自动恢复保活
 - **额度可视化**：账号树内联「剩余 + 到期分布条」，独立「额度」页汇总总积分/通用·Work 拆分/分片明细。
   WorkBuddy 与 Trae 的额度包按剩余量与到期紧迫度分色展示（越淡越紧迫），悬浮显示来源/金额/到期时间。
 - **OpenAI 兼容反代**：把已授权账号反代为标准 `/v1/chat/completions` + `/v1/models`，支持流式与非流式，
@@ -214,6 +217,7 @@ docker exec web-checkin python -c "import socket;print(socket.getaddrinfo('api.t
 | `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台（`workbuddy`/`workbuddy-intl`/`trae`/`qoder`/`zcode`） |
 | `PROXY_TIMEOUT` | `120` | 反代上游短请求超时（秒） |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `180` | 流式请求的**空闲读超时**（秒）：不限制整条流的时长，只限制两个数据块之间的等待；上游返回 200 后静默（网关黑洞/内容过滤挂起）时按此中断，避免请求永久挂起。`0` 表示不限制 |
+| `UPSTREAM_USER_AGENT` | `undici` | 所有出站 HTTP 的兜底 User-Agent（平台客户端显式设置的 UA 优先）。AutoClaw 国际版的阿里云边缘会拦截 `python-httpx`/`Python-urllib` 默认 UA 并回 405，**不要**删掉或改成库默认值 |
 | `PROXY_QODER_CONTEXT_LENGTH` | `200000` | Qoder 上游未下发 `context_config.token_count` 时的兜底上下文窗口（token）；动态拉取优先用上游真实值 |
 | `PROXY_ZCODE_CONTEXT_LENGTH` | `200000` | ZCode 上游不单独下发上下文窗口时的兜底值（token），按旗舰模型 GLM-5.3 公开窗口公告 |
 | `ZCODE_ACTIVATION_REPORT` | `true` | 领取活动套餐前是否上报激活事件（`app_launch`/`app_daily_active`），疑似活动投放的当日资格信号 |
@@ -224,7 +228,8 @@ docker exec web-checkin python -c "import socket;print(socket.getaddrinfo('api.t
 | `ZCODE_CHROMIUM_PATH` | 自动探测 | Chrome/Edge/Chromium 路径（求解器用；Docker 内为 `/usr/bin/chromium`） |
 | `ZCODE_CAPTCHA_TIMEOUT` | `90` | 单次验证码求解超时（秒） |
 | `ZCODE_CAPTCHA_POOL_MIN` / `_MAX` | `1` / `2` | 验证码预解池的目标库存 / 上限 |
-| `TOKEN_KEEPALIVE_HOURS` | `6` | Token 保活巡检间隔（小时）：遍历**全部账号（含禁用）**，accessToken 临期（24h 内）才用 refreshToken 换新并落库；`0` 关闭巡检 |
+| `TOKEN_KEEPALIVE_HOURS` | `6` | Token 保活巡检的最大间隔（小时）：遍历**全部账号（含禁用）**，accessToken 临期（按平台窗口，多数 24h、AutoClaw 5 分钟）或到了强制轮换间隔（AutoClaw 每小时）才用 refreshToken 换新并落库；`0` 关闭巡检 |
+| `TOKEN_KEEPALIVE_TICK_MINUTES` | `10` | 保活线程唤醒间隔（分钟）。巡检对健康账号零网络请求；实际间隔取 `min(TOKEN_KEEPALIVE_HOURS, 本值)`，只会更频繁，用于覆盖 AutoClaw 5 分钟临期窗口与每小时轮换 |
 | `LOG_RETENTION_DAYS` | `1` | 日志保留天数默认值：超过保留期的签到日志与反代调用日志由后台每 30 分钟自动清理。仅是**未在网页设置过的用户**的默认值，每个用户可在「设置 → 日志清理」独立修改；`0` 永不清理 |
 | `COOKIE_SECURE` | `auto` | 会话 Cookie 是否带 `Secure`（只经 HTTPS 发送）。`auto`＝仅当请求是 HTTPS 时加（识别 `X-Forwarded-Proto`）；反代终止 TLS 时建议显式设 `1`；本机明文 HTTP 直连保持 `auto`/`0` |
 | `HSTS_ENABLED` | `false` | 是否给 HTTPS 响应加 `Strict-Transport-Security`。**仅在全站 HTTPS 时开启**，否则浏览器会把 `http://` 访问也强制升级 |
@@ -291,7 +296,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
   - 手工导入（只给网关 Basic）仍可用，但额度/签到会提示「未配置控制面凭据」
 - **商汤小浣熊**（xiaohuanxiong.com，参考 [Agent2API](https://github.com/aimod-cc/Agent2API) `providers/raccoon`）：额度 `GET /api/web/points/v1/balance`（`available_points` + 四个钱包字段）；**签到 = 桌面端登录积分链路**——`GET /api/web/office/v3/setting_info`（按天幂等发放）→ `GET /api/web/points/v1/bills` 核对今日入账（按**北京时间**自然日）。**续期** `POST {auth}/refresh`（body `{"refresh_token": ...}`）；模型清单 `GET {llmBase}/model_catalog`；反代 `POST {llmBase}/chat/completions`（Bearer，body 原样透传）
   - **网页登录**：`GET {main}/code/authorize?login_source=desktop&appname=办公小浣熊客户端&state=…&desktop_callback=loopback&redirect=http://127.0.0.1:18080/auth/callback` → 登录后跳回 loopback 回调（带 `code`/`state`）→ 服务端校验 state 后 `POST {auth}/login_with_authorization_code` 换 token。本机部署由内置 18080 回调服务自动完成；服务器部署收不到用户本机回调，前端提供「粘贴回调链接」入口
-- **AutoClaw**（智谱 autoglm，国内版 / 国际版，参考 [Agent2API](https://github.com/aimod-cc/Agent2API) `providers/autoclaw`）：两地是**两套域名**（国内 `autoglm-acceleration-api.zhipuai.cn` / 国际 `autoglm-api.autoglm.ai`），在系统里是两个并列平台根。所有 userapi 请求带客户端指纹头 `X-Auth-Sign = MD5("{appId}&{ts}&{appKey}")`（秒级时间戳）；**签到** `POST /autoclaw-proxy/proxy/autoclaw-task-complete` body `{"task_id":"daily_signin"}`（`already_completed` = 今天已签）；**额度** `GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw`（v2 失败回退 v1 `wallet-instances`）；**续期** `POST /userapi/v1/refresh`，`400002` 时降级 `/userapi/v1/agent-refresh`；签到后会额外打一次 `POST /userapi/v1/user-info` 触发官方「登录活跃」活动福利（幂等、失败不影响签到结论）
+- **AutoClaw**（智谱 autoglm，国内版 / 国际版，参考 [Agent2API](https://github.com/aimod-cc/Agent2API) `providers/autoclaw`）：两地是**两套域名**（国内 `autoglm-acceleration-api.zhipuai.cn` / 国际 `autoglm-api.autoglm.ai`），在系统里是两个并列平台根。所有 userapi 请求带客户端指纹头 `X-Auth-Sign = MD5("{appId}&{ts}&{appKey}")`（秒级时间戳）；**签到** `POST /autoclaw-proxy/proxy/autoclaw-task-complete` body `{"task_id":"daily_signin"}`（`already_completed` = 今天已签）；**额度** `GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw`（v2 失败回退 v1 `wallet-instances`）；**续期** `POST /userapi/v1/refresh`，`400002` 时降级 `/userapi/v1/agent-refresh`；签到后会额外打一次 `POST /userapi/v1/user-info` 触发官方「登录活跃」活动福利（幂等、失败不影响签到结论）。**模型名**：`auto`（`zai_auto` 自动选型）、`glm-5.3`（`zaicoding_` Coding Plan 通道）、`glm-5.3-flash`（`zai_` 通道）；`glm-5.3` 的免费额度用完时上游回 403 `code 810000`，这不是登录失效——改用 `glm-5.3-flash` / `auto` 即可。**令牌寿命**：accessToken 恰好 24h（JWT `iat→exp`），refreshToken 约 30 天；本仓库对 AutoClaw 用 5 分钟临期窗口 + 每小时主动轮换一次 refreshToken（与官方客户端语义一致），不要套用其它平台的 24h 窗口，否则每条路径都会各刷一次、并发轮换互相作废
   - **国际版 OAuth**：`POST /userapi/overseasv1/oauth-captcha-config` 取阿里云验证码配置 →
   浏览器内加载阿里云 SDK 完成**滑块/人机验证**（官方强制风控，服务端无痕求解不可靠）→
   `.../{zai|google}-oauth-url` 取授权页 → 登录后回
@@ -511,35 +516,38 @@ curl http://localhost:8765/v1/chat/completions \
   把右侧任意 `平台/模型` 标签拖到左侧成员列表（插到某行前/后），或拖到上方泳道即可加入。
   每个成员可单独调整**权重**与启用状态，并展示该成员的实测统计。
 - **路由方式（routing_mode，详情面板下拉，默认顺序）**：
-  - `顺序（ordered）`——按成员配置顺序依次尝试（历史行为）；
-  - `粘性（sticky）`——同一会话固定先用同一个成员（加权一致性哈希，命中上游 prompt cache）；
-  - `最小首字节（latency）`——按成员实测首字节耗时（EWMA）从短到长排序；
-  - `最大输出速度（speed）`——按成员实测输出速度（EWMA，token/s）从高到低排序。
+  - `顺序（ordered）`——严格按成员配置顺序从上到下尝试：第一个成员不行（全部账号
+    失败）才换下一个，纯故障转移；**权重不影响顺序**。
+  - `粘性（sticky）`——同一会话固定先用同一个成员（加权一致性哈希，权重越大越容易
+    命中，命中上游 prompt cache）；该成员失败后仍回退到其余成员。
 
-  四种方式都保留「成员失败就继续试下一个」的语义，只改变**先试谁**。排序指标会按
-  成功率折算（快但常失败的成员不会永远排第一），对「失败过且从未成功」的成员排到最后
-  （超过 5 分钟会重新给一次探测机会）。
-- **冷启动（没有样本怎么办）**：性能类方式依赖实测样本，而请求一旦在第一个成员上成功
-  就结束，后面的成员永远拿不到首个样本。因此**没有该指标样本的成员会被轮询排到第一
-  探测一次**（流向标注 `采样`，日志 `route_source=latency_probe` / `speed_probe`），
-  采到样本后自动回到实测排序。规则：
-  - 从未被尝试的成员：一定会被探测一次；
-  - 从没成功过的成员：只在距上次尝试超过 5 分钟后重新探测，避免每条请求都撞同一个坏成员；
-  - 探测遇到请求级错误（模型名/参数 4xx）：该成员在 5 分钟内不再被优先探测，不在统计里
-    留失败记录；
-  - 成功过但上游一直不报 usage（拿不到输出速度）：最多补探 3 次，之后按已有数据排序。
-  页面在路由方式下拉旁显示 `采样中 x/y`（琥珀色），全部成员都有样本后变为绿色的
-  `已采样`；成员行没有样本时显示 `暂无样本`。
+  两种方式都保留「成员失败就继续试下一个」的语义，只改变**先试谁**。v1.0.9 曾提供的
+  「最小首字节 / 最大输出速度」已下线（性能数据不再参与路由）；库里的旧值在 v1.0.10
+  迁移中回落为顺序。成员「权重」只在粘性模式生效。
 - **回退（failover）**：一个成员的账号全部失败才换下一个；总尝试次数有上限
   （`TOTAL_MAX_ATTEMPTS`），避免多成员叠加放大上游压力。上游返回「请求级错误」
   （参数/模型名类 4xx）时立即收尾，不再换成员，也不计入成员健康度。
-- **成员统计（entry_member_stats，v1.0.9）**：每次成员尝试记录 `attempts/success/failure`，
-  成功时记录**首字节耗时**与**输出速度**（EWMA，样本数独立累计）、最近一次样本与最近错误。
-  流式请求的首字节 = 发起到第一个上游 chunk；非流式没有首字节概念，用完整响应耗时
-  （同量纲可比）。输出速度取 usage 的 completion/output tokens ÷ **首字节之后**的生成时长，
-  上游不报 usage 时按输出文本量估算。统计内存优先（路由零查库）、写穿 DB 且同一成员
-  最多每 3 秒落一次；管理页每个成员行展示 `成功率 / 首字节 / 输出速度`，悬停看尝试数、
-  最近样本与错误，「重置统计」清空后重新探索。直连 `平台/模型` 的请求不写入该表。
+- **平台熔断**：路由前按平台检查账号池。若该平台下所有参与反代的账号都不可用
+  （冷却、登录失效、上游风控，或额度快照确认耗尽），该平台的**全部成员在排序前
+  直接跳过**，不再逐个模型空跑；管理页成员行显示「熔断中」。全部成员都被熔断时
+  返回 `503 no_healthy_account`，请求不会发往上游。无账号的平台不按熔断处理（仍走
+  原有的「无可用账号」结果）；有账号但全部停用 / 未参与反代同样视为熔断。
+- **成员统计（entry_member_stats，v1.0.9，仅供展示）**：每次成员尝试记录
+  `attempts/success/failure`，成功时记录**首字节耗时**与**输出速度**（EWMA，样本数
+  独立累计）、最近一次样本与最近错误。流式请求的首字节 = 发起到第一个上游 chunk；
+  非流式没有首字节概念，用完整响应耗时（同量纲可比）。输出速度取 usage 的
+  completion/output tokens ÷ **首字节之后**的生成时长，上游不报 usage 时按输出文本量
+  估算（流式与非流式同一口径）。**超时/挂起按负速度样本记账**：等待了这么久却输出
+  0 token，会把速度 EWMA 拉低并记一个最差首字节；客户端主动断开不计入成员成败。
+  统计内存优先、写穿 DB 且同一成员最多每 3 秒落一次；管理页成员行**只展示
+  `首字节 / 输出速度`**（可用性成功率、暂无样本、不可用等状态不再展示），
+  不再提供「重置统计」按钮（`POST /api/entries/{eid}/stats/reset` 接口仍保留）。
+  直连 `平台/模型` 的请求不写入该表。这些数据不参与路由决策。
+- **并发测活**：成员区标题右侧的波形图标按钮（`title` / `aria-label` 为「并发测活」）
+  会对该入口下所有启用成员**并发**发一条最小非流式
+  请求（`Reply with OK`，`max_tokens=64`），几秒内返回每个成员的结果：`可用 · 耗时` /
+  `不可用` / `超时` / `无可用账号`。手动触发，会消耗少量上游额度；同一入口同时只允许
+  一轮测试，重复点击会提示稍候。结果只用于当前页面展示，不写入统计、不影响路由顺序。
 - **粘性 key**：优先取客户端会话头（`X-Session-ID` / `X-Conversation-ID` / `session-id`），
   没有时用「system prompt + 第一条 user 消息」的文本指纹——这一段在整个会话生命周期内不变，
   同一会话后续轮次已改动内容也不会让粘性漂移。
@@ -572,9 +580,8 @@ curl http://localhost:8765/v1/chat/completions \
   拖拽时鼠标靠近窗口上下边缘会自动滚动页面；移动端按住约 0.2 秒即可拖动（触摸屏不触发
   原生 drag 事件，页面另走 Pointer Events 一套逻辑）。
 - **调用日志**：入口模型调用会在「API 反代 → 最近调用」的模型列标注本次路由来源
-  （`粘性` / `粘性回退` / `最快首字` / `首字回退` / `最快输出` / `速度回退`），
-  并在其后显示实际承接的上游模型名（`→ trae/DeepSeek-V4-Pro`）。冷启动探测的请求
-  同样有来源标注，便于看出「这次是采样而不是按实测排序」。
+  （`粘性` / `粘性回退` / `熔断跳过`；历史日志里的 `最快首字` / `最快输出` 等标注仍可正常显示），
+  并在其后显示实际承接的上游模型名（`→ trae/DeepSeek-V4-Pro`）。
 
 ```bash
 # 入口模型与直连模型共用同一个端点，只差 model 字段
@@ -590,7 +597,7 @@ curl http://localhost:8765/v1/chat/completions \
 - **Trae SOLO**：上游 `trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat` 为自定义 SOLO 协议，服务端做请求改写与 SSE 事件（`output`/`token_usage`/`done`/`error`）到 OpenAI 的转换。请求携带完整客户端指纹头，设备 ID 按账号 uid 确定性派生（跨重启稳定）。模型表走同主机的 `/api/ide/v1/get_detail_param` 动态拉取（见上）。
 - **Trae Work**（Work 积分通道）：上游 `api5-normal.mchost.guru/api/agent/v3/create_agent_task` 为 Trae Work 任务原生协议，消耗 **work_credits**。请求体只接受单条用户输入（本地把对话拍平为文本），下行事件 `plan_item`/`output`/`token_usage`/`done`/`error` 转换为 OpenAI 格式（`output` 为累计式文本，本地做增量去重）。使用 Work 专属 AppID/版本与设备指纹头。**对下游透明**：普通模型请求在通用积分耗尽时自动走此通道（内部替换为 Work 默认模型），响应仍回显请求的模型名。
 - **额度查询**同样遵循上述指纹要求：Trae 额度接口（`api.trae.cn/trae/api/v2/pay/ide_user_ent_usage`）对新签发 JWT 会校验设备指纹，缺少完整指纹头会 401。
-- **OfficeAce / 小浣熊 / AutoClaw**：三家上游本身就是 OpenAI `chat/completions` 协议，走同一个通用透传模块 `services/proxy/openai_compat.py`（HTTP/2 直连、SSE 透传、非流式本地聚合）。差异只在端点与头：OfficeAce Basic + `Chat-Id`/`Session-Id`、小浣熊 Bearer、AutoClaw `X-Authorization` + `X-Request-Model`（路由 ID）。AutoClaw 出站前还会把 `max_tokens` 小值归一到 10000、给 system 补 OpenClaw 身份前缀并改写外来身份句（见上「平台接入说明」）。
+- **OfficeAce / 小浣熊 / AutoClaw**：三家上游本身就是 OpenAI `chat/completions` 协议，走同一个通用透传模块 `services/proxy/openai_compat.py`（HTTP/2 直连、SSE 透传、非流式本地聚合）。差异只在端点与头：OfficeAce Basic + `Chat-Id`/`Session-Id`、小浣熊 Bearer、AutoClaw `X-Authorization` + `X-Request-Model`（路由 ID）。AutoClaw 出站前还会把 `max_tokens` 小值归一到 10000、给 system 补 OpenClaw 身份前缀并改写外来身份句（见上「平台接入说明」）。**所有出站请求默认 `User-Agent: undici`**（`UPSTREAM_USER_AGENT` 可覆盖；平台模块自己设置的 UA 优先）：AutoClaw 国际版的阿里云边缘会拦截 `python-httpx`/`Python-urllib` 默认 UA 并回 405 `punish-loc: keepper`。
 
 > 反代为本地进程内实现，凭证只在本机内存/数据库中流转；请勿将 8765 端口直接暴露到公网。
 

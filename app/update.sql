@@ -373,3 +373,15 @@ CREATE TABLE IF NOT EXISTS entry_member_stats (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entry_stats_user ON entry_member_stats(user_id);
+
+-- ========================================
+-- VERSION:v1.0.10
+-- 聚合路由收敛为「顺序 / 粘性」：下线最小首字节 / 最大输出速度两种性能方式。
+-- 顺序模式保持「按配置顺序从上到下、失败换下一个」的纯故障转移语义；粘性仍是
+-- 加权一致性哈希（权重只在粘性模式生效）。旧数据的 latency / speed 统一回落为
+-- ordered，避免升级后停在已下线的模式上。成员统计表保留，但只用于管理页展示，
+-- 不再参与路由决策。
+-- ========================================
+
+UPDATE entry_models SET routing_mode = 'ordered'
+WHERE routing_mode NOT IN ('ordered', 'sticky');

@@ -263,6 +263,12 @@ UPSTREAM_HINTS = {
     # 激活端点——参考实现 wb-proxy 同样没有处理，所以这里只能如实告知用户。
     14017: "试用版尚未激活：请先用官方客户端或网页端登录该账号一次，"
            "开通试用后再刷新额度",
+    # AutoClaw 的付费墙/免费额度类业务码（6 位，别和 410000/400000 的登录失效
+    # 码混淆）。额度接口与反代都会遇到；提示里给出可执行的换模型动作。
+    810000: "AutoClaw 该模型的免费额度已用完：请改用 glm-5.3-flash / auto，"
+            "或开通连续包月会员",
+    810001: "AutoClaw 当前账号无权使用该模型（pay-view）：请改用其它模型"
+            "或开通会员",
 }
 
 #: 账号级风控限制（WorkBuddy HTTP 403 + ``code 11140``「账号存在异常行为，已被
@@ -280,6 +286,11 @@ RESTRICTED_MARKERS = ("账号存在异常行为", "已被限制",
                       "restricted due to unusual activity",
                       "blocked due to unusual activity")
 _RESTRICTED_TEXT_KEYS = ("msg", "message", "displayMsg", "displayTips", "error")
+
+#: AutoClaw 的额度/会员类业务码：免费额度用完（810000）/ 无权使用该模型
+#: （810001，pay-view）。**不是**登录失效；反代与额度链路都要按「换模型/开通
+#: 会员」处理。注意它们是 6 位码——解析时必须整段匹配，不能截成 5 位。
+AUTOCLAW_PLAN_LIMIT_CODES = (810000, 810001)
 
 
 #: 错误信封的常见层级。**不做全量递归下钻**——`dig` 会误命中 Accounts 等对象里
@@ -325,6 +336,15 @@ def is_restricted(payload) -> bool:
                         for m in RESTRICTED_MARKERS):
             return True
     return False
+
+
+def is_plan_limit(payload) -> bool:
+    """响应是否为 AutoClaw 的额度/会员限制（不是登录失效）。
+
+    额度接口在免费额度耗尽时也可能以 403 下发 ``code 810000``；若按 HTTP
+    状态直接判失效，会把只是「该模型没额度」的账号标成「登录已失效」。
+    """
+    return isinstance(payload, dict) and _code_num(payload) in AUTOCLAW_PLAN_LIMIT_CODES
 
 
 def upstream_hint(payload) -> str:
@@ -935,13 +955,19 @@ def parse_autoclaw(payload) -> dict:
     """解析 AutoClaw 积分钱包（v2 ``wallets`` / v1 ``wallet_instances``）。"""
     if not isinstance(payload, dict):
         return error_result("响应格式异常")
-    if payload.get("_status") in (401, 403):
-        return error_result("登录已失效，请重新授权", expired=True)
     code = payload.get("code")
     try:
         code_num = int(code) if code is not None else None
     except (TypeError, ValueError):
         code_num = None
+    # 额度/会员类 403 必须先于「401/403 = 登录失效」判定：免费额度用完时
+    # 上游同样用 403 下发，误判会让账号被标成要重新授权。
+    if code_num in AUTOCLAW_PLAN_LIMIT_CODES:
+        return error_result(upstream_hint(payload)
+                            or str(payload.get("msg") or payload.get("message")
+                                   or f"额度接口返回 code={code}"))
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新授权", expired=True)
     if code_num in _AUTOCLAW_AUTH_CODES:
         return error_result("登录已失效，请重新授权", expired=True)
     if code_num not in (None, 0):

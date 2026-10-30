@@ -42,7 +42,10 @@ REGION_BASES = {
 }
 
 #: 静态模型路由表：目录 id → 完整路由 id / 展示名
+#: ``auto`` 走服务端自动选型（zai_auto），在 ``glm-5.3`` 免费额度用完时仍可用；
+#: 参考运行时同样把 auto/auto-fast 暴露给客户端。
 MODEL_ROUTES = (
+    ("auto", "zai_auto", "Auto"),
     ("glm-5.3", "zaicoding_glm-5.3", "GLM-5.3"),
     ("glm-5.3-flash", "zai_glm-5.3-flash", "GLM-5.3-Flash"),
 )
@@ -142,6 +145,16 @@ class AutoClawClient(BaseClient):
     display_name = "AutoClaw 国内版"
     region = "cn"
 
+    #: 上游 accessToken 实测寿命恰好 24h（JWT iat→exp），用全局 24h 窗口等于
+    #: 「签发即临期」，每条路径都会各刷一次。收窄到 5 分钟，对齐 Agent2API
+    #: providers/autoclaw/credentials.rs 的 PROACTIVE_REFRESH_MARGIN_MS。
+    refresh_margin = 5 * 60
+    #: refreshToken 约 30 天；每小时主动轮换一次保持活跃（同上，官方客户端
+    #: 语义）。只由保活巡检检查，不能放进 needs_refresh。
+    forced_refresh_seconds = 60 * 60
+    #: 上游 accessToken 的已知寿命，用于旧凭证没有 iat 时倒推签发时刻。
+    token_lifetime = 24 * 60 * 60
+
     def __init__(self, credentials: dict, on_credentials_change=None):
         super().__init__(credentials, on_credentials_change)
         token = jwt_util.strip_bearer(
@@ -153,6 +166,22 @@ class AutoClawClient(BaseClient):
             uid = str(claims.get("user_id") or claims.get("userId") or "").strip()
             if uid:
                 self.cred["uid"] = uid
+        if token and not self._issued_at():
+            issued = jwt_util.issued_at(token)
+            if issued:
+                self.cred["issuedAt"] = issued
+
+    def _issued_at(self) -> float:
+        issued = super()._issued_at()
+        if issued > 0:
+            return issued
+        issued = jwt_util.issued_at(self.token)
+        if issued > 0:
+            self.cred["issuedAt"] = issued
+            return issued
+        # 极旧凭证可能解不出 iat：按已知 24h 寿命从过期时间倒推。
+        lifetime = float(self.token_lifetime or 0)
+        return self.expires_at - lifetime if lifetime and self.expires_at else 0.0
 
     @property
     def token(self) -> str:
@@ -195,6 +224,7 @@ class AutoClawClient(BaseClient):
         self.cred["accessToken"] = access
         self.cred["refreshToken"] = next_refresh
         self.cred["expiresAt"] = jwt_util.expiry_seconds(access, self.expires_at)
+        self.cred["issuedAt"] = jwt_util.issued_at(access) or time.time()
         self.cred["_refresh_rejected"] = False
         return True
 
@@ -323,6 +353,7 @@ class AutoClawClient(BaseClient):
             "refreshToken": str(self.cred.get("refreshToken") or ""),
             "deviceId": self._device_id(),
             "expiresAt": self.cred.get("expiresAt", 0),
+            "issuedAt": self.cred.get("issuedAt", 0),
             "uid": self.cred.get("uid", ""),
             "region": self.region,
         }

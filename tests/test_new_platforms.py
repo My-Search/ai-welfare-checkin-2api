@@ -3,6 +3,7 @@
 不联网：签名向量、额度解析、凭证归一、AutoClaw 路由与 system 提示规整。
 """
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -577,3 +578,129 @@ def test_autoclaw_post_follows_307(monkeypatch):
     creds = autoclaw_oauth.login_with_code("13800000000", "001234", "dev")
     assert creds["accessToken"] == "tok"
     assert len(seen) == 2 and seen[1].endswith("/userapi/v1/agent-login")
+
+# ---------------------------------------------------------------------------
+# Token 刷新策略（AutoClaw 短寿命 / 失效标记不回写）
+# ---------------------------------------------------------------------------
+def test_autoclaw_uses_short_margin_and_hourly_rotation():
+    now = int(time.time())
+    # 24h 寿命、签发 2 小时：不临期，但已到每小时强制轮换点
+    older = AutoClawClient({"accessToken": _jwt({
+        "iat": now - 2 * 3600, "exp": now + 22 * 3600, "user_id": "u1"}),
+        "refreshToken": "r1", "expiresAt": now + 22 * 3600})
+    assert older.refresh_margin_seconds == 5 * 60
+    assert older.needs_refresh() is False
+    assert older.refresh_due() is True
+
+    # 刚签发 1 分钟：既不临期也不该强制刷新
+    fresh = AutoClawClient({"accessToken": _jwt({
+        "iat": now - 60, "exp": now + 86340}), "refreshToken": "r1",
+        "expiresAt": now + 86340})
+    assert fresh.needs_refresh() is False
+    assert fresh.refresh_due() is False
+
+    # 只剩 100 秒：进入 5 分钟临期窗口
+    expiring = AutoClawClient({"accessToken": _jwt({
+        "iat": now - 86300, "exp": now + 100}), "refreshToken": "r1",
+        "expiresAt": now + 100})
+    assert expiring.needs_refresh() is True
+    assert expiring.refresh_due() is True
+
+
+def test_autoclaw_issued_at_survives_credential_roundtrip():
+    now = int(time.time())
+    client = AutoClawClient({"accessToken": _jwt({
+        "iat": now - 30, "exp": now + 86370, "user_id": "u1"}),
+        "refreshToken": "r1", "expiresAt": now + 86370})
+    cred = client.to_cred()
+    assert cred["issuedAt"] == now - 30
+    again = AutoClawClient(cred)
+    assert again._issued_at() == now - 30
+
+
+def test_mark_refresh_rejected_does_not_persist_stale_credentials():
+    from app.clients.base import BaseClient
+
+    written = []
+
+    class Dummy(BaseClient):
+        def refresh(self):
+            return False
+
+    client = Dummy({"accessToken": "old", "refreshToken": "r1",
+                    "expiresAt": time.time() - 1},
+                   on_credentials_change=written.append)
+    client.mark_refresh_rejected(True)
+    assert written == []
+    assert client.token_dead() is True
+
+
+# ---------------------------------------------------------------------------
+# 反代：新平台错误分类 / 出站 UA / AutoClaw auto 路由
+# ---------------------------------------------------------------------------
+def test_proxy_default_user_agent_is_undici():
+    from app import config
+    from app.services.proxy import http
+
+    client = http.get_sync_client()
+    try:
+        assert config.UPSTREAM_USER_AGENT == "undici"
+        assert client.headers.get("user-agent") == "undici"
+    finally:
+        http.close_sync_client()
+
+
+def test_pool_classify_new_platform_codes():
+    from app.services.proxy import pool
+
+    # AutoClaw 6 位码：免费额度用完/付费墙 → 额度限制，不能判成登录失效
+    assert pool.classify(
+        403, '{"code":810000,"message":"GLM-5.3 免费额度已用完"}'
+    ) == pool.ERR_PLAN_LIMIT
+    assert pool.classify(
+        403, '{"code":810001,"message":"forbidden"}'
+    ) == pool.ERR_PLAN_LIMIT
+    assert pool.classify(
+        403, '{"code":410000,"message":"token expired"}'
+    ) == pool.ERR_SESSION_DEAD
+    # 小浣熊 HTTP 200 流内字符串码
+    assert pool.classify(
+        200,
+        '{"error":{"code":"user_model_rate_limited",'
+        '"message":"您的模型请求频率超限，请稍后重试","type":"rate_limit_error"}}'
+    ) == pool.ERR_SOFT_RATE
+    # OfficeAce 模型级错误 → 请求侧，不罚账号
+    assert pool.classify(
+        403, '{"error":{"code":"ModelArts.81009","message":"Invalid model."}}'
+    ) == pool.ERR_CLIENT
+    # OfficeAce 网关 Basic 失效 → 凭证问题
+    assert pool.classify(
+        401, '{"error_code":"APIG.1009","error_msg":"AppKey or AppSecret is invalid"}'
+    ) == pool.ERR_SESSION_DEAD
+
+
+def test_autoclaw_plan_limit_is_not_auth_expiry():
+    payload = {"_status": 403, "code": 810000,
+               "message": "GLM-5.3 免费额度已用完,开通连续包月会员继续使用"}
+    assert credit_parse.is_plan_limit(payload) is True
+    result = credit_parse.parse_autoclaw(payload)
+    assert result["ok"] is False and result["expired"] is False
+    assert "免费额度" in result["error"]
+
+    # 410000 才是登录失效
+    assert credit_parse.parse_autoclaw({"_status": 401})["expired"] is True
+
+
+def test_quota_auth_error_excludes_autoclaw_plan_limit():
+    from app.services import quota_service
+
+    plan = {"_status": 403, "code": 810000}
+    assert quota_service._is_auth_error(plan) is False
+    assert quota_service._is_auth_error({"_status": 401, "code": 410000}) is True
+
+
+def test_autoclaw_catalog_includes_auto_route():
+    ids = [m["id"] for m in AutoClawClient({}).fetch_models()]
+    assert ids[:3] == ["auto", "glm-5.3", "glm-5.3-flash"]
+    assert resolve_route("auto") == ("zai_auto", "auto")
+    assert resolve_route("Auto") == ("zai_auto", "auto")

@@ -158,9 +158,10 @@ RACCOON_MODELS = [
     "raccoon-chat-ml-5-5", "sn-sensenova-6-8-flash-lite",
 ]
 
-# AutoClaw：官方客户端模型选择器当前提供 GLM-5.3 与 GLM-5.3-Flash。
+# AutoClaw：官方客户端模型选择器当前提供 GLM-5.3 与 GLM-5.3-Flash；另保留
+# 服务端自动选型的 auto（GLM-5.3 免费额度用完时仍可用，参考运行时也暴露它）。
 # 路由前缀（zaicoding_ / zai_）由代理层解析，对外只暴露裸模型名。
-AUTOCLAW_MODELS = ["glm-5.3", "glm-5.3-flash"]
+AUTOCLAW_MODELS = ["auto", "glm-5.3", "glm-5.3-flash"]
 
 _STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, WORKBUDDY_INTL: WORKBUDDY_INTL_MODELS,
                   TRAE: TRAE_MODELS,

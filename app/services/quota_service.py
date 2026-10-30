@@ -11,7 +11,7 @@ import time
 from .. import config, db
 from ..clients import credit_parse
 from .checkin_service import make_client
-from ..clients.base import PlatformError
+from ..clients.base import PlatformError, credential_fingerprint
 
 # 账号刷新进度：account_id -> {"refreshing": bool, "ts": float}
 _states: dict[str, dict] = {}
@@ -56,6 +56,10 @@ def _is_auth_error(payload: dict) -> bool:
     # `_status in (401, 403)` 之前摘出来。
     if credit_parse.is_restricted(payload):
         return False
+    # AutoClaw 的免费额度/会员限制（810000/810001）同样用 403 下发，但只是
+    # 该模型没额度，不是登录失效——否则换模型/开会员就能解决的账号会被标死。
+    if credit_parse.is_plan_limit(payload):
+        return False
     if payload.get("_status") in (401, 403):
         return True
     # 兼容 code 被 data/result 等包裹
@@ -81,26 +85,59 @@ def _is_auth_error(payload: dict) -> bool:
     return False
 
 
+def _latest_account(account: dict) -> dict:
+    """重读账号最新一行。
+
+    签到/反代/其它刷新线程可能刚轮换并落库了新凭证；调用方手里的 dict 可能
+    还停留在旧 token 上，直接拿去刷新会 401，被误判成「登录已失效」。
+    """
+    aid = account.get("id")
+    if not aid:
+        return account
+    uid = account.get("user_id") or ""
+    fresh = db.get_account(aid, uid) if uid else db.get_account_by_id(aid)
+    return fresh or account
+
+
+def _creds_text(account: dict) -> str:
+    return account.get("credentials") or ""
+
+
+def _query_quota(account: dict) -> tuple[dict, bool]:
+    """查一次额度，返回 (结果, 是否鉴权失败)。"""
+    creds = json.loads(account.get("credentials") or "{}")
+    client = make_client(account)
+    if not client.ensure_token():
+        return credit_parse.error_result("登录已失效，请重新授权", expired=True), True
+    raw = client.query_credits_detail()
+    if _is_auth_error(raw):
+        return credit_parse.error_result("登录已失效，请重新授权", expired=True), True
+    enterprise = (account["platform"] == "workbuddy"
+                  and bool(creds.get("enterpriseId")))
+    result = credit_parse.parse(account["platform"], raw, enterprise=enterprise)
+    if not result.get("ok") and _is_auth_error(raw):
+        return credit_parse.error_result("登录已失效，请重新授权", expired=True), True
+    return result, False
+
+
 def refresh_account_quota(account: dict) -> dict:
     """刷新单个账号额度，落库并返回解析结果。"""
+    account = _latest_account(account)
     aid = account["id"]
     _set_state(aid, True)
     try:
         try:
-            creds = json.loads(account.get("credentials") or "{}")
-            client = make_client(account)
-            if not client.ensure_token():
-                result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
-            else:
-                raw = client.query_credits_detail()
-                if _is_auth_error(raw):
-                    result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
-                else:
-                    enterprise = (account["platform"] == "workbuddy"
-                                  and bool(creds.get("enterpriseId")))
-                    result = credit_parse.parse(account["platform"], raw, enterprise=enterprise)
-                    if not result.get("ok") and _is_auth_error(raw):
-                        result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
+            result, auth_failed = _query_quota(account)
+            # 一次自愈重试：鉴权失败可能只是本线程拿的是旧凭证（与刷新线程竞态）。
+            # 库里凭证已变化 → 用最新凭证重试；没变才认定确实失效。
+            if auth_failed:
+                latest = _latest_account(account)
+                if _creds_text(latest) != _creds_text(account):
+                    account = latest
+                    result, auth_failed = _query_quota(account)
+            if auth_failed:
+                result["cred_fingerprint"] = credential_fingerprint(
+                    account.get("credentials"))
         except PlatformError as e:
             result = credit_parse.error_result(f"网络请求失败: {e}")
         except Exception as e:  # 防御：任何异常都不应中断刷新循环

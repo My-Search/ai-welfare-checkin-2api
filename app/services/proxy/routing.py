@@ -5,15 +5,14 @@
 - **对外模型名**：客户端填入口模型名（不含 ``/``），反代把它解析成一条成员队列；
   客户端填 ``平台/模型`` 时仍是**直连**，不经过入口模型。
 - **路由方式（routing_mode）**：
-  - ``ordered``（顺序，默认）：成员按 ``sort_order`` 依次尝试；
+  - ``ordered``（顺序，默认）：严格按成员 ``sort_order`` 从上到下尝试，某个成员
+    失败才换下一个（纯故障转移，权重不影响顺序）；
   - ``sticky``（粘性）：同一会话优先固定命中同一个成员（加权一致性哈希），
-    命中成员失败时**回退到其余成员**（日志标注 ``sticky_fallback``）；
-  - ``latency``（最小首字节）：按成员实测首字节耗时（EWMA）从短到长排序；
-  - ``speed``（最大输出速度）：按成员实测输出速度（EWMA，token/s）从高到低排序。
-  四种方式都保留「失败继续试下一个成员」的语义，只改变**先试谁**。
+    命中成员失败时**回退到其余成员**（日志标注 ``sticky_fallback``）。
+  两种方式都保留「失败继续试下一个成员」的语义，只改变**先试谁**。
 - **回退（failover）**：某个成员的所有账号都失败才换下一个成员。
-- **统计**：latency / speed 依赖 ``member_stats`` 采集的成员级样本；没有
-  样本的成员先试一次拿样本（探索），有失败但从未成功的成员排到最后。
+- **统计**：仍会记录成员级成败 / 首字节 / 输出速度，仅供管理页展示；
+  路由决策不再读取这些指标（性能类路由方式已下线）。
 
 粘性 key 的取法（与参考实现一致）：优先用客户端会话头，其次用「system prompt +
 前 3 条消息」的文本前缀哈希——同一会话后续轮次只在末尾追加，前缀不变，因此 key
@@ -26,21 +25,20 @@ import threading
 import time
 
 from ... import db
+from . import pool
 
 STRATEGY_FAILOVER = "failover"
 
-# 路由方式（入口模型级）
+# 路由方式（入口模型级）：只保留顺序 / 粘性。
 ROUTING_ORDERED = "ordered"
 ROUTING_STICKY = "sticky"
-ROUTING_LATENCY = "latency"
-ROUTING_SPEED = "speed"
-ROUTING_MODES = (ROUTING_ORDERED, ROUTING_STICKY, ROUTING_LATENCY, ROUTING_SPEED)
+ROUTING_MODES = (ROUTING_ORDERED, ROUTING_STICKY)
 ROUTING_LABELS = {
     ROUTING_ORDERED: "顺序",
     ROUTING_STICKY: "粘性",
-    ROUTING_LATENCY: "最小首字节",
-    ROUTING_SPEED: "最大输出速度",
 }
+# v1.0.9 曾提供过的最小首字节 / 最大输出速度：已下线，读旧数据时回落为顺序。
+LEGACY_PERF_MODES = ("latency", "speed")
 
 # 思考强度覆盖模式（入口模型级）：
 # - off   不干预，客户端传什么就用什么（默认）
@@ -68,35 +66,7 @@ _EFFORT_FIELDS = ("reasoning_effort", "reasoning", "thinking")
 # 粘性命中 / 粘性回退 / 直连的日志标注（写入 proxy_logs.route_source）
 ROUTE_STICKY = "sticky"
 ROUTE_STICKY_FALLBACK = "sticky_fallback"
-# 按性能排序时先试的成员 / 后备成员（同样写入 route_source，便于日志区分）
-ROUTE_LATENCY = "latency"
-ROUTE_LATENCY_FALLBACK = "latency_fallback"
-ROUTE_SPEED = "speed"
-ROUTE_SPEED_FALLBACK = "speed_fallback"
-PERF_SOURCES = {
-    ROUTING_LATENCY: (ROUTE_LATENCY, ROUTE_LATENCY_FALLBACK),
-    ROUTING_SPEED: (ROUTE_SPEED, ROUTE_SPEED_FALLBACK),
-}
-# 冷启动探测：成员还没有样本时轮流把它排到第一，先测一次再回到实测排序
-ROUTE_LATENCY_PROBE = "latency_probe"
-ROUTE_SPEED_PROBE = "speed_probe"
-PROBE_SOURCES = {
-    ROUTING_LATENCY: ROUTE_LATENCY_PROBE,
-    ROUTING_SPEED: ROUTE_SPEED_PROBE,
-}
-
-# 冷启动探测的调度状态（进程内）：
-# - ``_explore_cursor[entry_id]``：轮询游标，保证每个无样本成员都能轮到一次；
-# - ``_probe_blocked[(entry_id, member_id)]``：探测遇到「请求级错误」（成员
-#   配置错误/模型名不存在等）时短暂拉黑，避免每条请求都在同一个坏成员上失败。
-_EXPLORE_LOCK = threading.Lock()
-_explore_cursor: dict[str, int] = {}
-_probe_blocked: dict[tuple[str, str], float] = {}
-# 探测失败后的冷却：到期后允许再探测一次，兼顾「上游恢复」与「不要反复撞墙」。
-PROBE_BLOCK_SECONDS = 300.0
-# 「成功过但该指标缺失」（例如上游一直不报 usage）的成员最多探测这么多次：
-# 不能因为拿不到样本就每条请求都把它排第一。
-PROBE_MAX_ATTEMPTS = 3
+ROUTE_CIRCUIT_OPEN = "circuit_open"
 
 # 入口模型列表的短 TTL 缓存：反代请求路径每个请求都会查一次，避免每次都打库；
 # 写操作（增删改/排序）立即失效，所以最长只会陈旧 3 秒。
@@ -190,170 +160,41 @@ def sticky_pick(members: list[dict], key: str) -> dict:
 
 
 def order_members(entry: dict, sticky_key: str = "",
-                  stats: dict | None = None) -> list[tuple[dict, str]]:
+                  stats: dict | None = None,
+                  availability: dict[str, dict] | None = None,
+                  user_id: str = "") -> list[tuple[dict, str]]:
     """返回成员的尝试顺序 ``[(member, route_source)]``。
 
-    - ``ordered``：按 sort_order 原样（route_source 为空）；
-    - ``sticky``：命中成员排第一（route_source=sticky），其余成员按 sort_order
-      跟随（标 sticky_fallback），承接时由调用方决定日志口径——这里先标注好，
-      调用方直接使用；
-    - ``latency`` / ``speed``：按成员统计排序，首个成员标 ``latency`` /
-      ``speed``，其余标 ``*_fallback``；没有样本的成员排在有样本的成员之后，
-      但仍先于「失败过且从未成功」的成员（探索与避险兼顾）。
-      **冷启动**（成员还没有该指标的样本）时，逐个轮询把无样本成员排到第一
-      探测一次（标 ``*_probe``），否则请求总在第一个健康成员上成功，其余成员
-      永远拿不到首个样本，性能排序也就永远学不出来。
+    - ``ordered``：严格按 ``sort_order`` 从上到下（纯故障转移；权重不影响顺序）；
+    - ``sticky``：加权一致性哈希命中者排第一（route_source=sticky），其余成员
+      按 sort_order 跟随（标 sticky_fallback）。
 
-    ``stats`` 为 ``{member_id: 统计快照}``（见 member_stats.snapshot），
-    缺省时按无统计处理（等价全部成员同分，保持配置顺序）。
+    ``availability`` 为平台可用性快照（``pool.platform_availability_map``）。
+    平台熔断的成员在排序前整体剔除，避免同一平台的多个模型逐个空跑。未传时
+    根据 ``user_id`` 读取一次；``user_id`` 也为空则不做平台过滤（纯排序）。
+    ``stats`` 仅为兼容旧调用保留（路由决策不再读取成员统计）。
     """
     members = enabled_members(entry)
     if not members:
         return []
+    if availability is None and user_id:
+        availability = pool.platform_availability_map(
+            user_id, {m["platform"] for m in members})
+    if availability:
+        members = [
+            m for m in members
+            if (availability.get(m["platform"]) or {}).get("state")
+            != pool.PLATFORM_CIRCUIT_OPEN
+        ]
+        if not members:
+            return []
     mode = routing_mode_of(entry)
     if mode == ROUTING_STICKY and sticky_key:
         hit = sticky_pick(members, sticky_key)
         out = [(hit, ROUTE_STICKY)]
         out += [(m, ROUTE_STICKY_FALLBACK) for m in members if m is not hit]
         return out
-    if mode in PERF_SOURCES:
-        source, fallback = PERF_SOURCES[mode]
-        stats = stats or {}
-        ranked = rank_by_stats(members, stats, mode)
-        # 冷启动 / 成员刚加入：还没有（或早已过期）的成员轮流排第一探测一次。
-        # 只有主动探测才能拿到首个样本——请求一旦命中第一个成员成功就会结束，
-        # 指望「先试最快的、失败再试无样本的」永远学不出数据。
-        probe = _next_probe(entry["id"], ranked, stats, mode)
-        if probe is not None:
-            return ([(probe, PROBE_SOURCES[mode])]
-                    + [(m, fallback) for m in ranked if m is not probe])
-        return [(ranked[0], source)] + [(m, fallback) for m in ranked[1:]]
     return [(m, "") for m in members]
-
-
-def _needs_sample(member: dict, row: dict, mode: str, now: float) -> bool:
-    """该成员是否需要一次探测来取得/刷新样本。
-
-    - 从未被尝试（``attempts == 0``）：需要样本，必须探一次；
-    - 从未成功过：只在距最近一次尝试超过 ``_RETRY_PROBE_SECONDS`` 时再探
-      （上游可能恢复；不给每条请求都撞同一个坏成员的机会）；
-    - 成功过但**该项指标仍缺失**（上游不报 usage、或某次请求没有输出）：
-      最多补探 ``PROBE_MAX_ATTEMPTS`` 次，避免永远拿不到样本的成员被反复优先。
-    """
-    attempts = int(row.get("attempts") or 0)
-    if attempts <= 0:
-        return True
-    success = int(row.get("success") or 0)
-    try:
-        last = float(row.get("last_at") or 0)
-    except (TypeError, ValueError):
-        last = 0.0
-    if success <= 0:
-        return now - last > _RETRY_PROBE_SECONDS
-    metric = row.get("ttfb_ms") if mode == ROUTING_LATENCY else row.get("speed_tps")
-    if metric is None or float(metric or 0) <= 0:
-        return attempts < PROBE_MAX_ATTEMPTS
-    return False
-
-
-def _next_probe(entry_id: str, ranked: list[dict],
-                stats: dict[str, dict], mode: str) -> dict | None:
-    """从需要样本的成员里按轮询挑一个；没有则返回 None（纯实测排序）。"""
-    now = time.time()
-    candidates = []
-    with _EXPLORE_LOCK:
-        for m in ranked:
-            row = stats.get(m["id"]) or {}
-            if not _needs_sample(m, row, mode, now):
-                continue
-            blocked_at = _probe_blocked.get((entry_id, m["id"]))
-            if blocked_at and now - blocked_at < PROBE_BLOCK_SECONDS:
-                continue
-            candidates.append(m)
-        if not candidates:
-            return None
-        # 轮询：游标只在前进一步时递增，成员增删不会让轮转卡死
-        cursor = int(_explore_cursor.get(entry_id) or 0)
-        pick = candidates[cursor % len(candidates)]
-        _explore_cursor[entry_id] = (cursor + 1) % max(1, len(candidates))
-    return pick
-
-
-def mark_probe_failed(entry_id: str, member_id: str) -> None:
-    """探测遇到请求级错误（如成员模型名配置错误）：短暂不再优先探测它。
-
-    调用方在成员返回 ``stop``（换成员也不会好）时调用；只影响性能路由的
-    冷启动探测顺序，不写入成员统计（那不是成员健康度问题）。
-    """
-    if not (entry_id and member_id):
-        return
-    with _EXPLORE_LOCK:
-        _probe_blocked[(entry_id, member_id)] = time.time()
-
-
-def forget_entry(entry_id: str) -> None:
-    """入口模型被删除时清理探测调度状态，避免进程内字典无限增长。"""
-    if not entry_id:
-        return
-    with _EXPLORE_LOCK:
-        _explore_cursor.pop(entry_id, None)
-        for key in [k for k in _probe_blocked if k[0] == entry_id]:
-            _probe_blocked.pop(key, None)
-
-
-# 可靠性惩罚的下限：成功率为 0 时用 5% 参与折算，避免除零并把「从未成功」
-# 的成员直接排到最后（那一类由排序键的第一项处理）。
-_RATE_FLOOR = 0.05
-# 「失败且从未成功」的成员不是永久拉黑：距最近一次尝试超过这个时长就退回
-# 「普通无样本」档（不再是最后一名）。它仍排在有样本的成员之后，所以不会
-# 在健康成员可用时被优先选中，但上游恢复后一旦有一次请求回退到它，样本就会
-# 重新建立，而不是被永久钉死在队尾。
-_RETRY_PROBE_SECONDS = 300.0
-
-
-def rank_by_stats(members: list[dict], stats: dict[str, dict],
-                  mode: str) -> list[dict]:
-    """按性能统计排序成员：``latency`` 越小越好，``speed`` 越大越好。
-
-    排序键（升序）：
-    1. 有失败但从未成功 → 最后（避免把请求继续压给坏成员）；
-    2. 没有样本 → 中间（先探索一次拿数据；按配置顺序稳定排序）；
-    3. 有样本 → 用**成功率折算后的有效指标**：
-       - 首字节：``ttfb_ms / 成功率``（快但常失败会被拉低排名）；
-       - 速度：``speed_tps * 成功率``（快但常失败同样被拉低）。
-
-    只用原始指标会让「首字 100ms 但 9 成失败」的成员永远排第一，每条请求
-    都先撞一次墙再回退；把成功率折进来之后，稳定成员优先，同时保留「同等
-    可靠性下更快者优先」的语义。
-    """
-    def key(m: dict):
-        row = stats.get(m["id"]) or {}
-        attempts = int(row.get("attempts") or 0)
-        success = int(row.get("success") or 0)
-        failure = int(row.get("failure") or 0)
-        metric = row.get("ttfb_ms") if mode == ROUTING_LATENCY else row.get("speed_tps")
-        try:
-            metric = float(metric) if metric is not None else None
-        except (TypeError, ValueError):
-            metric = None
-        never_ok = 1 if (failure > 0 and success == 0) else 0
-        if never_ok:
-            try:
-                stale = time.time() - float(row.get("last_at") or 0) > _RETRY_PROBE_SECONDS
-            except (TypeError, ValueError):
-                stale = False
-            if stale:
-                never_ok = 0                      # 过期失败：退回普通无样本档
-        no_sample = 1 if (attempts <= 0 or metric is None or metric <= 0) else 0
-        rate = max(success / attempts if attempts else 0.0, _RATE_FLOOR)
-        if mode == ROUTING_LATENCY:
-            value = metric / rate if metric else math.inf
-        else:
-            value = -((metric or 0.0) * rate)         # 速度越大越靠前
-        order = int(m.get("sort_order") or 0)
-        return (never_ok, no_sample, value, -rate, order)
-
-    return sorted(members, key=key)
 
 
 # ---------------------------------------------------------------------------
@@ -418,15 +259,19 @@ def session_sticky_key(session_key: str, body: dict) -> str:
 
 
 def routing_mode_of(entry: dict) -> str:
-    """入口模型实际生效的路由方式（兼容旧数据的 ``sticky`` 开关）。
+    """入口模型实际生效的路由方式（兼容旧数据）。
 
-    旧版只有 ``sticky`` 布尔：新代码写路由方式时会同步维护 sticky 列，因此
-    「routing_mode 是性能类/粘性」直接采用；routing_mode 为默认 ordered 但
-    sticky=1 时（旧 API 只改了 sticky）仍按粘性处理，保证向后兼容。
+    - ``sticky`` 直接采用；
+    - v1.0.9 的 ``latency`` / ``speed`` 已下线，回落为 ``ordered``
+      （升级迁移 v1.0.10 会把库里的值改掉，这里再兜一层）；
+    - ``routing_mode`` 为默认 ordered 但 ``sticky=1`` 时（旧 API 只改了
+      sticky 列）仍按粘性处理。
     """
     mode = (entry.get("routing_mode") or "").strip().lower()
-    if mode in (ROUTING_STICKY, ROUTING_LATENCY, ROUTING_SPEED):
-        return mode
+    if mode == ROUTING_STICKY:
+        return ROUTING_STICKY
+    if mode in LEGACY_PERF_MODES:
+        return ROUTING_ORDERED
     return ROUTING_STICKY if entry.get("sticky") else ROUTING_ORDERED
 
 

@@ -489,6 +489,28 @@ def update_account(aid: str, user_id: str, **fields) -> None:
             f"UPDATE accounts SET {', '.join(sets)} WHERE id=? AND user_id=?", vals)
 
 
+def update_account_credentials_if_current(aid: str, user_id: str, credentials,
+                                         expected: str) -> str | None:
+    """比较-再写凭证：库里仍是 ``expected`` 时才写入。
+
+    返回实际写入的字符串；不匹配（其它线程/进程已轮换）返回 None。
+    防的是「拿着被取代的旧 refreshToken 刷新失败后，把旧凭证原样写回，
+    覆盖掉刚轮换成功的新凭证」这类 last-writer-wins 事故。
+    """
+    text = credentials if isinstance(credentials, str) else json.dumps(
+        credentials, ensure_ascii=False)
+    if not isinstance(expected, str):
+        expected = json.dumps(expected, ensure_ascii=False) if expected else ""
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE accounts SET credentials=? "
+            "WHERE id=? AND user_id=? AND COALESCE(credentials,'')=?",
+            (text, aid, user_id, expected))
+        if cur.rowcount != 1:
+            return None
+        return text
+
+
 def delete_account(aid: str, user_id: str) -> None:
     with db() as conn:
         conn.execute("DELETE FROM accounts WHERE id=? AND user_id=?", (aid, user_id))

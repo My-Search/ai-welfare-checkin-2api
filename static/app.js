@@ -86,6 +86,7 @@ const ICONS = {
   coins: '<ellipse cx="9" cy="7" rx="5.5" ry="2.5"/><path d="M3.5 7v4c0 1.4 2.5 2.5 5.5 2.5s5.5-1.1 5.5-2.5V7"/><path d="M3.5 11v4c0 1.4 2.5 2.5 5.5 2.5 1 0 2-.1 2.8-.4"/><ellipse cx="15.5" cy="15.5" rx="5" ry="2.3"/><path d="M10.5 15.5v4c0 1.3 2.2 2.3 5 2.3s5-1 5-2.3v-4"/>',
   server: '<rect x="3.5" y="4" width="17" height="6.5" rx="2"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/><path d="M7 7.2h.01M7 16.7h.01"/>',
   zap: '<path d="M13 2.5 5 13.5h6l-1 8 8-11h-6l1-8z"/>',
+  pulse: '<path d="M3.5 12h3l2-6 4 12 2-6h6"/>',
   sparkle: '<path d="M12 3.5c.7 3.9 2.6 5.8 6.5 6.5-3.9.7-5.8 2.6-6.5 6.5-.7-3.9-2.6-5.8-6.5-6.5 3.9-.7 5.8-2.6 6.5-6.5z"/><path d="M18.5 15.5c.3 1.7 1.1 2.5 2.8 2.8-1.7.3-2.5 1.1-2.8 2.8-.3-1.7-1.1-2.5-2.8-2.8 1.7-.3 2.5-1.1 2.8-2.8z"/>',
   key: '<circle cx="8" cy="15.5" r="4"/><path d="m10.8 12.7 8-8"/><path d="M16.5 7l2.5 2.5M14 9.5l2.5 2.5"/>',
   gift: '<rect x="3.5" y="8.5" width="17" height="12" rx="1.5"/><path d="M3.5 12.5h17M12 8.5V20.5"/><path d="M12 8.5C12 6 10.5 4 8.5 4S6 5.5 6 7s1.5 1.5 3 1.5h3zM12 8.5C12 6 13.5 4 15.5 4S18 5.5 18 7s-1.5 1.5-3 1.5h-3z"/>',
@@ -3517,8 +3518,8 @@ _logPage: 1,
 	      }
       body.innerHTML = res.logs.map((l) => {
         // 路由来源：入口模型调用才有 route_source；直连有 member_model 但无
-        // route_source；老日志两者皆空。性能类方式（最小首字节 / 最大输出
-        // 速度）与粘性一样区分「首选/回退」，回退用 fail 色以便排障。
+        // route_source；老日志两者皆空。latency / speed 是 v1.0.9 历史日志的
+        // 来源标注（这两种方式已下线），保留映射以便旧记录仍可读。
         let routeTag = "";
         if (l.route_source === "sticky") {
           routeTag = ` <span class="tag" title="粘性命中：本次会话固定使用该成员">粘性</span>`;
@@ -3532,6 +3533,8 @@ _logPage: 1,
           routeTag = ` <span class="tag" title="最大输出速度：优先使用输出最快的成员">最快输出</span>`;
         } else if (l.route_source === "speed_fallback") {
           routeTag = ` <span class="tag fail" title="最快输出成员失败后由其余成员承接">速度回退</span>`;
+        } else if (l.route_source === "circuit_open") {
+          routeTag = ` <span class="tag fail" title="入口模型下所有平台账号均不可用，未向上游发送请求">熔断跳过</span>`;
         }
         const memberHtml = l.member_model && l.member_model !== l.model
           ? ` <span class="muted proxy-account-name">→ ${esc(l.member_model)}</span>` : "";

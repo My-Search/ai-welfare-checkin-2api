@@ -35,14 +35,45 @@ def account_checking(account_id: str) -> bool:
 
 
 def make_client(account: dict) -> BaseClient:
-    """根据账号构造客户端；凭证刷新时自动写回数据库。"""
+    """根据账号构造客户端；凭证刷新时自动写回数据库。
+
+    写回走**比较-再写**：只有库里还是本客户端读到的那份凭证时才落库，
+    避免并发路径把陈旧凭证覆盖到新凭证上。另注入 ``reload``，让等刷新锁
+    期间能重读其它线程刚轮换好的凭证。
+    """
     aid = account["id"]
     uid = account["user_id"]
+    state = {"expected": account.get("credentials") or ""}
 
     def on_change(cred: dict):
-        db.update_account(aid, uid, credentials=cred)
+        written = db.update_account_credentials_if_current(
+            aid, uid, cred, state["expected"])
+        if written is not None:
+            state["expected"] = written
 
-    return CLIENTS[account["platform"]](json.loads(account["credentials"]), on_change)
+    def reload(client: BaseClient) -> bool:
+        fresh = db.get_account(aid, uid)
+        if not fresh:
+            return False
+        try:
+            latest = json.loads(fresh.get("credentials") or "{}")
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(latest, dict):
+            return False
+        # 只关心库里的值是否变化：客户端可能补过 uid/name 等派生字段，
+        # 它们不在库中或值相同，不应触发重载。
+        if all(client.cred.get(k) == v for k, v in latest.items()):
+            return False
+        client.cred = dict(latest)
+        # 后续若本客户端基于最新凭证再刷新，比较-再写的基线也要跟着更新。
+        state["expected"] = fresh.get("credentials") or ""
+        return True
+
+    client = CLIENTS[account["platform"]](json.loads(account["credentials"]), on_change)
+    client.account_id = aid
+    client.reload = reload
+    return client
 
 
 def checkin_account(account: dict) -> dict:
@@ -73,7 +104,11 @@ def checkin_account(account: dict) -> dict:
         try:
             from . import quota_service  # 延迟导入避免循环依赖
             from .proxy import pool as proxy_pool
-            result = quota_service.refresh_account_quota(account)
+            # 签到过程中可能已刷新并落库新凭证；必须重读，不能把调用方手里
+            # 的旧 account 传给额度刷新（否则会拿被取代的旧 accessToken 再打
+            # 一次，401 被误判成「登录已失效」）。
+            latest = db.get_account(account["id"], account["user_id"]) or account
+            result = quota_service.refresh_account_quota(latest)
             proxy_pool.unfreeze_on_refill(account["id"],
                                           account.get("platform") or "", result)
         except Exception:

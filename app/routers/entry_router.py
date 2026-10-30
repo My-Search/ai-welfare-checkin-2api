@@ -1,10 +1,10 @@
 """聚合路由（入口模型）管理接口 + 实时流向 SSE（需登录，按用户隔离）。
 
 入口模型把多个「平台/模型」聚合成一个对外模型名：客户端填入口模型名时，
-反代按路由方式（顺序 / 粘性 / 最小首字节 / 最大输出速度）决定成员顺序并
-失败回退。这里做配置 CRUD、成员拖拽排序、成员统计读取与流向订阅；路由决策
-在 ``services/proxy/routing.py`` 与 ``service.py``，统计采集在
-``services/proxy/member_stats.py``。
+反代按路由方式（顺序 / 粘性）决定成员顺序并失败回退。这里做配置 CRUD、
+成员拖拽排序、成员统计读取与流向订阅；路由决策在
+``services/proxy/routing.py`` 与 ``service.py``，统计采集在
+``services/proxy/member_stats.py``（仅供展示，不参与路由）。
 """
 import asyncio
 import json
@@ -15,9 +15,13 @@ from fastapi.responses import StreamingResponse
 
 from .. import db
 from ..core.auth import require_user
-from ..services.proxy import catalog, flow as flow_bus, member_stats, routing
+from ..services.proxy import (catalog, flow as flow_bus, member_stats, pool,
+                              routing, service)
 
 router = APIRouter(prefix="/api/entries", dependencies=[Depends(require_user)])
+
+# 同一入口模型同时只允许一轮并发测活，避免重复点击把上游额度打空。
+_TESTING: set[str] = set()
 
 # 对外模型名：不含 "/"（含 "/" 会被反代当成平台前缀直连），也不允许空白
 _NAME_MAX = 64
@@ -25,15 +29,18 @@ _STRATEGIES = {routing.STRATEGY_FAILOVER}
 
 
 def _validate_routing_mode(body: dict) -> str:
-    """校验路由方式；兼容旧的 ``sticky`` 布尔字段。
+    """校验路由方式；兼容旧的 ``sticky`` 布尔字段与已下线的性能方式。
 
-    新字段优先；只传 ``sticky`` 时映射为 sticky/ordered，保证老前端与
-    旧脚本的行为不变。默认顺序。
+    新字段优先；只传 ``sticky`` 时映射为 sticky/ordered。v1.0.9 的
+    ``latency`` / ``speed`` 已下线，旧客户端再传时按 ``ordered`` 处理，
+    避免升级瞬间报 400。
     """
     raw = body.get("routing_mode")
     if raw is None or raw == "":
         return routing.ROUTING_STICKY if body.get("sticky") else routing.ROUTING_ORDERED
     mode = str(raw).strip().lower()
+    if mode in routing.LEGACY_PERF_MODES:
+        return routing.ROUTING_ORDERED
     if mode not in routing.ROUTING_MODES:
         raise HTTPException(
             400, f"不支持的路由方式：{raw}"
@@ -92,7 +99,9 @@ def _parse_platform_model(raw: str) -> tuple[str, str]:
     return platform, rest.strip()
 
 
-def _member_view(m: dict, stat: dict | None = None) -> dict:
+def _member_view(m: dict, stat: dict | None = None,
+                 availability: dict | None = None) -> dict:
+    stats = stat or _empty_stats()
     return {
         "id": m["id"],
         "platform": m["platform"],
@@ -101,20 +110,30 @@ def _member_view(m: dict, stat: dict | None = None) -> dict:
         "sort_order": m.get("sort_order") or 0,
         "enabled": bool(m.get("enabled")),
         "label": f"{m['platform']}/{m['model']}",
-        "stats": stat or _empty_stats(),
+        "stats": stats,
+        "availability": availability or _empty_availability(m["platform"]),
     }
 
 
 def _empty_stats() -> dict:
     return {"attempts": 0, "success": 0, "failure": 0, "success_rate": None,
+            "ttfb_samples": 0, "speed_samples": 0,
             "ttfb_ms": None, "speed_tps": None, "last_ttfb_ms": None,
             "last_speed_tps": None, "last_error": "", "last_at": None,
             "updated_at": None}
 
 
+def _empty_availability(platform: str) -> dict:
+    return {"platform": platform, "state": pool.PLATFORM_AVAILABLE,
+            "reason": "", "accounts": 0, "ready_accounts": 0,
+            "cooldown_until": None}
+
+
 def _entry_view(e: dict, stats: dict | None = None,
                 with_stats: bool = True) -> dict:
     members = db.list_entry_members(e["id"], e["user_id"])
+    availability = pool.platform_availability_map(
+        e["user_id"], {m["platform"] for m in members})
     mode = routing.routing_mode_of(e)
     return {
         "id": e["id"],
@@ -128,8 +147,12 @@ def _entry_view(e: dict, stats: dict | None = None,
         "reasoning_effort": e.get("reasoning_effort") or "",
         "effort_mode": e.get("effort_mode") or routing.EFFORT_OFF,
         "created_at": e.get("created_at"),
-        "members": [_member_view(m, (stats or {}).get(m["id"]) if with_stats else None)
-                    for m in members],
+        "members": [
+            _member_view(m,
+                         (stats or {}).get(m["id"]) if with_stats else None,
+                         availability.get(m["platform"]))
+            for m in members
+        ],
     }
 
 
@@ -221,7 +244,6 @@ async def delete_entry(eid: str, user=Depends(require_user)):
         raise HTTPException(404, "入口模型不存在")
     db.delete_entry_model(eid, uid)
     member_stats.forget(eid)
-    routing.forget_entry(eid)
     routing.invalidate(uid)
     return {"ok": True}
 
@@ -330,11 +352,40 @@ async def reorder_members(eid: str, body: dict, user=Depends(require_user)):
 
 @router.get("/{eid}/stats")
 async def get_stats(eid: str, user=Depends(require_user)):
-    """成员统计快照（成员行悬停/自动刷新用）。"""
+    """成员性能与平台可用性快照（成员行自动刷新用）。"""
     uid = user["id"]
-    if not db.get_entry_model(eid, uid):
+    entry = db.get_entry_model(eid, uid)
+    if not entry:
         raise HTTPException(404, "入口模型不存在")
-    return {"stats": await run_in_threadpool(member_stats.snapshot, uid, eid, True)}
+    members = db.list_entry_members(eid, uid)
+    stats, availability = await asyncio.gather(
+        run_in_threadpool(member_stats.snapshot, uid, eid, True),
+        run_in_threadpool(pool.platform_availability_map,
+                          uid, {m["platform"] for m in members}),
+    )
+    return {"stats": stats, "availability": availability}
+
+
+@router.post("/{eid}/test")
+async def test_members(eid: str, user=Depends(require_user)):
+    """并发测活：对入口下所有启用成员并发发一条最小请求，快速看哪些可用。
+
+    手动触发，会消耗少量上游额度。同一入口同时只允许一轮测试。
+    """
+    uid = user["id"]
+    entry = db.get_entry_model(eid, uid)
+    if not entry:
+        raise HTTPException(404, "入口模型不存在")
+    entry["members"] = db.list_entry_members(eid, uid)
+    if not any(m.get("enabled") for m in entry["members"]):
+        raise HTTPException(400, "没有启用的成员")
+    if eid in _TESTING:
+        raise HTTPException(429, "该入口模型正在测试中，请稍候")
+    _TESTING.add(eid)
+    try:
+        return await service.test_entry_members(entry, uid)
+    finally:
+        _TESTING.discard(eid)
 
 
 @router.post("/{eid}/stats/reset")

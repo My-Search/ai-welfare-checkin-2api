@@ -5,6 +5,8 @@
 - 同步客户端（``get_sync_client``）：给模型清单这类同步上下文使用，避免为了
   一个同步调用临时新建事件循环（那正是跨循环复用的来源）。
 - 二者都是 HTTP/2 + ``trust_env=False`` 强制直连（与客户端 base.py 一致）。
+- 默认 UA 取 ``config.UPSTREAM_USER_AGENT``（默认 ``undici``）：AutoClaw 国际版
+  的阿里云边缘会拦截 httpx 默认 UA 并返回 405；平台模块自己设置的 UA 优先。
 - ``iter_sse`` 逐帧解析上游 SSE（``event:`` / ``data:`` 跨行累积，空行分帧）。
 
 超时策略：短请求用总超时；流式请求不限制**整流**时长（长回答可以跑很久），
@@ -49,7 +51,8 @@ def _make_client() -> httpx.AsyncClient:
         follow_redirects=False,
         timeout=SHORT_TIMEOUT,
         limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
-        headers={"accept-encoding": "gzip, deflate"},
+        headers={"accept-encoding": "gzip, deflate",
+                 "user-agent": config.UPSTREAM_USER_AGENT},
     )
 
 
@@ -156,7 +159,8 @@ def get_sync_client() -> httpx.Client:
             follow_redirects=False,
             timeout=SHORT_TIMEOUT,
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-            headers={"accept-encoding": "gzip, deflate"},
+            headers={"accept-encoding": "gzip, deflate",
+                     "user-agent": config.UPSTREAM_USER_AGENT},
         )
     return _sync_client
 

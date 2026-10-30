@@ -35,6 +35,17 @@ def expiry_seconds(token: str, default: float = 0.0) -> float:
     return default
 
 
+def issued_at(token: str, default: float = 0.0) -> float:
+    """token 的签发时刻（Unix 秒）；解不出 ``iat`` 时返回 default。"""
+    claims = decode_claims(token)
+    if not claims:
+        return default
+    iat = _number(claims.get("iat"))
+    if iat and iat > 0:
+        return iat / 1000.0 if iat > 1e11 else iat
+    return default
+
+
 def strip_bearer(value: str) -> str:
     text = str(value or "").strip()
     if text[:7].lower() == "bearer ":

@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta
 
 from .. import config, db
 from ..clients import credit_parse
+from ..clients.base import credential_fingerprint, refresh_lock
 from . import checkin_service
 from .proxy import pool
 
@@ -447,24 +448,71 @@ def run_due_checkin(now: datetime) -> bool:
     return triggered
 
 
+def _snapshot(account: dict) -> dict:
+    try:
+        data = json.loads(account.get("quota_json") or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _quota_expired(account: dict) -> bool:
     """账号的持久化额度快照是否已标记「登录已失效」。
 
     ``_refresh_rejected`` 标志只在客户端实例内存里（to_cred 会剥掉下划线键），
     跨轮识别死号必须靠落库的快照 expired 标志；重新授权会清空快照，巡检随之恢复。
     """
+    return bool(_snapshot(account).get("expired"))
+
+
+# 失效快照的重试节流：同一份凭证确认被拒后，每小时才重新评估一次；
+# 凭证指纹变化（重新授权/别的路径轮换成功）则立即重试。
+_EXPIRED_RETRY_SECONDS = 3600
+_expired_retry_at: dict[str, float] = {}
+_expired_retry_lock = threading.Lock()
+
+
+def _expired_retry_due(account: dict, now: float) -> bool:
+    snapshot = _snapshot(account)
+    rejected = str(snapshot.get("cred_fingerprint") or "")
+    current = credential_fingerprint(account.get("credentials"))
+    if rejected and rejected != current:
+        return True  # 凭证已更新：之前的失效判定不再代表当前状态
+    with _expired_retry_lock:
+        last = _expired_retry_at.get(account["id"], 0.0)
+    if last:
+        return now - last >= _EXPIRED_RETRY_SECONDS
+    # 没有本轮记忆（旧快照 / 服务刚启动）：按快照写入时间节流，避免刚标记完
+    # 就立刻重试。缺失时间戳视为已过期，允许试一次。
     try:
-        data = json.loads(account.get("quota_json") or "{}")
-    except (ValueError, TypeError):
-        return False
-    return isinstance(data, dict) and bool(data.get("expired"))
+        marked_at = float(account.get("quota_updated_at") or 0)
+    except (TypeError, ValueError):
+        marked_at = 0.0
+    return not marked_at or now - marked_at >= _EXPIRED_RETRY_SECONDS
+
+
+def _note_expired_attempt(account_id: str, now: float) -> None:
+    with _expired_retry_lock:
+        _expired_retry_at[account_id] = now
+
+
+def _clear_expired_attempt(account_id: str) -> None:
+    with _expired_retry_lock:
+        _expired_retry_at.pop(account_id, None)
 
 
 def _mark_account_expired(account: dict) -> None:
     """把「登录已失效」写进账号的额度快照（与 quota_service 的失效标记同格式），
-    页面即可提示重新授权，后续巡检轮也据此跳过、不再空打刷新接口。"""
+    页面即可提示重新授权，后续巡检轮也据此跳过、不再空打刷新接口。
+
+    快照同时记录当前凭证指纹：凭证后来被别的路径轮换成功时，巡检能识别出
+    「这不再是当初被拒的那份凭证」，自动重试而不是一直跳过。
+    """
     try:
         result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
+        fingerprint = credential_fingerprint(account.get("credentials"))
+        if fingerprint:
+            result["cred_fingerprint"] = fingerprint
         result["updated_at"] = db.now_ts()
         db.set_account_quota(account["id"], json.dumps(result, ensure_ascii=False),
                              result["updated_at"])
@@ -472,16 +520,37 @@ def _mark_account_expired(account: dict) -> None:
         print(f"[keepalive] 标记失效快照失败 id={account.get('id')}: {e}", flush=True)
 
 
+def _heal_expired_quota(account: dict) -> tuple[bool, bool]:
+    """重刷额度以清掉失效快照。返回 (是否已恢复, 是否仍确认失效)。
+
+    仅用于「当前凭证看起来健康/刚续期成功」的账号：之前标失效的是旧凭证，
+    重查一次额度即可让页面从「登录已失效」恢复。
+    """
+    try:
+        from . import quota_service  # 延迟导入避免循环依赖
+        fresh = db.get_account(account["id"], account.get("user_id") or "") or account
+        result = quota_service.refresh_account_quota(fresh)
+        if result.get("expired"):
+            return False, True
+        return bool(result.get("ok")), False
+    except Exception as e:
+        print(f"[keepalive] 失效快照自愈失败 id={account.get('id')}: {e}", flush=True)
+        return False, False
+
+
 def run_token_keepalive() -> tuple[int, int]:
-    """Token 保活巡检：遍历**全部**账号（含停用、未勾选反代），临期即刷新并落库。
+    """Token 保活巡检：遍历**全部**账号（含停用、未勾选反代），到期即刷新并落库。
 
     停用（enabled=0）只表示不参与 API 反代，签到与额度刷新照常执行，但仍可能
     长期拿不到新 accessToken；本巡检用 refreshToken 定期换新，
     保证任何账号的登录状态都持续有效、随时可重新参与反代。
-    只有进入 REFRESH_MARGIN 临期窗口才发网络请求，健康账号零开销。
+    健康账号零网络请求：只有进入平台临期窗口、或到了平台强制刷新间隔
+    （AutoClaw 每小时轮换一次 refreshToken）才发请求。
 
-    refreshToken 被平台明确拒绝时把额度快照标记为「登录已失效」并停止后续刷新
-    （重新授权清空快照后自动恢复）；纯网络失败只记日志，下轮重试。
+    refreshToken 被平台拒绝且 accessToken 已过期时，把额度快照标记为
+    「登录已失效」并节流重试；token 仍有效则保留最后的可用窗口，不提前判死。
+    同一份凭证每小时重评估一次，凭证指纹变化立即重试。
+    纯网络失败只记日志，下轮重试。
     返回 (本轮续期成功数, 已确认失效需重新授权数)。
     """
     if not checkin_service.try_acquire():
@@ -502,30 +571,71 @@ def run_token_keepalive() -> tuple[int, int]:
                     continue
                 if not client.cred.get("refreshToken"):
                     continue  # 无 refreshToken 的半套凭证，刷新必然被拒，跳过
-                if not client.needs_refresh():
+
+                heal = False  # 仅需重刷额度（不需要换 token）来清掉失效快照
+                # 与额度刷新/反代共用同账号刷新锁：等锁期间对方可能已换过 token
+                with refresh_lock(account["id"]):
+                    client.reload_credentials()
+                    fresh = db.get_account(account["id"], user["id"])
+                    if fresh:
+                        account = fresh
+                    now = time.time()
+                    expired = _quota_expired(account)
+                    if expired and not _expired_retry_due(account, now):
+                        dead += 1  # 已确认失效：等重新授权，不再每轮空打接口
+                        continue
+                    if expired:
+                        _note_expired_attempt(account["id"], now)
+                    if not client.refresh_due():
+                        heal = expired
+                    else:
+                        try:
+                            ok = client.refresh()
+                        except Exception as e:
+                            print(f"[keepalive] ⚠ 「{account['name']}」刷新异常: {e}",
+                                  flush=True)
+                            ok = False
+                        rejected = bool(client.cred.get("_refresh_rejected")) \
+                            or getattr(client, "refresh_rejected", False)
+                        if ok:
+                            client._persist()
+                            refreshed += 1
+                            heal = expired
+                            print(f"[keepalive] ✓ 「{account['name']}」token 已续期，"
+                                  f"新过期时间 {client._fmt_ts(client.expires_at)}",
+                                  flush=True)
+                        elif rejected:
+                            if client.expires_at > time.time():
+                                # refreshToken 被拒但当前 accessToken 还能用：不判死，
+                                # 保留最后的可用窗口，下一轮（或重新授权后）再试。
+                                print(f"[keepalive] ⚠ 「{account['name']}」refreshToken "
+                                      f"被拒，但 accessToken 尚未过期"
+                                      f"（{client._fmt_ts(client.expires_at)}），暂不标记失效",
+                                      flush=True)
+                            else:
+                                dead += 1
+                                _mark_account_expired(account)
+                                print(f"[keepalive] ⚠ 「{account['name']}」refreshToken 已被"
+                                      f"平台拒绝且 token 已过期，已标记「登录已失效」，"
+                                      f"请重新授权", flush=True)
+                        else:
+                            print(f"[keepalive] ⚠ 「{account['name']}」token 刷新未成功"
+                                  f"（网络/平台异常），下轮重试", flush=True)
+
+                if not heal:
                     continue
-                if _quota_expired(account):
-                    dead += 1  # 已确认失效：等重新授权，不再每轮空打刷新接口
-                    continue
-                try:
-                    ok = client.refresh()
-                except Exception as e:
-                    print(f"[keepalive] ⚠ 「{account['name']}」刷新异常: {e}", flush=True)
-                    ok = False
-                rejected = bool(client.cred.get("_refresh_rejected")) \
-                    or getattr(client, "refresh_rejected", False)
-                if ok:
-                    client._persist()
-                    refreshed += 1
-                    print(f"[keepalive] ✓ 「{account['name']}」token 已续期，"
-                          f"新过期时间 {client._fmt_ts(client.expires_at)}", flush=True)
-                elif rejected:
+                # 当前凭证健康（或刚续期成功），但快照还停在旧凭证的失效判定：
+                # 重查一次额度让页面恢复。放在刷新锁外，避免长时间阻塞反代。
+                healed, still_expired = _heal_expired_quota(account)
+                if healed:
+                    _clear_expired_attempt(account["id"])
+                    print(f"[keepalive] ✓ 「{account['name']}」失效快照已自愈", flush=True)
+                elif still_expired:
                     dead += 1
-                    _mark_account_expired(account)
-                    print(f"[keepalive] ⚠ 「{account['name']}」refreshToken 已被平台"
-                          f"拒绝，已标记「登录已失效」，请重新授权", flush=True)
+                    print(f"[keepalive] ⚠ 「{account['name']}」重新核对后仍为登录失效",
+                          flush=True)
                 else:
-                    print(f"[keepalive] ⚠ 「{account['name']}」token 刷新未成功"
+                    print(f"[keepalive] ⚠ 「{account['name']}」失效快照自愈未成功"
                           f"（网络/平台异常），下轮重试", flush=True)
     finally:
         checkin_service.release()
@@ -533,7 +643,14 @@ def run_token_keepalive() -> tuple[int, int]:
 
 
 def keepalive_loop() -> None:
-    """后台保活线程：启动先跑一轮兜底（找回停机期间临期的账号），之后按间隔巡检。"""
+    """后台保活线程：启动先跑一轮兜底（找回停机期间临期的账号），之后按间隔巡检。
+
+    间隔取 ``min(TOKEN_KEEPALIVE_HOURS, TOKEN_KEEPALIVE_TICK_MINUTES)``：
+    巡检本身对健康账号零网络请求，提高唤醒频率只是为了让 5 分钟临期窗口
+    （AutoClaw）和每小时强制轮换不被 6 小时一轮的粗粒度漏掉。
+    """
+    interval = min(max(1, config.TOKEN_KEEPALIVE_HOURS) * 3600,
+                   max(1, config.TOKEN_KEEPALIVE_TICK_MINUTES) * 60)
     while True:
         try:
             refreshed, dead = run_token_keepalive()
@@ -542,7 +659,7 @@ def keepalive_loop() -> None:
                       f"{dead} 个需重新授权", flush=True)
         except Exception as e:
             print(f"[keepalive] 巡检异常: {e}", flush=True)
-        time.sleep(max(1, config.TOKEN_KEEPALIVE_HOURS) * 3600)
+        time.sleep(interval)
 
 
 def scheduler_loop() -> None:

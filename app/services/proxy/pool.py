@@ -140,6 +140,10 @@ VIRTUAL_ACCOUNTS: dict[str, dict] = {
     },
 }
 
+# 平台级可用性快照（只读，供聚合路由过滤与管理页展示）。
+PLATFORM_AVAILABLE = "available"
+PLATFORM_CIRCUIT_OPEN = "circuit_open"
+
 _lock = threading.Lock()
 _entries: dict[str, dict] = {}        # 默认通道（solo / WorkBuddy）状态
 _work_entries: dict[str, dict] = {}   # Trae Work 通道状态（仅 work 通道用过才有）
@@ -420,6 +424,162 @@ def _candidates(platform: str, user_id: str) -> list[dict]:
             continue
         out.append(a)
     return out
+
+
+def _account_ready_locked(account: dict, now: float) -> bool:
+    """账号是否至少有一个通道当前可被选中（须在持锁上下文中调用）。
+
+    这里只做只读判断，不使用 ``_entry`` 懒建状态：平台可用性检查会在每个
+    聚合请求和管理页加载时调用，不能为了探测把“从未使用”写成一条状态记录。
+    """
+    for channel in _channel_prefs(account):
+        e = _store(channel).get(account["id"])
+        if e is None:
+            if not _quota_exhausted(account, channel):
+                return True
+            continue
+        if _healthy(e, now) and not _quota_exhausted(account, channel):
+            return True
+    return False
+
+
+def _platform_reason_locked(candidates: list[dict], now: float) -> str:
+    """全部候选都不可用时给出一条面向用户的平台级原因。"""
+    kinds: set[str] = set()
+    disabled = False
+    cooling = False
+    for account in candidates:
+        for channel in _channel_prefs(account):
+            e = _store(channel).get(account["id"])
+            if e is None:
+                continue
+            if e["disabled"]:
+                disabled = True
+            if e["until"] > now:
+                cooling = True
+            if e.get("kind"):
+                kinds.add(e["kind"])
+    if ERR_RESTRICTED in kinds:
+        return "平台账号被上游风控限制，等待解封或申诉"
+    if ERR_PLAN_LIMIT in kinds:
+        return "平台账号额度/权益不足"
+    if ERR_SOFT_RATE in kinds:
+        return "平台账号触发限流"
+    if disabled:
+        return "平台账号登录已失效，请重新授权"
+    if ERR_SERVER in kinds:
+        return "平台账号均处于上游故障冷却中"
+    if cooling:
+        return "平台账号均在冷却中"
+    return "平台账号均不可用"
+
+
+def _platform_availability_locked(platform: str, accounts: list[dict],
+                                  now: float) -> dict:
+    """构造单个平台的可用性快照（须在持锁上下文中调用）。"""
+    if platform in VIRTUAL_ACCOUNTS:
+        template = VIRTUAL_ACCOUNTS[platform]
+        e = _entries.get(template["id"])
+        ready = e is None or _healthy(e, now)
+        reason = ""
+        if not ready:
+            reason = (FAIL_REASONS.get(e.get("kind") or "")
+                      or "上游通道冷却或不可用")
+        return {
+            "platform": platform,
+            "state": PLATFORM_AVAILABLE if ready else PLATFORM_CIRCUIT_OPEN,
+            "reason": reason,
+            "accounts": 1,
+            "ready_accounts": 1 if ready else 0,
+            "cooldown_until": (e.get("until") or None) if not ready else None,
+        }
+
+    platform_accounts = [a for a in accounts if a["platform"] == platform]
+    candidates = [a for a in platform_accounts
+                  if a["enabled"] and a.get("proxy_enabled", 1)]
+    ready_accounts = [a for a in candidates if _account_ready_locked(a, now)]
+    if not platform_accounts:
+        return {
+            "platform": platform,
+            "state": PLATFORM_AVAILABLE,
+            "reason": "平台未配置账号",
+            "accounts": 0,
+            "ready_accounts": 0,
+            "cooldown_until": None,
+        }
+    if not candidates:
+        return {
+            "platform": platform,
+            "state": PLATFORM_CIRCUIT_OPEN,
+            "reason": "平台账号均已停用或未参与反代",
+            "accounts": len(platform_accounts),
+            "ready_accounts": 0,
+            "cooldown_until": None,
+        }
+    if ready_accounts:
+        return {
+            "platform": platform,
+            "state": PLATFORM_AVAILABLE,
+            "reason": "",
+            "accounts": len(candidates),
+            "ready_accounts": len(ready_accounts),
+            "cooldown_until": None,
+        }
+    # 每个账号至少有一个通道被额度确凿耗尽，才算平台额度耗尽。
+    # 非 Trae 账号只有一个通道；Trae 可能 solo 0 / work 有余额，不能误判。
+    quota_exhausted = all(
+        any(_quota_exhausted(account, channel)
+            for channel in _channel_prefs(account))
+        for account in candidates
+    )
+    cooldown_until = None
+    for account in candidates:
+        for channel in _channel_prefs(account):
+            e = _store(channel).get(account["id"])
+            if e is not None and e["until"] > now:
+                cooldown_until = max(cooldown_until or 0.0, e["until"])
+    return {
+        "platform": platform,
+        "state": PLATFORM_CIRCUIT_OPEN,
+        "reason": ("平台账号额度已确认耗尽"
+                   if quota_exhausted
+                   else _platform_reason_locked(candidates, now)),
+        "accounts": len(candidates),
+        "ready_accounts": 0,
+        "cooldown_until": cooldown_until,
+    }
+
+
+def platform_availability_map(user_id: str, platforms) -> dict[str, dict]:
+    """一次读取账号表，返回若干平台的**只读**可用性快照。
+
+    聚合路由在尝试成员前用它整平台跳过熔断成员；管理页用同一快照展示
+    「熔断中」。判定口径与 ``pick`` 一致：至少一个候选账号有一个健康通道
+    才算平台可用；冷却、登录失效、风控与额度长冷却都在状态机里体现。
+    完全没有账号的平台不判熔断（由原链路给「无可用账号」），但「有账号却
+    全部停用 / 未参与反代」属于确定性不可用，判熔断，避免每轮空跑。
+    """
+    wanted = {str(p).strip() for p in (platforms or ()) if str(p).strip()}
+    if not user_id or not wanted:
+        return {}
+    accounts = db.list_accounts(user_id)
+    now = time.time()
+    with _lock:
+        return {platform: _platform_availability_locked(platform, accounts, now)
+                for platform in sorted(wanted)}
+
+
+def platform_circuit_reason(user_id: str, platforms) -> str:
+    """平台全部熔断时返回可读原因；任一平台可用或平台未熔断则返回空串。"""
+    availability = platform_availability_map(user_id, platforms)
+    states = list(availability.values())
+    if not states or any(a.get("state") != PLATFORM_CIRCUIT_OPEN
+                         for a in states):
+        return ""
+    names = "、".join(sorted(a["platform"] for a in states))
+    reason = next((a.get("reason") for a in states if a.get("reason")),
+                  "账号均不可用")
+    return f"平台 {names} 熔断中（{reason}）"
 
 
 def _quota_exhausted(account: dict, channel: str) -> bool:
@@ -1238,6 +1398,11 @@ def classify(status: int, body: str = "") -> str:
     Qoder ``112/115`` 额度耗尽、``10605`` 队列限流（另有 ``pricingUrl`` 字段标识
     账单拦截）——Qoder 把这些包在 SSE 信封 ``statusCodeValue`` 里，HTTP 仍是 200，
     只能靠 body 判定，漏判会让额度耗尽的账号永远「可用」。
+    AutoClaw ``810000/810001`` 是免费额度用完/无权使用该模型（**不是**登录失效，
+    换 flash/auto 或开会员即可）；``410000/400000`` 才是登录失效。
+    小浣熊的 200 错误帧 ``user_model_rate_limited`` 属限流。
+    OfficeAce 的 ``ModelArts.81004/81009`` 是模型无权限/名字不认（请求侧，不罚账号）；
+    ``APIG.1009`` 才是网关凭据失效。
     """
     lower = (body or "").lower()
     # ⚠️ code 必须在循环外初始化：下面的文本兜底分支还会引用它。body 里没有数字
@@ -1246,13 +1411,22 @@ def classify(status: int, body: str = "") -> str:
     # 且账号既不冷却也不复检。
     code = None
     # 1) 业务码优先（可能嵌在 error.data.code 等任意层级，用正则宽松提取所有 code 值）
-    for m in re.finditer(r'"code"\s*:\s*"?(\d{3,5})"?', body or ""):
+    # ⚠️ 长度要覆盖到 6 位：AutoClaw 的 810000/810001/410000/400000 都是 6 位，
+    # 旧正则 \d{3,5} 会把它们截成 81000/41000，导致永远匹配不到已知分支。
+    for m in re.finditer(r'"code"\s*:\s*"?(\d{3,6})"?', body or ""):
         code = int(m.group(1))
         if code in (1005, 4008, 14018):
             return ERR_PLAN_LIMIT
         if code == 4011:
             return ERR_SOFT_RATE
         if code in (1001, 12153):
+            return ERR_SESSION_DEAD
+        # AutoClaw：810000 = 该模型免费额度用完（实测 HTTP 403，换 flash/auto
+        # 即可）；810001 = pay-view/无权使用该模型。两者都不是凭证失效，
+        # 归 session_dead 会把账号硬禁用，表现为「登录已失效」而 token 明明有效。
+        if code in (810000, 810001):
+            return ERR_PLAN_LIMIT
+        if code in (410000, 400000):
             return ERR_SESSION_DEAD
         # Qoder：110 = 当日计费次数上限（Billing daily count exceeded，实测
         # 以 **HTTP 403** 下发）、112/115 = 额度耗尽（QUOTA_EXHAUSTED）；
@@ -1308,6 +1482,23 @@ def classify(status: int, body: str = "") -> str:
             or "insufficient" in lower
             or "额度已用尽" in body or "额度不足" in body):
         return ERR_PLAN_LIMIT
+    # AutoClaw：免费额度用完（HTTP 403 + code 810000）的固定中文文案。
+    # 和登录失效分开，否则账号会被硬禁用；换 flash/auto 就能继续用。
+    if "免费额度已用完" in body or "开通连续包月会员" in body:
+        return ERR_PLAN_LIMIT
+    # 小浣熊：HTTP 200 的流内错误帧，``code`` 是字符串（``user_model_rate_limited``），
+    # 数字正则抓不到；不摘出来会落 ERR_NONE，账号不冷却、持续被重试。
+    if ("user_model_rate_limited" in lower or "rate_limit_error" in lower
+            or "请求频率超限" in body):
+        return ERR_SOFT_RATE
+    # OfficeAce：模型级 81004（没权限）/ 81009（名字不认）是请求侧问题，
+    # 换号/换账号都不会好，别按 403 判成登录失效把账号硬禁用。
+    if "modelarts.81004" in lower or "modelarts.81009" in lower:
+        return ERR_CLIENT
+    # OfficeAce：网关 Basic 凭据无效（APIG.1009）。这是凭证问题，不是额度；
+    # 通常要重新授权/重新开通，按登录失效处理（禁用该账号，等重新授权后 reset）。
+    if "apig.1009" in lower or "appkey or appsecret is invalid" in lower:
+        return ERR_SESSION_DEAD
     # Qoder 业务侧额度不足（cosy 信封 body 内的文案）
     if ("credit" in lower and ("insufficient" in lower or "not enough" in lower)
             or "积分不足" in body or "余额不足" in body):

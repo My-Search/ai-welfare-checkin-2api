@@ -3,7 +3,9 @@
 移植自 auto-checkin-master/checkin.py，行为保持一致。
 """
 import base64
+import hashlib
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -50,6 +52,41 @@ class PlatformError(Exception):
     """平台接口调用失败。"""
 
 
+# 同一账号的刷新互斥：额度刷新 / 反代 / 签到 / 保活可能同时拿同一份 refreshToken
+# 去换新。上游普遍是轮换语义（旧 refreshToken 换完即作废），并发刷新会互相顶掉，
+# 后到的写入还会覆盖先到的新凭证。这里按账号串行化刷新。
+_refresh_locks: dict[str, threading.Lock] = {}
+_refresh_locks_guard = threading.Lock()
+
+
+def refresh_lock(key: str) -> threading.Lock:
+    with _refresh_locks_guard:
+        lock = _refresh_locks.get(key)
+        if lock is None:
+            # RLock：同一线程内 ensure_token → 刷新回调可能再次进入（可重入）。
+            lock = _refresh_locks[key] = threading.RLock()
+        return lock
+
+
+def credential_fingerprint(credentials) -> str:
+    """凭证指纹：``accessToken|refreshToken`` 的短哈希。
+
+    写进「登录已失效」快照，保活巡检据此判断「当前凭证是否还是当初被拒的那份」：
+    指纹变了（其它路径刚换过新凭证）就重新评估，避免一次瞬时 401 把账号钉死。
+    """
+    if isinstance(credentials, str):
+        try:
+            data = json.loads(credentials or "{}")
+        except (ValueError, TypeError):
+            data = {}
+    elif isinstance(credentials, dict):
+        data = credentials
+    else:
+        data = {}
+    raw = f"{data.get('accessToken') or ''}|{data.get('refreshToken') or ''}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def http_request(method: str, url: str, headers: dict, body: dict | bytes | None = None,
                  timeout: int = 30, include_status: bool = False,
                  use_env_proxy: bool = False) -> dict:
@@ -66,6 +103,11 @@ def http_request(method: str, url: str, headers: dict, body: dict | bytes | None
     """
     data = None
     hdrs = dict(headers)
+    # 统一兜底 UA：部分上游（AutoClaw 国际版的阿里云边缘）会拦截
+    # python-httpx / Python-urllib 这类库默认 UA，直接回 405。调用方显式设置的
+    # UA（WorkBuddy / Trae / Qoder / ZCode）保持不变。
+    if not any(str(k).lower() == "user-agent" for k in hdrs):
+        hdrs["User-Agent"] = config.UPSTREAM_USER_AGENT
     if isinstance(body, (bytes, bytearray)):
         data = bytes(body)
         hdrs.setdefault("Content-Type", "application/json")
@@ -144,6 +186,18 @@ class BaseClient:
     platform = "base"
     display_name = "Base"
 
+    #: 账号 ID：由 checkin_service.make_client 注入，用于同账号刷新互斥。
+    account_id = ""
+    #: 临期窗口（秒）；None = ``config.REFRESH_MARGIN``。AutoClaw 的 accessToken
+    #: 只有 24 小时寿命，套用 24 小时全局窗口等于「签发即临期」，必须按平台收窄。
+    refresh_margin = None
+    #: 强制刷新间隔（秒）：>0 时即使未临期也轮换一次，保持 refreshToken 活跃。
+    #: 只在低频保活巡检（``refresh_due``）里生效，不能进 ``needs_refresh``，
+    #: 否则退化成每个请求都刷。
+    forced_refresh_seconds = 0
+    #: 由 make_client 注入：从库里重读同一账号的最新凭证（并发刷新单飞用）。
+    reload = None
+
     def __init__(self, credentials: dict, on_credentials_change=None):
         self.cred = dict(credentials)
         self.on_credentials_change = on_credentials_change  # 回调：凭证被刷新时持久化
@@ -170,8 +224,43 @@ class BaseClient:
     def expires_at(self) -> float:
         return float(self.cred.get("expiresAt", 0) or 0)
 
+    @property
+    def refresh_margin_seconds(self) -> float:
+        margin = self.refresh_margin
+        return float(config.REFRESH_MARGIN if margin is None else margin)
+
     def needs_refresh(self) -> bool:
-        return self.expires_at - time.time() < config.REFRESH_MARGIN
+        return self.expires_at - time.time() < self.refresh_margin_seconds
+
+    def _issued_at(self) -> float:
+        """accessToken 的签发时刻（Unix 秒），未知返回 0。"""
+        try:
+            return float(self.cred.get("issuedAt") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def refresh_due(self) -> bool:
+        """保活巡检用：临期，或超过强制刷新间隔（保持 refreshToken 活跃）。"""
+        if self.needs_refresh():
+            return True
+        interval = float(self.forced_refresh_seconds or 0)
+        if interval <= 0:
+            return False
+        issued = self._issued_at()
+        return issued > 0 and time.time() - issued >= interval
+
+    def reload_credentials(self) -> bool:
+        """从数据库重读最新凭证；有变化返回 True。
+
+        等刷新锁期间，另一个线程/进程可能已经轮换过 token。重读后再判定，
+        避免拿着已被取代的 refreshToken 再刷一次。
+        """
+        if not self.reload:
+            return False
+        try:
+            return bool(self.reload(self))
+        except Exception:
+            return False
 
     def token_dead(self) -> bool:
         """token 已过期且刷新被明确拒绝。"""
@@ -185,16 +274,24 @@ class BaseClient:
         """
         if not self.needs_refresh():
             return True
-        if self.refresh():
-            self._persist()
-            return True
-        # 刷新失败：未过期仍可继续用旧 token，已过期且被拒绝则不可用
-        return not (self.token_dead() or
-                    (self.cred.get("_refresh_rejected") and self.expires_at <= time.time()))
+        with refresh_lock(self.account_id or f"client:{id(self)}"):
+            self.reload_credentials()
+            if not self.needs_refresh():
+                return True
+            if self.refresh():
+                self._persist()
+                return True
+            # 刷新失败：未过期仍可继续用旧 token，已过期且被拒绝则不可用
+            return not self.token_dead()
 
     def mark_refresh_rejected(self, val: bool = True) -> None:
+        """只记在内存，**不落库**。
+
+        刷新被拒时客户端里仍是旧凭证；落库会把这份旧凭证原样写回，覆盖掉
+        其它线程刚轮换成功的新 accessToken/refreshToken。失效状态由调用方
+        写入额度快照（见 scheduler._mark_account_expired）。
+        """
         self.cred["_refresh_rejected"] = val
-        self._persist()
 
     def _persist(self) -> None:
         if self.on_credentials_change:

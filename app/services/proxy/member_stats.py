@@ -1,14 +1,9 @@
-"""入口模型成员的性能统计（路由决策 + 管理页展示）。
+"""入口模型成员的性能统计（管理页展示；不参与路由决策）。
 
-反代里「聚合路由」的四种方式中有两种需要真实性能数据：
+聚合路由只保留顺序 / 粘性两种方式，成员统计不再用于排序，但仍会记录每次
+成员尝试的成败与性能，供管理页排障和观察：
 
-- **最小首字节（latency）**：优先选首字节耗时（TTFB）最短的成员；
-- **最大输出速度（speed）**：优先选输出速度（tokens/s）最高的成员。
-
-统计口径（只统计入口模型成员，直连请求不写入）：
-
-- ``attempts`` / ``success`` / ``failure``：成员被尝试的次数与成败，用于
-  成功率（排序时给不稳定成员加惩罚，避免只看一次快样本就永久偏置）；
+- ``attempts`` / ``success`` / ``failure``：成员被尝试的次数与成败；
 - ``ttfb_ms``：首字节耗时 EWMA。流式请求从发起到收到第一个上游 chunk；
   非流式请求没有首字节概念，退化为完整响应耗时（同样是「快慢」的可比量）；
 - ``speed_tps``：输出速度 EWMA（completion_tokens / 生成时长）。上游没报
@@ -17,7 +12,7 @@
 
 设计取舍：
 
-- **内存优先**：路由每个请求都要读，直接读内存；按入口模型懒加载 DB 行。
+- **内存优先**：每个请求都要更新，直接读内存；按入口模型懒加载 DB 行。
 - **写穿 + 节流**：内存立即更新，DB 同一成员最多 3 秒落一次，避免高并发把
   SQLite 写放大；进程重启最多丢失最后几秒样本，统计可以容忍。
 - **EWMA（alpha=0.3）**：近期表现占主导，又不被单次抖动带偏；不需要按时间
@@ -33,6 +28,9 @@ from ... import db
 EWMA_ALPHA = 0.3
 # 同一成员的 DB 落盘最小间隔（秒）
 _DB_THROTTLE = 3.0
+# 超时样本的耗时上限（毫秒）：上游可能把连接挂很久，一次超时不应把 EWMA
+# 拉到离谱的量级。参考项目同样用 120s 截断（TIMEOUT_LATENCY_CAP_MS）。
+TIMEOUT_SAMPLE_CAP_MS = 120_000.0
 
 _LOCK = threading.Lock()
 # entry_id -> {member_id: row}
@@ -98,6 +96,8 @@ def _success_rate(row: dict) -> float | None:
 def _public(row: dict) -> dict:
     attempts = int(row.get("attempts") or 0)
     success = int(row.get("success") or 0)
+    ttfb_samples = int(row.get("ttfb_samples") or 0)
+    speed_samples = int(row.get("speed_samples") or 0)
     ttfb = _num(row.get("ttfb_ms"))
     speed = _num(row.get("speed_tps"))
     last_ttfb = _num(row.get("last_ttfb_ms"))
@@ -107,10 +107,14 @@ def _public(row: dict) -> dict:
         "success": success,
         "failure": int(row.get("failure") or 0),
         "success_rate": round(success / attempts, 4) if attempts else None,
-        "ttfb_ms": round(ttfb, 1) if ttfb else None,
-        "speed_tps": round(speed, 2) if speed else None,
-        "last_ttfb_ms": round(last_ttfb, 1) if last_ttfb else None,
-        "last_speed_tps": round(last_speed, 2) if last_speed else None,
+        # 样本数用来区分「还没有样本」与「样本值就是 0」：超时会让速度
+        # EWMA 变成 0，但那是实测结果，不是缺数据。
+        "ttfb_samples": ttfb_samples,
+        "speed_samples": speed_samples,
+        "ttfb_ms": round(ttfb, 1) if ttfb is not None else (0.0 if ttfb_samples else None),
+        "speed_tps": round(speed, 2) if speed is not None else (0.0 if speed_samples else None),
+        "last_ttfb_ms": round(last_ttfb, 1) if last_ttfb is not None else (0.0 if ttfb_samples else None),
+        "last_speed_tps": round(last_speed, 2) if last_speed is not None else (0.0 if speed_samples else None),
         "last_error": row.get("last_error") or "",
         "last_at": row.get("last_at"),
         "updated_at": row.get("updated_at"),
@@ -125,17 +129,26 @@ def _persist(user_id: str, entry_id: str, member_id: str, row: dict) -> None:
 
 
 def note_result(user_id: str, entry_id: str, member_id: str, *, ok: bool,
-                ttfb_ms=None, speed_tps=None, error: str = "") -> None:
+                ttfb_ms=None, speed_tps=None, timeout_ms=None,
+                error: str = "") -> None:
     """记录一次成员尝试的结果；成功时才会计入首字节/速度样本。
 
     ``attempts`` 与 ``success``/``failure`` 在每次尝试都累计。请求级错误
     （参数/模型名 4xx）由调用方过滤，不计入成员健康度。
+
+    ``timeout_ms`` 用于**超时/挂起**的失败：它是一次真实的慢，按「耗时这么
+    久、输出 0 token」记入速度样本（把 EWMA 往下拉），同一耗时记为首字节
+    样本（首字节永远不会比这次等待更短）。这样常挂起的成员不会因为「一次
+    成功样本很快」而永远保持漂亮的速度。
     """
     if not (user_id and entry_id and member_id):
         return
     now = time.time()
     ttfb = _num(ttfb_ms)
     speed = _num(speed_tps)
+    timeout = _num(timeout_ms)
+    if timeout is not None:
+        timeout = min(timeout, TIMEOUT_SAMPLE_CAP_MS)
     snapshot = None
     write = False
     key = (entry_id, member_id)
@@ -163,6 +176,19 @@ def note_result(user_id: str, entry_id: str, member_id: str, *, ok: bool,
                                                           + (1 - EWMA_ALPHA) * old)
             row["speed_samples"] = count + 1
             row["last_speed_tps"] = speed
+        if timeout is not None:
+            # 0 token / capped 等待：新样本为 0 tok/s，EWMA 只会下降。
+            old = _num(row.get("speed_tps")) or 0.0
+            count = int(row.get("speed_samples") or 0)
+            row["speed_tps"] = 0.0 if count == 0 else (1 - EWMA_ALPHA) * old
+            row["speed_samples"] = count + 1
+            row["last_speed_tps"] = 0.0
+            old_t = _num(row.get("ttfb_ms"))
+            tcount = int(row.get("ttfb_samples") or 0)
+            row["ttfb_ms"] = timeout if old_t is None else (EWMA_ALPHA * timeout
+                                                            + (1 - EWMA_ALPHA) * old_t)
+            row["ttfb_samples"] = tcount + 1
+            row["last_ttfb_ms"] = timeout
         row["last_at"] = now
         row["updated_at"] = now
 

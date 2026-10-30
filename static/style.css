@@ -1547,7 +1547,7 @@ img.platform-icon { display: block; object-fit: cover; }
 }
 .rt-mem-tag.sticky { border-color: var(--border-accent); background: var(--tint-blue-bg-2); color: var(--primary); }
 .rt-mem-tag.fallback { border-color: var(--border-amber); background: var(--tint-amber-bg-2); color: var(--warn); }
-.rt-mem-tag.probe { border-color: var(--border-accent); background: var(--tint-blue-bg-2); color: var(--primary); font-style: normal; }
+.rt-mem-tag.circuit { border-color: var(--border-red); background: var(--tint-red-bg); color: var(--err); }
 .rt-lane-empty {
   font-size: 12px; color: var(--text-4); border: 1px dashed var(--border);
   border-radius: 8px; padding: 4px 10px;
@@ -1636,13 +1636,6 @@ img.platform-icon { display: block; object-fit: cover; }
   font-size: 12.5px; color: var(--text); font-weight: 500; white-space: nowrap;
 }
 .routing-label .icon { width: 13px; height: 13px; color: var(--primary); }
-/* 性能路由的采样状态：冷启动时告诉用户「正在轮流探测」，采样完成后转绿 */
-.routing-sample {
-  font-size: 11px; line-height: 1.6; padding: 0 8px; border-radius: 999px;
-  background: var(--tint-amber-bg-2); color: var(--warn); white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-.routing-sample.ok { background: var(--tint-green-bg); color: var(--ok); }
 /* 思考强度覆盖：一行「标签 + 模式 + 档位 + ?」，说明不占版面 */
 .effort-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -1658,8 +1651,8 @@ img.platform-icon { display: block; object-fit: cover; }
 /* 一个控件 + 它自己的「?」贴成一组：两个开关并排时，说明图标才不会
    看起来属于右边那个。 */
 .toggle-group { display: inline-flex; align-items: center; gap: 3px; }
-.member-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 6px 0 8px; font-size: 13px; font-weight: 500; }
-.member-head > span:not(.rt-add-hint):not(.rt-drag-hint) { display: inline-flex; align-items: center; gap: 5px; }
+.member-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 6px 0 8px; font-size: 13px; font-weight: 500; }
+.member-head > span:not(.rt-add-hint) { display: inline-flex; align-items: center; gap: 5px; }
 .member-list { display: grid; gap: 6px; }
 /* 成员行：两段式——第一段「序号 / 平台 / 模型名」占满可用宽度，
    第二段「权重 / 启用 / 删除」贴右。窄屏时第二段整段换行，不会把
@@ -1680,18 +1673,34 @@ img.platform-icon { display: block; object-fit: cover; }
 .member-weight { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
 /* 权重 / 启用 / 删除打包成一组：宽屏时整体贴右，窄屏时整组换到第二行，
    避免「权重输入框被 1px 挤得只剩半个」那种半截换行。 */
-/* 成员统计：成功率 / 首字节 / 输出速度；数据缺失时给统一的「暂无样本」 */
+/* 成员性能：只展示首字节 / 输出速度（可用性成功率不再展示） */
 .member-stats { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .member-stat {
   font-size: 11px; line-height: 1.6; padding: 0 7px; border-radius: 999px;
   background: var(--surface-2); color: var(--muted);
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
-.member-stat.ok { background: var(--tint-green-bg); color: var(--ok); }
-.member-stat.warn { background: var(--tint-amber-bg-2); color: var(--warn); }
-.member-stat.fail { background: var(--tint-red-bg); color: var(--err); }
-.member-stats-empty { font-size: 11px; color: var(--text-4); }
-.member-stats-reset { margin-left: auto; }
+/* 并发测活结果：可用 / 不可用 / 超时 / 无可用账号 */
+.member-test {
+  font-size: 11px; line-height: 1.6; padding: 0 7px; border-radius: 999px;
+  font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0;
+}
+.member-test.ok { background: var(--tint-green-bg); color: var(--ok); }
+.member-test.warn { background: var(--tint-amber-bg-2); color: var(--warn); }
+.member-test.fail { background: var(--tint-red-bg); color: var(--err); }
+/* 平台账号全部不可用：该成员会被路由直接跳过 */
+.member-availability {
+  font-size: 11px; line-height: 1.6; padding: 0 7px; border-radius: 999px;
+  background: var(--tint-red-bg); color: var(--err); white-space: nowrap;
+  flex-shrink: 0;
+}
+.member-test-btn {
+  width: 30px; height: 30px; padding: 0; margin-left: auto;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.member-test-btn .icon { width: 16px; height: 16px; }
+.member-test-btn.is-testing { cursor: wait; }
+.member-test-btn .spinner-sm { width: 13px; height: 13px; }
 .member-ops { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
 .member-ops .icon-btn { margin-left: auto; }
 .checkbox-inline { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text); cursor: pointer; }
@@ -1791,8 +1800,10 @@ img.platform-icon { display: block; object-fit: cover; }
   .rt-add-mobile .btn { flex: 0 0 auto; }
   .rt-add-mobile .rt-add-refresh { padding: 5px 8px; }
   .rt-add-mobile .rt-add-refresh .icon { width: 15px; height: 15px; }
-  .member-head > .rt-drag-hint { display: none; }
   .member-head > .rt-add-hint { display: inline-flex; }
+  /* 触屏没有 hover：图标按钮按最小可点按尺寸放大 */
+  .member-test-btn { width: 36px; height: 36px; }
+  .member-test-btn .icon { width: 18px; height: 18px; }
   .member-grip { display: none; }
   .member-move { display: inline-flex; }
   .member-row .member-move .icon-btn { margin-left: 0; }

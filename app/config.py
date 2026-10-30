@@ -74,13 +74,21 @@ except ValueError:
     CHECKIN_SCHEDULE_OFFSET = -30
 TZ_NAME = os.environ.get("TZ", "Asia/Shanghai")
 
-# Token 临期刷新余量（秒）
+# Token 临期刷新余量（秒）：默认平台统一用这个窗口；AutoClaw 等短寿命 token
+# 在客户端里用更窄的 refresh_margin 覆盖（见 app/clients/autoclaw.py）。
 REFRESH_MARGIN = 24 * 3600
 
 # Token 保活巡检间隔（小时）：后台线程每轮遍历**全部**账号（含禁用），
 # accessToken 进入临期窗口才用 refreshToken 换新并落库，保证禁用账号
 # 重新启用时登录仍有效。设为 0 关闭巡检。
 TOKEN_KEEPALIVE_HOURS = int(os.environ.get("TOKEN_KEEPALIVE_HOURS", "6"))
+
+# 保活线程唤醒间隔（分钟）：巡检对健康账号零网络请求，但 AutoClaw 的
+# accessToken 只有 24h、临期窗口仅 5 分钟，且需要每小时强制轮换
+# refreshToken，6 小时一轮会必然漏掉窗口。实际间隔取
+# min(TOKEN_KEEPALIVE_HOURS, 本值)，即本值只能让巡检更频繁，不会更稀疏。
+TOKEN_KEEPALIVE_TICK_MINUTES = int(
+    os.environ.get("TOKEN_KEEPALIVE_TICK_MINUTES", "10"))
 
 # 日志保留天数（默认值）：超过保留期的签到日志与反代调用日志由后台定时任务
 # 清理。用户可在「设置 → 日志清理」中按用户覆盖；0 表示永不清理。
@@ -110,6 +118,11 @@ PROXY_REQUIRE_KEY = _env_bool("PROXY_REQUIRE_KEY", True)
 PROXY_DEFAULT_PLATFORM = os.environ.get("PROXY_DEFAULT_PLATFORM", "workbuddy").strip().lower()
 # 上游请求超时（秒）：短请求总超时；流式仅限制首字节
 PROXY_TIMEOUT = int(os.environ.get("PROXY_TIMEOUT", "120"))
+# 出站 HTTP 默认 User-Agent。参考实现统一用 undici：AutoClaw 国际版的阿里云
+# 边缘会把 httpx/urllib 的默认 UA 判成异常请求，直接回 405（punish-loc: keepper）。
+# 平台客户端自己设置的 UA 优先，这里只兜底没设 UA 的请求。
+UPSTREAM_USER_AGENT = (os.environ.get("UPSTREAM_USER_AGENT", "undici").strip()
+                       or "undici")
 # 流式请求的「空闲读超时」（秒）：不限制整条流的时长（长回答可以跑很久），
 # 只限制两个数据块之间的等待。上游返回 200 后静默（网关黑洞 / 内容过滤挂起）
 # 时按此超时中断，避免请求永久挂起（表现为页面卡死、只能重启服务）。
