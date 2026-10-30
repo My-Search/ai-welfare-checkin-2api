@@ -19,6 +19,19 @@ const EFFORT_LABELS = {
   none: "none（关闭思考）", minimal: "minimal", low: "low", medium: "medium",
   high: "high", xhigh: "xhigh", max: "max",
 };
+/** 路由方式（与后端 routing.ROUTING_MODES 对齐）：value -> 展示名。 */
+const ROUTING_MODES = {
+  ordered: "顺序",
+  sticky: "粘性",
+  latency: "最小首字节",
+  speed: "最大输出速度",
+};
+const ROUTING_NOTES = {
+  ordered: "按成员顺序依次尝试；某成员全部账号失败才换下一个。",
+  sticky: "同一会话优先固定命中同一成员（命中上游 prompt cache），失败仍会回退。",
+  latency: "按成员实测首字节耗时从短到长排序；没有样本的成员先试一次拿样本。",
+  speed: "按成员实测输出速度（token/s）从高到低排序；没有样本的成员先试一次拿样本。",
+};
 /** 请求点走完单程的时长（毫秒）。去程比回程稍慢，读起来像「发出 → 返回」。 */
 const TOKEN_OUT_MS = 1400;
 const TOKEN_BACK_MS = 1100;
@@ -188,7 +201,7 @@ const Entries = {
       if (!seen.has(key)) { seen.add(key); order.push(key); }
       if (!map.has(key)) {
         map.set(key, { platform, model, running: 0, ok: 0, failed: 0,
-                       sticky: 0, fallback: 0 });
+                       sticky: 0, fallback: 0, probe: 0 });
       }
       return map.get(key);
     };
@@ -203,12 +216,14 @@ const Entries = {
         if (m.state === "running") rec.running += 1;
         else if (m.state === "ok") rec.ok += 1;
         else if (m.state === "failed") rec.failed += 1;
-        // 只有「此刻正在被这条请求使用」的成员才带命中/回退标注：
+        // 只有「此刻正在被这条请求使用」的成员才带首选/回退标注：
         // 后端给整条成员队列都预置了 source，直接用会把还没轮到的成员
-        // 也画成「回退」，且命中者失败后仍然挂着「命中」。
+        // 也画成「回退」，且首选者失败后仍然挂着「命中」。
+        // 顺序 / 粘性 / 最小首字节 / 最大输出速度都以 *_fallback 结尾。
         if (m.state === "running") {
-          if (m.source === "sticky") rec.sticky += 1;
-          if (m.source === "sticky_fallback") rec.fallback += 1;
+          if (m.source && m.source.endsWith("_probe")) rec.probe = (rec.probe || 0) + 1;
+          else if (m.source && !m.source.endsWith("_fallback")) rec.sticky += 1;
+          else if (m.source) rec.fallback += 1;
         }
       });
     }
@@ -351,9 +366,14 @@ const Entries = {
     const effortBadge = e.effort_mode && e.effort_mode !== "off" && e.reasoning_effort
       ? `<span class="badge badge-effort" title="${esc(this.effortNote(e.effort_mode, e.reasoning_effort))}">
            ${esc(e.reasoning_effort === "none" ? "无思考" : e.reasoning_effort)}</span>` : "";
+    // 路由方式徽章：顺序是默认行为，不占版面；其余三种一眼可辨。
+    const mode = e.routing_mode || (e.sticky ? "sticky" : "ordered");
+    const modeBadge = mode !== "ordered"
+      ? `<span class="badge badge-routing badge-routing-${mode}"
+                title="${esc(ROUTING_NOTES[mode] || "")}">${esc(ROUTING_MODES[mode] || mode)}</span>`
+      : "";
     lane.querySelector(".rt-lane-tags").innerHTML =
-      `${e.sticky ? `<span class="badge badge-sticky">粘性</span>` : ""}` +
-      effortBadge +
+      modeBadge + effortBadge +
       `${e.enabled ? "" : `<span class="badge badge-off">已停用</span>`}`;
 
     // 右侧小药丸只放「进度」类数字（耗时 / 吞吐 / 成败计数），
@@ -510,7 +530,8 @@ const Entries = {
       const tags = [];
       // 命中 / 回退互斥：同一个成员在同一时刻只可能是其中一种身份。
       // （aggregate 已只统计 running 的成员，正常情况下也只会有一个计数）
-      if (m.sticky) tags.push(`<i class="rt-mem-tag sticky">命中</i>`);
+      if (m.sticky) tags.push(`<i class="rt-mem-tag sticky">首选</i>`);
+      else if (m.probe) tags.push(`<i class="rt-mem-tag probe" title="该成员还没有实测样本，本次先试它以采集性能数据">采样</i>`);
       else if (m.fallback) tags.push(`<i class="rt-mem-tag fallback">回退</i>`);
       if (!m.enabled) tags.push(`<i class="rt-mem-tag off">停用</i>`);
       row.querySelector(".rt-mem-tags").innerHTML = tags.join("");
@@ -994,12 +1015,41 @@ const Entries = {
       // 记录完成时刻：既用于吞吐统计，也决定这条 flow 在泳道里保留多久
       const at = f.ended || Date.now() / 1000;
       if (f.state === "done") rec.doneAt.push(at); else rec.failAt.push(at);
+      // 请求结束 = 成员统计刚更新：拉一次快照（节流），让成员行的
+      // 成功率 / 首字节 / 输出速度不用等手动刷新。
+      this.refreshStatsSoon(f.entry_id);
       setTimeout(() => {
         if (rec.flows.get(f.id) === f) rec.flows.delete(f.id);
         this.paintLane(f.entry_id);
       }, 3200);
     }
     this.paintLane(f.entry_id);
+  },
+
+  /** 成员统计刷新节流：同一入口模型 3 秒内最多拉一次，避免并发请求打爆接口。 */
+  refreshStatsSoon(entryId) {
+    if (!entryId) return;
+    this._statsAt = this._statsAt || new Map();
+    const now = Date.now();
+    const last = this._statsAt.get(entryId) || 0;
+    const wait = Math.max(0, 1200 - (now - last));
+    clearTimeout((this._statsTimers || (this._statsTimers = new Map())).get(entryId));
+    const timer = setTimeout(async () => {
+      this._statsAt.set(entryId, Date.now());
+      try {
+        const res = await api(`/api/entries/${entryId}/stats`);
+        const entry = this.entries.find((x) => x.id === entryId);
+        if (!entry) return;
+        for (const m of entry.members) {
+          if (res.stats && res.stats[m.id]) {
+            m.stats = res.stats[m.id];
+            this.paintMemberStats(entry.id, m);
+          }
+        }
+        this.paintSamplingBadge(entry);
+      } catch (e) { /* 统计刷新失败不影响页面 */ }
+    }, wait);
+    this._statsTimers.set(entryId, timer);
   },
 
   // ============================================================ 实时流向：直连聚合卡片
@@ -1177,14 +1227,6 @@ const Entries = {
         <div class="detail-actions">
           <span class="toggle-group">
             <label class="switch">
-              <input type="checkbox" id="entry-edit-sticky" ${e.sticky ? "checked" : ""}>
-              <span class="switch-track" aria-hidden="true"></span>
-              <span class="switch-text">粘性</span>
-            </label>
-            ${helpTip("同一会话优先固定使用命中的成员（便于命中上游 prompt cache）；该成员失败时仍按顺序回退。")}
-          </span>
-          <span class="toggle-group">
-            <label class="switch">
               <input type="checkbox" id="entry-edit-enabled" ${e.enabled ? "checked" : ""}>
               <span class="switch-track" aria-hidden="true"></span>
               <span class="switch-text">启用</span>
@@ -1197,11 +1239,15 @@ const Entries = {
       </div>
       <input id="entry-edit-desc" class="input entry-desc" maxlength="200" placeholder="说明（可选）"
              value="${esc(e.description || "")}">
+      ${this.routingRow(e)}
       ${this.effortRow(e)}
       <div class="member-head">
-        <span>成员（按顺序尝试）</span>
+        <span>成员</span>
         <span class="muted rt-drag-hint">拖动手柄调整顺序 · 也可从右侧清单拖入</span>
         <span class="muted rt-add-hint">用 ↑↓ 调整顺序</span>
+        <button class="btn btn-ghost btn-sm member-stats-reset"
+                onclick="Entries.resetStats()"
+                title="清空成员的成败 / 首字节 / 输出速度统计，重新开始采样">重置统计</button>
       </div>
       ${this.addMemberBar(e)}
       <div id="member-list" class="member-list">
@@ -1210,8 +1256,93 @@ const Entries = {
       </div>`;
     this.bindMembers(e);
     this.bindAddBar(e);
+    this.bindRouting(e);
     this.bindEffort(e);
     this.bindAutosave(e);
+  },
+
+  /** 就地刷新「采样中 / 已采样」胶囊（统计更新后不必重绘整个面板）。 */
+  paintSamplingBadge(entry) {
+    if (entry.id !== this.selectedId) return;
+    const row = document.querySelector(".routing-row");
+    if (!row) return;
+    const mode = entry.routing_mode || "ordered";
+    const holder = document.createElement("span");
+    holder.innerHTML = this.samplingBadge(entry, mode);
+    const fresh = holder.firstElementChild;
+    const old = row.querySelector(".routing-sample");
+    if (old && fresh) row.replaceChild(fresh, old);
+    else if (fresh) row.appendChild(fresh);
+    else if (old) old.remove();
+  },
+
+  /** 路由方式：一个下拉（顺序 / 粘性 / 最小首字节 / 最大输出速度），默认顺序。
+      切换立即生效（自动保存）；性能类方式会注明依赖成员统计，并在还没有
+      样本时显示「采样中」——否则用户选完看不到任何反应，会以为没生效。 */
+  routingRow(e) {
+    const mode = e.routing_mode || (e.sticky ? "sticky" : "ordered");
+    const opts = Object.entries(ROUTING_MODES).map(([v, label]) =>
+      `<option value="${v}" ${mode === v ? "selected" : ""}>${label}</option>`).join("");
+    return `<div class="routing-row">
+      <span class="routing-label">${svgIcon("gateway")} 路由方式${helpTip(
+        "顺序：按成员顺序依次尝试。粘性：同一会话固定先用同一成员。"
+        + "最小首字节：优先用首字最快的成员。最大输出速度：优先用出字最快的成员。"
+        + "除顺序外，成员失败时都会继续尝试其余成员。")}</span>
+      <select id="entry-edit-routing" class="input input-select">${opts}</select>
+      ${helpTip(ROUTING_NOTES[mode] || "", "routing-tip")}
+      ${this.samplingBadge(e, mode)}
+    </div>`;
+  },
+
+  /** 性能类路由方式的采样状态：已采样成员数 / 启用成员数。
+      顺序与粘性不依赖统计，不显示。
+
+      与后端探测规则保持一致：成员拿到该指标（首字节 / 输出速度）即算已采样；
+      指标一直缺失的成员后端最多补探 3 次，所以这里也用 3 次封顶，避免页面
+      永远显示「采样中」。 */
+  samplingBadge(e, mode) {
+    if (mode !== "latency" && mode !== "speed") return "";
+    const members = (e.members || []).filter((m) => m.enabled);
+    if (!members.length) return "";
+    const sampled = members.filter((m) => {
+      const s = m.stats || {};
+      const metric = mode === "latency" ? s.ttfb_ms : s.speed_tps;
+      return metric > 0 || (s.attempts || 0) >= 3;
+    }).length;
+    if (sampled >= members.length) {
+      return `<span class="routing-sample ok" title="所有启用成员都已有实测样本，按实测指标排序。">已采样</span>`;
+    }
+    return `<span class="routing-sample" title="还没有实测样本的成员会被轮流先试一次以采集样本；采到样本后自动按实测${mode === "latency" ? "首字节" : "输出速度"}排序。">采样中 ${sampled}/${members.length}</span>`;
+  },
+
+  bindRouting(e) {
+    const sel = document.getElementById("entry-edit-routing");
+    const tip = document.querySelector(".routing-tip");
+    if (!sel) return;
+    sel.onchange = () => {
+      const mode = sel.value;
+      if (tip) {
+        const text = ROUTING_NOTES[mode] || "";
+        tip.dataset.tip = text;
+        tip.title = text;
+        tip.setAttribute("aria-label", text);
+      }
+      this.submitDetail(e, { routing_mode: mode }).catch(() => {
+        sel.value = e.routing_mode || "ordered";
+      });
+    };
+  },
+
+  async resetStats() {
+    const e = this.current();
+    if (!e) return;
+    if (!confirm(`清空「${e.name}」下所有成员的统计？按性能排序会重新从探索开始。`)) return;
+    try {
+      const res = await api(`/api/entries/${e.id}/stats/reset`, { method: "POST", body: {} });
+      Object.assign(e, res.entry);
+      this.renderDetail();
+      toast("统计已重置", "ok");
+    } catch (err) { toast(err.message, "err"); }
   },
 
   // ------------------------------------------------------- 移动端：下拉添加成员
@@ -1376,6 +1507,7 @@ const Entries = {
         <span class="tag ${m.platform}">${esc(PLATFORM_LABEL[m.platform] || m.platform)}</span>
         <code class="member-model">${esc(m.model)}</code>
       </span>
+      ${this.memberStatsHtml(m)}
       <span class="member-ops">
         <span class="member-weight" title="分摊请求的权重：数值越大，被选中（粘性哈希 / 加权轮询）的机会越多，默认 1。">
           权重 <input class="input input-mini" type="number" min="1" max="1000"
@@ -1389,6 +1521,48 @@ const Entries = {
         <button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>
       </span>
     </div>`;
+  },
+
+  /** 就地更新某成员的统计胶囊（不重绘整块面板，避免打断正在输入的
+      模型名/权重，也避免输入框失焦）。 */
+  paintMemberStats(entryId, m) {
+    if (entryId !== this.selectedId) return;
+    const row = document.querySelector(
+      `#member-list .member-row[data-member="${CSS.escape(m.id)}"]`);
+    if (!row) return;
+    const old = row.querySelector(".member-stats");
+    if (!old) return;
+    const holder = document.createElement("span");
+    holder.innerHTML = this.memberStatsHtml(m);
+    const fresh = holder.firstElementChild;
+    if (fresh) row.replaceChild(fresh, old);
+  },
+
+  /** 成员统计：成功率 / 首字节 / 输出速度（悬停看样本数与最近错误）。
+      没有样本时显示「暂无样本」，避免被误读成「0ms / 0 token/s」。 */
+  memberStatsHtml(m) {
+    const s = m.stats || {};
+    if (!s.attempts) {
+      return `<span class="member-stats member-stats-empty" title="还没有请求经过该成员；按性能路由会先试一次拿样本。">暂无样本</span>`;
+    }
+    const rate = s.success_rate == null ? "—" : `${Math.round(s.success_rate * 100)}%`;
+    const ttfb = s.ttfb_ms ? (s.ttfb_ms >= 1000
+      ? `${(s.ttfb_ms / 1000).toFixed(1)}s` : `${Math.round(s.ttfb_ms)}ms`) : "—";
+    const speed = s.speed_tps ? `${s.speed_tps.toFixed(1)} tok/s` : "—";
+    const rateCls = s.success_rate == null ? "" :
+      s.success_rate >= 0.9 ? "ok" : s.success_rate >= 0.6 ? "warn" : "fail";
+    const tip = [
+      `尝试 ${s.attempts} 次 · 成功 ${s.success} · 失败 ${s.failure}`,
+      s.ttfb_ms ? `平均首字节 ${ttfb}（${s.last_ttfb_ms ? "最近 " + Math.round(s.last_ttfb_ms) + "ms" : ""}）` : "还没有首字节样本",
+      s.speed_tps ? `平均输出速度 ${speed}` : "还没有输出速度样本",
+      s.last_at ? `最近 ${fmtTime(s.last_at)}` : "",
+      s.last_error ? `最近错误：${s.last_error}` : "",
+    ].filter(Boolean).join("\n");
+    return `<span class="member-stats" title="${esc(tip)}">
+      <span class="member-stat ${rateCls}">${rate}</span>
+      <span class="member-stat" title="平均首字节耗时">${ttfb}</span>
+      <span class="member-stat" title="平均输出速度">${speed}</span>
+    </span>`;
   },
 
   bindMembers(e) {
@@ -1558,7 +1732,6 @@ const Entries = {
   bindAutosave(e) {
     const nameEl = document.getElementById("entry-edit-name");
     const descEl = document.getElementById("entry-edit-desc");
-    const stickyEl = document.getElementById("entry-edit-sticky");
     const enabledEl = document.getElementById("entry-edit-enabled");
 
     const bindText = (el, field) => {
@@ -1597,7 +1770,6 @@ const Entries = {
         });
       });
     };
-    bindToggle(stickyEl, "sticky");
     bindToggle(enabledEl, "enabled");
   },
 
@@ -1617,7 +1789,7 @@ const Entries = {
   openCreate() {
     document.getElementById("entry-name").value = "";
     document.getElementById("entry-desc").value = "";
-    document.getElementById("entry-sticky").checked = false;
+    document.getElementById("entry-routing").value = "ordered";
     document.getElementById("modal-entry").hidden = false;
   },
   closeCreate() { document.getElementById("modal-entry").hidden = true; },
@@ -1628,7 +1800,7 @@ const Entries = {
       const res = await api("/api/entries", {
         method: "POST",
         body: { name, description: document.getElementById("entry-desc").value.trim(),
-                sticky: document.getElementById("entry-sticky").checked },
+                routing_mode: document.getElementById("entry-routing").value },
       });
       this.selectedId = res.entry.id;
       this.closeCreate();

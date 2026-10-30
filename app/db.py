@@ -346,6 +346,10 @@ def delete_user(uid: str) -> None:
         conn.execute("DELETE FROM groups_ WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM api_keys WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM oauth_flows WHERE user_id=?", (uid,))
+        # 聚合路由：成员统计先于入口模型清，避免留下孤儿统计行
+        conn.execute("DELETE FROM entry_member_stats WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM entry_model_members WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM entry_models WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM users WHERE id=? AND is_admin=0", (uid,))
 
 
@@ -786,18 +790,20 @@ def create_entry_model(user_id: str, name: str, description: str = "",
                        enabled: int = 1, sort_order: int = 0,
                        eid: str | None = None,
                        reasoning_effort: str = "",
-                       effort_mode: str = "off") -> str:
+                       effort_mode: str = "off",
+                       routing_mode: str = "ordered") -> str:
     eid = eid or new_id()
     ts = now_ts()
     with db() as conn:
         conn.execute(
             "INSERT INTO entry_models(id, user_id, name, description, strategy, "
             "sticky, enabled, sort_order, created_at, updated_at, "
-            "reasoning_effort, effort_mode) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "reasoning_effort, effort_mode, routing_mode) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (eid, user_id, name, description, strategy, 1 if sticky else 0,
              1 if enabled else 0, sort_order, ts, ts,
-             reasoning_effort or None, effort_mode or "off"))
+             reasoning_effort or None, effort_mode or "off",
+             routing_mode or "ordered"))
     return eid
 
 
@@ -805,7 +811,7 @@ def update_entry_model(eid: str, user_id: str, **fields) -> None:
     if not fields:
         return
     allowed = {"name", "description", "strategy", "sticky", "enabled",
-               "sort_order", "reasoning_effort", "effort_mode"}
+               "sort_order", "reasoning_effort", "effort_mode", "routing_mode"}
     sets, vals = [], []
     for k, v in fields.items():
         if k not in allowed:
@@ -825,6 +831,8 @@ def update_entry_model(eid: str, user_id: str, **fields) -> None:
 def delete_entry_model(eid: str, user_id: str) -> None:
     with db() as conn:
         conn.execute("DELETE FROM entry_model_members WHERE entry_id=? AND user_id=?",
+                     (eid, user_id))
+        conn.execute("DELETE FROM entry_member_stats WHERE entry_id=? AND user_id=?",
                      (eid, user_id))
         conn.execute("DELETE FROM entry_models WHERE id=? AND user_id=?", (eid, user_id))
 
@@ -875,6 +883,8 @@ def update_entry_member(mid: str, user_id: str, **fields) -> None:
 
 def delete_entry_member(mid: str, user_id: str) -> None:
     with db() as conn:
+        conn.execute("DELETE FROM entry_member_stats WHERE member_id=? AND user_id=?",
+                     (mid, user_id))
         conn.execute("DELETE FROM entry_model_members WHERE id=? AND user_id=?",
                      (mid, user_id))
 
@@ -905,6 +915,56 @@ def reorder_entry_models(user_id: str, ordered_ids: list[str]) -> None:
         for idx, eid in enumerate(ordered):
             conn.execute("UPDATE entry_models SET sort_order=? WHERE id=? AND user_id=?",
                          (idx, eid, user_id))
+
+
+# ---------------------------------------------------------------------------
+# 入口模型成员性能统计（路由排序 + 管理页展示；按用户隔离）
+# ---------------------------------------------------------------------------
+_STATS_COLUMNS = ("attempts", "success", "failure", "ttfb_ms", "ttfb_samples",
+                  "speed_tps", "speed_samples", "last_ttfb_ms",
+                  "last_speed_tps", "last_error", "last_at")
+
+
+def list_entry_member_stats(user_id: str, entry_id: str = "") -> list:
+    sql = ("SELECT * FROM entry_member_stats WHERE user_id=?")
+    args: list = [user_id]
+    if entry_id:
+        sql += " AND entry_id=?"
+        args.append(entry_id)
+    with db() as conn:
+        rows = conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+
+def upsert_entry_member_stats(user_id: str, entry_id: str, member_id: str,
+                              data: dict) -> None:
+    """整行覆盖写（调用方已在内存里维护完整行，省掉 read-modify-write）。"""
+    vals = []
+    for key in _STATS_COLUMNS:
+        v = data.get(key)
+        if key == "last_error":
+            v = (v or "")[:200] or None
+        vals.append(v)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO entry_member_stats(user_id, entry_id, member_id, "
+            + ", ".join(_STATS_COLUMNS) + ", updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(entry_id, member_id) DO UPDATE SET "
+            + ", ".join(f"{k}=excluded.{k}" for k in _STATS_COLUMNS)
+            + ", user_id=excluded.user_id, updated_at=excluded.updated_at",
+            [user_id, entry_id, member_id, *vals, now_ts()])
+
+
+def delete_entry_member_stats(entry_id: str, user_id: str,
+                              member_id: str = "") -> None:
+    sql = "DELETE FROM entry_member_stats WHERE entry_id=? AND user_id=?"
+    args: list = [entry_id, user_id]
+    if member_id:
+        sql += " AND member_id=?"
+        args.append(member_id)
+    with db() as conn:
+        conn.execute(sql, args)
 
 
 # ---------------------------------------------------------------------------

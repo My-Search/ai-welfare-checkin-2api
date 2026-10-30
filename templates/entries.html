@@ -67,10 +67,14 @@
       <div class="user-modal-hint">客户端在 <code>model</code> 字段填这个名字即可。不能含 <code>/</code>（含 <code>/</code> 会被当作平台前缀直连）。</div>
       <label class="field-label" style="margin-top:12px">说明（可选）</label>
       <input id="entry-desc" class="input" maxlength="200" placeholder="例如：主力模型，先 WorkBuddy 后 Trae">
-      <label class="field-label" style="margin-top:12px">
-        <span class="checkbox-inline"><input type="checkbox" id="entry-sticky"> 会话粘性</span>
-      </label>
-      <div class="user-modal-hint">开启后同一会话固定先用同一个成员（命中上游 prompt cache）；该成员失败时仍会自动回退到其余成员。</div>
+      <label class="field-label" style="margin-top:12px">路由方式</label>
+      <select id="entry-routing" class="input input-select" style="width:100%">
+        <option value="ordered" selected>顺序（按成员顺序回退）</option>
+        <option value="sticky">粘性（同一会话固定成员）</option>
+        <option value="latency">最小首字节（优先首字最快的成员）</option>
+        <option value="speed">最大输出速度（优先出字最快的成员）</option>
+      </select>
+      <div class="user-modal-hint">顺序：按成员顺序依次尝试。粘性：同一会话固定先用同一个成员（命中上游 prompt cache），失败仍会回退。最小首字节 / 最大输出速度：按成员实测性能排序，无样本的成员先试一次拿样本；所有方式失败后都会继续尝试其余成员。</div>
       <button class="btn btn-primary" style="margin-top:14px;width:100%" onclick="Entries.saveCreate()">创建</button>
     </div>
   </div>

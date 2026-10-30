@@ -1,8 +1,10 @@
 """聚合路由（入口模型）管理接口 + 实时流向 SSE（需登录，按用户隔离）。
 
 入口模型把多个「平台/模型」聚合成一个对外模型名：客户端填入口模型名时，
-反代按成员顺序回退，可开启会话粘性。这里只做配置 CRUD、成员拖拽排序与
-流向订阅，路由决策在 ``services/proxy/routing.py`` 与 ``service.py``。
+反代按路由方式（顺序 / 粘性 / 最小首字节 / 最大输出速度）决定成员顺序并
+失败回退。这里做配置 CRUD、成员拖拽排序、成员统计读取与流向订阅；路由决策
+在 ``services/proxy/routing.py`` 与 ``service.py``，统计采集在
+``services/proxy/member_stats.py``。
 """
 import asyncio
 import json
@@ -13,13 +15,30 @@ from fastapi.responses import StreamingResponse
 
 from .. import db
 from ..core.auth import require_user
-from ..services.proxy import catalog, flow as flow_bus, routing
+from ..services.proxy import catalog, flow as flow_bus, member_stats, routing
 
 router = APIRouter(prefix="/api/entries", dependencies=[Depends(require_user)])
 
 # 对外模型名：不含 "/"（含 "/" 会被反代当成平台前缀直连），也不允许空白
 _NAME_MAX = 64
 _STRATEGIES = {routing.STRATEGY_FAILOVER}
+
+
+def _validate_routing_mode(body: dict) -> str:
+    """校验路由方式；兼容旧的 ``sticky`` 布尔字段。
+
+    新字段优先；只传 ``sticky`` 时映射为 sticky/ordered，保证老前端与
+    旧脚本的行为不变。默认顺序。
+    """
+    raw = body.get("routing_mode")
+    if raw is None or raw == "":
+        return routing.ROUTING_STICKY if body.get("sticky") else routing.ROUTING_ORDERED
+    mode = str(raw).strip().lower()
+    if mode not in routing.ROUTING_MODES:
+        raise HTTPException(
+            400, f"不支持的路由方式：{raw}"
+                 f"（可选 {' / '.join(routing.ROUTING_MODES)}）")
+    return mode
 
 
 def _validate_name(name: str, user_id: str, exclude_id: str = "") -> str:
@@ -73,7 +92,7 @@ def _parse_platform_model(raw: str) -> tuple[str, str]:
     return platform, rest.strip()
 
 
-def _member_view(m: dict) -> dict:
+def _member_view(m: dict, stat: dict | None = None) -> dict:
     return {
         "id": m["id"],
         "platform": m["platform"],
@@ -82,23 +101,35 @@ def _member_view(m: dict) -> dict:
         "sort_order": m.get("sort_order") or 0,
         "enabled": bool(m.get("enabled")),
         "label": f"{m['platform']}/{m['model']}",
+        "stats": stat or _empty_stats(),
     }
 
 
-def _entry_view(e: dict) -> dict:
+def _empty_stats() -> dict:
+    return {"attempts": 0, "success": 0, "failure": 0, "success_rate": None,
+            "ttfb_ms": None, "speed_tps": None, "last_ttfb_ms": None,
+            "last_speed_tps": None, "last_error": "", "last_at": None,
+            "updated_at": None}
+
+
+def _entry_view(e: dict, stats: dict | None = None,
+                with_stats: bool = True) -> dict:
     members = db.list_entry_members(e["id"], e["user_id"])
+    mode = routing.routing_mode_of(e)
     return {
         "id": e["id"],
         "name": e["name"],
         "description": e.get("description") or "",
         "strategy": e.get("strategy") or routing.STRATEGY_FAILOVER,
-        "sticky": bool(e.get("sticky")),
+        "routing_mode": mode,
+        "sticky": mode == routing.ROUTING_STICKY,
         "enabled": bool(e.get("enabled")),
         "sort_order": e.get("sort_order") or 0,
         "reasoning_effort": e.get("reasoning_effort") or "",
         "effort_mode": e.get("effort_mode") or routing.EFFORT_OFF,
         "created_at": e.get("created_at"),
-        "members": [_member_view(m) for m in members],
+        "members": [_member_view(m, (stats or {}).get(m["id"]) if with_stats else None)
+                    for m in members],
     }
 
 
@@ -108,7 +139,10 @@ def _entry_view(e: dict) -> dict:
 @router.get("")
 async def list_entries(refresh: bool = False, user=Depends(require_user)):
     uid = user["id"]
-    entries = [_entry_view(e) for e in db.list_entry_models(uid)]
+    raw_entries = db.list_entry_models(uid)
+    stats = await run_in_threadpool(member_stats.snapshot_all, uid)
+    entries = [_entry_view(e, stats.get(e["id"]))
+               for e in raw_entries]
     # 可用成员来源：该用户各平台真实/兜底模型清单（前端拖拽的「源」）。
     # 清单可能触发上游动态拉取（同步网络 IO），必须放线程池。
     if refresh:
@@ -124,7 +158,9 @@ async def list_entries(refresh: bool = False, user=Depends(require_user)):
         "error": g.get("error") or "",
         "models": g["models"],
     } for g in catalog_groups]
-    return {"entries": entries, "sources": sources}
+    return {"entries": entries, "sources": sources,
+            "routing_modes": [{"value": v, "label": routing.ROUTING_LABELS[v]}
+                              for v in routing.ROUTING_MODES]}
 
 
 @router.post("")
@@ -134,13 +170,15 @@ async def create_entry(body: dict, user=Depends(require_user)):
     strategy = str(body.get("strategy") or routing.STRATEGY_FAILOVER)
     if strategy not in _STRATEGIES:
         raise HTTPException(400, f"不支持的路由策略：{strategy}")
+    mode = _validate_routing_mode(body)
     effort, effort_mode = _validate_effort(body)
     eid = db.create_entry_model(
         uid, name, str(body.get("description") or "")[:500], strategy,
-        1 if body.get("sticky") else 0, 0 if body.get("enabled") is False else 1,
-        reasoning_effort=effort, effort_mode=effort_mode)
+        1 if mode == routing.ROUTING_STICKY else 0,
+        0 if body.get("enabled") is False else 1,
+        reasoning_effort=effort, effort_mode=effort_mode, routing_mode=mode)
     routing.invalidate(uid)
-    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+    return {"entry": await _entry_with_stats(eid, uid)}
 
 
 @router.patch("/{eid}")
@@ -159,8 +197,12 @@ async def update_entry(eid: str, body: dict, user=Depends(require_user)):
         if strategy not in _STRATEGIES:
             raise HTTPException(400, f"不支持的路由策略：{strategy}")
         fields["strategy"] = strategy
-    if "sticky" in body:
-        fields["sticky"] = 1 if body["sticky"] else 0
+    if "routing_mode" in body or "sticky" in body:
+        mode = _validate_routing_mode(body)
+        fields["routing_mode"] = mode
+        # 兼容旧字段：sticky 列始终与路由方式保持一致，老代码/老库读到
+        # sticky=1 仍然是粘性（读路径也会用 routing_mode 兜底）。
+        fields["sticky"] = 1 if mode == routing.ROUTING_STICKY else 0
     if "enabled" in body:
         fields["enabled"] = 1 if body["enabled"] else 0
     if "reasoning_effort" in body or "effort_mode" in body:
@@ -169,7 +211,7 @@ async def update_entry(eid: str, body: dict, user=Depends(require_user)):
         fields["effort_mode"] = effort_mode
     db.update_entry_model(eid, uid, **fields)
     routing.invalidate(uid)
-    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+    return {"entry": await _entry_with_stats(eid, uid)}
 
 
 @router.delete("/{eid}")
@@ -178,6 +220,8 @@ async def delete_entry(eid: str, user=Depends(require_user)):
     if not db.get_entry_model(eid, uid):
         raise HTTPException(404, "入口模型不存在")
     db.delete_entry_model(eid, uid)
+    member_stats.forget(eid)
+    routing.forget_entry(eid)
     routing.invalidate(uid)
     return {"ok": True}
 
@@ -195,6 +239,12 @@ async def reorder_entries(body: dict, user=Depends(require_user)):
 # ---------------------------------------------------------------------------
 # 成员管理
 # ---------------------------------------------------------------------------
+async def _entry_with_stats(eid: str, uid: str) -> dict:
+    """返回带成员统计的入口模型视图（统计可能刚更新，读前先落盘）。"""
+    stats = await run_in_threadpool(member_stats.snapshot, uid, eid, True)
+    return _entry_view(db.get_entry_model(eid, uid), stats)
+
+
 @router.post("/{eid}/members")
 async def add_members(eid: str, body: dict, user=Depends(require_user)):
     """批量添加成员（一次可拖入多个模型）。"""
@@ -232,7 +282,7 @@ async def add_members(eid: str, body: dict, user=Depends(require_user)):
         added.append(f"{platform}/{model}")
     routing.invalidate(uid)
     return {"added": added, "skipped": skipped,
-            "entry": _entry_view(db.get_entry_model(eid, uid))}
+            "entry": await _entry_with_stats(eid, uid)}
 
 
 @router.patch("/{eid}/members/{mid}")
@@ -251,7 +301,7 @@ async def update_member(eid: str, mid: str, body: dict,
         fields["enabled"] = 1 if body["enabled"] else 0
     db.update_entry_member(mid, uid, **fields)
     routing.invalidate(uid)
-    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+    return {"entry": await _entry_with_stats(eid, uid)}
 
 
 @router.delete("/{eid}/members/{mid}")
@@ -260,8 +310,9 @@ async def delete_member(eid: str, mid: str, user=Depends(require_user)):
     if not db.get_entry_model(eid, uid):
         raise HTTPException(404, "入口模型不存在")
     db.delete_entry_member(mid, uid)
+    member_stats.forget(eid, mid)
     routing.invalidate(uid)
-    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+    return {"entry": await _entry_with_stats(eid, uid)}
 
 
 @router.post("/{eid}/members/reorder")
@@ -274,7 +325,28 @@ async def reorder_members(eid: str, body: dict, user=Depends(require_user)):
         raise HTTPException(400, "ids 应为数组")
     db.reorder_entry_members(eid, uid, [str(x) for x in ids])
     routing.invalidate(uid)
-    return {"entry": _entry_view(db.get_entry_model(eid, uid))}
+    return {"entry": await _entry_with_stats(eid, uid)}
+
+
+@router.get("/{eid}/stats")
+async def get_stats(eid: str, user=Depends(require_user)):
+    """成员统计快照（成员行悬停/自动刷新用）。"""
+    uid = user["id"]
+    if not db.get_entry_model(eid, uid):
+        raise HTTPException(404, "入口模型不存在")
+    return {"stats": await run_in_threadpool(member_stats.snapshot, uid, eid, True)}
+
+
+@router.post("/{eid}/stats/reset")
+async def reset_stats(eid: str, body: dict | None = None,
+                      user=Depends(require_user)):
+    """清空成员统计：不传 member_id 清全部，传了只清该成员。"""
+    uid = user["id"]
+    if not db.get_entry_model(eid, uid):
+        raise HTTPException(404, "入口模型不存在")
+    mid = str((body or {}).get("member_id") or "").strip()
+    member_stats.reset(eid, uid, mid)
+    return {"entry": await _entry_with_stats(eid, uid)}
 
 
 # ---------------------------------------------------------------------------

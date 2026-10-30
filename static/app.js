@@ -3516,13 +3516,22 @@ _logPage: 1,
 	        return;
 	      }
       body.innerHTML = res.logs.map((l) => {
-        // 路由来源：入口模型调用才有 route_source（sticky / sticky_fallback）；
-        // 直连有 member_model 但无 route_source；老日志两者皆空。
+        // 路由来源：入口模型调用才有 route_source；直连有 member_model 但无
+        // route_source；老日志两者皆空。性能类方式（最小首字节 / 最大输出
+        // 速度）与粘性一样区分「首选/回退」，回退用 fail 色以便排障。
         let routeTag = "";
         if (l.route_source === "sticky") {
           routeTag = ` <span class="tag" title="粘性命中：本次会话固定使用该成员">粘性</span>`;
         } else if (l.route_source === "sticky_fallback") {
           routeTag = ` <span class="tag fail" title="粘性回退：命中成员失败后由组内其他成员承接">粘性回退</span>`;
+        } else if (l.route_source === "latency") {
+          routeTag = ` <span class="tag" title="最小首字节：优先使用首字最快的成员">最快首字</span>`;
+        } else if (l.route_source === "latency_fallback") {
+          routeTag = ` <span class="tag fail" title="最快成员失败后由其余成员承接">首字回退</span>`;
+        } else if (l.route_source === "speed") {
+          routeTag = ` <span class="tag" title="最大输出速度：优先使用输出最快的成员">最快输出</span>`;
+        } else if (l.route_source === "speed_fallback") {
+          routeTag = ` <span class="tag fail" title="最快输出成员失败后由其余成员承接">速度回退</span>`;
         }
         const memberHtml = l.member_model && l.member_model !== l.model
           ? ` <span class="muted proxy-account-name">→ ${esc(l.member_model)}</span>` : "";

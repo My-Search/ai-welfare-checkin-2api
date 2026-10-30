@@ -1315,6 +1315,11 @@ img.platform-icon { display: block; object-fit: cover; }
 .badge-sticky { background: var(--tint-blue-bg-2); color: var(--primary); border-radius: 999px; font-size: 10.5px; padding: 0 7px; }
 .badge-off { background: var(--surface-2); color: var(--muted); border-radius: 999px; font-size: 10.5px; padding: 0 7px; }
 .badge-effort { background: var(--tint-amber-bg-2); color: var(--warn); border-radius: 999px; font-size: 10.5px; padding: 0 7px; }
+/* 路由方式徽章：粘性沿用蓝色，性能类用绿色/紫色与思考强度（琥珀）区分开。 */
+.badge-routing { border-radius: 999px; font-size: 10.5px; padding: 0 7px; background: var(--surface-2); color: var(--muted); }
+.badge-routing-sticky { background: var(--tint-blue-bg-2); color: var(--primary); }
+.badge-routing-latency { background: var(--tint-green-bg); color: var(--ok); }
+.badge-routing-speed { background: var(--tint-amber-bg-2); color: var(--warn); }
 .rt-lane-pills { display: inline-flex; gap: 5px; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
 .rt-lane-state {
   flex-shrink: 0; font-size: 11px; padding: 1px 9px; border-radius: 999px;
@@ -1542,6 +1547,7 @@ img.platform-icon { display: block; object-fit: cover; }
 }
 .rt-mem-tag.sticky { border-color: var(--border-accent); background: var(--tint-blue-bg-2); color: var(--primary); }
 .rt-mem-tag.fallback { border-color: var(--border-amber); background: var(--tint-amber-bg-2); color: var(--warn); }
+.rt-mem-tag.probe { border-color: var(--border-accent); background: var(--tint-blue-bg-2); color: var(--primary); font-style: normal; }
 .rt-lane-empty {
   font-size: 12px; color: var(--text-4); border: 1px dashed var(--border);
   border-radius: 8px; padding: 4px 10px;
@@ -1619,6 +1625,24 @@ img.platform-icon { display: block; object-fit: cover; }
   .credit-tooltip { max-width: min(280px, 74vw); }
 }
 
+/* 路由方式：一行「标签 + 下拉 + ?」，与思考强度覆盖同一套版式 */
+.routing-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 12px; padding: 8px 10px;
+  background: var(--surface-4); border: 1px solid var(--border); border-radius: 9px;
+}
+.routing-label {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12.5px; color: var(--text); font-weight: 500; white-space: nowrap;
+}
+.routing-label .icon { width: 13px; height: 13px; color: var(--primary); }
+/* 性能路由的采样状态：冷启动时告诉用户「正在轮流探测」，采样完成后转绿 */
+.routing-sample {
+  font-size: 11px; line-height: 1.6; padding: 0 8px; border-radius: 999px;
+  background: var(--tint-amber-bg-2); color: var(--warn); white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.routing-sample.ok { background: var(--tint-green-bg); color: var(--ok); }
 /* 思考强度覆盖：一行「标签 + 模式 + 档位 + ?」，说明不占版面 */
 .effort-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -1656,6 +1680,18 @@ img.platform-icon { display: block; object-fit: cover; }
 .member-weight { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
 /* 权重 / 启用 / 删除打包成一组：宽屏时整体贴右，窄屏时整组换到第二行，
    避免「权重输入框被 1px 挤得只剩半个」那种半截换行。 */
+/* 成员统计：成功率 / 首字节 / 输出速度；数据缺失时给统一的「暂无样本」 */
+.member-stats { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.member-stat {
+  font-size: 11px; line-height: 1.6; padding: 0 7px; border-radius: 999px;
+  background: var(--surface-2); color: var(--muted);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.member-stat.ok { background: var(--tint-green-bg); color: var(--ok); }
+.member-stat.warn { background: var(--tint-amber-bg-2); color: var(--warn); }
+.member-stat.fail { background: var(--tint-red-bg); color: var(--err); }
+.member-stats-empty { font-size: 11px; color: var(--text-4); }
+.member-stats-reset { margin-left: auto; }
 .member-ops { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
 .member-ops .icon-btn { margin-left: auto; }
 .checkbox-inline { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text); cursor: pointer; }

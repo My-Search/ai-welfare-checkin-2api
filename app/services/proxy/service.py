@@ -5,10 +5,12 @@
 可继续尝试该账号的 work 通道，对外表现为 work 积分与通用积分一样被透明消耗。
 显式请求 Work 模型（``*-Official`` / 含 ``work``）时优先调度到 work 通道。
 
-**聚合路由（入口模型）**：客户端填入口模型名时，请求先落到入口模型，再按成员
-队列依次尝试（``routing.order_members``）；开启粘性的入口模型用会话哈希固定
-首个成员，该成员失败后仍会回退到其余成员。直连 ``平台/模型`` 不经过入口模型。
-两条路径都会向 ``flow`` 事件总线发布流向，供「聚合路由」页实时观测。
+**聚合路由（入口模型）**：客户端填入口模型名时，请求先落到入口模型，再按
+``routing.order_members`` 给出的顺序（顺序 / 粘性 / 最小首字节 / 最大输出速度）
+依次尝试成员；开启粘性的入口模型用会话哈希固定首个成员，该成员失败后仍会回退
+到其余成员。直连 ``平台/模型`` 不经过入口模型。两条路径都会向 ``flow`` 事件
+总线发布流向，供「聚合路由」页实时观测；入口模型成员的首字节耗时 / 输出速度 /
+成败会写入 ``member_stats``，供按性能路由与管理页展示。
 """
 import json
 import time
@@ -18,8 +20,9 @@ from fastapi.concurrency import run_in_threadpool
 from ... import config, db
 from ..checkin_service import make_client
 from ...clients.base import PlatformError
-from . import (catalog, codebuddy, flow as flow_bus, openai_compat, pool,
-               qoder_chat, routing, trae_solo, trae_work, zcode_chat, zen_chat)
+from . import (catalog, codebuddy, flow as flow_bus, member_stats,
+               openai_compat, pool, qoder_chat, routing, trae_solo, trae_work,
+               zcode_chat, zen_chat)
 
 # 单个成员的最大尝试次数（同一成员的多个账号轮转）
 MAX_ATTEMPTS = 6
@@ -117,13 +120,19 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
     try:
         # 仅 trae_solo 接受 model_meta（MAX 模式参数依赖它）；其余模块签名不变
         extra = {"model_meta": model_meta} if module is trae_solo else {}
+        started = time.monotonic()
         if stream:
             gen = module.stream_chat(account, body, token, **extra)
             # 触发首个 chunk，以尽早捕获上游 HTTP 错误（如 401/内容过滤）
             first = await gen.__anext__()
-            return {"ok": True, "stream": _chain(first, gen)}
+            # 首字节耗时：从发起到第一个 SSE 帧返回。供「最小首字节」路由
+            # 与管理页展示；上游把错误帧也当首帧时，这次尝试记为失败。
+            ttfb_ms = (time.monotonic() - started) * 1000
+            return {"ok": True, "stream": _chain(first, gen), "ttfb_ms": ttfb_ms}
         result = await module.collect_chat(account, body, token, **extra)
-        return {"ok": True, "result": result}
+        # 非流式没有首字节概念：用完整响应耗时作为同量纲的「快慢」样本
+        return {"ok": True, "result": result,
+                "ttfb_ms": (time.monotonic() - started) * 1000}
     except StopAsyncIteration:
         return {"ok": True, "stream": _empty_stream()}
     except module.UpstreamError as e:
@@ -158,29 +167,55 @@ async def _chain(first, gen):
 
 
 async def _logged_stream(gen, user_id, key_id, key_name, account, model,
-                         member_model="", route_source="", flow_rec=None):
-    """包装流式生成器：流结束后按实际结果补写日志。
+                         member_model="", route_source="", flow_rec=None,
+                         entry_id="", member_id="", ttfb_ms=None):
+    """包装流式生成器：流结束后按实际结果补写日志与成员统计。
 
     流中途失败的场景（HTTP 200 已发出、无法换号）：模块把错误写入
     ``account["_stream_error"]``，这里记为 error 而不是 ok。
     客户端在首个内容前断开（没收到任何东西）也记为 error，避免"客户端拿到
     错误但日志是成功"。正常输出完的流则不因客户端提前停止读取而误报。
+
+    成员统计（``entry_id``/``member_id`` 非空时）：这里才有完整的生成时长与
+    usage，因此输出速度（token/s）在流结束时计算并记账；``ttfb_ms`` 由上层
+    在首 chunk 到达时测得，原样透传。
     """
     error = ""
     completed = False
     yield_count = 0
+    chars = 0
+    started = time.monotonic()
     try:
         async for item in gen:
             yield_count += 1
+            chars += _stream_text_chars(item)
             yield item
         completed = True
     except Exception as e:  # 上游异常：先记日志，再让异常继续抛给下游
         error = f"{type(e).__name__}: {e}"
         raise
     finally:
+        elapsed_ms = (time.monotonic() - started) * 1000
         err = error or str(account.get("_stream_error") or "")
         if not err and not completed and yield_count == 0:
             err = "客户端在返回内容前断开"
+        if entry_id and member_id:
+            if err:
+                member_stats.note_result(user_id, entry_id, member_id, ok=False,
+                                         error=_short(err, 200))
+            else:
+                usage = account.get("_stream_usage") or {}
+                # usage 缺失时按文本量估算（bytes/4）；完全没有输出内容
+                # （如只有 [DONE] 的空流）就不产出速度样本，避免 1 token 的
+                # 假样本把 EWMA 拉偏。
+                tokens = _out_tokens(usage) or (chars // 4 if chars else 0)
+                # 输出速度只看生成阶段：本包装器从**第一个 chunk 已到手之后**
+                # 才开始计时（首 chunk 由 _run_once 提前取出），elapsed_ms 本身
+                # 就不含排队与首字等待，不能再扣 ttfb。首字慢、出字快的成员
+                # 因此不会被误判成出字慢。
+                speed = _speed_tps(tokens, elapsed_ms)
+                member_stats.note_result(user_id, entry_id, member_id, ok=True,
+                                         ttfb_ms=ttfb_ms, speed_tps=speed)
         if err:
             _log(user_id, key_id, key_name, account, model, "error", True,
                  {"error": _short(err, 200)}, route_source, member_model)
@@ -196,6 +231,78 @@ async def _logged_stream(gen, user_id, key_id, key_name, account, model,
 
 async def _empty_stream():
     yield "data: [DONE]\n\n"
+
+
+def _stream_text_chars(item) -> int:
+    """流式片段里可用于估算输出量的文本长度（上游未报 usage 时的兜底）。
+
+    SSE 帧形如 ``data: {...}``，只统计 ``choices[].delta`` 的 content /
+    reasoning_content / tool_calls.arguments，HTTP 帧与 [DONE] 不计。
+    """
+    if not isinstance(item, str) or not item.startswith("data: "):
+        return 0
+    raw = item[6:].strip()
+    if not raw or raw == "[DONE]":
+        return 0
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    total = 0
+    for choice in data.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") or {}
+        for key in ("content", "reasoning_content"):
+            value = delta.get(key)
+            if isinstance(value, str):
+                total += len(value)
+        for call in delta.get("tool_calls") or []:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                total += len(fn["arguments"])
+    return total
+
+
+def _out_tokens(usage: dict | None) -> int:
+    """从各平台五花八门的 usage 里取输出 token 数；取不到返回 0。
+
+    兼容：OpenAI ``completion_tokens``、Anthropic ``output_tokens``、Trae
+    ``token_usage`` 的扁平/嵌套 ``usage`` 信封，以及驼峰写法。
+    """
+    if not isinstance(usage, dict):
+        return 0
+    inner = usage.get("usage")
+    if isinstance(inner, dict):
+        usage = inner
+    for key in ("completion_tokens", "output_tokens", "completionTokens",
+                "outputTokens"):
+        try:
+            value = int(usage.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    return 0
+
+
+def _speed_tps(tokens: int, elapsed_ms: float) -> float:
+    """输出速度（token/s）。
+
+    极短样本（例如本地极快响应、只回一个短句）不能让分母趋近 0，否则
+    一次抖动就能算出上万 token/s 把 EWMA 拉飞。这里把计时下限压到
+    100ms——只低估不虚高，成员之间仍可横向比较。
+    """
+    if tokens <= 0:
+        return 0.0
+    try:
+        elapsed = float(elapsed_ms or 0)
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    elapsed = max(elapsed, 100.0)
+    return tokens / (elapsed / 1000.0)
 
 
 def _short(text: str, n: int = 300) -> str:
@@ -316,14 +423,20 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
 
 async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
                           user_id: str, session_key: str, key_id, key_name):
-    """入口模型路由：按成员队列依次尝试，任一成员成功即返回。
+    """入口模型路由：按路由方式给出成员顺序，依次尝试，任一成员成功即返回。
 
-    粘性开启时首个成员由会话哈希决定（``sticky`` 标注），其后成员为回退
-    （``sticky_fallback`` 标注）；粘性只改变顺序，不改变「失败继续试」。
+    - 顺序：按配置顺序；
+    - 粘性：首个成员由会话哈希决定（``sticky`` 标注），其后成员为回退；
+    - 最小首字节 / 最大输出速度：按成员统计排序（``latency`` / ``speed``
+      标注首个，其余为 ``*_fallback``）。
+    所有方式都保留「失败继续试」的语义，只改变先试谁。
     """
-    sticky = bool(entry.get("sticky"))
+    mode = routing.routing_mode_of(entry)
+    sticky = mode == routing.ROUTING_STICKY
     sticky_key = routing.session_sticky_key(session_key, body) if sticky else ""
-    ordered = routing.order_members(entry, sticky_key)
+    stats = (member_stats.snapshot(user_id, entry["id"])
+             if mode in routing.PERF_SOURCES else {})
+    ordered = routing.order_members(entry, sticky_key, stats)
     if not ordered:
         raise ProxyError(
             f"入口模型 {entry['name']} 没有可路由成员（请在聚合路由页添加并启用成员）",
@@ -339,12 +452,15 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
         "entry": entry["name"],
         "entry_id": entry["id"],
         "mode": "entry",
+        "routing_mode": mode,
+        "routing_label": routing.ROUTING_LABELS.get(mode, mode),
         "sticky": sticky,
         "sticky_hit": bool(sticky and sticky_key),
         "effort": effort,
         "platform": "",
         "member_model": "",
         "members": [{"platform": m["platform"], "model": m["model"],
+                     "member_id": m.get("id") or "",
                      "weight": m.get("weight") or 1, "state": "waiting",
                      "tries": 0, "account": "", "note": "", "source": src}
                     for m, src in ordered],
@@ -363,6 +479,7 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
     for idx, (member, source) in enumerate(ordered):
         platform = member["platform"]
         model = member["model"]
+        member_id = member.get("id") or ""
         model, prefer = _apply_work_model_policy(body, platform, model)
         member_body = dict(body)
         member_body["model"] = model
@@ -375,16 +492,22 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
 
         outcome = await _run_member(platform, model, prefer, member_body, stream,
                                     user_id, session_key, min(MAX_ATTEMPTS, budget),
-                                    flow_rec, member_index=idx)
+                                    flow_rec, member_index=idx,
+                                    entry_id=entry["id"], member_id=member_id)
         budget -= max(1, outcome.get("attempts") or 1)
         last, last_source = outcome, source
         if outcome["ok"]:
             flow_rec["members"][idx]["state"] = "ok"
             return _deliver(user_id, key_id, key_name, outcome, stream,
-                            requested, model, source, flow_rec)
+                            requested, model, source, flow_rec,
+                            entry_id=entry["id"], member_id=member_id,
+                            ttfb_ms=outcome.get("ttfb_ms"))
         flow_rec["members"][idx]["state"] = "failed"
         if outcome.get("stop"):
-            # 请求级错误（参数/模型名/路径）：换成员也不会好，直接收尾
+            # 请求级错误（参数/模型名/路径）：换成员也不会好，直接收尾。
+            # 性能路由的冷启动探测要短暂跳过这个成员，否则每条请求都会先
+            # 在这个配置错误的成员上失败一次。
+            routing.mark_probe_failed(entry["id"], member_id)
             break
         if budget <= 0:
             break
@@ -403,13 +526,30 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
 
 
 def _deliver(user_id, key_id, key_name, outcome, stream, requested, member_model,
-             route_source, flow_rec=None):
-    """把成功结果交给调用方：流式延后写日志，非流式立即写。"""
+             route_source, flow_rec=None, entry_id="", member_id="",
+             ttfb_ms=None):
+    """把成功结果交给调用方：流式延后写日志，非流式立即写。
+
+    ``entry_id``/``member_id`` 非空时同时记录成员统计：非流式在这里拿到
+    完整结果（usage + 总耗时），流式把首字节耗时交给 ``_logged_stream``，
+    由它在流结束时补上输出速度。
+    """
     account = outcome.get("account")
     if outcome.get("stream") is not None:
         return {"stream": _logged_stream(outcome["stream"], user_id, key_id,
                                          key_name, account, requested,
-                                         member_model, route_source, flow_rec)}
+                                         member_model, route_source, flow_rec,
+                                         entry_id, member_id, ttfb_ms)}
+    if entry_id and member_id:
+        usage = {}
+        if isinstance(outcome.get("result"), dict):
+            usage = outcome["result"].get("usage") or {}
+        # 非流式没有首字节：完整耗时即快慢样本；速度按输出 token / 总耗时
+        duration = ttfb_ms or 0
+        tokens = _out_tokens(usage)
+        member_stats.note_result(user_id, entry_id, member_id, ok=True,
+                                 ttfb_ms=duration,
+                                 speed_tps=_speed_tps(tokens, duration))
     _log(user_id, key_id, key_name, account, requested, "ok", stream, outcome,
          route_source, member_model)
     if flow_rec is not None:
@@ -476,12 +616,17 @@ def _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
 
 async def _run_member(platform: str, model: str, prefer: str, body: dict,
                       stream: bool, user_id: str, session_key: str,
-                      attempts: int, flow_rec: dict, member_index: int = 0) -> dict:
+                      attempts: int, flow_rec: dict, member_index: int = 0,
+                      entry_id: str = "", member_id: str = "") -> dict:
     """在一个成员（平台/模型）内轮转账号，最多 ``attempts`` 次。
 
     返回 ``{"ok": bool, "attempts": n, "account": dict|None, ...}``；
     成功时携带 ``stream`` 或 ``result``，失败时携带 ``kind`` / ``error`` /
     ``stop``（是否属于「换成员也不会好」的请求级错误）。
+
+    ``entry_id``/``member_id`` 非空时，把账号级失败计入该成员的统计（请求级
+    错误除外——那是请求本身的问题，不该拉低成员健康度）。成功样本由
+    ``_deliver`` / ``_logged_stream`` 在拿到首字节与 usage 后再记。
     """
     model_meta = (catalog.cached_model_meta(user_id, platform, model)
                   if platform == "trae" else {})
@@ -517,7 +662,8 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
             return {"ok": True, "attempts": n + 1, "account": account,
                     "platform": platform, "model": model,
                     "stream": outcome.get("stream"),
-                    "result": outcome.get("result")}
+                    "result": outcome.get("result"),
+                    "ttfb_ms": outcome.get("ttfb_ms")}
 
         last.update({"ok": False, "platform": platform,
                      "kind": outcome.get("kind") or "",
@@ -526,15 +672,41 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
         if flow_rec is not None and flow_rec.get("members"):
             flow_rec["members"][member_index]["note"] = _short(
                 outcome.get("error") or "", 80)
-        # 请求本身被上游拒绝（如 4001 参数/模型名错误）：换号也不会好
+        # 请求本身被上游拒绝（如 4001 参数/模型名错误）：换号也不会好，
+        # 也不计入成员健康度（不是成员的问题）
         if outcome.get("kind") in (pool.ERR_CLIENT, pool.ERR_NOT_FOUND):
             last["stop"] = True
+            _record_member_failure(user_id, entry_id, member_id, last,
+                                   skip=True)
             return {**last, "attempts": n + 1}
         # 其余（含权益不足）：换号/换通道继续
         continue
 
+    _record_member_failure(user_id, entry_id, member_id, last)
     last["attempts"] = max(1, len(tried))
     return last
+
+
+def _record_member_failure(user_id: str, entry_id: str, member_id: str,
+                           last: dict, skip: bool = False) -> None:
+    """一次**成员级**失败只记一次统计（不是每个账号一次）。
+
+    路由方式关心的是「这个成员能否承接请求、有多快」，同一请求在成员内轮转
+    多个账号属于内部细节；按账号记会把多账号平台的失败率放大数倍。请求级
+    错误（参数/模型名）不算成员的问题（``skip=True``）。
+
+    「一个账号都没选到」（全部冷却）也记一次失败但标注原因：性能排序会把
+    长期不可用的成员排到最后，避免每个请求都在它身上先空转一次。
+    """
+    if not (entry_id and member_id):
+        return
+    if skip:
+        return
+    if not last.get("account"):
+        error = "无可用账号（冷却中或未启用）"
+    else:
+        error = last.get("error") or last.get("kind") or "成员内全部账号失败"
+    member_stats.note_result(user_id, entry_id, member_id, ok=False, error=error)
 
 
 def _log(user_id, key_id, key_name, account, model, status, stream, outcome,

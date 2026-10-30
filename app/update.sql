@@ -336,3 +336,40 @@ ALTER TABLE accounts ADD COLUMN use_first INTEGER NOT NULL DEFAULT 0;
 -- ========================================
 
 ALTER TABLE oauth_flows ADD COLUMN context TEXT;
+
+-- ========================================
+-- VERSION:v1.0.9
+-- 聚合路由：引入可选的「路由方式」并补齐成员级性能统计。
+-- 1) entry_models.routing_mode：ordered=按顺序（默认，保持历史行为）；
+--    sticky=会话粘性（加权一致性哈希）；latency=最小首字节；
+--    speed=最大输出速度。旧数据的 sticky=1 回填为 sticky，升级后行为不变。
+-- 2) entry_member_stats：按「入口模型成员」累计路由决策所需的必要数据：
+--    attempts/success/failure（可靠性与命中率）、ttfb_ms（首字/响应耗时
+--    EWMA）、speed_tps（输出速度 EWMA，token/s）、last_* 与最近错误。
+--    只统计入口模型成员；直连请求不经过这张表。成员/入口删除时级联清理。
+-- ========================================
+
+ALTER TABLE entry_models ADD COLUMN routing_mode TEXT NOT NULL DEFAULT 'ordered';
+
+UPDATE entry_models SET routing_mode = 'sticky' WHERE sticky = 1;
+
+CREATE TABLE IF NOT EXISTS entry_member_stats (
+    user_id       TEXT NOT NULL,
+    entry_id      TEXT NOT NULL,
+    member_id     TEXT NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    success       INTEGER NOT NULL DEFAULT 0,
+    failure       INTEGER NOT NULL DEFAULT 0,
+    ttfb_ms       REAL,
+    ttfb_samples  INTEGER NOT NULL DEFAULT 0,
+    speed_tps     REAL,
+    speed_samples INTEGER NOT NULL DEFAULT 0,
+    last_ttfb_ms  REAL,
+    last_speed_tps REAL,
+    last_error    TEXT,
+    last_at       REAL,
+    updated_at    REAL NOT NULL,
+    PRIMARY KEY (entry_id, member_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entry_stats_user ON entry_member_stats(user_id);
