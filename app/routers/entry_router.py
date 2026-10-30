@@ -368,7 +368,7 @@ async def get_stats(eid: str, user=Depends(require_user)):
 
 @router.post("/{eid}/test")
 async def test_members(eid: str, user=Depends(require_user)):
-    """并发测活：对入口下所有启用成员并发发一条最小请求，快速看哪些可用。
+    """并发测活：对入口下全部成员（含已停用）并发发一条最小请求，快速看哪些可用。
 
     手动触发，会消耗少量上游额度。同一入口同时只允许一轮测试。
     """
@@ -377,8 +377,8 @@ async def test_members(eid: str, user=Depends(require_user)):
     if not entry:
         raise HTTPException(404, "入口模型不存在")
     entry["members"] = db.list_entry_members(eid, uid)
-    if not any(m.get("enabled") for m in entry["members"]):
-        raise HTTPException(400, "没有启用的成员")
+    if not entry["members"]:
+        raise HTTPException(400, "没有成员")
     if eid in _TESTING:
         raise HTTPException(429, "该入口模型正在测试中，请稍候")
     _TESTING.add(eid)

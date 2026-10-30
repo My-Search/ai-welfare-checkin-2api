@@ -29,7 +29,7 @@ const ROUTING_NOTES = {
   sticky: "同一会话优先固定命中同一成员（加权一致性哈希，权重越大越容易命中），失败仍会回退。",
 };
 /** 并发测活按钮的说明；按钮只显示图标，完整语义放在 title / aria-label。 */
-const MEMBER_TEST_TIP = "并发测活：对所有启用成员发起最小请求，快速检查是否可用；会消耗少量上游额度";
+const MEMBER_TEST_TIP = "并发测活：对全部成员（含已停用）发起最小请求，快速检查是否可用；会消耗少量上游额度";
 /** 请求点走完单程的时长（毫秒）。去程比回程稍慢，读起来像「发出 → 返回」。 */
 const TOKEN_OUT_MS = 1400;
 const TOKEN_BACK_MS = 1100;
@@ -1322,7 +1322,7 @@ const Entries = {
     };
   },
 
-  /** 并发测活：对入口下所有启用成员发一条最小请求，结果直接标在成员行。 */
+  /** 并发测活：对入口下全部成员（含已停用）发一条最小请求，结果直接标在成员行。 */
   setTestButtonState(btn, testing) {
     if (!btn) return;
     btn.disabled = testing;
@@ -1347,8 +1347,7 @@ const Entries = {
         m.test = byId.get(m.id) || null;
         this.paintMemberTest(e.id, m);
       }
-      const total = res.total != null ? res.total
-        : e.members.filter((m) => m.enabled).length;
+      const total = res.total != null ? res.total : e.members.length;
       toast(`测活完成：${res.available || 0}/${total} 可用`,
         res.available ? "ok" : "err");
     } catch (err) {

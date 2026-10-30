@@ -6,9 +6,13 @@
 显式请求 Work 模型（``*-Official`` / 含 ``work``）时优先调度到 work 通道。
 
 **聚合路由（入口模型）**：客户端填入口模型名时，请求先落到入口模型，再按
-``routing.order_members`` 给出的顺序（顺序 / 粘性）依次尝试成员；顺序模式严格
-按配置顺序从上到下故障转移，粘性模式用会话哈希固定首个成员，失败后仍会回退到
-其余成员。直连 ``平台/模型`` 不经过入口模型。两条路径都会向 ``flow`` 事件总线
+``routing.order_members`` 给出的顺序（顺序 / 粘性）依次尝试成员；任何一类成员
+失败——包括请求级错误（4xx）与**流式中途失败**——都跳过该成员继续下一个：
+流中已输出的正文会拼进上下文（追加一条 assistant 消息）交给后续成员「接着写」，
+客户端拿到的是一条连续的 SSE 流，不会因为某个成员失败而断开（语义对齐参考
+实现 my-ai-api 的候选循环 + BuildRequestWithContext）。唯一的例外是账号级风控
+（ERR_RESTRICTED）：立即停手，不把同一条请求继续打向其它账号（防风控放大）。
+直连 ``平台/模型`` 不经过入口模型。两条路径都会向 ``flow`` 事件总线
 发布流向，供「聚合路由」页实时观测；入口模型成员的首字节耗时 / 输出速度 / 成败
 会写入 ``member_stats``，仅供管理页展示，不参与路由决策。
 """
@@ -127,6 +131,10 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
             return max(0.0, (time.monotonic() - started) * 1000)
 
         if stream:
+            # 账号 dict 每次选号重建，但为防未来复用引入陈旧标记，进流前先清。
+            # 该标记由模块在「已输出内容后遇到业务错误」时设置，供上层把流中
+            # 失败切换到下一个成员（见 _entry_stream）。
+            account.pop("_stream_error", None)
             gen = module.stream_chat(account, body, token, **extra)
             # 触发首个 chunk，以尽早捕获上游 HTTP 错误（如 401/内容过滤）
             first = await gen.__anext__()
@@ -137,8 +145,12 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         # 非流式没有首字节概念：用完整响应耗时作为同量纲的「快慢」样本
         return {"ok": True, "result": result, "ttfb_ms": elapsed_ms()}
     except StopAsyncIteration:
-        # 空流也是「完整等到了响应」：记一个首字节样本，避免成功却没有指标。
-        return {"ok": True, "stream": _empty_stream(), "ttfb_ms": elapsed_ms()}
+        # 上游 200 却一个 chunk 都没有：与参考实现（emptyResponseTimeout）一致
+        # 按失败处理，换号/换成员重试，而不是把只含 [DONE] 的空回复发给客户端。
+        pool.note_error(account["id"], pool.ERR_SERVER, channel=channel,
+                        platform=platform, user_id=user_id)
+        return {"ok": False, "kind": pool.ERR_SERVER, "error": "上游返回空响应",
+                "status": 502, "elapsed_ms": elapsed_ms()}
     except module.UpstreamError as e:
         kind = pool.classify(e.status, e.body)
         if account.get("_captcha_challenge") and kind == pool.ERR_SESSION_DEAD:
@@ -168,9 +180,14 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
 
 
 async def _chain(first, gen):
-    yield first
-    async for item in gen:
-        yield item
+    """拼接 _run_once 预取的首 chunk 与后续流；被关闭时一并关闭底层生成器，
+    确保中途放弃成员（流中失败换下一个成员）时上游连接被立即释放。"""
+    try:
+        yield first
+        async for item in gen:
+            yield item
+    finally:
+        await gen.aclose()
 
 
 async def _logged_stream(gen, user_id, key_id, key_name, account, model,
@@ -241,10 +258,6 @@ async def _logged_stream(gen, user_id, key_id, key_name, account, model,
                 flow_bus.finish(user_id, flow_rec, True)
 
 
-async def _empty_stream():
-    yield "data: [DONE]\n\n"
-
-
 def _stream_text_chars(item) -> int:
     """流式片段里可用于估算输出量的文本长度（上游未报 usage 时的兜底）。
 
@@ -276,6 +289,34 @@ def _stream_text_chars(item) -> int:
             if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
                 total += len(fn["arguments"])
     return total
+
+
+def _chunk_content_text(item) -> str:
+    """流式片段里可拼给下一个成员的正文文本（仅 ``choices[].delta.content``）。
+
+    与参考实现（ExtractTextContentFromRawData）同口径：只拼正文，不拼
+    reasoning（思考文本进上下文会污染续写）与 tool_calls（由下一个成员
+    重新生成）。HTTP 帧 / [DONE] / 解析失败的帧返回空串。
+    """
+    if not isinstance(item, str) or not item.startswith("data: "):
+        return ""
+    raw = item[6:].strip()
+    if not raw or raw == "[DONE]":
+        return ""
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    parts = []
+    for choice in data.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") or {}
+        if isinstance(delta.get("content"), str):
+            parts.append(delta["content"])
+    return "".join(parts)
 
 
 def _content_text_chars(content) -> int:
@@ -482,13 +523,38 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
                              requested, "", "", flow_rec)
 
 
+def _member_ctx(flow_rec: dict, member: dict, body: dict) -> tuple[int, str, str]:
+    """成员在 flow 槽位里的下标 + 按平台套用 Work 模型策略后的 (idx, model, prefer)。"""
+    idx = next(
+        i for i, m in enumerate(flow_rec["members"])
+        if m["member_id"] == (member.get("id") or ""))
+    model, prefer = _apply_work_model_policy(body, member["platform"],
+                                             member["model"])
+    return idx, model, prefer
+
+
+def _member_running(flow_rec: dict, user_id: str, idx: int, platform: str,
+                    model: str) -> None:
+    """把 flow 的当前成员切到该成员并广播（两种路由路径共用）。"""
+    flow_rec["current"] = idx
+    flow_rec["platform"] = platform
+    flow_rec["member_model"] = model
+    flow_rec["members"][idx]["state"] = "running"
+    flow_bus.publish(user_id, flow_rec)
+
+
 async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
                           user_id: str, session_key: str, key_id, key_name):
     """入口模型路由：按路由方式给出成员顺序，依次尝试，任一成员成功即返回。
 
-    - 顺序：严格按配置顺序从上到下，某个成员全部账号失败才换下一个；
+    - 顺序：严格按配置顺序从上到下，某个成员失败才换下一个；
     - 粘性：首个成员由会话哈希（加权）决定（``sticky`` 标注），其后成员为回退。
-    所有方式都保留「失败继续试」的语义，只改变先试谁。
+
+    **任何失败都跳过当前成员继续下一个**（对齐参考实现的候选循环），包括：
+    账号轮转耗尽、请求级错误（4xx：换号不好但换平台/换模型可能好）、以及
+    流式中途失败（流式由 ``_entry_stream`` 处理，已输出正文拼进上下文续写）。
+    唯一例外是账号级风控（ERR_RESTRICTED）：立即停手，防止一条请求遍历账号池
+    放大风控（该账号已在 _run_once 打进 2h 冷却，下一次请求自然落到别的账号）。
     """
     mode = routing.routing_mode_of(entry)
     sticky = mode == routing.ROUTING_STICKY
@@ -560,31 +626,28 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
     }
     flow_bus.publish(user_id, flow_rec)
 
+    if stream:
+        return {"stream": _entry_stream(
+            user_id, key_id, key_name, requested, entry, body, session_key,
+            ordered, flow_rec)}
+
     budget = TOTAL_MAX_ATTEMPTS
     last: dict | None = None
     last_source = ""
 
     for member, source in ordered:
-        idx = next(
-            i for i, m in enumerate(flow_rec["members"])
-            if m["member_id"] == (member.get("id") or ""))
-        platform = member["platform"]
-        model = member["model"]
+        idx, model, prefer = _member_ctx(flow_rec, member, body)
         member_id = member.get("id") or ""
-        model, prefer = _apply_work_model_policy(body, platform, model)
         member_body = dict(body)
         member_body["model"] = model
 
-        flow_rec["current"] = idx
-        flow_rec["platform"] = platform
-        flow_rec["member_model"] = model
-        flow_rec["members"][idx]["state"] = "running"
-        flow_bus.publish(user_id, flow_rec)
+        _member_running(flow_rec, user_id, idx, member["platform"], model)
 
-        outcome = await _run_member(platform, model, prefer, member_body, stream,
-                                    user_id, session_key, min(MAX_ATTEMPTS, budget),
-                                    flow_rec, member_index=idx,
-                                    entry_id=entry["id"], member_id=member_id)
+        outcome = await _run_member(member["platform"], model, prefer,
+                                    member_body, stream, user_id, session_key,
+                                    min(MAX_ATTEMPTS, budget), flow_rec,
+                                    member_index=idx, entry_id=entry["id"],
+                                    member_id=member_id)
         budget -= max(1, outcome.get("attempts") or 1)
         last, last_source = outcome, source
         if outcome["ok"]:
@@ -594,23 +657,160 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
                             entry_id=entry["id"], member_id=member_id,
                             ttfb_ms=outcome.get("ttfb_ms"))
         flow_rec["members"][idx]["state"] = "failed"
-        if outcome.get("stop"):
-            # 请求级错误（参数/模型名/路径）：换成员也不会好，直接收尾。
+        if outcome.get("kind") == pool.ERR_RESTRICTED:
             break
         if budget <= 0:
             break
-        # 账号级风控（403 + 11140）：**立即停手**，不把同一条请求换到下一个号
-        # 继续打。上游按设备指纹关联，一条请求遍历整个池子是「一封全封」的放大器
-        # （参考实现 wb-proxy #422：7 个号在一次任务里全被限制）。该号已在
-        # _run_once 里被 note_error 打进 2h 冷却，下一次请求自然落到别的账号。
-        if outcome.get("kind") == pool.ERR_RESTRICTED:
-            break
-        # 其余（含权益不足）：换号/换通道继续
+        # 其余（含请求级错误 / 权益不足）：跳过该成员继续下一个
         continue
 
     return _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
                              flow_rec.get("member_model") or requested,
                              last_source, flow_rec)
+
+
+async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
+                        session_key, ordered, flow_rec):
+    """聚合路由流式主循环：成员失败（含**流中失败**）不断开客户端。
+
+    每个成员先按普通逻辑建立流（账号轮转、首 chunk 预取都在 ``_run_member`` /
+    ``_run_once`` 里完成，建立失败自然换下一个成员）；拿到流后逐帧转发给客户端
+    并累积正文。流中失败（模块异常或 ``_stream_error`` 业务错误帧）时：
+
+    - 已转发的内容不撤回，错误帧 / [DONE] 不再转发给客户端；
+    - 已输出正文追加为一条 assistant 消息拼进请求上下文，下一个成员「接着写」
+      而不是重头写（对齐参考实现 BuildRequestWithContext）；
+    - 客户端看到的是一条连续的 SSE 流。
+
+    全部成员失败：HTTP 头已发出、改不了状态码，发一帧 OpenAI 风格错误事件 +
+    [DONE] 收尾。客户端主动断开则立即终止，不重试、不记成员统计。
+    """
+    entry_id = entry["id"]
+    budget = TOTAL_MAX_ATTEMPTS
+    last: dict = {}
+    last_source = ""
+    acc_text: list[str] = []
+    finished = False
+    interrupted = False
+    reason = ""
+
+    try:
+        for member, source in ordered:
+            idx, model, prefer = _member_ctx(flow_rec, member, body)
+            platform = member["platform"]
+            member_id = member.get("id") or ""
+            member_body = dict(body)
+            member_body["model"] = model
+            if acc_text:
+                # 前一个成员流中失败已输出的正文拼进上下文：续写而非重写
+                member_body["messages"] = [
+                    *(body.get("messages") or []),
+                    {"role": "assistant", "content": "".join(acc_text)},
+                ]
+
+            _member_running(flow_rec, user_id, idx, platform, model)
+
+            outcome = await _run_member(platform, model, prefer, member_body,
+                                        True, user_id, session_key,
+                                        min(MAX_ATTEMPTS, budget), flow_rec,
+                                        member_index=idx, entry_id=entry_id,
+                                        member_id=member_id)
+            budget -= max(1, outcome.get("attempts") or 1)
+
+            if not outcome["ok"]:
+                flow_rec["members"][idx]["state"] = "failed"
+                last, last_source = outcome, source
+                if outcome.get("kind") == pool.ERR_RESTRICTED:
+                    break
+                if budget <= 0:
+                    break
+                continue
+
+            account = outcome["account"]
+            started = time.monotonic()
+            ok, error, chars = True, "", 0
+            try:
+                async for chunk in outcome["stream"]:
+                    if account.get("_stream_error"):
+                        # 模块在已输出内容后遇到业务错误：本帧起是错误帧 +
+                        # [DONE]，不再转发；按成员失败处理。账号冷却模块已做，
+                        # 这里不重复记账。
+                        ok, error = False, str(account["_stream_error"])
+                        break
+                    chars += _stream_text_chars(chunk)
+                    acc_text.append(_chunk_content_text(chunk))
+                    yield chunk
+            except (GeneratorExit, asyncio.CancelledError):
+                interrupted = True
+                await outcome["stream"].aclose()
+                raise
+            except Exception as e:  # 流中网络错误等：换下一个成员
+                ok, error = False, f"{type(e).__name__}: {e}"
+
+            if ok:
+                flow_rec["members"][idx]["state"] = "ok"
+                usage = account.get("_stream_usage") or {}
+                _log(user_id, key_id, key_name, account, requested, "ok", True,
+                     {"result": {"usage": usage}}, source, model)
+                if member_id:
+                    # 与 _logged_stream 同口径：usage 缺失按文本量估算，
+                    # 速度只计生成阶段（计时起点在首 chunk 到手之后）。
+                    tokens = _out_tokens(usage) or (chars // 4 if chars else 0)
+                    member_stats.note_result(
+                        user_id, entry_id, member_id, ok=True,
+                        ttfb_ms=outcome.get("ttfb_ms"),
+                        speed_tps=_speed_tps(
+                            tokens, (time.monotonic() - started) * 1000))
+                flow_bus.finish(user_id, flow_rec, True)
+                finished = True
+                return
+
+            # 流中失败：成员统计 + 错误日志 + flow 槽位标注，续接下一个成员
+            if not account.get("_stream_error"):
+                # 异常类失败模块没有记账：按上游故障给账号短冷却（与 _run_once
+                # 的异常处理同口径）；业务错误模块已自行冷却。
+                pool.note_error(account["id"], pool.ERR_SERVER,
+                                channel=_channel_of(account),
+                                platform=platform, user_id=user_id)
+            if member_id:
+                member_stats.note_result(user_id, entry_id, member_id, ok=False,
+                                         error=_short(error, 200))
+            flow_rec["members"][idx]["state"] = "failed"
+            flow_rec["members"][idx]["note"] = _short(error, 80)
+            flow_bus.publish(user_id, flow_rec)
+            _log(user_id, key_id, key_name, account, requested, "error", True,
+                 {"error": _short(error, 200)}, source, model)
+            try:
+                await outcome["stream"].aclose()
+            except Exception:
+                pass
+            last, last_source = {
+                "ok": False, "kind": "stream_interrupted", "error": error,
+                "account": account, "platform": platform, "status": 502,
+            }, source
+            if budget <= 0:
+                break
+
+        # 全部成员失败：对客户端发一帧错误事件 + [DONE]（而非悄悄断流）
+        reason, code, _status = _failure_verdict(last, user_id)
+        last_account = last.get("account")
+        _log(user_id, key_id, key_name, last_account, requested, "error", True,
+             {"error": reason if not last_account else last.get("error", "")},
+             last_source, flow_rec.get("member_model") or requested)
+        payload = json.dumps({"error": {"message": reason, "type": "api_error",
+                                        "code": code}}, ensure_ascii=False)
+        yield f"data: {payload}\n\n"
+        yield "data: [DONE]\n\n"
+        finished = True
+    finally:
+        if not finished:
+            if interrupted:
+                # 客户端断开：与 _logged_stream 口径一致（断开前已有内容流出，
+                # 不算成员失败），只把 flow 收尾，避免永远显示「进行中」。
+                flow_bus.finish(user_id, flow_rec, True)
+            else:
+                flow_bus.finish(user_id, flow_rec, False,
+                                reason or "服务内部错误")
 
 
 def _deliver(user_id, key_id, key_name, outcome, stream, requested, member_model,
@@ -650,9 +850,13 @@ def _deliver(user_id, key_id, key_name, outcome, stream, requested, member_model
     return {"result": outcome["result"]}
 
 
-def _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
-                      member_model, route_source, flow_rec=None):
-    """全部尝试失败：写错误日志并抛出带分类的 ProxyError。"""
+def _failure_verdict(last: dict | None, user_id: str) -> tuple[str, str, int]:
+    """全部尝试失败后给客户端的 (reason, code, status)。
+
+    ``_raise_all_failed``（非流式抛错）与 ``_entry_stream``（流式收尾帧）共用，
+    保证两条路径对客户端的错误口径一致。``last`` 为最后一个成员/账号的失败
+    摘要；一个账号都没选到（全部冷却/未启用）时用池状态解释原因。
+    """
     last = last or {}
     platform = last.get("platform") or ""
     reason = last.get("error") or "没有可用账号"
@@ -678,11 +882,6 @@ def _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
             reason = "所有账号触发限流，请稍后再试"
         elif last_kind == pool.ERR_SESSION_DEAD:
             reason = "所有账号登录已失效，请重新授权"
-    _log(user_id, key_id, key_name, last_account, requested, "error", stream,
-         {"error": reason if not last_account else last.get("error", "")},
-         route_source, member_model)
-    if flow_rec is not None:
-        flow_bus.finish(user_id, flow_rec, False, reason)
 
     code = "no_healthy_account"
     status = 502
@@ -704,6 +903,20 @@ def _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
         code = "invalid_request"
         upstream_status = int(last.get("status") or 400)
         status = upstream_status if 400 <= upstream_status < 500 else 400
+    return reason, code, status
+
+
+def _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
+                      member_model, route_source, flow_rec=None):
+    """全部尝试失败：写错误日志并抛出带分类的 ProxyError。"""
+    last = last or {}
+    reason, code, status = _failure_verdict(last, user_id)
+    last_account = last.get("account")
+    _log(user_id, key_id, key_name, last_account, requested, "error", stream,
+         {"error": reason if not last_account else last.get("error", "")},
+         route_source, member_model)
+    if flow_rec is not None:
+        flow_bus.finish(user_id, flow_rec, False, reason)
     raise ProxyError(reason, status=status, code=code)
 
 
@@ -715,7 +928,8 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
 
     返回 ``{"ok": bool, "attempts": n, "account": dict|None, ...}``；
     成功时携带 ``stream`` 或 ``result``，失败时携带 ``kind`` / ``error`` /
-    ``stop``（是否属于「换成员也不会好」的请求级错误）。
+    ``stop``（请求级错误标记：成员内换号也不会好，故不再轮转账号，由上层
+    跳过该成员继续重路由——换平台/换模型可能就好了）。
 
     ``entry_id``/``member_id`` 非空时，把账号级失败计入该成员的统计（请求级
     错误除外——那是请求本身的问题，不该拉低成员健康度）。成功样本由
@@ -782,7 +996,7 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
     return last
 
 
-# 入口模型「并发测活」：手动触发，对每个启用成员发一条最小非流式请求，
+# 入口模型「并发测活」：手动触发，对每个成员（含已停用）发一条最小非流式请求，
 # 快速判断哪些成员当前真的可用。会消耗少量上游额度，所以并发数、单成员超时
 # 和每成员账号尝试数都保持克制。
 TEST_MAX_TOKENS = 64
@@ -792,14 +1006,14 @@ TEST_CONCURRENCY = 6
 
 
 async def test_entry_members(entry: dict, user_id: str) -> dict:
-    """并发测试入口模型下所有启用成员的可用性。
+    """并发测试入口模型下全部成员（含已停用）的可用性。
 
     返回 ``{results, total, available}``；每个结果包含 ``member_id`` /
     ``platform`` / ``model`` / ``ok`` / ``status`` / ``latency_ms`` /
     ``account`` / ``error``。``status`` 为 ``available`` / ``unavailable`` /
     ``timeout`` / ``no_account``。
     """
-    members = [m for m in entry.get("members") or [] if m.get("enabled")]
+    members = list(entry.get("members") or [])
     sem = asyncio.Semaphore(TEST_CONCURRENCY)
 
     async def one(member):

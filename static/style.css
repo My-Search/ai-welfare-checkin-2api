@@ -107,6 +107,14 @@
   --tag-zcode-fg: #7aa8ff;
   --tag-zen-bg: #262b34;
   --tag-zen-fg: #a9b4c6;
+  --tag-officeace-bg: #331c3a;
+  --tag-officeace-fg: #cf8ae8;
+  --tag-raccoon-bg: #1c2145;
+  --tag-raccoon-fg: #8b97f5;
+  --tag-autoclaw-bg: #12303b;
+  --tag-autoclaw-fg: #58c7e8;
+  --tag-autoclaw-intl-bg: #10283a;
+  --tag-autoclaw-intl-fg: #4fa3cf;
   /* 侧栏 / 代码块 / 浮层（两主题都偏深） */
   --sidebar-bg: #131926;
   --sidebar-text: #cdd3e0;
@@ -241,6 +249,14 @@ html[data-theme="light"] {
   --tag-zcode-fg: #2563eb;
   --tag-zen-bg: #eceff2;
   --tag-zen-fg: #3d4650;
+  --tag-officeace-bg: #f6e6fc;
+  --tag-officeace-fg: #9c3bc4;
+  --tag-raccoon-bg: #e8eafd;
+  --tag-raccoon-fg: #3d4cc8;
+  --tag-autoclaw-bg: #e0f3fa;
+  --tag-autoclaw-fg: #0b7ea8;
+  --tag-autoclaw-intl-bg: #e2eff8;
+  --tag-autoclaw-intl-fg: #0b6da3;
   --sidebar-bg: #1c2233;
   --sidebar-text: #cdd3e0;
   --toast-bg: #242b3d;
@@ -782,6 +798,10 @@ img.platform-icon { display: block; object-fit: cover; }
 .tag.qoder { background: var(--tag-qoder-bg); color: var(--tag-qoder-fg); }  /* Qoder：靛紫，与 Trae 品红紫拉开明度 */
 .tag.zcode { background: var(--tag-zcode-bg); color: var(--tag-zcode-fg); }  /* ZCode：品牌蓝偏深，与 WorkBuddy 蓝区分明度 */
 .tag.opencode-zen { background: var(--tag-zen-bg); color: var(--tag-zen-fg); }  /* OpenCode Zen：中性深灰，避开三平台色与状态色 */
+.tag.officeace { background: var(--tag-officeace-bg); color: var(--tag-officeace-fg); }  /* OfficeAce：紫红，与状态色（红/黄/绿）完全拉开 */
+.tag.raccoon { background: var(--tag-raccoon-bg); color: var(--tag-raccoon-fg); }  /* 商汤小浣熊：靛蓝，与状态色（红/黄/绿）完全拉开 */
+.tag.autoclaw { background: var(--tag-autoclaw-bg); color: var(--tag-autoclaw-fg); }  /* AutoClaw 国内版：青蓝 */
+.tag.autoclaw-intl { background: var(--tag-autoclaw-intl-bg); color: var(--tag-autoclaw-intl-fg); }  /* 国际版：深青蓝，与国内版同族不同明度 */
 .tag.ok { background: var(--tint-green-bg); color: var(--ok); }
 .tag.fail { background: var(--tint-red-bg); color: var(--err); }
 /* 最近调用：失败原因直接拼在标签里，超长时省略号截断，完整原因看悬停提示 */
