@@ -131,6 +131,8 @@ class Platform:
         self.spec = spec
         self.key = spec.key
         self._cache: dict[str, Any] = {}
+        # 外部插件（DATA_DIR/plugins 安装）vs 内置平台包；卸载语义不同（删目录）
+        self.external = False
 
     def resolve(self, dotted: str) -> Any:
         if not dotted:
@@ -192,6 +194,7 @@ class Platform:
 # 加载器
 # ---------------------------------------------------------------------------
 def _load() -> dict[str, Platform]:
+    global _builtin_keys
     from . import (
         autoclaw as _autoclaw, autoclaw_intl as _autoclaw_intl,
         qoder as _qoder, raccoon as _raccoon, trae as _trae,
@@ -203,10 +206,61 @@ def _load() -> dict[str, Platform]:
                 _autoclaw, _autoclaw_intl, _zen):
         spec = mod.SPEC
         out[spec.key] = Platform(spec)
+    _builtin_keys = frozenset(out)
+    _load_external(out)
     return out
 
 
+def _ensure_plugin_path() -> None:
+    """把外部插件目录的父目录（DATA_DIR）追加到 sys.path 末尾（幂等）。
+
+    追加而非插入：stdlib / site-packages 里若真有名撞的模块，它们优先，
+    外部插件只做「没人叫这个名字时才生效」。插件以 ``plugins.<key>.spec``
+    命名空间包形式导入（PEP 420，目录无需 __init__.py）。
+    """
+    import sys
+    from .. import config
+    parent = str(config.EXT_PLUGINS_DIR.parent)
+    if parent not in sys.path:
+        sys.path.append(parent)
+
+
+def _load_external(out: dict[str, Platform]) -> None:
+    """扫描外部插件目录（DATA_DIR/plugins/<key>/spec.py）并注册。
+
+    单个插件失败（语法错 / 依赖缺失 / key 冲突）只打印警告并跳过，
+    绝不影响应用启动与其它插件——安装期已做过严格校验，运行期这里的
+    容错只为「用户手工改坏了插件文件」时不至于整站起不来。
+    """
+    from .. import config
+    ext = config.EXT_PLUGINS_DIR
+    if not ext.is_dir():
+        return
+    _ensure_plugin_path()
+    for child in sorted(ext.iterdir()):
+        if not child.is_dir() or child.name.startswith(("_", ".")):
+            continue
+        if not (child / "spec.py").is_file():
+            continue
+        try:
+            spec = import_module(f"plugins.{child.name}.spec").SPEC
+            if not isinstance(spec, PlatformSpec):
+                raise TypeError("SPEC 不是 PlatformSpec 实例")
+            if spec.key != child.name:
+                raise ValueError(f"目录名 {child.name!r} 与 spec.key {spec.key!r} 不一致")
+            if spec.key in out:
+                # 内置平台 / 先扫描到的外部插件优先，外部永不覆盖内置
+                print(f"[plugins] 跳过外部插件 {child.name}: key 与已有平台冲突")
+                continue
+            platform = Platform(spec)
+            platform.external = True
+            out[spec.key] = platform
+        except Exception as e:  # 防御：一个坏插件不能拖垮注册表
+            print(f"[plugins] 加载外部插件 {child.name} 失败: {e}")
+
+
 _platforms: dict[str, Platform] | None = None
+_builtin_keys: frozenset[str] = frozenset()   # 内置平台 key 集合（外部插件不可覆盖）
 
 
 def _all() -> dict[str, Platform]:

@@ -1,0 +1,43 @@
+{% extends "dashboard.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}插件中心 - AI福利自动签到系统{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>插件中心</h2>
+  <div class="page-actions">
+    <button class="btn btn-ghost" onclick="PlatformCenter.pickZip()">{{ icon('upload') }} 本地安装</button>
+    <button class="btn btn-ghost" onclick="PlatformCenter.openGithub()">{{ icon('download') }} GitHub 安装</button>
+    <button class="btn btn-ghost" onclick="PlatformCenter.load()">{{ icon('refresh') }} 刷新</button>
+    <input id="plugin-zip-file" type="file" accept=".zip,application/zip" hidden
+           onchange="PlatformCenter.onZip(this)">
+  </div>
+</div>
+<div class="card settings-card">
+  <p class="muted" style="margin:0 0 8px">平台以插件形式提供：默认不安装，安装后出现在账号树 / 反代 / 额度统计里；卸载不会删除账号数据（重新安装即恢复）。
+    外部插件支持本地压缩包或 GitHub 仓库安装：包内为单个插件目录（含 <code>spec.py</code>，提供
+    <code>SPEC = PlatformSpec(...)</code>），代码钩子点路径用 <code>plugins.&lt;key&gt;.模块:属性</code>。</p>
+  <div id="plugin-center-body">加载中…</div>
+</div>
+
+<!-- GitHub 安装弹窗 -->
+<div class="modal-mask" id="modal-plugin-github" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head">
+      <h3>{{ icon('download') }} 从 GitHub 安装插件</h3>
+      <button class="modal-close" onclick="PlatformCenter.closeGithub()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <div class="notice notice-error" id="plugin-github-error" hidden></div>
+      <label class="field-label">GitHub 仓库地址或 zip 直链</label>
+      <input id="plugin-github-url" class="input" placeholder="https://github.com/owner/repo"
+             onkeydown="if(event.key==='Enter')PlatformCenter.submitGithub()">
+      <p class="muted" style="font-size:12px;margin:8px 0 0">
+        支持：仓库主页（默认分支）、<code>/tree/&lt;分支&gt;/&lt;子目录&gt;</code>（插件在仓库子目录时）、
+        以及任意 <code>.zip</code> 直链（含 Releases 资产）。<br>
+        私有仓库可在服务端配置环境变量 <code>GITHUB_TOKEN</code>。插件的 pip 依赖需预先装入运行环境。</p>
+      <button class="btn btn-primary" style="margin-top:14px;width:100%"
+              onclick="PlatformCenter.submitGithub()">{{ icon('download') }} 安装</button>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -87,6 +87,7 @@ const ICONS = {
   folder: '<path d="M3.5 6.5c0-1.1.9-2 2-2h4l2 2.5h7c1.1 0 2 .9 2 2v8.5c0 1.1-.9 2-2 2h-13c-1.1 0-2-.9-2-2v-11z"/>',
   "folder-plus": '<path d="M3.5 6.5c0-1.1.9-2 2-2h4l2 2.5h7c1.1 0 2 .9 2 2v8.5c0 1.1-.9 2-2 2h-13c-1.1 0-2-.9-2-2v-11z"/><path d="M12 10.5v5M9.5 13h5"/>',
   trash: '<path d="M4.5 6.5h15"/><path d="M9 6.5V5c0-.8.7-1.5 1.5-1.5h3c.8 0 1.5.7 1.5 1.5v1.5"/><path d="M6.5 6.5 7.3 19c.1 1 .9 1.7 1.9 1.7h5.6c1 0 1.8-.7 1.9-1.7l.8-12.5"/><path d="M10 10.5v6M14 10.5v6"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
   play: '<path d="M7 5.2v13.6c0 .8.9 1.3 1.6.9l10.5-6.8c.6-.4.6-1.4 0-1.8L8.6 4.3c-.7-.4-1.6.1-1.6.9z"/>',
   pause: '<rect x="6.5" y="5" width="3.6" height="14" rx="1"/><rect x="13.9" y="5" width="3.6" height="14" rx="1"/>',
   power: '<path d="M12 3.5v8"/><path d="M6.8 6.8a7.3 7.3 0 1 0 10.4 0"/>',
@@ -198,9 +199,10 @@ window.customIconFallback = function (img) {
 /* ---------- 工具 ---------- */
 async function api(url, opts = {}) {
   const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
+    // FormData 上传（opts.form）不能预设 Content-Type：boundary 由浏览器生成
+    headers: opts.form ? {} : { "Content-Type": "application/json" },
     ...opts,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
+    body: opts.form ? opts.form : (opts.body ? JSON.stringify(opts.body) : undefined),
   });
   if (resp.status === 302 || resp.redirected) { location.href = "/login"; throw new Error("未登录"); }
   const data = await resp.json().catch(() => ({}));
@@ -648,41 +650,104 @@ const ProviderModal = {
 
 /* ---------- 插件中心（平台安装/卸载） ----------
  * 平台 = 插件：默认不安装，在设置页按需启用；安装状态全局生效。
+ * 外部插件（本地压缩包 / GitHub 安装）额外支持从插件目录装新包，卸载即删目录。
  */
 const PlatformCenter = {
+  plugins: [],   // /center 返回的清单缓存：toggle 时判断 external 定制确认文案
   async load() {
     const body = document.getElementById("plugin-center-body");
     if (!body) return;
     try {
       const res = await api("/api/platforms/center");
-      body.innerHTML = (res.plugins || []).map((p) => {
+      this.plugins = res.plugins || [];
+      body.innerHTML = this.plugins.map((p) => {
+        // ⚠️ 这里是 JS 模板串：不能用 Jinja 的 {{ icon() }}（不渲染，原样输出），
+        // 图标一律走 svgIcon()；logo 用专用 class 控制尺寸。
         const icon = p.logo
-          ? `<img class="stat-logo" src="${logoUrl(`/static/logos/${p.logo}`, p.key)}" alt="">`
-          : svgIcon(p.glyph || "folder");
+          ? `<img class="plugin-logo" src="${logoUrl(`/static/logos/${p.logo}`, p.key)}" alt="">`
+          : `<span class="plugin-logo plugin-glyph">${svgIcon(p.glyph || "folder")}</span>`;
         const occupy = p.accounts
           ? `<span class="muted" title="卸载前需先删除这些账号">${p.accounts} 个账号</span>` : "";
         const action = p.installed
-          ? `<button class="btn btn-ghost btn-sm" onclick="PlatformCenter.toggle('${esc(p.key)}', false)">{{ icon('close') }} 卸载</button>`
-          : `<button class="btn btn-primary btn-sm" onclick="PlatformCenter.toggle('${esc(p.key)}', true)">{{ icon('plus') }} 安装</button>`;
+          ? `<button class="btn btn-ghost btn-sm" onclick="PlatformCenter.toggle('${esc(p.key)}', false)">${svgIcon("close")} 卸载</button>`
+          : `<button class="btn btn-primary btn-sm" onclick="PlatformCenter.toggle('${esc(p.key)}', true)">${svgIcon("plus")} 安装</button>`;
+        const tags = p.installed
+          ? `<span class="tag ok">已安装</span>${p.external ? '<span class="tag">外部</span>' : ''}`
+          : '<span class="tag">未安装</span>';
         return `<div class="settings-row plugin-row" data-key="${esc(p.key)}">
-          <span class="plugin-name">${icon} ${esc(p.label)}${p.installed ? '<span class="tag ok">已安装</span>' : '<span class="tag">未安装</span>'}</span>
+          <span class="plugin-name">${icon} ${esc(p.label)}${tags}</span>
           ${occupy}
           ${action}
         </div>`;
       }).join("");
     } catch (e) { body.innerHTML = `<div class="muted">加载失败：${esc(e.message)}</div>`; }
   },
-  async toggle(key, installing) {
-    if (!installing) {
-      if (!confirm(`卸载后该平台的树/反代入口将隐藏（账号数据保留，重新安装即恢复）。确定卸载 ${key} 吗？`)) return;
+  async toggle(key, installing, force = false) {
+    if (!installing && !force) {
+      const ext = (this.plugins || []).some((p) => p.key === key && p.external);
+      const tip = ext
+        ? `卸载将删除插件文件（data/plugins/${key}），平台树/反代入口随之隐藏；账号数据保留，重新安装同名插件即恢复。确定卸载 ${key} 吗？`
+        : `卸载后该平台的树/反代入口将隐藏（账号数据保留，重新安装即恢复）。确定卸载 ${key} 吗？`;
+      if (!confirm(tip)) return;
     }
     try {
       await api(`/api/platforms/center/${encodeURIComponent(key)}/` +
-                (installing ? "install" : "uninstall"), { method: "POST" });
+                (installing ? "install" : "uninstall"),
+                { method: "POST", body: { force } });
       toast(installing ? "插件已安装" : "插件已卸载", "ok");
       // 平台清单是页面级缓存：刷新让树/额度卡/添加入口同步
       setTimeout(() => location.reload(), 600);
+    } catch (e) {
+      // 有账号时给出强制卸载选项：一并删除该平台全部账号（含签到记录）
+      if (String(e.message).includes("账号") && confirm(
+            `${e.message}
+
+点「确定」将一并删除这些账号（含签到记录），强制卸载。`)) {
+        return this.toggle(key, installing, true);
+      }
+      toast(e.message, "err");
+    }
+  },
+  /* 本地压缩包安装：隐藏 file input + 按钮代点（与备份导入同款模式） */
+  pickZip() { document.getElementById("plugin-zip-file")?.click(); },
+  async onZip(input) {
+    const f = input.files && input.files[0];
+    input.value = "";
+    if (!f) return;
+    if (f.size > 20 * 1024 * 1024) { toast("压缩包超过 20MB 上限", "err"); return; }
+    const form = new FormData();
+    form.append("zip_file", f);
+    toast("正在安装插件…");
+    try {
+      const res = await api("/api/platforms/center/install-zip", { method: "POST", form });
+      toast(`插件 ${res.key} 已安装并启用`, "ok");
+      setTimeout(() => location.reload(), 600);
     } catch (e) { toast(e.message, "err"); }
+  },
+  /* GitHub 仓库 / zip 直链安装（弹窗） */
+  openGithub() {
+    const m = document.getElementById("modal-plugin-github");
+    if (!m) return;
+    m.hidden = false;
+    document.getElementById("plugin-github-url").value = "";
+    document.getElementById("plugin-github-error").hidden = true;
+  },
+  closeGithub() {
+    const m = document.getElementById("modal-plugin-github");
+    if (m) m.hidden = true;
+  },
+  async submitGithub() {
+    const url = document.getElementById("plugin-github-url").value.trim();
+    const err = document.getElementById("plugin-github-error");
+    err.hidden = true;
+    if (!url) { err.textContent = "请填写 GitHub 仓库地址或 zip 直链"; err.hidden = false; return; }
+    try {
+      const res = await api("/api/platforms/center/install-github",
+                            { method: "POST", body: { url } });
+      this.closeGithub();
+      toast(`插件 ${res.key} 已安装并启用`, "ok");
+      setTimeout(() => location.reload(), 600);
+    } catch (e) { err.textContent = e.message; err.hidden = false; }
   },
 };
 
@@ -3789,5 +3854,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); PlatformCenter.load(); }
+  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); }
+  else if (path === "/plugins-view") { PlatformCenter.load(); }
 });

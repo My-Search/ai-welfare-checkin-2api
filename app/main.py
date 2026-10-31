@@ -33,8 +33,7 @@ app.include_router(platforms_router.router)
 # 平台自有路由（OAuth / 领取 / 验证码等）经注册表统一装配：
 # 加平台 = 写 app/platforms/<key>/ 包并在 spec.routers 声明，本文件不再逐个改
 for _p in platform_registry.all_platforms():
-    for _mod in _p.spec.routers:
-        app.include_router(_p.resolve(f"{_mod}:router"))
+    platform_registry.mount_routers(app, _p)
 app.include_router(checkin_router.router)
 app.include_router(quota_router.router)
 app.include_router(backup_router.router)
@@ -106,6 +105,11 @@ async def entries_view(request: Request, user=Depends(auth.require_user)):
 @app.get("/v1/health")
 async def proxy_health():
     return {"ok": True}
+
+
+@app.get("/plugins-view")
+async def plugins_view(request: Request, user=Depends(auth.require_admin)):
+    return templates.TemplateResponse(request, "plugins.html", {"user": user})
 
 
 @app.get("/settings-view")

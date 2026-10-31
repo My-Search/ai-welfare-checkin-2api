@@ -670,6 +670,24 @@ def delete_orphan_accounts(user_id: str, supported: tuple[str, ...]) -> list[dic
     return orphans
 
 
+def delete_platform_data(platform: str) -> int:
+    """删除**全部用户**在某平台上的账号（含签到日志）与分组，返回删除账号数。
+
+    插件强制卸载用：安装状态是全局的，卸载时残留账号对所有用户不可见，
+    由管理员显式选择一并删除。分组挂在 root:<platform> 下，随账号一并清除。
+    """
+    with db() as conn:
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM accounts WHERE platform=?", (platform,)).fetchall()]
+        if ids:
+            marks = ",".join("?" * len(ids))
+            conn.execute(
+                f"DELETE FROM checkin_logs WHERE account_id IN ({marks})", ids)
+        conn.execute("DELETE FROM accounts WHERE platform=?", (platform,))
+        conn.execute("DELETE FROM groups_ WHERE platform=?", (platform,))
+        return len(ids)
+
+
 def set_account_result(aid: str, ok: bool, status: str, credits: str) -> None:
     """落最近一次签到结果（last_ok 为真实布尔，供状态接口直接读取，
     避免前端用 last_status 文案关键字猜成败——ZCode 成功文案不含关键字）。"""

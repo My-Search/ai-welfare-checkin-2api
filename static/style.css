@@ -506,6 +506,11 @@ img.platform-icon { display: block; object-fit: cover; }
 .platform-icon.group .icon { width: 13px; height: 13px; }
 .group-count { font-size: 11px; color: var(--muted); background: var(--surface-2); border-radius: 10px; padding: 1px 8px; }
 .tree-actions { display: flex; gap: 4px; margin-left: auto; }
+/* 账号行按钮区定宽：行内徽章组（状态/反代/额度）右锚定在按钮区左侧，
+   而按钮个数随平台不同（custom 无签到少一个「立即签到」，zcode 活动期多一个「礼品」），
+   不定宽时按钮少的行整组徽章向右漂移，跨行列对不齐。
+   取最宽情形（5 个 icon-btn = 5*23 + 4*4 = 131px）固定，按钮右对齐、徽章列全行对齐。 */
+.tree-row[data-row-account] .tree-actions { width: 131px; justify-content: flex-end; }
 .tree-actions .icon-btn { opacity: .55; transition: opacity .15s; }
 .tree-row:hover .tree-actions .icon-btn { opacity: 1; }
 .icon-btn {
@@ -983,6 +988,8 @@ img.platform-icon { display: block; object-fit: cover; }
   /* 树节点元素折叠 */
   .tree-row { gap: 6px; padding: 6px 8px; }
   .tree-children { margin-left: 14px; padding-left: 6px; }
+  /* 窄屏恢复按钮区自然宽度：此处状态徽章本就改为自适应，无跨行列对齐可保 */
+  .tree-row[data-row-account] .tree-actions { width: auto; }
 
   /* 表格行内元素适配 */
   .account-status { width: auto; min-width: 60px; font-size: 10.5px; padding: 1px 6px; }
@@ -1872,7 +1879,10 @@ img.platform-icon { display: block; object-fit: cover; }
 /* 分支行左移 18px：短横线正好从竖干出发，胶囊仍与上方文字左对齐 */
 .rt-lane.stacked .rt-fan { margin-left: -18px; }
 
-/* 插件中心（设置页）：平台行布局 */
+/* 插件中心：平台行布局 */
+.plugin-logo { width: 24px; height: 24px; border-radius: 5px; object-fit: contain; display: block; flex-shrink: 0; background: rgba(128,128,128,.08); }
+.plugin-glyph { display: flex; align-items: center; justify-content: center; color: var(--muted, #8a93a6); }
+.plugin-glyph svg { width: 18px; height: 18px; }
 .plugin-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--border, rgba(128,128,128,.15)); }
 .plugin-row:last-child { border-bottom: none; }
 .plugin-name { display: inline-flex; align-items: center; gap: 8px; flex: 1; }

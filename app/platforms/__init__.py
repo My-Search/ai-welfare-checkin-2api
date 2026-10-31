@@ -81,6 +81,23 @@ def keys() -> list[str]:
     return [p.key for p in all_platforms()]
 
 
+_mounted_routers: set[str] = set()
+
+
+def mount_routers(app, p) -> None:
+    """把平台自有 APIRouter 挂载到运行中的 app（启动期与安装期共用）。
+
+    安装插件后无需重启即可生效。Starlette 无法安全摘除已挂路由：卸载时
+    路由保留到重启，但注册表过滤后 get() 返回 None，handler 自然失效；
+    这里按 key 记录已挂载，卸载再重装也不会重复挂载。
+    """
+    if p.key in _mounted_routers:
+        return
+    for mod in p.spec.routers:
+        app.include_router(p.resolve(f"{mod}:router"))
+    _mounted_routers.add(p.key)
+
+
 def resolve_alias(prefix: str) -> Platform | None:
     """路由前缀 → **已安装**平台（key 命中或 aliases 命中，大小写不敏感）。"""
     low = str(prefix or "").strip().lower()

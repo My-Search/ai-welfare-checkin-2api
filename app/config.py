@@ -20,9 +20,17 @@ for _d in (DATA_DIR, AUTHS_DIR, LOG_DIR):
 
 DB_PATH = Path(os.environ.get("DB_PATH", DATA_DIR / "checkin.db"))
 
+# 外部平台插件（插件中心「本地安装 / GitHub 安装」的落盘位置）。
+# 放 DATA_DIR 下随数据卷持久化：镜像重建不丢，卸载即删目录。
+EXT_PLUGINS_DIR = Path(os.environ.get("EXT_PLUGINS_DIR", DATA_DIR / "plugins"))
+EXT_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+
 # 安全
 SECRET_KEY = os.environ.get("SECRET_KEY", "") or None   # None -> 自动生成并持久化
 SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "168"))  # 会话有效期，默认 7 天
+
+# GitHub 安装插件的可选令牌：私有仓库 / 放宽 API 限流。留空只用匿名下载。
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 
 # 会话 Cookie 是否带 Secure 标志（只经 HTTPS 发送）。
 # 默认「自动」：请求本身是 HTTPS 时才加，明文 HTTP 部署（本机/局域网直连）
