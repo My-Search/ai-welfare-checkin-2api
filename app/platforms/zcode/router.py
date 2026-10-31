@@ -259,7 +259,7 @@ async def claim(body: dict, user=Depends(require_user)):
         raise HTTPException(502, failure["message"]) from e
 
     # 领取成功后刷新额度快照，让前端立即看到新入账
-    from ..services import quota_service
+    from ...services import quota_service
     try:
         await run_in_threadpool(quota_service.refresh_account_quota, account)
     except Exception:
@@ -287,8 +287,8 @@ async def claim_auto(body: dict, user=Depends(require_user)):
     if account["platform"] != PLATFORM:
         raise HTTPException(400, "仅 ZCode 账号支持套餐领取")
 
-    from ..services import quota_service
-    from ..services.checkin_service import checkin_account
+    from ...services import quota_service
+    from ...services.checkin_service import checkin_account
     # 与签到同一条路径（含自动过码、落库、额度刷新、冷却解冻）
     outcome = await run_in_threadpool(checkin_account, account)
     return {"ok": bool(outcome.get("ok")), "status": outcome.get("status", ""),
@@ -355,7 +355,7 @@ async def credential_status(aid: str, user=Depends(require_user)):
 
 def _mark_expired(account: dict) -> None:
     """把「登录已失效」写进额度快照（与 quota_service 的失效标记同格式）。"""
-    from ..clients import credit_parse
+    from ...clients import credit_parse
     try:
         result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
         result["updated_at"] = db.now_ts()

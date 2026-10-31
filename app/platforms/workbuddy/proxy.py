@@ -44,7 +44,7 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
     「没有通过渠道校验」；国内版沿用原样头不动。
     """
     if account.get("platform") == "workbuddy-intl":
-        from ...clients.workbuddy_intl import chat_headers
+        from ..workbuddy_intl.client import chat_headers
         cred = dict(account.get("_cred") or {})
         cred["accessToken"] = access_token
         headers = chat_headers(cred, session_key=account.get("_session_key") or "")
@@ -63,8 +63,8 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
     headers.setdefault("X-Domain", str(cred.get("domain") or "codebuddy.cn"))
     headers["X-Agent-Purpose"] = "conversation"
     headers["X-Agent-Intent"] = "craft"
-    from ...clients.workbuddy_intl import (conversation_id_for, new_message_id,
-                                           session_headers)
+    from ..workbuddy_intl.client import (conversation_id_for, new_message_id,
+                                         session_headers)
     conv = conversation_id_for(uid or account.get("id") or "cn",
                                account.get("_session_key") or "")
     headers.update(session_headers(conv))

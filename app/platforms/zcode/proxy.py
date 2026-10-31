@@ -172,7 +172,7 @@ def _blocks_from_user_content(content) -> list:
 
 def openai_to_anthropic(payload: dict):
     """OpenAI 请求体 → Anthropic Messages 体；非法返回 (None, 错误)。"""
-    from ...clients.zcode import constants as zc
+    from .protocol import constants as zc
 
     model = payload.get("model")
     if not isinstance(model, str) or not model.strip():
@@ -512,18 +512,18 @@ def prepare_plan_body(body: dict, user_id: str = "", device_mid: str = "",
 
 # ── 上游调用 ────────────────────────────────────────────────────────────────
 def _plan_url() -> str:
-    from ...clients.zcode import constants as zc
+    from .protocol import constants as zc
     return zc.PLAN_MESSAGES_URL
 
 
 def _api_key_url(provider: str = "zai") -> str:
-    from ...clients.zcode import constants as zc
+    from .protocol import constants as zc
     return (zc.BIGMODEL_ANTHROPIC_URL if provider == "bigmodel"
             else zc.ZAI_ANTHROPIC_URL)
 
 
 def _is_captcha_challenge(status: int, text: str, headers) -> bool:
-    from ...clients.zcode import constants as zc
+    from .protocol import constants as zc
     if headers and (headers.get(zc.CAPTCHA_HEADER) or "").strip():
         return True
     if status in (400, 403) and any(m in text for m in zc.CAPTCHA_BODY_MARKERS):
@@ -540,7 +540,7 @@ def _business_error(status: int, text: str) -> bool:
     它当「0 token 的空流成功」记 ok——额度耗尽的账号永远显示可用。判定：
     JSON dict 且（带 anthropic error type / 业务码非 0/200/缺失）。
     """
-    from ...clients.zcode import constants as zc
+    from .protocol import constants as zc
     if status >= 400:
         return True
     try:
@@ -565,8 +565,8 @@ def _headers(account: dict, token: str, verify_param: str,
     只在 claim（billing）需要，着装正确的 messages 不需要。
     Key 通道最小头集不变。
     """
-    from ...clients.zcode import constants as zc, identity
-    from ...clients.zcode.fingerprint import profile_for
+    from .protocol import constants as zc, identity
+    from .protocol.fingerprint import profile_for
 
     cred = account.get("_cred") or {}
     profile = profile_for(str(cred.get("uid") or account.get("uid") or account["id"]))
@@ -603,7 +603,7 @@ def _resolve_channel(account: dict, token: str, force_apikey: bool = False) -> t
 
 def _build(account: dict, body: dict, force_apikey: bool = False) -> tuple[str, dict, bytes, bool]:
     """构造 (url, headers, payload, use_plan)。"""
-    from ...clients.zcode import constants as zc, fingerprint, oauth
+    from .protocol import constants as zc, fingerprint, oauth
 
     # 入站翻译：OpenAI 请求体 → Anthropic Messages 体。**两条通道的上游都是
     # Anthropic 协议**，必须在通道分支之前完成；否则会以 OpenAI 原始形态直发
@@ -668,7 +668,7 @@ def _should_fallback(status: int, body: str, use_plan: bool) -> bool:
         return False                      # 凭证失效：回退通道也用同一账号，无意义
     if status == 429:
         return True
-    from ...clients.zcode import constants as zc
+    from .protocol import constants as zc
     if status in zc.EXHAUST_HTTP_STATUSES:
         return True
     low = (body or "").lower()
@@ -916,8 +916,8 @@ def fetch_models_sync(account: dict, access_token: str) -> list:
     走同步路径以免在事件循环里打网络；失败返回空列表由调用方回退静态表。
     """
     try:
-        from ...clients.zcode import billing
-        from ...clients.zcode.fingerprint import profile_for
+        from .protocol import billing
+        from .protocol.fingerprint import profile_for
 
         cred = account.get("_cred") or {}
         profile = profile_for(str(cred.get("uid") or account.get("uid") or account["id"]))

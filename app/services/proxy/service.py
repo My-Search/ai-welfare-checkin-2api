@@ -57,7 +57,7 @@ def _module_for(account: dict):
         raise ProxyError(f"不支持的平台：{platform}", status=400, code="invalid_request")
     if p.spec.channels and "work" in p.spec.channels \
             and account.get("_channel") == pool.CH_WORK:
-        from ..platforms.trae import proxy_work
+        from ...platforms.trae import proxy_work
         return proxy_work
     return p.proxy
 

@@ -754,7 +754,7 @@ def parse_zcode(payload) -> dict:
     if payload.get("_status") in (401, 403):
         return error_result("登录已失效，请重新授权", expired=True)
 
-    from .zcode import billing as zcode_billing
+    from ..platforms.zcode.protocol import billing as zcode_billing
 
     if "items" in payload and "plan_slots" in payload:
         data = payload

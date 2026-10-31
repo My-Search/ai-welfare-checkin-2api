@@ -729,7 +729,7 @@ def _merge_tool_call(store: dict, delta: dict) -> None:
 # ---------------------------------------------------------------------------
 def fetch_models_sync(account: dict, access_token: str) -> list[dict]:
     """拉取账号真实可用模型（同步，供 catalog 用）。异常抛 UpstreamError。"""
-    from ...clients.qoder_client import _parse_models
+    from .client import _parse_models
     session = _build_session(account, access_token)
     try:
         resp = transport.fetch_model_list_raw(session)

@@ -136,7 +136,7 @@ def captcha_config(region: str = "intl") -> dict:
 
 def solve_captcha(config: dict) -> str:
     """服务端过阿里云无痕验证（与 ZCode 共用 captcha_node/solver.js）。"""
-    from .zcode import captcha as zcode_captcha
+    from ..zcode.protocol import captcha as zcode_captcha
     try:
         return zcode_captcha.solve_param(
             config.get("sceneId", ""), config.get("region", ""),
