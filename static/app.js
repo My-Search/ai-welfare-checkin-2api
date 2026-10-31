@@ -1,29 +1,67 @@
 /* AI福利自动签到系统 前端逻辑 */
-const PLATFORM_LABEL = { workbuddy: "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版", trae: "Trae", qoder: "Qoder", zcode: "ZCode", raccoon: "商汤小浣熊", autoclaw: "AutoClaw 国内版", "autoclaw-intl": "AutoClaw 国际版", "opencode-zen": "OpenCode Zen" };
-/* 分组根目录 / 额度统计等处的平台展示顺序。
-   opencode-zen 是无账号平台（免费层按指纹校验，不能添加账号），
-   故刻意不进本列表——避免出现「OpenCode Zen 根目录」和添加账号入口。 */
-const PLATFORM_ORDER = ["workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-  "raccoon", "autoclaw", "autoclaw-intl"];
-/* 备注名前缀：与展示名分开——「WorkBuddy 国际版」当备注前缀太长，用 WorkBuddy-Intl。
-   未列出的平台沿用展示名。 */
-const PLATFORM_NAME_PREFIX = {
-  "workbuddy-intl": "WorkBuddy-Intl",
-  raccoon: "小浣熊",
-  autoclaw: "AutoClaw",
-  "autoclaw-intl": "AutoClaw-Intl",
-};
-/* 无 OAuth 入口、只能粘贴凭证的平台（AutoClaw 国内版上游没有 OAuth，只有手机验证码）。
-   小浣熊 / AutoClaw 国际版有 OAuth，但仍保留「粘贴凭证」作为兜底。
-   自定义提供商（custom:<id>）同样只有粘贴 API Key 一种方式，动态判断。 */
-const MANUAL_PLATFORMS = ["autoclaw"];
-const OAUTH_PASTE_FALLBACK = ["raccoon", "autoclaw-intl"];
-/* 账号行展开面板里展示 token 掩码/到期的平台（与是否 OAuth 无关） */
-const TOKEN_INFO_PLATFORMS = ["raccoon", "autoclaw", "autoclaw-intl"];
+/* 平台清单（manifest）：/api/platforms/meta 是唯一来源。
+   下列容器保留原名（30+ 使用点零改动），内容由 applyPlatformMeta() 填充：
+   加平台不再改前端——后端 spec 声明即可。 */
+const PLATFORM_LABEL = {};
+const PLATFORM_ORDER = [];        /* 固定平台树根/添加下拉顺序（addable 平台） */
+const PLATFORM_NAME_PREFIX = {};
+const MANUAL_PLATFORMS = [];      /* 无 OAuth 入口（短信登录/粘贴），box 常驻 */
+const OAUTH_PASTE_FALLBACK = [];  /* OAuth + 「粘贴凭证」兜底切换 */
+const TOKEN_INFO_PLATFORMS = [];  /* 账号行展示 token 掩码的平台 */
+const PLATFORM_LOGO = {};
+const STAT_LOGO = {};
+const PLATFORM_GLYPH = {};
 
 const isCustomPlatform = (platform) => String(platform || "").startsWith("custom:");
-/* 自定义提供商平台标签（custom:<id> → 提供商名称），由 Tree 数据填充 */
+/* 自定义提供商平台标签（custom:<id> → 提供商名称），由 meta/Tree 数据填充 */
 const CUSTOM_LABELS = {};
+const PLATFORM_META_LIST = [];
+let _platformMetaPromise = null;
+
+function platformMeta(key) {
+  return PLATFORM_META_LIST.find((p) => p.key === key) || null;
+}
+
+function applyPlatformMeta(list) {
+  PLATFORM_META_LIST.length = 0;
+  PLATFORM_META_LIST.push(...list);
+  const fixed = list.filter((p) => !isCustomPlatform(p.key));
+  for (const p of fixed) {
+    PLATFORM_LABEL[p.key] = p.label;
+    PLATFORM_NAME_PREFIX[p.key] = p.namePrefix || p.label;
+    if (p.logo) PLATFORM_LOGO[p.key] = logoUrl(`/static/logos/${p.logo}`, p.key);
+    if (p.glyph) PLATFORM_GLYPH[p.key] = p.glyph;
+    if (p.extra?.statLogo) {
+      STAT_LOGO[p.key] = logoUrl(`/static/logos/${p.extra.statLogo}`,
+                                 String(p.extra.statLogo).replace(/\.[^.]+$/, ""));
+    }
+    if (p.credentialDisplay === "mask_token") TOKEN_INFO_PLATFORMS.push(p.key);
+  }
+  for (const p of list) {
+    if (!isCustomPlatform(p.key)) continue;
+    CUSTOM_LABELS[p.key] = p.label;
+    PLATFORM_LABEL[p.key] = p.label;
+    PLATFORM_NAME_PREFIX[p.key] = p.namePrefix || p.label;
+  }
+  PLATFORM_ORDER.push(...fixed.filter((p) => p.addable)
+    .sort((a, b) => (a.order || 100) - (b.order || 100)).map((p) => p.key));
+  for (const p of fixed) {
+    const t = p.auth?.type;
+    if (t === "url-poll" && p.paste) OAUTH_PASTE_FALLBACK.push(p.key);
+    if (t === "sms") MANUAL_PLATFORMS.push(p.key);
+  }
+}
+
+/** 拉取平台 manifest（幂等）；页面初始化与各渲染入口 await 它。 */
+function ensurePlatformMeta() {
+  if (!_platformMetaPromise) {
+    _platformMetaPromise = api("/api/platforms/meta")
+      .then((res) => applyPlatformMeta(res.platforms || []))
+      .catch((e) => { console.warn("[platforms] 清单加载失败", e); });
+  }
+  return _platformMetaPromise;
+}
+
 function platformLabel(platform) {
   if (isCustomPlatform(platform)) return CUSTOM_LABELS[platform] || platform;
   return PLATFORM_LABEL[platform] || platform || "";
@@ -39,32 +77,6 @@ function logoUrl(path, key) {
   const ver = (window.STATIC_VER || {})[key];
   return ver ? `${path}?v=${ver}` : path;
 }
-
-/* 平台 logo：
-   - WorkBuddy：复用统计块水印同款官方字形（stat-workbuddy，品牌蓝实心渲染）；
-   - Trae：深色底官方 logo 文件（static/logos/trae.svg，带版本号破 CDN 缓存）；
-   - Qoder：深色底官方 logo 文件（static/logos/qoder.svg，同带版本号）；
-   - OpenCode Zen：深框浅芯 logo 文件（static/logos/opencode.svg，同带版本号）。
-   未知平台回退到通用分组图标。 */
-const PLATFORM_LOGO = {
-  trae: logoUrl("/static/logos/trae.svg", "trae"),
-  qoder: logoUrl("/static/logos/qoder.svg", "qoder"),
-  zcode: logoUrl("/static/logos/zcode.svg", "zcode"),
-  raccoon: logoUrl("/static/logos/raccoon.png", "raccoon"),
-  autoclaw: logoUrl("/static/logos/autoclaw.png", "autoclaw"),
-  "autoclaw-intl": logoUrl("/static/logos/autoclaw.png", "autoclaw"),
-  "opencode-zen": logoUrl("/static/logos/opencode.svg", "opencode-zen"),
-};
-/* 统计块内的平台 logo：白底卡片需要浅色版字形（Qoder 同一字形、去底色换品牌绿），
-   避免深底方块在白卡片上过于突兀；未列出的平台沿用 PLATFORM_LOGO。 */
-const STAT_LOGO = {
-  qoder: logoUrl("/static/logos/qoder-light.svg", "qoder-light"),
-};
-const PLATFORM_GLYPH = {
-  workbuddy: "stat-workbuddy",
-  /* 国际版与国内版同一品牌字形，靠 CSS 里的品牌色区分（国际版用青绿） */
-  "workbuddy-intl": "stat-workbuddy",
-};
 
 /* ---------- 内联 SVG 图标 ---------- */
 const ICONS = {
@@ -761,11 +773,16 @@ const Tree = {
       const exp = a.zcode_jwt_expires_at;
       const expText = exp ? fmtDateTime(exp) : "未声明（服务端判定）";
       metaRows.push(`<div class="account-meta-row" title="ZCode 业务 JWT（Plan 通道凭证）。该凭证无免交互续期途径，失效时请重新授权"><span class="account-meta-label">Plan JWT</span><span class="account-meta-value">${esc(expText)}</span></div>`);
-    } else if ((TOKEN_INFO_PLATFORMS.includes(a.platform) || isCustomPlatform(a.platform))
-               && a.token_masked) {
+    } else if (a.token_masked) {
+      // 平台 account_view 钩子 / custom 下发的掩码凭证行
       const label = isCustomPlatform(a.platform) ? "API Key" : "Token";
       const expText = a.token_expires_at ? fmtDateTime(a.token_expires_at) : "不过期";
       metaRows.push(`<div class="account-meta-row" title="${esc(platformLabel(a.platform))} 凭证（脱敏）"><span class="account-meta-label">${label}</span><code>${esc(a.token_masked)}</code><span class="account-meta-value muted">${esc(expText)}</span></div>`);
+    } else if (a.zcode_jwt_expires_at !== undefined) {
+      // ZCode 业务 JWT 寿命短：展示到期时间供用户判断是否需续期（无 exp 属正常）
+      const exp = a.zcode_jwt_expires_at;
+      const expText = exp ? fmtDateTime(exp) : "未声明（服务端判定）";
+      metaRows.push(`<div class="account-meta-row" title="ZCode 业务 JWT（Plan 通道凭证）。该凭证无免交互续期途径，失效时请重新授权"><span class="account-meta-label">Plan JWT</span><span class="account-meta-value">${esc(expText)}</span></div>`);
     }
     metaRows.push(`<div class="account-meta-row" title="账号添加时间"><span class="account-meta-label">添加时间</span><span class="account-meta-value">${a.created_at ? fmtDateTime(a.created_at) : "—"}</span></div>`);
     metaRows.push(`<div class="account-meta-row" title="最近签到时间"><span class="account-meta-label">最近签到</span><span class="account-meta-value" data-last-checkin>${a.last_checkin_at ? fmtDateTime(a.last_checkin_at) : "从未签到"}</span></div>`);
@@ -787,8 +804,8 @@ const Tree = {
           <button class="icon-btn quota-refresh" title="${refreshing ? "正在查询额度…" : "刷新额度"}" data-quota-refresh="${a.id}" ${refreshing ? "disabled aria-busy=\"true\"" : ""}>${svgIcon("refresh-fill")}</button>
         </span>
         <span class="tree-actions">
-          ${isCustomPlatform(a.platform) ? "" : `<button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>`}
-          ${a.platform === "zcode" ? `<button class="icon-btn claim-btn" title="领取活动套餐（需人机验证）" data-zcode-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
+          ${(platformMeta(a.platform)?.hasCheckin === false) ? "" : `<button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>`}
+          ${platformMeta(a.platform)?.extra?.claimGift ? `<button class="icon-btn claim-btn" title="领取活动套餐（需人机验证）" data-zcode-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
           <button class="icon-btn" title="${a.enabled ? "停用（仅退出反代，签到/续期照常）" : "启用"}" data-toggle-enable="${a.id}" data-enabled="${a.enabled}">${toggleIcon}</button>
           <button class="icon-btn danger" title="删除" data-delaccount="${a.id}">${svgIcon("trash")}</button>
@@ -1355,18 +1372,6 @@ const AutoClawCaptcha = {
  */
 const AuthFlow = {
   // ctx: { platform, accountId, onGranted(platform, uid, credentials, flow), onFailed(msg) }
-  start(ctx) {
-    this.ctx = ctx;
-    this.timer = null;
-    this.stopped = true;   // 尚未开始轮询：stop() 尽早调用也不会漏掉定时器
-    if (ctx.platform === "workbuddy") return this.startWorkbuddy();
-    if (ctx.platform === "workbuddy-intl") return this.startWorkbuddyIntl();
-    if (ctx.platform === "qoder") return this.startQoder();
-    if (ctx.platform === "zcode") return this.startZcode();
-    if (ctx.platform === "raccoon") return this.startRaccoon();
-    if (ctx.platform === "autoclaw-intl") return this.startAutoClawIntl();
-    return this.startTrae();
-  },
   stop() {
     this.stopped = true;
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
@@ -1380,139 +1385,49 @@ const AuthFlow = {
     }
     window.open(url, "_blank");
   },
-  async startWorkbuddy() {
-    const { platform, accountId } = this.ctx;
-    const res = await api("/api/oauth/workbuddy/start", {
-      method: "POST", body: { account_id: accountId || "" },
-    });
-    this.openAuth(res.auth_url);
-    this.ctx.onStarted?.({
-      authUrl: res.auth_url,
-      manual: false,
-      hint: "1. 已在新窗口打开腾讯授权页面（若被拦截，点击下方链接）。<br>2. 完成登录后本窗口会自动检测并保存凭证。",
-      flowId: res.flow_id,
-    });
-    this.poll(`/api/oauth/workbuddy/poll?flow_id=${res.flow_id}`, 3000);
-  },
-  async startWorkbuddyIntl() {
-    /* 国际版是独立上游（www.workbuddy.ai）：授权页、凭证都与国内版不通用，
-       登录时请确认打开的是 workbuddy.ai 而不是 codebuddy.cn。 */
-    const { accountId } = this.ctx;
-    const res = await api("/api/oauth/workbuddy-intl/start", {
-      method: "POST", body: { account_id: accountId || "" },
-    });
-    this.openAuth(res.auth_url);
-    this.ctx.onStarted?.({
-      authUrl: res.auth_url,
-      manual: false,
-      hint: "1. 已在新窗口打开 <b>workbuddy.ai</b> 国际版授权页面（若被拦截，点击下方链接）。<br>"
-        + "2. 用国际版账号完成登录，本窗口会自动检测并保存凭证。<br>"
-        + "3. 注意：国际版与国内版账号不通用，请勿在此页登录国内版账号。",
-      flowId: res.flow_id,
-    });
-    this.poll(`/api/oauth/workbuddy-intl/poll?flow_id=${res.flow_id}`, 3000);
-  },
-  async startQoder() {
-    const { accountId } = this.ctx;
-    const res = await api("/api/oauth/qoder/start", {
-      method: "POST", body: { account_id: accountId || "" },
-    });
-    this.openAuth(res.login_url);
-    this.ctx.onStarted?.({
-      authUrl: res.login_url,
-      manual: false,
-      flowId: res.flow_id,
-      hint: "1. 已在新窗口打开 Qoder 登录页（若被拦截，点击下方链接）。<br>"
-        + "2. 用手机号/邮箱完成登录并授权，本窗口会自动检测并保存凭证。<br>"
-        + "3. <b>无浏览器可授权时</b>，也可直接粘贴 PAT（个人访问令牌）添加。",
-    });
-    this.poll(`/api/oauth/qoder/poll?flow_id=${res.flow_id}`, 3000, "qoder");
-  },
-  async startZcode() {
-    const { accountId } = this.ctx;
-    const res = await api("/api/oauth/zcode/start", {
-      method: "POST", body: { account_id: accountId || "" },
-    });
-    this.openAuth(res.auth_url);
-    this.ctx.onStarted?.({
-      authUrl: res.auth_url,
-      manual: false,
-      flowId: res.flow_id,
-      hint: "1. 已在新窗口打开 ZCode 授权页（若被拦截，点击下方链接）。<br>"
-        + "2. 用 z.ai 账号完成登录并授权，本窗口会自动检测并保存凭证。<br>"
-        + "3. 授权同时会兑换 API Key（额度用尽时的回退通道），稍等片刻即可。",
-    });
-    this.poll(`/api/oauth/zcode/poll?flow_id=${res.flow_id}`, 3000, "zcode");
-  },
-  async startTrae() {
-    const { accountId } = this.ctx;
-    const res = await api("/api/oauth/trae/start", {
-      method: "POST", body: { account_id: accountId || "" },
-    });
-    this.openAuth(res.login_url);
-    this.ctx.onStarted?.({
-      authUrl: res.login_url,
-      manual: true,
-      flowId: res.flow_id,
-      hint: "1. 已在新窗口打开 Trae 登录页（若被拦截，点击下方链接）。<br>"
-        + "2. 用手机号验证码完成登录，登录成功后浏览器会跳转 <code>127.0.0.1:18080</code> 回调并自动完成。<br>"
-        + "3. <b>若页面没有反应</b>（服务器部署时回调只会落在你本机、服务器收不到），"
-        + "请把地址栏中 <code>127.0.0.1:18080/authorize?...</code> 的完整链接粘贴到下方输入框手动提交。",
-    });
-    this.poll(`/api/oauth/trae/poll?flow_id=${res.flow_id}`, 2000, "trae");
-  },
-  async startRaccoon() {
-    const { accountId } = this.ctx;
-    const res = await api("/api/oauth/raccoon/start", {
-      method: "POST", body: { account_id: accountId || "" },
-    });
-    this.openAuth(res.auth_url);
-    this.ctx.onStarted?.({
-      authUrl: res.auth_url,
-      manual: true,
-      kind: "raccoon",
-      flowId: res.flow_id,
-      hint: "1. 已打开小浣熊网页登录页（若被拦截，点击下方链接）。<br>"
-        + "2. 登录成功后浏览器会跳转到 <code>http://127.0.0.1:18080/auth/callback?code=…&amp;state=…</code>"
-        + "（或 <code>office-raccoon://…</code>）。<br>"
-        + "3. <b>本机部署</b>时本窗口会自动检测并保存；<b>服务器部署</b>时该地址落在你本机、"
-        + "页面打不开是正常的——把<b>浏览器地址栏里的完整链接</b>粘贴到下方，"
-        + "点「提交回调完成添加」（也可点「从剪贴板粘贴」）。",
-    });
-    this.poll(`/api/oauth/raccoon/poll?flow_id=${res.flow_id}`, 2000, "raccoon");
-  },
-  async startAutoClawIntl() {
-    const { accountId, vendor } = this.ctx;
-    const cfg = await api("/api/oauth/autoclaw-intl/captcha-config");
-    if (!cfg || !cfg.enabled) {
-      throw new Error("AutoClaw 国际版当前未开放网页登录（上游验证码开关关闭）");
+  /** 通用鉴权流分发：流程类型/端点/间隔/文案全部来自平台 manifest。
+   *  唯一保留的动态文案是 autoclaw-intl（hint 含上游返回的回调地址）。 */
+  async start(ctx) {
+    this.ctx = ctx;
+    this.timer = null;
+    this.stopped = true;   // 尚未开始轮询：stop() 尽早调用也不会漏掉定时器
+    const meta = platformMeta(ctx.platform);
+    const auth = meta?.auth;
+    if (!auth || auth.type === "none" || auth.type === "paste-only") {
+      throw new Error("该平台不支持 OAuth 授权，请用粘贴凭证方式添加");
     }
-    this.ctx.onCaptchaNeeded?.();
-    // 交互式滑块必须由用户在当前页面完成；解出的参数交给后端换授权地址
-    const captchaParam = await AutoClawCaptcha.solve(cfg);
-    this.ctx.onCaptchaDone?.();
-    const res = await api("/api/oauth/autoclaw-intl/start", {
+    if (auth.type === "sms") {
+      throw new Error("该平台使用手机验证码登录，请回到添加弹窗操作");
+    }
+    let captchaParam = "";
+    if (auth.captcha === "slider") {
+      // 交互式滑块必须由用户在当前页面完成；参数交给后端换授权地址
+      const cfg = await api(auth.prestart?.captchaConfig);
+      if (!cfg || !cfg.enabled) {
+        throw new Error("该平台当前未开放网页登录（上游验证码开关关闭）");
+      }
+      this.ctx.onCaptchaNeeded?.();
+      captchaParam = await AutoClawCaptcha.solve(cfg);
+      this.ctx.onCaptchaDone?.();
+    }
+    const res = await api(auth.start, {
       method: "POST",
-      body: {
-        account_id: accountId || "",
-        vendor: vendor || "google",
-        captcha_param: captchaParam,
-      },
+      body: { account_id: ctx.accountId || "",
+              vendor: ctx.vendor || auth.vendor?.default || "",
+              captcha_param: captchaParam },
     });
-    this.openAuth(res.auth_url);
+    const authUrl = res[auth.urlField || "auth_url"];
+    this.openAuth(authUrl);
+    const hint = HINT_BUILDERS[ctx.platform]
+      ? HINT_BUILDERS[ctx.platform](res)
+      : (auth.hint || "");
     this.ctx.onStarted?.({
-      authUrl: res.auth_url,
-      manual: true,
-      kind: "autoclaw-intl",
+      authUrl,
+      manual: !!auth.manual,
       flowId: res.flow_id,
-      hint: `1. 已打开 ${res.vendor === "google" ? "Google" : "Zai"} 登录页（若被拦截，点击下方链接）。<br>`
-        + `2. 登录成功后浏览器会跳转到 <code>${esc(res.callback_uri)}?code=…&amp;state=…</code>。`
-        + "<b>本机部署</b>时本窗口会自动检测并保存；<b>服务器部署</b>时该地址落在你本机、"
-        + "页面打不开是正常的——把<b>浏览器地址栏里的完整链接</b>粘贴到下方输入框，"
-        + "点「提交回调完成添加」（也可点「从剪贴板粘贴」）。",
+      hint,
     });
-    this.poll(`/api/oauth/autoclaw-intl/poll?flow_id=${res.flow_id}`, 2000,
-              "autoclaw-intl");
+    this.poll(`${auth.poll}?flow_id=${res.flow_id}`, auth.interval || 3000);
   },
   poll(url, interval, kind) {
     // 串行轮询：上一次请求返回后才排下一次（不再用 setInterval）。
@@ -1550,6 +1465,16 @@ const AuthFlow = {
   },
 };
 
+/* 个别平台的动态授权文案（含上游响应数据；静态文案走 manifest 的 auth.hint） */
+const HINT_BUILDERS = {
+  "autoclaw-intl": (res) =>
+    `1. 已打开 ${res.vendor === "google" ? "Google" : "Zai"} 登录页（若被拦截，点击下方链接）。<br>`
+    + `2. 登录成功后浏览器会跳转到 <code>${esc(res.callback_uri)}?code=…&amp;state=…</code>。`
+    + "<b>本机部署</b>时本窗口会自动检测并保存；<b>服务器部署</b>时该地址落在你本机、"
+    + "页面打不开是正常的——把<b>浏览器地址栏里的完整链接</b>粘贴到下方输入框，"
+    + "点「提交回调完成添加」（也可点「从剪贴板粘贴」）。",
+};
+
 /* ---------- 手动凭证（自定义提供商 / 小浣熊 / AutoClaw） ---------- */
 function manualTip(platform) {
   if (isCustomPlatform(platform)) {
@@ -1557,20 +1482,12 @@ function manualTip(platform) {
       + "<code>{baseUrl}/models</code> 校验连通性。"
       + "<br>支持裸 Key、逐行 <code>apiKey=值</code>，或整段 JSON。";
   }
-  if (platform === "raccoon") {
-    return "也可以不网页登录、直接粘贴 <code>accessToken</code>（JWT）；"
-      + "有 <code>refreshToken</code> 时一并粘贴可自动续期。"
-      + "<br>支持裸 token、逐行 <code>键=值</code>，或整段 JSON。";
-  }
-  return "AutoClaw 国内版可以用上方手机验证码登录；也可以粘贴官方客户端登录态里的 "
-    + "<code>accessToken</code>（JWT）。有 <code>refreshToken</code> 与 <code>deviceId</code> "
-    + "时一并粘贴，可自动续期。<br>支持裸 token、逐行 <code>键=值</code>，或整段 JSON。";
+  return platformMeta(platform)?.paste?.tip || "粘贴该平台的登录凭证。";
 }
 
 function manualPlaceholder(platform) {
   if (isCustomPlatform(platform)) return "sk-...（API Key）或 apiKey=...";
-  if (platform === "raccoon") return "eyJhbGciOi...（accessToken）或 accessToken=... / refreshToken=...";
-  return "accessToken=...\nrefreshToken=...\ndeviceId=...";
+  return platformMeta(platform)?.paste?.placeholder || "accessToken=...";
 }
 
 /** 把粘贴文本解析成凭证对象：整段 JSON / 逐行 k=v / 裸 token。 */
@@ -1633,38 +1550,22 @@ function normalizeManualCreds(platform, src) {
 }
 
 /** 校验粘贴的是不是「回调链接」而不是授权页/登录页地址。返回错误文案，空串=通过。 */
+/** 校验粘贴的是不是「回调链接」而不是授权页/登录页地址。返回错误文案，空串=通过。
+
+    校验规则来自平台 manifest（auth.callbackPaste.validate：hosts/paths/schemes）。
+ */
 function validateCallbackUrl(platform, raw) {
+  const cp = platformMeta(platform)?.auth?.callbackPaste?.validate;
+  if (!cp) return "";
   let u;
   try { u = new URL(String(raw || "").trim()); } catch (e) {
     return "不是合法链接，请复制浏览器地址栏里的完整回调链接";
   }
-  const host = (u.hostname || "").toLowerCase();
-  const path = (u.pathname || "").replace(/\/$/, "");
-  if (platform === "autoclaw-intl") {
-    if (!["http:", "https:"].includes(u.protocol)
-        || !["127.0.0.1", "localhost", "::1"].includes(host)
-        || !["/auth/callback-google", "/auth/callback-zai"].includes(path)) {
-      return "这不是回调链接。请等浏览器跳转到 "
-        + "http://127.0.0.1:18080/auth/callback-google?code=…&state=… 后再复制；"
-        + "当前粘贴的看起来是 Google 登录/授权页地址";
-    }
-    return "";
-  }
-  if (platform === "raccoon") {
-    const custom = u.protocol === "office-raccoon:" && path === "/callback";
-    const loopback = ["http:", "https:"].includes(u.protocol)
-      && ["127.0.0.1", "localhost", "::1"].includes(host)
-      && path === "/auth/callback";
-    if (!custom && !loopback) {
-      return "这不是回调链接。请等浏览器跳转到 "
-        + "http://127.0.0.1:18080/auth/callback?code=…&state=… 后再复制";
-    }
-    return "";
-  }
-  if (platform === "trae") {
-    if (host !== "127.0.0.1" || path !== "/authorize") {
-      return "这不是 Trae 回调链接（应为 127.0.0.1:18080/authorize?…）";
-    }
+  const schemeOk = (cp.schemes || []).some((s) => String(raw || "").startsWith(s));
+  const hostOk = !(cp.hosts || []).length || cp.hosts.includes(u.hostname);
+  const pathOk = !(cp.paths || []).length || cp.paths.includes(u.pathname);
+  if (!((cp.schemes || []).length ? schemeOk : hostOk && pathOk)) {
+    return "不是该平台的回调链接，请复制浏览器地址栏里的完整回调链接";
   }
   return "";
 }
@@ -1771,18 +1672,17 @@ const AddModal = {
     const label = document.getElementById("add-oauth-label");
     if (!btn || !label) return;
     if (platform) this.syncNamePrefix(platform);
-    btn.classList.toggle("btn-workbuddy", !platform || platform === "workbuddy");
-    btn.classList.toggle("btn-workbuddy-intl", platform === "workbuddy-intl");
-    btn.classList.toggle("btn-trae", platform === "trae");
-    btn.classList.toggle("btn-qoder", platform === "qoder");
-    btn.classList.toggle("btn-zcode", platform === "zcode");
-    btn.classList.toggle("btn-raccoon", platform === "raccoon");
-    btn.classList.toggle("btn-autoclaw", platform === "autoclaw" || platform === "autoclaw-intl");
+    const auth = platformMeta(platform)?.auth;
+    const brand = platform === "autoclaw-intl" ? "btn-autoclaw" : `btn-${platform}`;
+    for (const cls of [...btn.classList]) {
+      if (cls.startsWith("btn-") && cls !== "btn-sm") btn.classList.remove(cls);
+    }
+    if (brand !== "btn-undefined" && platform) btn.classList.add(brand);
     label.textContent = `${platformLabel(platform)} 授权添加`;
 
-    // OAuth 按钮 / 粘贴兜底 / 国际版登录方式
-    const oauthCapable = ["workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-      "raccoon", "autoclaw-intl"].includes(platform);
+    // OAuth 按钮 / 粘贴兜底 / 国际版登录方式 —— 全部由 manifest 驱动
+    const oauthCapable = !!(auth && (auth.type === "device-poll"
+                                     || auth.type === "url-poll"));
     const manualOnly = MANUAL_PLATFORMS.includes(platform);
     const isCustom = isCustomPlatform(platform);
     btn.hidden = manualOnly || isCustom || !oauthCapable;
@@ -1793,7 +1693,7 @@ const AddModal = {
       pasteToggle.textContent = manualOnly ? "填写凭证" : "或粘贴凭证添加";
     }
     const vendorRow = document.getElementById("add-vendor-row");
-    if (vendorRow) vendorRow.hidden = platform !== "autoclaw-intl";
+    if (vendorRow) vendorRow.hidden = !auth?.vendor;
     const box = document.getElementById("add-manual");
     if (!box) return;
     box.hidden = true;
@@ -1884,7 +1784,7 @@ const AddModal = {
     this.popup = popup;
     // AutoClaw 国际版要过风控验证码，初始化较慢：先把进度展示出来，
     // 避免用户以为按钮没反应
-    const slow = platform === "autoclaw-intl";
+    const slow = !!platformMeta(platform)?.auth?.slowPrepare;
     if (slow) {
       this.showStep2("正在准备风控验证…", false);
       document.getElementById("oauth-link").parentElement.hidden = true;
@@ -2013,11 +1913,8 @@ const AddModal = {
     const btn = document.getElementById("oauth-manual-btn");
     btn.disabled = true;
     try {
-      const endpoint = platform === "raccoon"
-        ? "/api/oauth/raccoon/callback"
-        : platform === "autoclaw-intl"
-          ? "/api/oauth/autoclaw-intl/callback"
-          : "/api/oauth/trae/manual-callback";
+      const endpoint = platformMeta(platform)?.auth?.callbackPaste?.endpoint;
+      if (!endpoint) { this.failStatus("该平台不支持回调粘贴"); return; }
       const res = await api(endpoint, {
         method: "POST",
         body: { flow_id: this.flow.flow_id, url },
@@ -2138,23 +2035,13 @@ const ReauthModal = {
        ${a.uid ? `<span class="muted">${esc(a.uid)}</span>` : ""}`;
     const tip = document.getElementById("reauth-tip");
     const manualPlatform = MANUAL_PLATFORMS.includes(a.platform) || isCustomPlatform(a.platform);
+    const meta = platformMeta(a.platform);
+    const genericReauth = `将打开 ${esc(platformLabel(a.platform))} 授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。`;
     tip.innerHTML = manualPlatform
       ? (isCustomPlatform(a.platform)
         ? "请粘贴新的 API Key 覆盖该账号（保存时会先校验连通性），<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
-        : "AutoClaw 国内版没有 OAuth：请粘贴新的凭证覆盖该账号（也可用手机验证码登录后复制凭证），<b>不会新建账号</b>，原分组、备注名与启用状态均保留。")
-      : a.platform === "raccoon"
-      ? "将打开小浣熊网页登录，登录后把浏览器地址栏里的 <code>office-raccoon://…</code> 完整链接粘贴回来，完成后覆盖该账号，<b>不会新建账号</b>。"
-      : a.platform === "autoclaw-intl"
-      ? "将打开 AutoClaw 国际版网页登录（Zai / Google），登录后把浏览器地址栏里的 <code>http://localhost…/auth/callback-…</code> 完整链接粘贴回来，完成后覆盖该账号。"
-      : a.platform === "trae"
-      ? "将打开 Trae 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
-      : a.platform === "qoder"
-      ? "将打开 Qoder 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
-      : a.platform === "zcode"
-      ? "将打开 ZCode 授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。授权同时会重新兑换 API Key。"
-      : a.platform === "workbuddy-intl"
-      ? "将打开 <b>workbuddy.ai</b> 国际版授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。<br>注意：国际版与国内版账号不通用，请勿在此页登录国内版账号。"
-      : "将打开腾讯授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。";
+        : "该平台没有 OAuth：请粘贴新的凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。")
+      : (meta?.auth?.reauthHint || genericReauth);
     tip.hidden = false;
     document.getElementById("reauth-link-row").hidden = true;
     document.getElementById("reauth-manual").hidden = true;
@@ -2170,7 +2057,7 @@ const ReauthModal = {
       }
     }
     const vendorSel = document.getElementById("reauth-autoclaw-vendor");
-    if (vendorSel) vendorSel.hidden = a.platform !== "autoclaw-intl";
+    if (vendorSel) vendorSel.hidden = !platformMeta(a.platform)?.auth?.vendor;
     const status = document.getElementById("reauth-status");
     status.hidden = true;
     status.className = "oauth-status";
@@ -2200,7 +2087,7 @@ const ReauthModal = {
       document.getElementById("reauth-cred-input")?.focus();
       return;
     }
-    const slow = a.platform === "autoclaw-intl";
+    const slow = !!platformMeta(a.platform)?.auth?.slowPrepare;
     const popup = openPlaceholderWindow();
     this.popup = popup;
     if (slow) {
@@ -3303,55 +3190,57 @@ const Quota = {
     const warn = [];
     if (s.expired_count) warn.push(`${s.expired_count} 个账号登录失效`);
     if (s.unlimited_count) warn.push(`${s.unlimited_count} 个企业账号不限量`);
+    /* 水印字形（stat-*）优先：它带平台配色（.stat-<key> .stat-bg 上色），
+       logo 图只给没有字形的项目（raccoon/autoclaw/qoder——CSS 对它们的
+       .stat-logo 有尺寸约束）。两者都用会把 trae/zcode 的无约束 svg 撑爆卡片。 */
+    const iconBg = (key) => PLATFORM_GLYPH[key]
+      ? svgIcon(PLATFORM_GLYPH[key])
+      : PLATFORM_LOGO[key]
+        ? `<img src="${PLATFORM_LOGO[key]}" alt="">`
+        : svgIcon("stat-points");
+    const iconLabel = (key) => PLATFORM_GLYPH[key]
+      ? svgIcon(PLATFORM_GLYPH[key])
+      : PLATFORM_LOGO[key]
+        ? `<img class="stat-logo" src="${PLATFORM_LOGO[key]}" alt="">`
+        : svgIcon("coins");
+    // 固定平台卡片按 manifest 顺序渲染；autoclaw-intl 并入 autoclaw（quotaMergeWith）
+    const fixedCards = [];
+    for (const p of PLATFORM_META_LIST) {
+      if (isCustomPlatform(p.key) || !p.hasCheckin) continue;
+      if (p.extra?.quotaMergeWith) continue;
+      let value = Number(s.by_platform?.[p.key] ?? 0) || 0;
+      for (const merged of PLATFORM_META_LIST
+          .filter((x) => x.extra?.quotaMergeWith === p.key)) {
+        value += Number(s.by_platform?.[merged.key] ?? 0) || 0;
+      }
+      let sub = "";
+      if (p.extra?.quotaSplit && (s.general || s.work)) {
+        sub = `<div class="quota-stat-sub">通用 ${fmtCredits(s.general)} · Work ${fmtCredits(s.work)}</div>`;
+      }
+      if (p.extra?.quotaTokenSub && s.zcode_tokens !== undefined) {
+        sub = `<div class="quota-stat-sub" title="${esc(ZCODE_UNIT_HINT)}">token：${fmtCredits(s.zcode_tokens)}</div>`;
+      }
+      fixedCards.push(`
+      <div class="quota-stat stat-${p.key}">
+        <div class="stat-bg">${iconBg(p.key)}</div>
+        <div class="quota-stat-label">${iconLabel(p.key)} ${esc(p.label)}</div>
+        <div class="quota-stat-value">${fmtCredits(value)}</div>
+        ${sub}
+      </div>`);
+    }
     el.innerHTML = `
       <div class="quota-stat stat-total">
         <div class="stat-bg">${svgIcon("stat-points")}</div>
         <div class="quota-stat-label">${svgIcon("coins")} 可用总积分</div>
         <div class="quota-stat-value">${fmtCredits(s.total)}</div>
       </div>
-      <div class="quota-stat stat-workbuddy">
-        <div class="stat-bg">${svgIcon("stat-workbuddy")}</div>
-        <div class="quota-stat-label">${svgIcon("stat-workbuddy")} WorkBuddy</div>
-        <div class="quota-stat-value">${fmtCredits(s.workbuddy)}</div>
-      </div>
-      <div class="quota-stat stat-workbuddy-intl">
-        <div class="stat-bg">${svgIcon("stat-workbuddy")}</div>
-        <div class="quota-stat-label">${svgIcon("stat-workbuddy")} WorkBuddy 国际版</div>
-        <div class="quota-stat-value">${fmtCredits(s.workbuddy_intl)}</div>
-      </div>
-      <div class="quota-stat stat-trae">
-        <div class="stat-bg">${svgIcon("stat-trae")}</div>
-        <div class="quota-stat-label">${svgIcon("stat-trae")} Trae</div>
-        <div class="quota-stat-value">${fmtCredits(s.trae)}</div>
-        ${traeSplit}
-      </div>
-      <div class="quota-stat stat-qoder">
-        <div class="stat-bg"><img src="${STAT_LOGO.qoder}" alt=""></div>
-        <div class="quota-stat-label"><img class="stat-logo" src="${STAT_LOGO.qoder}" alt=""> Qoder</div>
-        <div class="quota-stat-value">${fmtCredits(s.qoder)}</div>
-      </div>
-      <div class="quota-stat stat-zcode">
-        <div class="stat-bg">${svgIcon("stat-zcode")}</div>
-        <div class="quota-stat-label">${svgIcon("stat-zcode")} ZCode</div>
-        <div class="quota-stat-value" title="${esc(ZCODE_UNIT_HINT)}">${fmtCredits(s.zcode)}</div>
-        <div class="quota-stat-sub" title="${esc(ZCODE_UNIT_HINT)}">token：${fmtCredits(s.zcode_tokens)}</div>
-      </div>
+      ${fixedCards.join("")}
       ${(Object.entries(s.custom || {})).map(([pid, c]) => `
       <div class="quota-stat stat-custom">
         <div class="stat-bg"><img src="/api/providers/${encodeURIComponent(pid)}/icon" alt="" onerror="this.style.display='none'"></div>
         <div class="quota-stat-label"><img class="stat-logo" src="/api/providers/${encodeURIComponent(pid)}/icon" alt="" onerror="this.style.display='none'"> ${esc(c.label || pid)}</div>
         <div class="quota-stat-value">${fmtCredits(c.credits)}</div>
       </div>`).join("")}
-      <div class="quota-stat stat-raccoon">
-        <div class="stat-bg"><img src="${PLATFORM_LOGO.raccoon}" alt=""></div>
-        <div class="quota-stat-label"><img class="stat-logo" src="${PLATFORM_LOGO.raccoon}" alt=""> 商汤小浣熊</div>
-        <div class="quota-stat-value">${fmtCredits(s.raccoon)}</div>
-      </div>
-      <div class="quota-stat stat-autoclaw">
-        <div class="stat-bg"><img src="${PLATFORM_LOGO.autoclaw}" alt=""></div>
-        <div class="quota-stat-label"><img class="stat-logo" src="${PLATFORM_LOGO.autoclaw}" alt=""> AutoClaw</div>
-        <div class="quota-stat-value">${fmtCredits((Number(s.autoclaw) || 0) + (Number(s.autoclaw_intl) || 0))}</div>
-      </div>
       <div class="quota-stat stat-expire">
         <div class="stat-bg">${svgIcon("stat-expire")}</div>
         <div class="quota-stat-label">${svgIcon("stat-expire")} 最近到期</div>
@@ -3849,7 +3738,8 @@ const Dashboard = {
   },
 };
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
+  await ensurePlatformMeta();
   // 「?」气泡与额度条共用同一套 tooltip：全站初始化一次，
   // 否则聚合路由页的说明图标点了没反应。
   CreditTooltip.init();

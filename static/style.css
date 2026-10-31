@@ -633,9 +633,8 @@ img.platform-icon { display: block; object-fit: cover; }
 .stat-trae .stat-bg { color: var(--trae-fg); }  /* Trae 图标原色（品牌绿） */
 .stat-trae .quota-stat-label .icon { color: var(--trae-fg); }  /* Trae 实心 logo 用品牌绿，避免默认主题蓝走样 */
 /* Qoder 统计块右侧水印也用浅色 logo 文件（与标题同款字形），不用内联紫色字形 */
-.stat-qoder .quota-stat-label img.stat-logo { display: block; width: 14px; height: 14px; flex-shrink: 0; }
-.stat-raccoon .quota-stat-label img.stat-logo,
-.stat-autoclaw .quota-stat-label img.stat-logo { display: block; width: 14px; height: 14px; flex-shrink: 0; }
+/* 标签行小图标统一约束（原仅 qoder/raccoon/autoclaw 有，custom favicon 也要） */
+.quota-stat-label img.stat-logo { display: block; width: 14px; height: 14px; flex-shrink: 0; border-radius: 3px; }
 .stat-zcode .stat-bg { color: var(--zcode-fg); }
 .stat-expire .stat-bg { color: var(--primary); }  /* 最近到期：沿用默认主题蓝 */
 .quota-stat-label { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
