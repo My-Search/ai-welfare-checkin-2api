@@ -25,7 +25,7 @@ from datetime import date, datetime, timedelta
 
 from .. import config, db
 from ..clients import credit_parse
-from ..clients.base import credential_fingerprint, refresh_lock
+from ..platforms.base import credential_fingerprint, refresh_lock
 from . import checkin_service
 from .proxy import pool
 

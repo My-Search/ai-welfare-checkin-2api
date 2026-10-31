@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 
 from .. import db
 from ..core.auth import require_user
+from .. import platforms as platform_registry
 from ..services import providers
 from ..services.proxy import (catalog, flow as flow_bus, member_stats, pool,
                               routing, service)
@@ -58,7 +59,7 @@ def _validate_name(name: str, user_id: str, exclude_id: str = "") -> str:
     if "/" in name or any(c.isspace() for c in name):
         raise HTTPException(400, "入口模型名不能包含 / 或空白字符"
                                  "（含 / 会被当作平台前缀直连）")
-    if name.lower() in catalog.PLATFORM_ALIASES:
+    if platform_registry.resolve_alias(name) is not None:
         # 平台别名本身不带 / 也能直连（走默认平台逻辑），与入口模型同名会让
         # 「这次到底走入口模型还是平台」变得不可预测，直接禁掉。
         raise HTTPException(400, f"入口模型名不能与平台前缀同名：{name}")
@@ -97,9 +98,9 @@ def _parse_platform_model(raw: str, user_id: str = "") -> tuple[str, str]:
     prefix, sep, rest = text.partition("/")
     if not sep or not rest.strip():
         raise HTTPException(400, "成员格式应为 平台/模型，例如 workbuddy/glm-5.2")
-    platform = catalog.PLATFORM_ALIASES.get(prefix.strip().lower())
+    mapped = platform_registry.resolve_alias(prefix)
+    platform = mapped.key if mapped else None
     if not platform and user_id:
-        from ..services import providers
         provider = providers.resolve_slug(user_id, prefix)
         if provider:
             platform = provider["platform"]

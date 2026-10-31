@@ -8,10 +8,10 @@ import json
 import threading
 import time
 
-from .. import config, db
+from .. import config, db, platforms as platform_registry
 from ..clients import credit_parse
 from .checkin_service import make_client
-from ..clients.base import PlatformError, credential_fingerprint
+from ..platforms.base import PlatformError, credential_fingerprint
 
 # 账号刷新进度：account_id -> {"refreshing": bool, "ts": float}
 _states: dict[str, dict] = {}
@@ -364,17 +364,23 @@ def summary(user_id: str) -> dict:
     for pid, entry in custom.items():
         entry["label"] = label_of(user_id, f"custom:{pid}")
         entry["credits"] = round(entry["credits"], 2)
+    # 按注册表序输出分平台额度（前端额度卡按 /api/platforms/meta 渲染）；
+    # 旧顶层键保留一个版本周期，前端切换到 by_platform 后删除。
+    by_platform_out = {p.key: round(by_platform.get(p.key, 0.0), 2)
+                       for p in platform_registry.all_platforms()}
     return {
         "total": round(total, 2),
-        "workbuddy": round(by_platform.get("workbuddy", 0.0), 2),
-        "workbuddy_intl": round(by_platform.get("workbuddy-intl", 0.0), 2),
-        "trae": round(by_platform.get("trae", 0.0), 2),
-        "qoder": round(by_platform.get("qoder", 0.0), 2),
-        "zcode": round(by_platform.get("zcode", 0.0), 2),        # 已折算积分
+        "by_platform": by_platform_out,
+        # —— 旧顶层键（遗留兼容）——
+        "workbuddy": by_platform_out.get("workbuddy", 0.0),
+        "workbuddy_intl": by_platform_out.get("workbuddy-intl", 0.0),
+        "trae": by_platform_out.get("trae", 0.0),
+        "qoder": by_platform_out.get("qoder", 0.0),
+        "zcode": by_platform_out.get("zcode", 0.0),              # 已折算积分
         "zcode_tokens": round(zcode_tokens, 2),                    # 原始 token（副显）
-        "raccoon": round(by_platform.get("raccoon", 0.0), 2),
-        "autoclaw": round(by_platform.get("autoclaw", 0.0), 2),
-        "autoclaw_intl": round(by_platform.get("autoclaw-intl", 0.0), 2),
+        "raccoon": by_platform_out.get("raccoon", 0.0),
+        "autoclaw": by_platform_out.get("autoclaw", 0.0),
+        "autoclaw_intl": by_platform_out.get("autoclaw-intl", 0.0),
         "custom": custom,
         "general": round(general, 2),
         "work": round(work, 2),

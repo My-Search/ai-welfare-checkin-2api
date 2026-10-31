@@ -18,7 +18,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .. import config, db
-from ..clients.base import http_request, user_id_from_jwt
+from ..platforms.base import http_request, user_id_from_jwt
 
 TRAE_AUTH_BASE = "https://api.trae.com.cn"
 TRAE_CLIENT_ID = "en1oxy7wnw8j9n"

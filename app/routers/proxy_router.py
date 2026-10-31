@@ -12,6 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db
+from .. import platforms as platform_registry
 from ..services.proxy import catalog, routing, service as proxy_service
 
 router = APIRouter(prefix="/v1")
@@ -72,7 +73,7 @@ async def list_models(key=Depends(require_api_key)):
 
 
 def _model_list(uid: str) -> list[dict]:
-    for platform in catalog.DYNAMIC_PLATFORMS:
+    for platform in platform_registry.keys():
         catalog.dynamic_models(uid, platform)
     models = catalog.openai_model_list(uid)
     # 入口模型也要出现在 /v1/models 里，否则客户端下拉里看不到聚合路由

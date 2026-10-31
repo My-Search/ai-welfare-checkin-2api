@@ -3,16 +3,9 @@ import json
 import threading
 import time
 
-from .. import db
-from ..clients.autoclaw import AutoClawClient, AutoClawIntlClient
-from ..clients.base import BaseClient
+from .. import db, platforms
+from ..platforms.base import BaseClient
 from ..clients.custom_provider import CustomProviderClient
-from ..clients.qoder_client import QoderClient
-from ..clients.raccoon import RaccoonClient
-from ..clients.trae import TraeClient
-from ..clients.workbuddy import WorkBuddyClient
-from ..clients.workbuddy_intl import WorkBuddyIntlClient
-from ..clients.zcode_client import ZCodeClient
 
 # 同一时间只允许一个签到任务在跑（避免定时任务与手动触发叠加）。
 # 全局锁：所有用户共用，跨用户串行以降低平台风控风险。
@@ -22,10 +15,12 @@ _lock = threading.Lock()
 _account_states: dict[str, dict] = {}
 _state_lock = threading.Lock()
 
-CLIENTS = {"workbuddy": WorkBuddyClient, "workbuddy-intl": WorkBuddyIntlClient,
-           "trae": TraeClient, "qoder": QoderClient, "zcode": ZCodeClient,
-           "raccoon": RaccoonClient,
-           "autoclaw": AutoClawClient, "autoclaw-intl": AutoClawIntlClient}
+def _client_class(platform: str):
+    """平台 → 客户端类（唯一来源：平台注册表）。"""
+    p = platforms.get(platform)
+    if p is None or p.spec.virtual:
+        raise KeyError(platform)
+    return p.client_cls
 
 
 def account_checking(account_id: str) -> bool:
@@ -75,7 +70,7 @@ def make_client(account: dict) -> BaseClient:
         # 自定义提供商：API Key 不过期，统一客户端（模型清单/one-api 余额查询）
         client = CustomProviderClient(json.loads(account["credentials"]), on_change)
     else:
-        client = CLIENTS[platform](json.loads(account["credentials"]), on_change)
+        client = _client_class(platform)(json.loads(account["credentials"]), on_change)
     client.account_id = aid
     client.reload = reload
     return client

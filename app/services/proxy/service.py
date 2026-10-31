@@ -22,12 +22,11 @@ import time
 
 from fastapi.concurrency import run_in_threadpool
 
-from ... import config, db
+from ... import config, db, platforms
 from ..checkin_service import make_client
-from ...clients.base import PlatformError
-from . import (catalog, codebuddy, flow as flow_bus, member_stats,
-               openai_compat, pool, qoder_chat, routing, trae_solo, trae_work,
-               zcode_chat, zen_chat)
+from ...platforms.base import PlatformError
+from . import (catalog, flow as flow_bus, member_stats, openai_compat, pool,
+               routing)
 
 # 单个成员的最大尝试次数（同一成员的多个账号轮转）
 MAX_ATTEMPTS = 6
@@ -43,25 +42,24 @@ class ProxyError(Exception):
         super().__init__(message)
 
 
-MODULES = {"workbuddy": codebuddy, "workbuddy-intl": codebuddy,
-           "trae": trae_solo,
-           "qoder": qoder_chat, "zcode": zcode_chat, "opencode-zen": zen_chat,
-           "raccoon": openai_compat,
-           "autoclaw": openai_compat, "autoclaw-intl": openai_compat}
-
-
 def _module_for(account: dict):
-    """按平台 + 通道选上游模块；trae 的 work 通道走 trae_work。
+    """按平台 + 通道选上游模块（唯一来源：平台注册表）。
 
-    自定义提供商（``custom:<providerId>``）上游本身就是 OpenAI 兼容协议，
-    与 raccoon/autoclaw 共用 openai_compat 透传编排。
+    - trae 的 work 通道走 trae_work（spec.channels 含 work 时启用该覆盖）；
+    - 自定义提供商（``custom:<providerId>``）上游本身就是 OpenAI 兼容协议，
+      与 raccoon/autoclaw 共用 openai_compat 透传编排。
     """
     platform = account.get("platform") or ""
-    if platform == "trae" and account.get("_channel") == pool.CH_WORK:
-        return trae_work
     if platform.startswith("custom:"):
         return openai_compat
-    return MODULES[platform]
+    p = platforms.get(platform)
+    if p is None:
+        raise ProxyError(f"不支持的平台：{platform}", status=400, code="invalid_request")
+    if p.spec.channels and "work" in p.spec.channels \
+            and account.get("_channel") == pool.CH_WORK:
+        from ..platforms.trae import proxy_work
+        return proxy_work
+    return p.proxy
 
 
 def _channel_of(account: dict) -> str:
@@ -141,8 +139,9 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         account["_cred"] = client.cred
 
     try:
-        # 仅 trae_solo 接受 model_meta（MAX 模式参数依赖它）；其余模块签名不变
-        extra = {"model_meta": model_meta} if module is trae_solo else {}
+        # 仅 Trae SOLO 通道接受 model_meta（MAX 模式参数依赖它）；其余模块签名不变
+        _trae = platforms.get("trae")
+        extra = {"model_meta": model_meta} if _trae and module is _trae.proxy else {}
         started = time.monotonic()
 
         def elapsed_ms() -> float:
@@ -170,7 +169,7 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         return {"ok": False, "kind": pool.ERR_SERVER, "error": "上游返回空响应",
                 "status": 502, "elapsed_ms": elapsed_ms()}
     except module.UpstreamError as e:
-        kind = pool.classify(e.status, e.body)
+        kind = pool.classify(e.status, e.body, platform=platform)
         if account.get("_captcha_challenge") and kind == pool.ERR_SESSION_DEAD:
             # ZCode Plan 通道的 403 多为验证码挑战（无痕验证过期），不是凭证
             # 失效：硬禁用会让账号永久退出调度。按限流短冷却，等前端重新过码。

@@ -8,41 +8,33 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 
 from .. import db
-from ..clients.base import PlatformError
-from ..clients import jwt_util
-from ..clients.raccoon import user_id_of_token as raccoon_uid
-from ..clients.trae_device import device_id_of, mask_device_id, reset_trae_device
+from .. import platforms as platform_registry
+from ..platforms.base import PlatformError
+from ..platforms.trae.device import device_id_of, mask_device_id, reset_trae_device
 from ..core.auth import require_user
 from ..services import checkin_service, providers, quota_service
 from ..services.proxy import pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-             "raccoon", "autoclaw", "autoclaw-intl")
-
 # 历史脏数据里 uid 列被写成平台名本身（当年没有真实用户 ID），这类值不参与去重判定
-PLACEHOLDER_UIDS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-                    "raccoon", "autoclaw", "autoclaw-intl")
+PLACEHOLDER_UIDS = frozenset({
+    "workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
+    "raccoon", "autoclaw", "autoclaw-intl",
+})
 
 # 凭证中一定属于「本次授权结果」的字段：重新授权时整体替换这些键，
 # 其余历史字段（如企业 ID、设备指纹等）保留，避免授权后丢信息。
 AUTH_CREDENTIAL_KEYS = ("accessToken", "refreshToken", "expiresAt", "domain",
                         "uid", "name", "email")
 
-# 各平台的主鉴权字段（校验凭证是否可用）：多数为 accessToken，Qoder 为 deviceToken，
-# 自定义提供商（custom:<id>）用 apiKey。
-_TOKEN_FIELD = {"workbuddy": "accessToken", "workbuddy-intl": "accessToken",
-                "trae": "accessToken",
-                "qoder": "deviceToken", "zcode": "zcodejwttoken",
-                "raccoon": "accessToken",
-                "autoclaw": "accessToken", "autoclaw-intl": "accessToken"}
-
 
 def _token_field(platform: str) -> str:
+    """平台主鉴权字段（唯一来源：平台注册表；custom:<id> 用 apiKey）。"""
     if providers.is_custom(platform):
         return "apiKey"
-    return _TOKEN_FIELD.get(platform, "accessToken")
+    p = platform_registry.get(platform)
+    return p.token_field if p else "accessToken"
 
 
 def _has_primary_token(platform: str, credentials: dict) -> bool:
@@ -50,16 +42,12 @@ def _has_primary_token(platform: str, credentials: dict) -> bool:
 
 
 def _uid_from_credentials(platform: str, credentials: dict) -> str:
-    """凭证里没有显式 uid 时，从小浣熊 / AutoClaw 的 JWT 中提取。"""
-    token = str((credentials or {}).get("accessToken") or "").strip()
-    if not token:
+    """凭证里没有显式 uid 时，按平台注册的提取器从小浣熊 / AutoClaw 的 JWT 中取。"""
+    p = platform_registry.get(platform)
+    extractor = p.uid_extractor if p else None
+    if extractor is None:
         return ""
-    if platform == "raccoon":
-        return raccoon_uid(token)
-    if platform in ("autoclaw", "autoclaw-intl"):
-        claims = jwt_util.decode_claims(token) or {}
-        return str(claims.get("user_id") or claims.get("userId") or "").strip()
-    return ""
+    return str(extractor(credentials) or "")
 
 
 def _pick_uid(credentials: dict, uid: str = "", platform: str = "") -> str:
@@ -84,7 +72,7 @@ def _conflict_with_other_account(platform: str, uid: str, self_id: str,
 async def create_account(body: dict, user=Depends(require_user)):
     uid = user["id"]
     platform = body.get("platform")
-    if platform not in PLATFORMS:
+    if platform_registry.get(platform) is None:
         # 自定义提供商平台（custom:<id>）：须归属当前用户
         if not providers.owns_platform(uid, platform):
             raise HTTPException(400, f"不支持的平台: {platform}")

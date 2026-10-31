@@ -39,6 +39,11 @@ ZCode（zcode.z.ai / z.ai 国际站）、
   客户端用 `<路由前缀>/<模型>` 调用（前缀自动生成可改）；模型清单动态拉 `GET {base}/models`，
   失败回退手填静态表；额度自动尝试 one-api 风格余额接口（`/dashboard/billing/subscription` +
   `/usage`），不支持则显示 —；无签到/续期概念，调度自动跳过。可加入聚合路由作成员
+- **平台插件化**：每个支持的平台是 `app/platforms/<key>/` 一个包——`spec.py` 声明
+  标签/路由别名/鉴权流（device-poll/url-poll/sms/paste）/凭证字段/静态模型表，
+  代码钩子（client/oauth/反代适配/额度解析）同包放置；经唯一注册表加载，
+  `GET /api/platforms/meta` 下发渲染契约，前端零平台硬编码。新增平台 = 写一个
+  目录 + 注册，不再改散落各处的清单（详见 README「平台接入」）
 - **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode / 商汤小浣熊 / AutoClaw 国内版 / AutoClaw 国际版 + 各用户的自定义提供商）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除。**停用只表示不参与 API 反代**：
@@ -130,7 +135,13 @@ web-checkin/
 │   ├── update.sql             # 数据库结构变更账本（-- VERSION:x.y.z 分块，改表只加块）
 │   ├── main.py                # FastAPI 装配
 │   ├── core/                  # 密码哈希/会话/SECRET_KEY
-│   ├── clients/               # WorkBuddy(国内/国际)/Trae/Qoder/ZCode/小浣熊/AutoClaw/自定义提供商 客户端
+│   ├── platforms/              # ★ 平台插件包：加平台 = 写一个目录（spec.py 清单 + client/oauth/proxy/credit 钩子）
+│   ├── _registry.py        # PlatformSpec 契约 + 加载器（启动自检别名冲突/钩子可导入）
+│   ├── base.py             # BaseClient/http_request 共享基建
+│   ├── workbuddy/          # 每平台一目录：spec.py（label/别名/鉴权流/静态模型表）+ client.py + oauth.py + proxy.py
+│   ├── ...                 # workbuddy_intl/ trae/ qoder/ zcode/ raccoon/ autoclaw/ autoclaw_intl/ zen/
+│   └── oauth_common.py     # OAuth 流程共享骨架（flow 抢占/重授权解析）
+├── clients/               # 跨平台共享：credit_parse（额度解析基建）/ custom_provider / jwt_util
 │   │   ├── credit_parse.py    # 额度响应解析（全部平台统一结构）
 │   │   ├── workbuddy_intl.py  # WorkBuddy 国际版（workbuddy.ai）协议：授权/刷新/额度/模型/每日活跃
 │   │   ├── wb_webagent.py     # 国际版每日活跃的网页会话驱动（ACP over streamable HTTP）
@@ -140,7 +151,7 @@ web-checkin/
 │   │   ├── autoclaw.py        # AutoClaw 国内版/国际版：客户端指纹签名、签到、钱包、续期
 │   │   ├── qoder/             # Qoder cosy 签名协议（cosy/transport/fingerprint/oauth/region + baseprompt.json）
 │   │   └── zcode/             # ZCode 协议（constants/fingerprint/identity/oauth/billing + zcode_system.json）
-│   ├── routers/               # auth/tree/accounts/providers/oauth/qoder_oauth/zcode/checkin/quota/apikey/proxy 路由
+│   ├── routers/               # auth/tree/accounts/providers/platforms(meta)/checkin/quota/apikey/proxy 路由（平台 OAuth 路由已迁入 platforms/<key>/）
 │   └── services/
 │       ├── checkin_service.py # 签到执行
 │       ├── quota_service.py   # 额度刷新与汇总

@@ -96,7 +96,7 @@ async def check_key(pid: str, body: dict, user=Depends(require_user)):
     if not api_key:
         raise HTTPException(400, "缺少 API Key")
     from fastapi.concurrency import run_in_threadpool
-    from ..clients.base import PlatformError
+    from ..platforms.base import PlatformError
     from ..clients.custom_provider import CustomProviderClient
 
     client = CustomProviderClient({"apiKey": api_key,

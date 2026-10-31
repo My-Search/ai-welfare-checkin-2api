@@ -9,10 +9,10 @@ from fastapi.templating import Jinja2Templates
 from . import config, db
 from .core import auth
 from .core.security import hash_password
+from . import platforms as platform_registry
 from .routers import (accounts_router, apikey_router, auth_router, backup_router,
-                      checkin_router, entry_router, oauth_router, proxy_router,
-                      providers_router, qoder_oauth_router, quota_router,
-                      tree_router, zcode_router)
+                      checkin_router, entry_router, platforms_router, proxy_router,
+                      providers_router, quota_router, tree_router)
 from .routers.trae_callback_server import ensure_callback_server
 from .services import quota_service
 from .services.scheduler import start_scheduler
@@ -29,9 +29,12 @@ app.include_router(auth_router.router)
 app.include_router(accounts_router.router)
 app.include_router(providers_router.router)
 app.include_router(tree_router.router)
-app.include_router(oauth_router.router)
-app.include_router(qoder_oauth_router.router)
-app.include_router(zcode_router.router)
+app.include_router(platforms_router.router)
+# 平台自有路由（OAuth / 领取 / 验证码等）经注册表统一装配：
+# 加平台 = 写 app/platforms/<key>/ 包并在 spec.routers 声明，本文件不再逐个改
+for _p in platform_registry.all_platforms():
+    for _mod in _p.spec.routers:
+        app.include_router(_p.resolve(f"{_mod}:router"))
 app.include_router(checkin_router.router)
 app.include_router(quota_router.router)
 app.include_router(backup_router.router)
@@ -148,6 +151,9 @@ def apply_password_reset_request() -> None:
 @app.on_event("startup")
 async def on_startup():
     db.init_db()
+    problems = platform_registry.validate()
+    if problems:
+        raise RuntimeError("平台注册表自检失败: " + "; ".join(problems))
     db.purge_expired_sessions()
     apply_password_reset_request()
     ensure_callback_server()   # Trae OAuth 本地回调（127.0.0.1:18080）

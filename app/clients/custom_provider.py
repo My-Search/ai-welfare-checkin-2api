@@ -16,7 +16,7 @@ baseUrl 约定：填到域名或 ``/v1`` 一级均可，``normalize_base_url`` �
 import json
 from datetime import datetime, timedelta, timezone
 
-from .base import BaseClient, PlatformError, http_request
+from ..platforms.base import BaseClient, PlatformError, http_request
 
 DEFAULT_TIMEOUT = 20
 

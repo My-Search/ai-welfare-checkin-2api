@@ -28,25 +28,22 @@ K_COOLDOWN_CLEAR_MODES = "cooldown_clear_modes"   # {平台: off|any|balance}
 K_COOLDOWN_CLEAR_LEGACY = "cooldown_clear_platforms"
 K_ZCODE_ZERO_TOKENS = "zcode_zero_tokens"
 
-# 可配「该平台账号全部冷却时自动解冷却」的平台 = **有真实账号的固定平台**。
-# OpenCode Zen 刻意不在内：它没有账号（虚拟单通道），其冷却本就保守，
-# 自动清除会持续空打上游免费层，与那段特判的设计意图相悖。
-# 自定义提供商（custom:<id>）也不在选项里：每个提供商账号数通常很少，
-# 保持默认 off 的保守行为。
-# 标签在此本地定义而非复用 catalog.PLATFORM_LABELS——catalog 反向 import 本模块，
-# 引它会成环；两处都是平台展示名，增删平台时一并改。
-COOLDOWN_CLEAR_CHOICES = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-                          "raccoon", "autoclaw", "autoclaw-intl")
-COOLDOWN_CLEAR_LABELS = {
-    "workbuddy": "WorkBuddy",
-    "workbuddy-intl": "WorkBuddy 国际版",
-    "trae": "Trae",
-    "qoder": "Qoder",
-    "zcode": "ZCode",
-    "raccoon": "商汤小浣熊",
-    "autoclaw": "AutoClaw 国内版",
-    "autoclaw-intl": "AutoClaw 国际版",
-}
+def _cooldown_clear_choices() -> tuple[str, ...]:
+    """可配「全冷却自动消除」的平台 = 有真实账号且未关闭该能力的固定平台。
+
+    唯一来源：平台注册表（``supports_cooldown_clear``）。OpenCode Zen（虚拟
+    无账号）与自定义提供商（custom:<id>，每家账号数通常很少）不在选项里。
+    """
+    from . import platforms
+    return tuple(p.key for p in platforms.all_platforms()
+                 if p.spec.supports_cooldown_clear and not p.spec.virtual)
+
+
+def cooldown_clear_label(platform: str) -> str:
+    """平台展示名（唯一来源：注册表；custom:<id> 由 providers 解析）。"""
+    from . import platforms
+    p = platforms.get(platform)
+    return p.label if p else platform
 
 # 冷却消除的三态模式（每个平台独立选择，默认 off）
 COOLDOWN_MODE_OFF = "off"           # 关闭：保持既有行为，不动冷却
@@ -169,7 +166,7 @@ def cooldown_clear_modes() -> dict[str, str]:
     out: dict[str, str] = {}
     for p, mode in data.items():
         p = str(p).strip()
-        if p in COOLDOWN_CLEAR_CHOICES and mode in COOLDOWN_MODES:
+        if p in _cooldown_clear_choices() and mode in COOLDOWN_MODES:
             out[p] = mode
     return out
 
@@ -193,10 +190,10 @@ def cooldown_clear_snapshot() -> dict:
     modes = cooldown_clear_modes()
     return {
         "modes": {p: modes.get(p, COOLDOWN_MODE_OFF)
-                  for p in COOLDOWN_CLEAR_CHOICES},
+                  for p in _cooldown_clear_choices()},
         "mode_labels": COOLDOWN_MODE_LABELS,
-        "choices": [{"id": p, "label": COOLDOWN_CLEAR_LABELS[p]}
-                    for p in COOLDOWN_CLEAR_CHOICES],
+        "choices": [{"id": p, "label": cooldown_clear_label(p)}
+                    for p in _cooldown_clear_choices()],
     }
 
 
@@ -214,7 +211,7 @@ def save_cooldown_clear(modes) -> None:
     for p, mode in modes.items():
         p = str(p).strip()
         mode = str(mode).strip()
-        if p in COOLDOWN_CLEAR_CHOICES and mode in COOLDOWN_MODES:
+        if p in _cooldown_clear_choices() and mode in COOLDOWN_MODES:
             clean[p] = mode
     _store(K_COOLDOWN_CLEAR_MODES, json.dumps(clean, ensure_ascii=False,
                                                sort_keys=True))

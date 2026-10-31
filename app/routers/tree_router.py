@@ -17,24 +17,16 @@
 """
 from fastapi import APIRouter, Depends, HTTPException
 
-from .. import db
-from ..clients.trae_device import device_id_of, mask_device_id
+from .. import db, platforms as platform_registry
 from ..core.auth import require_user
 from ..services import providers, quota_service
 from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
 
-PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-             "raccoon", "autoclaw", "autoclaw-intl")
-
-# 凭证形态相近的平台：展示 accessToken 掩码即可
-_TOKEN_MASK_PLATFORMS = ("raccoon", "autoclaw", "autoclaw-intl")
-
-
 def _user_platforms(user_id: str) -> tuple[str, ...]:
     """固定平台 + 该用户的自定义提供商平台（树根与平台校验的唯一来源）。"""
-    return PLATFORMS + tuple(providers.user_platform_ids(user_id))
+    return tuple(platform_registry.keys()) + tuple(providers.user_platform_ids(user_id))
 
 
 def _assert_platform(user_id: str, platform: str) -> None:
@@ -45,7 +37,7 @@ def _assert_platform(user_id: str, platform: str) -> None:
 def _platform_root_name(user_id: str, platform: str) -> str:
     if providers.is_custom(platform):
         return providers.label_of(user_id, platform)
-    return catalog.PLATFORM_LABELS.get(platform, platform)
+    return catalog.platform_label(user_id, platform)
 
 
 def _cred_of(account: dict) -> dict:
@@ -93,30 +85,15 @@ def _account_view(a: dict) -> dict:
         # 与 enabled 同约定转真布尔，别把 SQLite 的 0/1 原样丢给前端。
         "last_ok": None if a.get("last_ok") is None else bool(a["last_ok"]),
     }
-    if a["platform"] == "trae":
-        full_id = device_id_of(a)
-        view["device_id"] = full_id
-        view["device_id_masked"] = mask_device_id(full_id)
-    elif a["platform"] == "qoder":
-        # Qoder 无设备号概念：展示 device token 掩码，便于识别凭证状态
-        from ..clients.qoder_client import device_token_of, mask_token
-        view["token_masked"] = mask_token(device_token_of(_cred_of(a)))
-    elif a["platform"] == "zcode":
-        # ZCode 业务 JWT 寿命短：展示到期时间供用户判断是否需续期
-        from ..clients.zcode import oauth as zcode_oauth
-        cred = _cred_of(a)
-        exp = zcode_oauth.jwt_expiry(cred.get("zcodejwttoken") or "")
-        view["zcode_jwt_expires_at"] = exp or cred.get("expiresAt") or None
-    elif a["platform"] in _TOKEN_MASK_PLATFORMS:
-        # 小浣熊 / AutoClaw：accessToken 掩码 + 到期时间（JWT exp）
-        from ..clients.qoder_client import mask_token
-        cred = _cred_of(a)
-        view["token_masked"] = mask_token(cred.get("accessToken") or "")
-        view["token_expires_at"] = cred.get("expiresAt") or None
+    p = platform_registry.get(a["platform"])
+    hook = p.account_view_hook if p else None
+    if hook is not None:
+        # 平台特有凭证展示（trae 设备号 / qoder 掩码 / zcode 到期 / 通用 token 掩码）
+        view.update(hook(a) or {})
     elif providers.is_custom(a["platform"]):
         # 自定义提供商：API Key 掩码（不过期，无到期时间）
-        from ..clients.qoder_client import mask_token
-        view["token_masked"] = mask_token(_cred_of(a).get("apiKey") or "")
+        from ..platforms.base import mask_secret
+        view["token_masked"] = mask_secret(_cred_of(a).get("apiKey") or "")
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
     # 带 platform：Trae 有 solo + work 两池，状态展示需按双通道判定「部分冷却」
     view["proxy"] = proxy_pool.account_state(a["id"], platform=a["platform"])

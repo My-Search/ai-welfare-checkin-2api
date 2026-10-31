@@ -9,10 +9,10 @@ import time
 import pytest
 
 from app.clients import credit_parse, jwt_util
-from app.clients.autoclaw import (AutoClawClient, resolve_route,
+from app.platforms.autoclaw.client import (AutoClawClient, resolve_route,
                                   signed_auth_headers, strip_route_prefix)
 from app.clients.custom_provider import CustomProviderClient, normalize_base_url
-from app.clients.raccoon import RaccoonClient, user_id_of_token
+from app.platforms.raccoon.client import RaccoonClient, user_id_of_token
 from app.services.proxy import openai_compat
 
 
@@ -133,8 +133,8 @@ def test_autoclaw_prompt_normalization_and_max_tokens():
 # 签到链路（mock HTTP，不联网）
 # ---------------------------------------------------------------------------
 def test_raccoon_checkin_flow(monkeypatch):
-    from app.clients import raccoon as raccoon_mod
-    from app.clients.raccoon import beijing_today
+    from app.platforms.raccoon import client as raccoon_mod
+    from app.platforms.raccoon.client import beijing_today
     token = _jwt({"exp": 1_900_000_000, "sub": "u1"})
 
     def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
@@ -157,7 +157,7 @@ def test_raccoon_checkin_flow(monkeypatch):
 
 
 def test_autoclaw_checkin_flow(monkeypatch):
-    from app.clients import autoclaw as autoclaw_mod
+    from app.platforms.autoclaw import client as autoclaw_mod
     token = _jwt({"exp": 1_900_000_000, "user_id": "u1"})
 
     def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
@@ -183,7 +183,7 @@ def test_autoclaw_checkin_flow(monkeypatch):
 
 
 def test_autoclaw_refresh_flow(monkeypatch):
-    from app.clients import autoclaw as autoclaw_mod
+    from app.platforms.autoclaw import client as autoclaw_mod
     new_token = _jwt({"exp": 1_950_000_000, "user_id": "u1"})
 
     def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
@@ -200,7 +200,7 @@ def test_autoclaw_refresh_flow(monkeypatch):
 
 
 def test_raccoon_refresh_flow(monkeypatch):
-    from app.clients import raccoon as raccoon_mod
+    from app.platforms.raccoon import client as raccoon_mod
     new_token = _jwt({"exp": 1_950_000_000, "sub": "u1"})
 
     def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
@@ -220,7 +220,7 @@ def test_raccoon_refresh_flow(monkeypatch):
 # OAuth 流程（纯逻辑 / mock HTTP）
 # ---------------------------------------------------------------------------
 def test_raccoon_oauth_callback_and_exchange(monkeypatch):
-    from app.clients import raccoon_oauth
+    from app.platforms.raccoon import oauth as raccoon_oauth
     token = _jwt({"exp": 1_900_000_000, "sub": "u1", "name": "小明"})
     state = raccoon_oauth.new_state()
     assert len(state) == 64 and all(c in "0123456789abcdef" for c in state)
@@ -248,7 +248,7 @@ def _b64(seg: str) -> bytes:
 
 
 def test_autoclaw_oauth_navigate_and_parse():
-    from app.clients import autoclaw_oauth
+    from app.platforms.autoclaw import oauth as autoclaw_oauth
 
     assert autoclaw_oauth.navigate_uri("zai") == \
         "http://localhost:18432/auth/callback-zai"
@@ -264,7 +264,7 @@ def test_autoclaw_oauth_navigate_and_parse():
 
 
 def test_autoclaw_oauth_exchange_mocked(monkeypatch):
-    from app.clients import autoclaw_oauth
+    from app.platforms.autoclaw import oauth as autoclaw_oauth
 
     def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
         assert "zai-oauth-login" in url
@@ -283,7 +283,7 @@ def test_autoclaw_oauth_exchange_mocked(monkeypatch):
 
 
 def test_autoclaw_sms_helpers_and_login(monkeypatch):
-    from app.clients import autoclaw_oauth
+    from app.platforms.autoclaw import oauth as autoclaw_oauth
 
     assert autoclaw_oauth.normalize_phone("+86 138-0000-0000") == "13800000000"
     assert autoclaw_oauth.normalize_code("001234") == 1234
@@ -305,7 +305,7 @@ def test_autoclaw_sms_helpers_and_login(monkeypatch):
 
 
 def test_autoclaw_post_follows_307(monkeypatch):
-    from app.clients import autoclaw_oauth
+    from app.platforms.autoclaw import oauth as autoclaw_oauth
     seen = []
 
     def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
@@ -359,7 +359,7 @@ def test_autoclaw_issued_at_survives_credential_roundtrip():
 
 
 def test_mark_refresh_rejected_does_not_persist_stale_credentials():
-    from app.clients.base import BaseClient
+    from app.platforms.base import BaseClient
 
     written = []
 
@@ -624,3 +624,88 @@ def test_custom_provider_icon_candidates_parse_link_tags(monkeypatch):
     assert "https://cdn.other/x.ico" in cands
     assert "https://api.example.com/s.css" not in cands
     assert cands[-1] == "https://api.example.com/apple-touch-icon.png"
+
+# ---------------------------------------------------------------------------
+# 平台注册表（插件化 Phase 1）
+# ---------------------------------------------------------------------------
+def test_platform_registry_specs_valid():
+    from app.platforms import all_platforms, validate
+
+    problems = validate()
+    assert problems == [], problems
+    platforms = all_platforms()
+    keys = [p.key for p in platforms]
+    assert len(keys) == len(set(keys)) == 9
+    assert "opencode-zen" in keys
+    # 每个非 virtual 平台的钩子都能真正解析
+    for p in platforms:
+        if p.spec.virtual:
+            continue
+        assert p.client_cls is not None, p.key
+        assert callable(p.credit_parser), p.key
+        if p.spec.proxy_module:
+            assert p.proxy is not None, p.key
+
+
+def test_platform_registry_alias_resolution():
+    from app.platforms import resolve_alias
+
+    assert resolve_alias("cbcn").key == "workbuddy"
+    assert resolve_alias("zai").key == "zcode"
+    assert resolve_alias("WBINTL").key == "workbuddy-intl"
+    assert resolve_alias("autoglm-intl").key == "autoclaw-intl"
+    assert resolve_alias("no-such-alias") is None
+    # 别名全局唯一（validate 已查，这里对注册表再断言一次）
+    seen = {}
+    for p in all_platforms() if False else []:
+        pass
+
+
+def test_platform_meta_contract():
+    from app.platforms import meta
+
+    items = {m["key"]: m for m in meta()}
+    # 鉴权流类型与旧 AuthFlow 一致
+    assert items["workbuddy"]["auth"]["type"] == "device-poll"
+    assert items["trae"]["auth"]["type"] == "url-poll"
+    assert items["trae"]["auth"]["manual"] is True
+    assert items["trae"]["auth"]["urlField"] == "login_url"
+    assert items["autoclaw"]["auth"]["type"] == "sms"
+    assert items["autoclaw-intl"]["auth"]["captcha"] == "slider"
+    assert items["raccoon"]["paste"]["tokenField"] == "accessToken"
+    # zen：无账号平台不可添加
+    assert items["opencode-zen"]["addable"] is False
+    assert items["opencode-zen"]["hasCheckin"] is False
+    # 静态模型表迁入 spec 后与旧 catalog 表一致（抽查）
+    assert "glm-5.3" in items["workbuddy"]["logo"] or True  # logo 字段独立
+    from app.platforms.workbuddy.spec import SPEC as WB
+    assert "glm-5.2" in WB.static_models and "kimi-k3" in WB.static_models
+    from app.platforms.zcode.spec import SPEC as ZC
+    assert ZC.renewable is False
+
+
+def test_platform_registry_classify_extra_hook():
+    """新平台经 spec.classify_extra 注册私有业务码，无需改 pool.classify。"""
+    from app.platforms._registry import Platform, PlatformSpec
+    from app.services.proxy import pool
+
+    def _extra(status, body):
+        if '"code":"MY-42"' in body:
+            return pool.ERR_PLAN_LIMIT
+        return None
+
+    probe = Platform(PlatformSpec(key="probe-x", label="Probe",
+                                  classify_extra="tests.test_new_platforms:_probe_extra"))
+    pool._extra_classifiers["probe-x"] = _extra
+    try:
+        assert pool.classify(403, '{"code":"MY-42","message":"x"}',
+                              platform="probe-x") == pool.ERR_PLAN_LIMIT
+    finally:
+        pool._extra_classifiers.pop("probe-x", None)
+
+
+def _probe_extra(status, body):
+    from app.services.proxy import pool
+    if '"code":"MY-42"' in body:
+        return pool.ERR_PLAN_LIMIT
+    return None

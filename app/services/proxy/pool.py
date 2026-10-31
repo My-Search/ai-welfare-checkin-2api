@@ -1383,7 +1383,10 @@ def blocking_reason(platform: str, user_id: str,
         return ERR_NONE if kinds else ""
 
 
-def classify(status: int, body: str = "") -> str:
+_extra_classifiers: dict[str, callable] = {}
+
+
+def classify(status: int, body: str = "", platform: str = "") -> str:
     """按 HTTP 状态码 + 响应体判定错误类别。
 
     响应体可能是：
@@ -1403,6 +1406,22 @@ def classify(status: int, body: str = "") -> str:
     小浣熊的 200 错误帧 ``user_model_rate_limited`` 属限流。
     """
     lower = (body or "").lower()
+    # 平台私有业务码钩子（spec.classify_extra）：新平台无需改本函数即可
+    # 注册自己的判定；命中（返回非 None）直接采用。存量平台的已知业务码
+    # 表保留在下方中央实现里（回归覆盖），不迁移。
+    try:
+        extra = _extra_classifiers.get(platform or "")
+        if extra is None:
+            from .. import platforms as _platforms
+            _p = _platforms.get(platform or "")
+            if _p is not None and _p.spec.classify_extra:
+                extra = _p.resolve(_p.spec.classify_extra)
+        if extra is not None:
+            verdict = extra(status, body or "")
+            if verdict is not None:
+                return verdict
+    except Exception:
+        pass
     # ⚠️ code 必须在循环外初始化：下面的文本兜底分支还会引用它。body 里没有数字
     # 业务码时（HTTP 403/429 空体、纯文本 HTML 错误页）曾在循环体内赋值 →
     # UnboundLocalError → classify 自身炸掉 → 异常冒到客户端变 500，

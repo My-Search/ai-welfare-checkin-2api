@@ -19,10 +19,10 @@ import time
 from datetime import datetime, timezone
 
 from .. import config, db
-from ..clients.base import user_id_from_jwt
-from ..clients.trae_device import new_device_fingerprint
-from ..clients.workbuddy_intl import CN_MARKERS as WB_CN_MARKERS
-from ..clients.workbuddy_intl import INTL_MARKERS as WB_INTL_MARKERS
+from ..platforms.base import user_id_from_jwt
+from ..platforms.trae.device import new_device_fingerprint
+from ..platforms.workbuddy_intl.client import CN_MARKERS as WB_CN_MARKERS
+from ..platforms.workbuddy_intl.client import INTL_MARKERS as WB_INTL_MARKERS
 from ..core import backup_crypto
 from . import providers
 

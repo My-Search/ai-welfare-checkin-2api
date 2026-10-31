@@ -93,7 +93,7 @@ def _prepare(account: dict, body: dict, token: str) -> tuple[str, dict, dict, st
         return f"{base}/chat/completions", headers, payload, requested
 
     if platform == "raccoon":
-        from ...clients.raccoon import llm_base_url
+        from ...platforms.raccoon.client import llm_base_url
         if not token:
             raise UpstreamError(401, "小浣熊账号缺少 accessToken，无法转发")
         headers = {
@@ -105,7 +105,7 @@ def _prepare(account: dict, body: dict, token: str) -> tuple[str, dict, dict, st
         return f"{llm_base_url()}/chat/completions", headers, payload, requested
 
     if platform in ("autoclaw", "autoclaw-intl"):
-        from ...clients.autoclaw import (CLIENT_VERSION, resolve_route,
+        from ...platforms.autoclaw.client import (CLIENT_VERSION, resolve_route,
                                           upstream_base)
         region = "intl" if platform == "autoclaw-intl" else "cn"
         if not token:
