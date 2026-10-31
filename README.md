@@ -44,6 +44,10 @@ ZCode（zcode.z.ai / z.ai 国际站）、
   代码钩子（client/oauth/反代适配/额度解析）同包放置；经唯一注册表加载，
   `GET /api/platforms/meta` 下发渲染契约，前端零平台硬编码。新增平台 = 写一个
   目录 + 注册，不再改散落各处的清单（详见 README「平台接入」）
+  - **外部插件（压缩包 / GitHub 安装）**：第三方平台无需改仓库代码——管理员在「插件中心」
+    上传 zip 或填 GitHub 仓库地址即可装入，落盘 `data/plugins/<key>/`（随数据卷持久化，
+    装完即用，卸载连目录一起删）。插件结构、PlatformSpec 字段与打包规范见
+    [docs/plugins.md](docs/plugins.md)
 - **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode / 商汤小浣熊 / AutoClaw 国内版 / AutoClaw 国际版 + 各用户的自定义提供商）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除。**停用只表示不参与 API 反代**：
@@ -282,6 +286,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 ```
 
 ## 平台接入说明（与 auto-checkin-master 一致）
+
+> 本节记录各平台上游链路细节。若要**接入一个新平台 / 安装第三方插件**（压缩包、GitHub），
+> 插件包结构与 PlatformSpec 编写规范见 [docs/plugins.md](docs/plugins.md)。
 
 - **WorkBuddy（国内版）**：`POST copilot.tencent.com/v2/plugin/auth/state` 发起 → 浏览器腾讯 SSO 登录 → 服务端轮询 `/v2/plugin/auth/token`；签到 `POST www.codebuddy.cn/v2/billing/meter/daily-checkin`（Bearer 鉴权）；刷新 `/v2/plugin/auth/token/refresh`（refreshToken 放 body）
 - **WorkBuddy（国际版）**：上游是 **`www.workbuddy.ai`**（与国内版完全独立，凭证不通用）。以下链路整体参考开源项目 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub)（详见 `后续维护参考.md` 第 5b 节）：
