@@ -1871,3 +1871,9 @@ img.platform-icon { display: block; object-fit: cover; }
 .rt-lane.stacked[data-state="failed"] .rt-node b::before { border-top-color: var(--dash-err); }
 /* 分支行左移 18px：短横线正好从竖干出发，胶囊仍与上方文字左对齐 */
 .rt-lane.stacked .rt-fan { margin-left: -18px; }
+
+/* 插件中心（设置页）：平台行布局 */
+.plugin-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--border, rgba(128,128,128,.15)); }
+.plugin-row:last-child { border-bottom: none; }
+.plugin-name { display: inline-flex; align-items: center; gap: 8px; flex: 1; }
+.plugin-row .tag { margin-left: 4px; }

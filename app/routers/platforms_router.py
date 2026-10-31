@@ -4,13 +4,64 @@
 标签/排序/logo/鉴权流描述/粘贴字段/凭证展示方式/特例标志。前端启动时拉取
 一次，不再硬编码任何平台清单。
 """
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
+from .. import db
 from .. import platforms as platform_registry
 from ..core.auth import require_user
 from ..services import providers
 
 router = APIRouter(prefix="/api/platforms", dependencies=[Depends(require_user)])
+
+
+@router.get("/center")
+async def plugin_center(user=Depends(require_user)):
+    """插件中心：全部可用平台包 + 安装状态 + 账号占用（卸载守卫用）。"""
+    from .. import platforms as registry
+    from ..platforms import installed as installed_store
+
+    chosen = set(installed_store.load_installed() or [])
+    items = []
+    for p in registry.available_platforms():
+        count = sum(1 for a in db.list_accounts(user["id"])
+                    if a.get("platform") == p.key)
+        items.append({
+            "key": p.key,
+            "label": p.label,
+            "logo": p.spec.logo,
+            "glyph": p.spec.glyph,
+            "installed": p.key in chosen,
+            "hasCheckin": p.spec.has_checkin,
+            "accounts": count,
+            "authType": (p.spec.auth.type if p.spec.auth else "paste-only"),
+        })
+    return {"plugins": items}
+
+
+@router.post("/center/{key}/install")
+async def install_plugin(key: str, user=Depends(require_user)):
+    from .. import platforms as registry
+
+    if registry.available(key) is None:
+        raise HTTPException(404, f"没有名为 {key} 的平台插件")
+    registry.install(key)
+    return {"ok": True, "installed": registry.keys()}
+
+
+@router.post("/center/{key}/uninstall")
+async def uninstall_plugin(key: str, user=Depends(require_user)):
+    from .. import platforms as registry
+
+    if registry.available(key) is None:
+        raise HTTPException(404, f"没有名为 {key} 的平台插件")
+    if registry.get(key) is None:
+        return {"ok": True, "installed": registry.keys()}
+    count = sum(1 for a in db.list_accounts(user["id"])
+                if a.get("platform") == key)
+    if count:
+        raise HTTPException(409, f"该平台下仍有 {count} 个账号，请先删除账号再卸载")
+    registry.uninstall(key)
+    return {"ok": True, "installed": registry.keys()}
 
 
 @router.get("/meta")

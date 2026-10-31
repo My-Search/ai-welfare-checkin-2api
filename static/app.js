@@ -340,7 +340,11 @@ function quotaState(q, platform) {
   if (!q) return { cls: "off", text: "未查询", bar: "" };
   if (q.expired) return { cls: "expired", text: "登录已失效", bar: "" };
   if (q.unlimited) return { cls: "unlimited", text: "不限量", bar: "" };
-  if (!q.ok) return { cls: "fail", text: "查询失败", bar: "" };
+  if (!q.ok) {
+    // 自定义提供商多数没有余额接口：查询失败不渲染成错误，显示 —（反代不受影响）
+    if (isCustomPlatform(platform)) return { cls: "off", text: "—", bar: "" };
+    return { cls: "fail", text: "查询失败", bar: "" };
+  }
   const bar = creditBarHtml(q.segments, q.remaining, platform);
   if (platform === "zcode") {
     // 账号树「剩余」显示**换算后的积分**，与其它平台同口径；上游原始 token 放悬浮提示。
@@ -642,6 +646,46 @@ const ProviderModal = {
   },
 };
 
+/* ---------- 插件中心（平台安装/卸载） ----------
+ * 平台 = 插件：默认不安装，在设置页按需启用；安装状态全局生效。
+ */
+const PlatformCenter = {
+  async load() {
+    const body = document.getElementById("plugin-center-body");
+    if (!body) return;
+    try {
+      const res = await api("/api/platforms/center");
+      body.innerHTML = (res.plugins || []).map((p) => {
+        const icon = p.logo
+          ? `<img class="stat-logo" src="${logoUrl(`/static/logos/${p.logo}`, p.key)}" alt="">`
+          : svgIcon(p.glyph || "folder");
+        const occupy = p.accounts
+          ? `<span class="muted" title="卸载前需先删除这些账号">${p.accounts} 个账号</span>` : "";
+        const action = p.installed
+          ? `<button class="btn btn-ghost btn-sm" onclick="PlatformCenter.toggle('${esc(p.key)}', false)">{{ icon('close') }} 卸载</button>`
+          : `<button class="btn btn-primary btn-sm" onclick="PlatformCenter.toggle('${esc(p.key)}', true)">{{ icon('plus') }} 安装</button>`;
+        return `<div class="settings-row plugin-row" data-key="${esc(p.key)}">
+          <span class="plugin-name">${icon} ${esc(p.label)}${p.installed ? '<span class="tag ok">已安装</span>' : '<span class="tag">未安装</span>'}</span>
+          ${occupy}
+          ${action}
+        </div>`;
+      }).join("");
+    } catch (e) { body.innerHTML = `<div class="muted">加载失败：${esc(e.message)}</div>`; }
+  },
+  async toggle(key, installing) {
+    if (!installing) {
+      if (!confirm(`卸载后该平台的树/反代入口将隐藏（账号数据保留，重新安装即恢复）。确定卸载 ${key} 吗？`)) return;
+    }
+    try {
+      await api(`/api/platforms/center/${encodeURIComponent(key)}/` +
+                (installing ? "install" : "uninstall"), { method: "POST" });
+      toast(installing ? "插件已安装" : "插件已卸载", "ok");
+      // 平台清单是页面级缓存：刷新让树/额度卡/添加入口同步
+      setTimeout(() => location.reload(), 600);
+    } catch (e) { toast(e.message, "err"); }
+  },
+};
+
 /* ---------- 树 ---------- */
 const Tree = {
   data: null,
@@ -727,7 +771,10 @@ const Tree = {
     // 状态：桌面端行内显示文字徽章；触屏/窄屏行内隐藏，收进展开面板（account-meta-status）
     // 停用只影响反代（反代徽章显示「已停用」），签到状态照常展示
     let stCls, stText;
-    if (!fullStatus) { stCls = "warn"; stText = "未签到"; }
+    if (platformMeta(a.platform)?.hasCheckin === false) {
+      // 自定义提供商无签到概念：中性灰徽章，不渲染成黄色「未签到」
+      stCls = "off"; stText = "无需签到";
+    } else if (!fullStatus) { stCls = "warn"; stText = "未签到"; }
     else { stCls = statusClassFor(a.platform, fullStatus, a.last_ok); stText = fullStatus; }
     const stHtml = `<span class="account-status ${stCls}" data-status="${esc(stText)}" title="${esc(stText)}">${esc(stText)}</span>`;
     // 反代状态：与 API 反代页账号池同源；桌面端行内显示短徽章，完整原因/剩余时间在悬浮提示与展开面板
@@ -3203,16 +3250,11 @@ const Quota = {
       : PLATFORM_LOGO[key]
         ? `<img class="stat-logo" src="${PLATFORM_LOGO[key]}" alt="">`
         : svgIcon("coins");
-    // 固定平台卡片按 manifest 顺序渲染；autoclaw-intl 并入 autoclaw（quotaMergeWith）
+    // 固定平台卡片按 manifest 顺序逐平台渲染（各平台独立一张，不合并）
     const fixedCards = [];
     for (const p of PLATFORM_META_LIST) {
       if (isCustomPlatform(p.key) || !p.hasCheckin) continue;
-      if (p.extra?.quotaMergeWith) continue;
-      let value = Number(s.by_platform?.[p.key] ?? 0) || 0;
-      for (const merged of PLATFORM_META_LIST
-          .filter((x) => x.extra?.quotaMergeWith === p.key)) {
-        value += Number(s.by_platform?.[merged.key] ?? 0) || 0;
-      }
+      const value = Number(s.by_platform?.[p.key] ?? 0) || 0;
       let sub = "";
       if (p.extra?.quotaSplit && (s.general || s.work)) {
         sub = `<div class="quota-stat-sub">通用 ${fmtCredits(s.general)} · Work ${fmtCredits(s.work)}</div>`;
@@ -3747,5 +3789,5 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); }
+  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); PlatformCenter.load(); }
 });

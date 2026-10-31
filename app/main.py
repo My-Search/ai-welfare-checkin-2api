@@ -151,6 +151,8 @@ def apply_password_reset_request() -> None:
 @app.on_event("startup")
 async def on_startup():
     db.init_db()
+    from .platforms import installed as platform_installed
+    platform_installed.ensure_baseline()
     problems = platform_registry.validate()
     if problems:
         raise RuntimeError("平台注册表自检失败: " + "; ".join(problems))

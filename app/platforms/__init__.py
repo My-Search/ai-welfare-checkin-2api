@@ -19,14 +19,55 @@ from ._registry import (  # noqa: F401
 )
 
 
-def all_platforms() -> list[Platform]:
+def available_platforms() -> list[Platform]:
+    """全部**可安装**的平台包（插件中心清单的来源）。"""
     from ._registry import _all
     return sorted(_all().values(), key=lambda p: p.spec.add_order)
 
 
+def all_platforms() -> list[Platform]:
+    """已**安装**的平台（插件中心启用集；树/反代/路由均只含这些）。"""
+    from . import installed
+    chosen = set(installed.load_installed() or [])
+    return sorted((p for p in available_platforms() if p.key in chosen),
+                  key=lambda p: p.spec.add_order)
+
+
 def get(key: str) -> Platform | None:
+    """已安装平台查找；未安装（含 custom:<id> 之外的任意串）返回 None。"""
+    key = str(key or "")
+    for p in all_platforms():
+        if p.key == key:
+            return p
+    return None
+
+
+def available(key: str) -> Platform | None:
+    """可用平台查找（不论是否安装）——备份识别等离线场景用。"""
     from ._registry import _all
     return _all().get(str(key or ""))
+
+
+def install(key: str) -> bool:
+    from . import installed
+    if available(key) is None:
+        return False
+    current = installed.load_installed()
+    keys = set(current or [])
+    if key in keys:
+        return True
+    keys.add(key)
+    installed.save_installed(sorted(keys))
+    return True
+
+
+def uninstall(key: str) -> bool:
+    from . import installed
+    current = installed.load_installed()
+    if current is None or key not in current:
+        return False
+    installed.save_installed([k for k in current if k != key])
+    return True
 
 
 def require(key: str) -> Platform:
@@ -41,7 +82,7 @@ def keys() -> list[str]:
 
 
 def resolve_alias(prefix: str) -> Platform | None:
-    """路由前缀 → 平台（key 命中或 aliases 命中，大小写不敏感）。"""
+    """路由前缀 → **已安装**平台（key 命中或 aliases 命中，大小写不敏感）。"""
     low = str(prefix or "").strip().lower()
     if not low:
         return None
@@ -53,6 +94,23 @@ def resolve_alias(prefix: str) -> Platform | None:
 
 def addable() -> list[Platform]:
     return [p for p in all_platforms() if p.spec.addable]
+
+
+def provider_name(key: str) -> str:
+    """平台 → 9router 备份 provider 名（spec.backup_provider，缺省 key 本身）。"""
+    p = available(key)
+    return (p.spec.backup_provider or key) if p else key
+
+
+def platform_from_provider(name: str) -> str | None:
+    """9router provider 名（含别名）→ 平台 key；未识别返回 None。"""
+    low = str(name or "").strip().lower()
+    if not low:
+        return None
+    for p in available_platforms():
+        if p.key.lower() == low or low in (a.lower() for a in p.spec.backup_aliases):
+            return p.key
+    return None
 
 
 def addable_keys() -> list[str]:
@@ -79,6 +137,7 @@ def meta() -> list[dict]:
         item = {
             "key": s.key,
             "label": s.label,
+            "installed": True,
             "logo": s.logo,
             "glyph": s.glyph,
             "namePrefix": s.name_prefix or s.label,

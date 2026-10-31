@@ -628,9 +628,20 @@ def test_custom_provider_icon_candidates_parse_link_tags(monkeypatch):
 # ---------------------------------------------------------------------------
 # 平台注册表（插件化 Phase 1）
 # ---------------------------------------------------------------------------
-def test_platform_registry_specs_valid():
+def _install_all_platforms(monkeypatch, tmp_path):
+    """注册表测试前置：把安装清单落到 tmp 目录并安装全部内置平台。"""
+    from app import config
+    from app.platforms import available_platforms, installed
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    installed.save_installed([p.key for p in available_platforms()])
+    return tmp_path
+
+
+def test_platform_registry_specs_valid(monkeypatch, tmp_path):
     from app.platforms import all_platforms, validate
 
+    _install_all_platforms(monkeypatch, tmp_path)
     problems = validate()
     assert problems == [], problems
     platforms = all_platforms()
@@ -647,8 +658,10 @@ def test_platform_registry_specs_valid():
             assert p.proxy is not None, p.key
 
 
-def test_platform_registry_alias_resolution():
+def test_platform_registry_alias_resolution(monkeypatch, tmp_path):
     from app.platforms import resolve_alias
+
+    _install_all_platforms(monkeypatch, tmp_path)
 
     assert resolve_alias("cbcn").key == "workbuddy"
     assert resolve_alias("zai").key == "zcode"
@@ -661,8 +674,10 @@ def test_platform_registry_alias_resolution():
         pass
 
 
-def test_platform_meta_contract():
+def test_platform_meta_contract(monkeypatch, tmp_path):
     from app.platforms import meta
+
+    _install_all_platforms(monkeypatch, tmp_path)
 
     items = {m["key"]: m for m in meta()}
     # 鉴权流类型与旧 AuthFlow 一致
@@ -709,3 +724,55 @@ def _probe_extra(status, body):
     if '"code":"MY-42"' in body:
         return pool.ERR_PLAN_LIMIT
     return None
+
+
+def test_platform_install_lifecycle(monkeypatch, tmp_path):
+    """插件中心语义：默认不装 → 安装后可见/路由可用 → 卸载后隐藏。"""
+    from app import config
+    from app.platforms import (all_platforms, available_platforms, get,
+                               install, installed, uninstall)
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    assert installed.load_installed() is None          # 未初始化
+    assert all_platforms() == []                       # 默认没有平台
+    assert get("workbuddy") is None                    # 未安装不可用
+
+    assert install("workbuddy") is True
+    assert install("no-such") is False                 # 未知插件拒绝
+    assert [p.key for p in all_platforms()] == ["workbuddy"]
+    assert get("workbuddy") is not None                # 安装后立即可用
+    assert get("trae") is None                         # 其余仍不可见
+
+    assert uninstall("workbuddy") is True
+    assert all_platforms() == []
+    # 卸载后备份识别仍应认识它（数据不丢，重装即恢复）
+    from app.platforms import available
+    assert available("workbuddy") is not None
+
+
+def test_platform_installed_baseline_migration(monkeypatch, tmp_path):
+    """首次启动基线：有账号的平台自动安装；全新实例得到空清单。"""
+    import json as _json
+    from app import config, db
+    from app.platforms import installed
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "t.db")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    db._local = type(db._local)()
+    db.init_db()
+    db.create_user("admin", "x", 1)
+    uid = db.get_user_by_name("admin")["id"]
+    db.create_account(uid, "trae", "旧账号", "", {"accessToken": "t"}, None)
+
+    keys = installed.ensure_baseline()
+    assert keys == ["trae"]                            # 按已有账号生成
+    assert installed.load_installed() == ["trae"]
+    assert installed.ensure_baseline() == ["trae"]     # 幂等
+
+    # 全新实例：无账号 → 空清单（默认没有平台）
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "fresh")
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "fresh" / "fresh.db")
+    (tmp_path / "fresh").mkdir()
+    db._local = type(db._local)()
+    db.init_db()
+    assert installed.ensure_baseline() == []

@@ -26,48 +26,29 @@ from ..platforms.workbuddy_intl.client import INTL_MARKERS as WB_INTL_MARKERS
 from ..core import backup_crypto
 from . import providers
 
-# 平台 → 9router provider 名
-PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "workbuddy-intl": "codebuddy-ai",
-                        "trae": "trae",
-                        "qoder": "qoder", "zcode": "zcode",
-                        "raccoon": "raccoon",
-                        "autoclaw": "autoclaw", "autoclaw-intl": "autoclaw-intl"}
-PROVIDER_TO_PLATFORM = {
-    "codebuddy-cn": "workbuddy",
-    "codebuddy": "workbuddy",
-    "workbuddy": "workbuddy",
-    "codebuddy_cn": "workbuddy",
-    "codebuddy-ai": "workbuddy-intl",
-    "codebuddy_ai": "workbuddy-intl",
-    "workbuddy-ai": "workbuddy-intl",
-    "workbuddy-intl": "workbuddy-intl",
-    "codebuddy-intl": "workbuddy-intl",
-    "trae": "trae",
-    "trae-cn": "trae",
-    "trae_cn": "trae",
-    "qoder": "qoder",
-    "qoder-cn": "qoder",
-    "qoder_cn": "qoder",
-    "zcode": "zcode",
-    "zcode-cn": "zcode",
-    "zai": "zcode",
-    "bigmodel": "zcode",
-    "raccoon": "raccoon",
-    "xiaohuanxiong": "raccoon",
-    "autoclaw": "autoclaw",
-    "autoglm": "autoclaw",
-    "autoclaw-intl": "autoclaw-intl",
-    "autoglm-intl": "autoclaw-intl",
-}
-PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版",
-                  "trae": "Trae",
-                  "qoder": "Qoder", "zcode": "ZCode",
-                  "raccoon": "商汤小浣熊",
-                  "autoclaw": "AutoClaw 国内版", "autoclaw-intl": "AutoClaw 国际版"}
+# 平台 ↔ 9router provider 名 / 展示名：唯一来源是平台注册表（spec 的
+# backup_provider + backup_aliases）。以下保留同名函数供旧调用点使用。
+def PLATFORM_TO_PROVIDER(platform: str) -> str:
+    from . import platforms
+    return platforms.provider_name(platform)
 
-# 导入/导出支持的全部**固定**平台；custom:<id> 平台按用户 provider 记录动态放行
-SUPPORTED_PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-                       "raccoon", "autoclaw", "autoclaw-intl")
+
+def PROVIDER_TO_PLATFORM(provider: str) -> str | None:
+    from . import platforms
+    return platforms.platform_from_provider(provider)
+
+
+def PLATFORM_LABEL(platform: str) -> str:
+    from . import platforms
+    p = platforms.available(platform)
+    return p.label if p else platform
+
+
+def _supported_platforms() -> tuple[str, ...]:
+    """导入/孤儿判定支持的**可用**平台（不论是否安装——卸载不应导致数据被判孤儿）。"""
+    from . import platforms
+    return tuple(p.key for p in platforms.available_platforms())
+
 
 EXPORT_VERSION = 1
 
@@ -124,7 +105,7 @@ def _iso(ts) -> str | None:
 def _platform_of(provider: str) -> str | None:
     if not provider:
         return None
-    return PROVIDER_TO_PLATFORM.get(str(provider).strip().lower())
+    return PROVIDER_TO_PLATFORM(str(provider).strip().lower())
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +136,7 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
 
     conn = {
         "id": acct["id"],
-        "provider": PLATFORM_TO_PROVIDER.get(platform, platform),
+        "provider": PLATFORM_TO_PROVIDER(platform),
         "authType": "oauth",
         "name": acct.get("name") or "",
         "email": None,
@@ -711,7 +692,7 @@ def _import_native(wc: dict, imp: _Importer) -> None:
                 continue
             new_id = id_map.get(g["id"], db.new_id())
             platform = g.get("platform")
-            if (platform not in SUPPORTED_PLATFORMS
+            if (platform not in _supported_platforms()
                     and not providers.is_custom(platform)):
                 parent = str(new_parent)
                 platform = "trae" if parent.endswith("trae") else "workbuddy"
@@ -726,7 +707,7 @@ def _import_native(wc: dict, imp: _Importer) -> None:
 
     for a in accounts:
         platform = a.get("platform")
-        if platform not in SUPPORTED_PLATFORMS and not providers.is_custom(platform):
+        if platform not in _supported_platforms() and not providers.is_custom(platform):
             imp.report.skip(a.get("name"), platform, "不支持的平台")
             continue
         gid = a.get("group_id")
@@ -740,7 +721,7 @@ def _import_native(wc: dict, imp: _Importer) -> None:
             enabled=bool(a.get("enabled", 1)),
             created_at=a.get("created_at"),
             source_name=a.get("name") or "",
-            provider=PLATFORM_TO_PROVIDER.get(platform, platform),
+            provider=PLATFORM_TO_PROVIDER(platform),
             proxy_enabled=bool(a.get("proxy_enabled", 1)),
             use_first=bool(a.get("use_first") or 0),
         )
@@ -778,7 +759,7 @@ def _import_connections(conns: list, imp: _Importer) -> None:
             imp.report.skip(
                 name, provider,
                 "本系统不支持的平台（仅支持 "
-                + " / ".join(PLATFORM_LABEL.get(p, p) for p in SUPPORTED_PLATFORMS)
+                + " / ".join(PLATFORM_LABEL(p) for p in _supported_platforms())
                 + "）")
             continue
         if auth and auth != "oauth":
@@ -812,9 +793,9 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
             continue
         platform = cred.get("_platform") or cred.get("platform") \
             or _platform_of(cred.get("provider"))
-        if platform not in SUPPORTED_PLATFORMS:
+        if platform not in _supported_platforms():
             platform = _guess_platform(cred, hint)
-        if platform not in SUPPORTED_PLATFORMS:
+        if platform not in _supported_platforms():
             imp.report.skip(cred.get("name") or cred.get("uid") or cred.get("userId"),
                             cred.get("provider"),
                             "无法识别平台（请在文件名或内容中注明 workbuddy / "
@@ -1005,11 +986,13 @@ def _missing_account_ids(user_id: str) -> list[str]:
 # ---------------------------------------------------------------------------
 def _supported_for(user_id: str) -> tuple:
     """固定平台 + 该用户自定义提供商平台（孤儿判定的动态口径）。"""
-    return SUPPORTED_PLATFORMS + tuple(providers.user_platform_ids(user_id))
+    return _supported_platforms() + tuple(providers.user_platform_ids(user_id))
 
 
-def _orphan_summary(orphans: list, supported=SUPPORTED_PLATFORMS,
+def _orphan_summary(orphans: list, supported=None,
                     user_id: str = "") -> dict:
+    if supported is None:
+        supported = _supported_platforms()
     """把孤儿账号聚合成「按平台分组」的预览结构（供前端确认弹窗展示）。"""
     by_platform: dict[str, list] = {}
     for a in orphans:
@@ -1027,7 +1010,7 @@ def _orphan_summary(orphans: list, supported=SUPPORTED_PLATFORMS,
         ],
         "supported": list(supported),
         "supported_labels": [providers.label_of(user_id, p) if providers.is_custom(p)
-                             else PLATFORM_LABEL.get(p, p) for p in supported],
+                             else PLATFORM_LABEL(p) for p in supported],
     }
 
 
