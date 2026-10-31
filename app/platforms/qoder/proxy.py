@@ -372,7 +372,7 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                             raise UpstreamError(err_status, err)
                         account["_stream_error"] = err[:300]
                         try:
-                            from . import pool as _pool
+                            from ...services.proxy import pool as _pool
                             _pool.note_error(account["id"],
                                              _pool.classify(err_status, err, platform="qoder"),
                                              platform=account.get("platform", ""),

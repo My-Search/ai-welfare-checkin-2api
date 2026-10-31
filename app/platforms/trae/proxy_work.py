@@ -434,7 +434,7 @@ def _cool_account(account: dict, code: int, msg: str) -> None:
     冷却发生的那一刻就要能判定，否则 work 通道把最后可用账号冻住后不会自动恢复。
     """
     try:
-        from . import pool as _pool
+        from ...services.proxy import pool as _pool
         kind = _pool.classify(200, json.dumps({"code": code, "message": msg},
                                               ensure_ascii=False))
         _pool.note_error(account["id"], kind, channel=_pool.CH_WORK,

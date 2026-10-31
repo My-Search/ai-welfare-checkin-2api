@@ -344,7 +344,7 @@ class QoderClient(BaseClient):
         """摘要字符串：优先汇总所有额度桶的剩余/总量。"""
         if not isinstance(r, dict):
             return ""
-        from . import credit_parse
+        from ...clients import credit_parse
         parsed = credit_parse.parse_qoder(r)
         if parsed.get("ok"):
             remaining = parsed.get("remaining") or 0

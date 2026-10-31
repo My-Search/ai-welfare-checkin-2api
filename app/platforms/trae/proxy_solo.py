@@ -612,7 +612,7 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                 # 已输出内容：只能注入错误事件，同时冷却该账号（尽力而为）。
                 # 标记 _stream_error 供 service 在流结束后记 error 日志。
                 try:
-                    from . import pool as _pool
+                    from ...services.proxy import pool as _pool
                     kind = _pool.classify(200, json.dumps({"code": code, "message": msg},
                                                           ensure_ascii=False))
                     _pool.note_error(account["id"], kind,
