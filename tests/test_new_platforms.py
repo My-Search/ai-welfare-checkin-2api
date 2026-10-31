@@ -1,129 +1,21 @@
-"""新增平台（OfficeAce / 小浣熊 / AutoClaw）的纯逻辑回归。
+"""新增平台（小浣熊 / AutoClaw）与自定义提供商的纯逻辑回归。
 
-不联网：签名向量、额度解析、凭证归一、AutoClaw 路由与 system 提示规整。
+不联网：额度解析、凭证归一、AutoClaw 路由与 system 提示规整、
+自定义提供商的 baseUrl 归一 / 反代请求构造 / one-api 余额解析。
 """
 import json
 import time
-from pathlib import Path
 
 import pytest
 
-from app.clients import credit_parse, jwt_util, officeace
+from app.clients import credit_parse, jwt_util
 from app.clients.autoclaw import (AutoClawClient, resolve_route,
                                   signed_auth_headers, strip_route_prefix)
+from app.clients.custom_provider import CustomProviderClient, normalize_base_url
 from app.clients.raccoon import RaccoonClient, user_id_of_token
 from app.services.proxy import openai_compat
 
-FIXTURE = Path(__file__).parent / "fixtures" / "signer_vectors.json"
 
-
-# ---------------------------------------------------------------------------
-# OfficeAce
-# ---------------------------------------------------------------------------
-def _fixture():
-    return json.loads(FIXTURE.read_text(encoding="utf-8"))
-
-
-def test_officeace_signer_matches_reference_vectors():
-    fx = _fixture()
-    credential = {
-        "accessKeyId": fx["credential"]["accessKey"],
-        "secretAccessKey": fx["credential"]["secretKey"],
-        "securityToken": fx["credential"]["securityToken"],
-        "projectId": fx["credential"]["projectId"],
-    }
-    checked = 0
-    for case in fx["cases"]:
-        headers = list((case.get("extra_headers") or {}).items())
-        if case.get("content_type"):
-            headers.append(("Content-Type", case["content_type"]))
-        final, canonical, string_to_sign, signature = officeace.sign_request(
-            case["method"], case["url"], headers, case["body"].encode(),
-            credential, fx["region"], case["algorithm"], case["x_sdk_date"])
-        assert canonical == case["canonical_request"], case["name"]
-        assert string_to_sign == case["string_to_sign"], case["name"]
-        assert signature == case["signature"], case["name"]
-        sent = {name.lower(): value for name, value in final}
-        assert sent["authorization"] == case["authorization"], case["name"]
-        checked += 1
-    assert checked == len(fx["cases"])
-
-
-def test_officeace_summary_and_parser():
-    payload = {
-        "subscribe_status": "SUBSCRIBED",
-        "skus": [{
-            "sku_name": "标准版",
-            "expired_time": "2099-01-01T00:00:00Z",
-            "quotas": [
-                {"sku_attr_code": "officeace_points", "sku_value": "500",
-                 "current_value": "120"},
-                {"sku_attr_code": "online_search_count", "sku_value": "200",
-                 "current_value": "0"},
-            ],
-        }],
-        # 奖励条目可能没有 activity_id，只有 activity_name
-        "bonus_skus": [{"activity_name": "新用户专属福利", "points": "100",
-                        "current_value": "0"}],
-    }
-    summary = officeace.summarize_subscription(payload)
-    assert summary["remaining"] == 480
-    assert summary["capacity"] == 600
-
-    parsed = credit_parse.parse_officeace(payload)
-    assert parsed["ok"] and not parsed["expired"]
-    assert parsed["remaining"] == 480
-    assert len(parsed["segments"]) == 2
-
-    expired = credit_parse.parse_officeace({"_status": 401})
-    assert expired["expired"]
-
-
-def test_officeace_credentials_aliases():
-    cred = {
-        "api_base": "https://gw.example.com/v2",
-        "appKey": "k", "appSecret": "s",
-        "access_key_id": "AK", "secret_access_key": "SK",
-    }
-    client = officeace.OfficeAceClient(cred)
-    assert client.base_url == "https://gw.example.com/v2"
-    assert client.can_forward()
-    assert client.has_control_plane()
-    assert officeace.gateway_base(client.base_url) == "https://gw.example.com"
-    assert officeace.normalize_base("https://gw.example.com") == \
-        "https://gw.example.com/v2"
-
-
-def test_officeace_fetch_models_attaches_rates(monkeypatch):
-    from app.clients import officeace as officeace_mod
-
-    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
-        if url.endswith("/v1/model-token-rates"):
-            return {"models": [
-                {"model_name": "GLM-5.3", "cost_coefficient": "0.30"},
-                {"model_name": "glm-5.3-flash", "cost_coefficient": 0},
-            ]}
-        if url.endswith("/models"):
-            return {"data": [
-                {"id": "glm-5.3", "display_name": "GLM 5.3", "context_window": 198000},
-                {"id": "glm-5.3-flash", "display_name": "GLM 5.3 Flash"},
-            ]}
-        raise AssertionError(f"unexpected url {url}")
-
-    monkeypatch.setattr(officeace_mod, "http_request", fake_http)
-    client = officeace_mod.OfficeAceClient({
-        "baseUrl": "https://gw.example.com/v2", "modelAppKey": "k",
-        "modelAppSecret": "s", "accessKeyId": "AK", "secretAccessKey": "SK",
-    })
-    models = {m["id"]: m for m in client.fetch_models()}
-    assert models["glm-5.3"]["rate"] == 0.3
-    assert models["glm-5.3-flash"]["rate"] == 0.0
-    assert models["glm-5.3"]["max_input_tokens"] == 198000
-
-
-# ---------------------------------------------------------------------------
-# 小浣熊
-# ---------------------------------------------------------------------------
 def _jwt(claims: dict) -> str:
     import base64
     raw = json.dumps(claims).encode()
@@ -237,65 +129,9 @@ def test_autoclaw_prompt_normalization_and_max_tokens():
     assert requested == "glm-5.3"
 
 
-def test_officeace_proxy_prepare_adds_reasoning_allowance_and_basic_auth():
-    account = {"platform": "officeace", "credentials": "{}", "_cred": {
-        "baseUrl": "https://gw.example.com", "modelAppKey": "k",
-        "modelAppSecret": "s"}}
-    url, headers, payload, _ = openai_compat._prepare(
-        account, {"model": "glm-5.3", "max_tokens": 1000,
-                  "messages": [{"role": "user", "content": "hi"}]}, "k")
-    assert url == "https://gw.example.com/v2/chat/completions"
-    assert headers["Authorization"].startswith("Basic ")
-    assert payload["stream"] is True
-    assert payload["max_tokens"] == 2024
-    assert payload["stream_options"]["include_usage"] is True
-
-
-def test_officeace_requires_gateway_credentials_for_proxy():
-    with pytest.raises(openai_compat.UpstreamError):
-        openai_compat._prepare({"platform": "officeace", "credentials": "{",
-                                "_cred": {}}, {"model": "x", "messages": []}, "")
-
-
 # ---------------------------------------------------------------------------
 # 签到链路（mock HTTP，不联网）
 # ---------------------------------------------------------------------------
-def test_officeace_checkin_flow(monkeypatch):
-    from app.clients import officeace as officeace_mod
-    calls = []
-
-    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
-        calls.append((method, url))
-        if url.endswith("/v1/subscription"):
-            return {
-                "subscribe_status": "SUBSCRIBED",
-                "skus": [{"sku_name": "标准版", "quotas": [
-                    {"sku_attr_code": "officeace_points", "sku_value": "500",
-                     "current_value": "100"}]}],
-                "bonus_skus": [],
-            }
-        if url.endswith("/v1/subscription/bonus/claim"):
-            return {
-                "subscribe_status": "SUBSCRIBED",
-                "skus": [{"sku_name": "标准版", "quotas": [
-                    {"sku_attr_code": "officeace_points", "sku_value": "500",
-                     "current_value": "100"}]}],
-                "bonus_skus": [{"activity_name": "每日签到", "points": "100",
-                                "current_value": "0"}],
-            }
-        return {"_status": 404}
-
-    monkeypatch.setattr(officeace_mod, "http_request", fake_http)
-    client = officeace_mod.OfficeAceClient({
-        "baseUrl": "https://gw.example.com/v2", "modelAppKey": "k",
-        "modelAppSecret": "s", "accessKeyId": "AK", "secretAccessKey": "SK",
-    })
-    result = client.run_checkin()
-    assert result["ok"] is True
-    assert "100" in result["status"]
-    assert any("bonus/claim" in url for _m, url in calls)
-
-
 def test_raccoon_checkin_flow(monkeypatch):
     from app.clients import raccoon as raccoon_mod
     from app.clients.raccoon import beijing_today
@@ -409,102 +245,6 @@ def test_raccoon_oauth_callback_and_exchange(monkeypatch):
 def _b64(seg: str) -> bytes:
     import base64
     return base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4))
-
-
-def test_officeace_pkce_and_dpop_proof():
-    import base64
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.asymmetric import ec, utils
-
-    from app.clients import officeace_oauth
-
-    verifier, challenge = officeace_oauth.new_pkce()
-    expected = base64.urlsafe_b64encode(
-        __import__("hashlib").sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    assert challenge == expected
-    assert 43 <= len(verifier) <= 128
-
-    jwk = officeace_oauth.generate_dpop()
-    proof = officeace_oauth.dpop_proof(jwk, "post", officeace_oauth.TOKEN_URL,
-                                       now_ms=1_790_439_420_327)
-    head_b64, payload_b64, sig_b64 = proof.split(".")
-    header = json.loads(_b64(head_b64))
-    payload = json.loads(_b64(payload_b64))
-    assert header["alg"] == "ES256" and header["typ"] == "dpop+jwt"
-    assert header["jwk"]["kty"] == "EC" and header["jwk"]["crv"] == "P-256"
-    assert "d" not in header["jwk"]
-    assert payload["htm"] == "POST"
-    assert payload["htu"] == officeace_oauth.TOKEN_URL
-    assert payload["iat"] == 1_790_439_420
-    assert len(payload["jti"]) == 64
-
-    public = ec.EllipticCurvePublicNumbers(
-        int.from_bytes(_b64(header["jwk"]["x"]), "big"),
-        int.from_bytes(_b64(header["jwk"]["y"]), "big"),
-        ec.SECP256R1()).public_key()
-    r = int.from_bytes(_b64(sig_b64)[:32], "big")
-    s = int.from_bytes(_b64(sig_b64)[32:], "big")
-    public.verify(utils.encode_dss_signature(r, s),
-                  f"{head_b64}.{payload_b64}".encode(), ec.ECDSA(hashes.SHA256()))
-
-
-def test_officeace_oauth_flow_mocked(monkeypatch):
-    from app.clients import officeace_oauth
-
-    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
-        if url.endswith("/v1/claw/auth/state"):
-            return {"state": "st1"}
-        if "/v1/claw/auth/code" in url:
-            return {"code": "code1", "_status": 200}
-        if url == officeace_oauth.TOKEN_URL:
-            return {
-                "credentials": {
-                    "access_key_id": "AK", "secret_access_key": "SK",
-                    "security_token": "ST",
-                    "expiration": "2030-01-01T00:00:00Z",
-                },
-                "refresh_token": "rt1",
-                "id_token": _jwt({"user_profile": {"account_name": "alice",
-                                                   "principal_id": "p1"}}),
-            }
-        if url.endswith("/v3/projects"):
-            return {"projects": [{"name": officeace_oauth.REGION,
-                                  "id": "proj1", "enabled": True}]}
-        if url.endswith("/v1/claw/client-permission-validate"):
-            return {"account_id": "acc1", "principal_id": "p1",
-                    "subscription": {"model_info": {
-                        "model_api_url_base": "gw.example.com",
-                        "model_auth_info": {"model_app_key": "k",
-                                            "model_app_secret": "s"}}}}
-        raise AssertionError(f"unexpected url {url}")
-
-    monkeypatch.setattr(officeace_oauth, "http_request", fake_http)
-    context = officeace_oauth.start_flow()
-    assert context["state"] == "st1"
-    from urllib.parse import parse_qs, urlparse
-    service = parse_qs(urlparse(context["auth_url"]).query)["service"][0]
-    assert "code_challenge_method=SHA-256" in service
-    assert "client_id=pdp5_for_agentarts" in service
-    assert officeace_oauth.poll_code("st1") == "code1"
-
-    creds = officeace_oauth.finish_flow(context, "code1")
-    assert creds["baseUrl"] == "https://gw.example.com/v2"
-    assert creds["modelAppKey"] == "k"
-    assert creds["refreshToken"] == "rt1"
-    assert creds["projectId"] == "proj1"
-    assert creds["uid"] == "acc1"
-    assert creds["name"] == "alice"
-    assert creds["dpopKey"]["d"]
-
-
-def test_officeace_poll_treats_202_as_pending(monkeypatch):
-    from app.clients import officeace_oauth
-
-    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
-        return {"_status": 202}
-
-    monkeypatch.setattr(officeace_oauth, "http_request", fake_http)
-    assert officeace_oauth.poll_code("st") is None
 
 
 def test_autoclaw_oauth_navigate_and_parse():
@@ -669,16 +409,6 @@ def test_pool_classify_new_platform_codes():
         '{"error":{"code":"user_model_rate_limited",'
         '"message":"您的模型请求频率超限，请稍后重试","type":"rate_limit_error"}}'
     ) == pool.ERR_SOFT_RATE
-    # OfficeAce 模型级错误 → 请求侧，不罚账号
-    assert pool.classify(
-        403, '{"error":{"code":"ModelArts.81009","message":"Invalid model."}}'
-    ) == pool.ERR_CLIENT
-    # OfficeAce 网关 Basic 失效 → 凭证问题
-    assert pool.classify(
-        401, '{"error_code":"APIG.1009","error_msg":"AppKey or AppSecret is invalid"}'
-    ) == pool.ERR_SESSION_DEAD
-
-
 def test_autoclaw_plan_limit_is_not_auth_expiry():
     payload = {"_status": 403, "code": 810000,
                "message": "GLM-5.3 免费额度已用完,开通连续包月会员继续使用"}
@@ -704,3 +434,193 @@ def test_autoclaw_catalog_includes_auto_route():
     assert ids[:3] == ["auto", "glm-5.3", "glm-5.3-flash"]
     assert resolve_route("auto") == ("zai_auto", "auto")
     assert resolve_route("Auto") == ("zai_auto", "auto")
+
+
+# ---------------------------------------------------------------------------
+# 自定义提供商（OpenAI 兼容上游）
+# ---------------------------------------------------------------------------
+def test_custom_provider_normalize_base_url():
+    assert normalize_base_url("https://api.example.com") == "https://api.example.com/v1"
+    assert normalize_base_url("https://api.example.com/") == "https://api.example.com/v1"
+    assert normalize_base_url("https://api.example.com/v1") == "https://api.example.com/v1"
+    assert normalize_base_url("https://api.example.com/api") == "https://api.example.com/api/v1"
+    assert normalize_base_url("api.example.com") == "https://api.example.com/v1"
+    assert normalize_base_url("") == ""
+
+
+def test_custom_provider_proxy_prepare_bearer():
+    account = {"platform": "custom:abc", "credentials": "{}", "_cred": {
+        "baseUrl": "https://api.example.com/v1", "apiKey": "sk-1"}}
+    body = {"model": "gpt-x", "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}]}
+    url, headers, payload, requested = openai_compat._prepare(account, body, "sk-1")
+    assert url == "https://api.example.com/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer sk-1"
+    assert payload["stream"] is True
+    assert payload["max_tokens"] == 100          # 不做 max_tokens 补偿，原样透传
+    assert requested == "gpt-x"
+
+
+def test_custom_provider_proxy_requires_credentials():
+    with pytest.raises(openai_compat.UpstreamError):
+        openai_compat._prepare({"platform": "custom:abc", "credentials": "{}",
+                                "_cred": {}}, {"model": "x", "messages": []}, "")
+
+
+def test_custom_provider_parse_oneapi():
+    # system_hard_limit_usd 优先；total_usage 单位是美分
+    parsed = credit_parse.parse_oneapi({
+        "subscription": {"hard_limit_usd": 12.5, "system_hard_limit_usd": 10.0},
+        "usage": {"total_usage": 1_235_000},     # = 12350.00 美元 > 总额度
+    })
+    assert parsed["ok"] and parsed["quota_parsed"]
+    assert parsed["capacity"] == 10.0
+    assert parsed["remaining"] == 0.0            # 不为负
+
+    parsed2 = credit_parse.parse_oneapi({
+        "subscription": {"hard_limit_usd": 20.0},
+        "usage": {"total_usage": 500},           # = 5.00 美元
+    })
+    assert parsed2["remaining"] == 15.0 and parsed2["used"] == 5.0
+
+    # 上游不支持余额接口（subscription 缺失）→ ok:false，前端显示 —
+    assert credit_parse.parse_oneapi({"subscription": None})["ok"] is False
+    assert credit_parse.parse_oneapi({"_status": 401})["expired"] is True
+
+
+def test_custom_provider_fetch_models(monkeypatch):
+    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
+        assert url == "https://api.example.com/v1/models"
+        assert headers["Authorization"] == "Bearer sk-9"
+        return {"data": [{"id": "gpt-x"}, {"id": "gpt-y"}, {"id": "gpt-x"}]}
+
+    monkeypatch.setattr("app.clients.custom_provider.http_request", fake_http)
+    client = CustomProviderClient({"apiKey": "sk-9",
+                                   "baseUrl": "https://api.example.com"})
+    models = client.fetch_models()
+    assert [m["id"] for m in models] == ["gpt-x", "gpt-y"]
+    # Key 不过期：永不触发刷新
+    assert client.needs_refresh() is False
+    assert client.refresh_due() is False
+    assert client.primary_token() == "sk-9"
+
+
+def test_custom_provider_slug_and_crud(tmp_path, monkeypatch):
+    """providers 服务：slug 生成/去重、CRUD、级联删除、标签解析。"""
+    from app import config, db
+    from app.services import providers
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "t.db")
+    db._local = type(db._local)()          # 重置线程级连接缓存
+    db.init_db()
+
+    uid = "u1"
+    p1 = providers.create_provider(uid, "My Relay", "https://a.example.com")
+    assert p1["slug"] == "my-relay"
+    assert p1["baseUrl"] == "https://a.example.com/v1"
+    assert p1["platform"] == f"custom:{p1['id']}"
+
+    # 纯中文名 → 自动回退前缀；重名 slug 去重
+    p2 = providers.create_provider(uid, "中转站", "https://b.example.com")
+    assert p2["slug"]
+    p3 = providers.create_provider(uid, "My Relay", "https://c.example.com")
+    assert p3["slug"] != p1["slug"]
+
+    # 静态模型表清洗：去空去重
+    p4 = providers.create_provider(uid, "Fourth", "https://d.example.com",
+                                   static_models=["m1", " m1 ", "", "m2"])
+    assert p4["staticModels"] == ["m1", "m2"]
+
+    # 标签 / slug 解析 / 平台归属
+    assert providers.label_of(uid, p1["platform"]) == "My Relay"
+    assert providers.resolve_slug(uid, "my-relay")["id"] == p1["id"]
+    assert providers.owns_platform(uid, p1["platform"]) is True
+    assert providers.owns_platform(uid, "custom:nope") is False
+    assert providers.user_platform_ids(uid) == [p1["platform"], p2["platform"],
+                                                p3["platform"], p4["platform"]]
+
+    # baseUrl 变更同步到账号凭证
+    gid = db.create_group(uid, "g", f"root:{p1['platform']}", platform=p1["platform"])["id"]
+    aid = db.create_account(uid, p1["platform"], "key1", "",
+                            {"apiKey": "sk-1", "baseUrl": p1["baseUrl"]}, gid)
+    providers.update_provider(uid, p1["id"], base_url="https://a2.example.com")
+    cred = json.loads(db.get_account(aid, uid)["credentials"])
+    assert cred["baseUrl"] == "https://a2.example.com/v1"
+
+    # 级联删除：分组/账号/日志一并清理
+    assert providers.delete_provider(uid, p1["id"]) is True
+    assert db.get_account(aid, uid) is None
+    assert db.get_group(gid, uid) is None
+    assert providers.get_provider(uid, p1["id"]) is None
+
+
+def test_custom_provider_restore_and_backup_roundtrip(tmp_path, monkeypatch):
+    """备份往返：provider 按原 id 还原，slug 冲突自动让位。"""
+    from app import config, db
+    from app.services import providers
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "t.db")
+    db._local = type(db._local)()
+    db.init_db()
+
+    uid = "u1"
+    created = providers.create_provider(uid, "Relay", "https://r.example.com",
+                                        static_models=["m1"])
+    restored = providers.restore_provider(uid, {
+        "id": created["id"], "name": "Relay-X",
+        "baseUrl": "https://r2.example.com", "slug": "relay",
+        "staticModels": ["m1", "m2"], "created_at": created["created_at"],
+    })
+    assert restored == created["id"]
+    view = providers.get_provider(uid, created["id"])
+    assert view["name"] == "Relay-X"
+    assert view["baseUrl"] == "https://r2.example.com/v1"
+    assert view["staticModels"] == ["m1", "m2"]
+
+    # 缺 id / baseUrl 的坏数据被拒绝
+    assert providers.restore_provider(uid, {"name": "x"}) is None
+
+def test_custom_provider_icon_sniff_and_site_root():
+    from app.services.providers import _sniff_ext, icon_path, site_root_of
+
+    assert _sniff_ext(b"\x89PNG\r\n\x1a\n" + b"x" * 40) == "png"
+    assert _sniff_ext(b"GIF89a" + b"x" * 40) == "gif"
+    assert _sniff_ext(b"\xff\xd8\xff" + b"x" * 40) == "jpg"
+    assert _sniff_ext(b"\x00\x00\x01\x00" + b"x" * 40) == "ico"
+    assert _sniff_ext(b"RIFF1234WEBP" + b"x" * 40) == "webp"
+    assert _sniff_ext(b"<svg xmlns='x'></svg>") == "svg"
+    assert _sniff_ext(b"<html>not an icon</html>") is None
+    assert _sniff_ext(b"") is None
+
+    assert site_root_of("https://api.example.com/v1") == "https://api.example.com"
+    assert site_root_of("http://127.0.0.1:9000/v1") == "http://127.0.0.1:9000"
+    assert site_root_of("not-a-url") == ""
+    assert site_root_of("") == ""
+    # 路径穿越防护：非法 pid 不解析文件路径
+    assert icon_path("../evil") is None
+    assert icon_path("abc$$") is None
+
+
+def test_custom_provider_icon_candidates_parse_link_tags(monkeypatch):
+    from app.services import providers
+
+    class FakeResp:
+        status_code = 200
+        text = ('<html><head>'
+                '<link rel="stylesheet" href="/s.css">'
+                '<link rel="shortcut icon" href="/static/fav.png">'
+                '<link rel="icon" href="https://cdn.other/x.ico">'
+                '</head></html>')
+
+    class FakeClient:
+        def get(self, url, timeout=10, follow_redirects=False):
+            return FakeResp()
+
+    monkeypatch.setattr("app.services.proxy.http.get_sync_client", lambda: FakeClient())
+    cands = providers._icon_candidates("https://api.example.com/v1")
+    assert cands[0] == "https://api.example.com/favicon.ico"
+    # 相对/绝对 href 都解析；非 icon 的 link 被忽略
+    assert "https://api.example.com/static/fav.png" in cands
+    assert "https://cdn.other/x.ico" in cands
+    assert "https://api.example.com/s.css" not in cands
+    assert cands[-1] == "https://api.example.com/apple-touch-icon.png"

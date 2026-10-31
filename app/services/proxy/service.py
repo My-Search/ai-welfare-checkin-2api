@@ -46,15 +46,22 @@ class ProxyError(Exception):
 MODULES = {"workbuddy": codebuddy, "workbuddy-intl": codebuddy,
            "trae": trae_solo,
            "qoder": qoder_chat, "zcode": zcode_chat, "opencode-zen": zen_chat,
-           "officeace": openai_compat, "raccoon": openai_compat,
+           "raccoon": openai_compat,
            "autoclaw": openai_compat, "autoclaw-intl": openai_compat}
 
 
 def _module_for(account: dict):
-    """按平台 + 通道选上游模块；trae 的 work 通道走 trae_work。"""
-    if account.get("platform") == "trae" and account.get("_channel") == pool.CH_WORK:
+    """按平台 + 通道选上游模块；trae 的 work 通道走 trae_work。
+
+    自定义提供商（``custom:<providerId>``）上游本身就是 OpenAI 兼容协议，
+    与 raccoon/autoclaw 共用 openai_compat 透传编排。
+    """
+    platform = account.get("platform") or ""
+    if platform == "trae" and account.get("_channel") == pool.CH_WORK:
         return trae_work
-    return MODULES[account["platform"]]
+    if platform.startswith("custom:"):
+        return openai_compat
+    return MODULES[platform]
 
 
 def _channel_of(account: dict) -> str:
@@ -107,6 +114,17 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         # 无账号平台（OpenCode Zen）：无凭证可备，zen_chat 自行注入指纹，
         # 跳过 _prepare_account（make_client 会因 CLIENTS 无该平台而炸）。
         client, token = None, ""
+    elif platform.startswith("custom:"):
+        # 自定义提供商：API Key 不过期，无需客户端对象与刷新逻辑（make_client
+        # 虽有 custom 分支，但这里零开销直取 Key）；openai_compat 自行从凭证
+        # 读冗余的 baseUrl。缺 Key 按登录失效处理（提示重新粘贴）。
+        from ...clients.custom_provider import account_api_key
+        client, token = None, account_api_key(account.get("credentials"))
+        if not token:
+            pool.note_error(account["id"], pool.ERR_SESSION_DEAD, channel=channel,
+                            platform=platform, user_id=user_id)
+            return {"ok": False, "kind": pool.ERR_SESSION_DEAD,
+                    "error": "账号缺少 API Key", "status": 401}
     else:
         try:
             # _prepare_account 里 ensure_token 可能触发同步 token 刷新（urllib，
@@ -482,7 +500,7 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
                 f"入口模型 {requested} 已停用（如需使用请在「聚合路由」页启用）",
                 status=503, code="entry_disabled")
 
-    platform, model = catalog.resolve_model(requested)
+    platform, model = catalog.resolve_model(requested, user_id)
     if not model:
         raise ProxyError(
             "请求未指定模型：请在 model 字段填写模型名"

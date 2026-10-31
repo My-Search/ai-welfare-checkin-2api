@@ -37,6 +37,14 @@ const TOKEN_BACK_MS = 1100;
 const Entries = {
   entries: [],
   sources: [],
+  /** 平台显示名：固定平台查 PLATFORM_LABEL；custom:<id> 用模型清单分组的 label */
+  sourcePlatformLabel(platform) {
+    if (String(platform).startsWith("custom:")) {
+      const g = (this.sources || []).find((x) => x.platform === platform);
+      return (g && g.label) || platform;
+    }
+    return PLATFORM_LABEL[platform] || platform;
+  },
   selectedId: "",
   /** 模型清单显示模式（id / name），与「API 反代」页共用同一偏好键。 */
   modelMode: (() => {
@@ -1429,7 +1437,17 @@ const Entries = {
     const group = (this.sources || []).find((g) => g.platform === platform);
     const models = (group && group.models) || [];
     if (!models.length) return `<option value="">该平台暂无模型</option>`;
-    const exist = new Set((e ? e.members : []).map((m) => `${m.platform}/${m.model}`));
+    // 成员身份键 = 平台串/模型；自定义提供商（custom:<id>）的清单模型 id
+    // 用「路由前缀/模型」，这里按组内第一个模型 id 的前缀归一后比对，
+    // 否则「已添加」标记对 custom 成员永远不命中。
+    const prefixOf = (platform) => {
+      const g = (this.sources || []).find((x) => x.platform === platform);
+      const first = g && g.models && g.models[0] && String(g.models[0].id || "");
+      if (first && first.includes("/")) return first.slice(0, first.lastIndexOf("/") + 1);
+      return `${platform}/`;
+    };
+    const exist = new Set((e ? e.members : [])
+      .map((m) => prefixOf(m.platform) + m.model));
     const opts = models.map((m) => {
       const { text } = this.modelLabel(m);
       const rate = fmtRate(m.rate);
@@ -1551,7 +1569,7 @@ const Entries = {
           <button class="icon-btn" title="下移" data-member-down="${m.id}" ${index === last ? "disabled" : ""}>${svgIcon("chevron-down")}</button>
         </span>
         ${platformIcon(m.platform)}
-        <span class="tag ${m.platform}">${esc(PLATFORM_LABEL[m.platform] || m.platform)}</span>
+        <span class="tag ${m.platform}">${esc(this.sourcePlatformLabel(m.platform))}</span>
         <code class="member-model">${esc(m.model)}</code>
       </span>
       ${this.memberTestHtml(m)}

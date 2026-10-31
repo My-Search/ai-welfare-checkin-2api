@@ -28,20 +28,21 @@ K_COOLDOWN_CLEAR_MODES = "cooldown_clear_modes"   # {平台: off|any|balance}
 K_COOLDOWN_CLEAR_LEGACY = "cooldown_clear_platforms"
 K_ZCODE_ZERO_TOKENS = "zcode_zero_tokens"
 
-# 可配「该平台账号全部冷却时自动解冷却」的平台 = **有真实账号**的平台。
+# 可配「该平台账号全部冷却时自动解冷却」的平台 = **有真实账号的固定平台**。
 # OpenCode Zen 刻意不在内：它没有账号（虚拟单通道），其冷却本就保守，
 # 自动清除会持续空打上游免费层，与那段特判的设计意图相悖。
+# 自定义提供商（custom:<id>）也不在选项里：每个提供商账号数通常很少，
+# 保持默认 off 的保守行为。
 # 标签在此本地定义而非复用 catalog.PLATFORM_LABELS——catalog 反向 import 本模块，
 # 引它会成环；两处都是平台展示名，增删平台时一并改。
 COOLDOWN_CLEAR_CHOICES = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-                          "officeace", "raccoon", "autoclaw", "autoclaw-intl")
+                          "raccoon", "autoclaw", "autoclaw-intl")
 COOLDOWN_CLEAR_LABELS = {
     "workbuddy": "WorkBuddy",
     "workbuddy-intl": "WorkBuddy 国际版",
     "trae": "Trae",
     "qoder": "Qoder",
     "zcode": "ZCode",
-    "officeace": "OfficeAce 果办",
     "raccoon": "商汤小浣熊",
     "autoclaw": "AutoClaw 国内版",
     "autoclaw-intl": "AutoClaw 国际版",

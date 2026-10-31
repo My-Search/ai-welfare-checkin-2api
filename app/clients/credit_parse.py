@@ -808,30 +808,42 @@ def parse_zcode(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# OfficeAce 果办（华为云 OfficeClaw）
+# 自定义提供商（one-api / new-api 风格余额接口）
 # ---------------------------------------------------------------------------
-def parse_officeace(payload) -> dict:
-    """解析 ``GET /v1/subscription`` 响应（套餐 skus + 奖励 bonus_skus）。"""
+def parse_oneapi(payload) -> dict:
+    """解析自定义提供商的余额组合响应。
+
+    ``payload`` 由客户端组装：``{"subscription": {...}, "usage": {...}}``。
+    - ``GET /dashboard/billing/subscription`` → ``hard_limit_usd`` /
+      ``system_hard_limit_usd``（总额度，美元；后者是按用户配额的口径，优先）。
+    - ``GET /dashboard/billing/usage?start_date&end_date`` →
+      ``total_usage``（**美分**，即 0.01 美元单位）。
+    剩余 = 总额度 − 已用（美元）。任一端点缺失/不支持时返回 ok:false，
+    前端显示「—」，不影响反代。
+    """
     if not isinstance(payload, dict):
         return error_result("响应格式异常")
     if payload.get("_status") in (401, 403):
-        return error_result("OfficeAce 控制面凭据已失效，请重新登录/导入",
-                            expired=True)
-    if payload.get("_status") and payload["_status"] != 200:
-        return error_result(str(payload.get("_error")
-                                or f"额度接口返回 HTTP {payload['_status']}"))
-    if not (isinstance(payload.get("skus"), list)
-            or isinstance(payload.get("bonus_skus"), list)):
-        return error_result("额度响应缺少 skus/bonus_skus（控制面凭据可能未配置）")
-
-    from .officeace import summarize_subscription
-    summary = summarize_subscription(payload)
+        return error_result("API Key 已失效或无权限查询余额", expired=True)
+    subscription = payload.get("subscription")
+    usage = payload.get("usage")
+    if not isinstance(subscription, dict):
+        return error_result("该上游未提供 one-api 风格余额接口（/dashboard/billing/subscription）")
+    limit = _num(subscription.get("system_hard_limit_usd"))
+    if limit is None:
+        limit = _num(subscription.get("hard_limit_usd"))
+    if limit is None:
+        return error_result("余额响应缺少 hard_limit_usd（上游可能不支持余额查询）")
+    used = 0.0
+    if isinstance(usage, dict):
+        cents = _num(usage.get("total_usage"))
+        if cents is not None:
+            used = cents / 100.0
+    remaining = max(0.0, limit - used)
     return _base_result(
-        remaining=summary["remaining"],
-        capacity=summary["capacity"],
-        used=summary["used"],
-        segments=_sort_segments(summary["segments"]),
-        membership_expire=summary["plan_expire"],
+        remaining=_r2(remaining),
+        capacity=_r2(limit),
+        used=_r2(max(0.0, used)),
         quota_parsed=True,
     )
 
@@ -1022,10 +1034,11 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_qoder(payload)
     if platform == "zcode":
         return parse_zcode(payload)
-    if platform == "officeace":
-        return parse_officeace(payload)
     if platform == "raccoon":
         return parse_raccoon(payload)
     if platform in ("autoclaw", "autoclaw-intl"):
         return parse_autoclaw(payload)
+    if platform.startswith("custom:"):
+        # 自定义提供商统一走 one-api 风格余额解析（客户端已组合 subscription+usage）
+        return parse_oneapi(payload)
     return error_result(f"未知平台: {platform}")

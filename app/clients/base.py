@@ -92,12 +92,12 @@ def http_request(method: str, url: str, headers: dict, body: dict | bytes | None
                  use_env_proxy: bool = False) -> dict:
     """极简 urllib 封装，统一返回 dict。网络失败抛 PlatformError。
 
-    ``body`` 支持 dict（自动 JSON 序列化）或 bytes（用于需要按字节签名的平台，
-    见 OfficeAce 的 V11 签名——签名覆盖的载荷哈希必须与实际发出的字节一致）。
+    ``body`` 支持 dict（自动 JSON 序列化）或 bytes（用于需要按字节签名的载荷——
+    签名覆盖的载荷哈希必须与实际发出的字节一致）。
 
     ``include_status=True`` 时**成功响应也带** ``_status``。默认关闭是为了不改变
     既有调用方语义（很多地方用「有 _status 且非 200」判错误）；需要区分 2xx
-    具体状态（如 OfficeAce 轮询的 202 = 用户还没登完）的调用方显式打开。
+    具体状态（如 OAuth 轮询的 202 = 用户还没登完）的调用方显式打开。
 
     ``use_env_proxy=True`` 改走系统/环境代理（默认直连，忽略系统代理）。
     """

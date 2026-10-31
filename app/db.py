@@ -412,6 +412,85 @@ def delete_group(gid: str, user_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# custom_providers（自定义提供商，按用户隔离）
+# ---------------------------------------------------------------------------
+def list_custom_providers(user_id: str) -> list:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM custom_providers WHERE user_id=? ORDER BY created_at",
+            (user_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_custom_provider(pid: str, user_id: str):
+    with db() as conn:
+        r = conn.execute("SELECT * FROM custom_providers WHERE id=? AND user_id=?",
+                         (pid, user_id)).fetchone()
+        return dict(r) if r else None
+
+
+def find_custom_provider_by_slug(user_id: str, slug: str):
+    with db() as conn:
+        r = conn.execute("SELECT * FROM custom_providers WHERE user_id=? AND slug=?",
+                         (user_id, slug)).fetchone()
+        return dict(r) if r else None
+
+
+def create_custom_provider(user_id: str, name: str, base_url: str, slug: str,
+                           static_models: str = "[]",
+                           pid: str | None = None,
+                           created_at: float | None = None) -> dict:
+    pid = pid or new_id()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO custom_providers(id, user_id, name, base_url, slug, "
+            "static_models, enabled, created_at) VALUES(?,?,?,?,?,?,1,?)",
+            (pid, user_id, name, base_url, slug, static_models,
+             created_at if created_at is not None else now_ts()),
+        )
+    return get_custom_provider(pid, user_id)
+
+
+def update_custom_provider(pid: str, user_id: str, **fields) -> None:
+    if not fields:
+        return
+    sets, vals = [], []
+    for k, v in fields.items():
+        sets.append(f"{k}=?")
+        vals.append(v)
+    vals.extend([pid, user_id])
+    with db() as conn:
+        conn.execute(
+            f"UPDATE custom_providers SET {', '.join(sets)} "
+            f"WHERE id=? AND user_id=?", vals)
+
+
+def delete_custom_provider(pid: str, user_id: str) -> None:
+    """删除提供商并级联清理其平台数据：分组、账号（含签到日志）。
+
+    账号的 platform 为 ``custom:<pid>``，日志按账号 id 清除（与 delete_account
+    同口径），proxy_logs 保留（历史审计按平台串展示）。
+    """
+    platform = f"custom:{pid}"
+    with db() as conn:
+        acc_ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM accounts WHERE user_id=? AND platform=?",
+            (user_id, platform)).fetchall()]
+        if acc_ids:
+            marks = ",".join("?" * len(acc_ids))
+            conn.execute(
+                f"DELETE FROM checkin_logs WHERE user_id=? AND account_id IN ({marks})",
+                (user_id, *acc_ids))
+        conn.execute("DELETE FROM accounts WHERE user_id=? AND platform=?",
+                     (user_id, platform))
+        conn.execute("DELETE FROM groups_ WHERE user_id=? AND platform=?",
+                     (user_id, platform))
+        conn.execute("DELETE FROM custom_providers WHERE id=? AND user_id=?",
+                     (pid, user_id))
+
+
+# ---------------------------------------------------------------------------
 # accounts（全部按用户隔离）
 # ---------------------------------------------------------------------------
 def list_accounts(user_id: str) -> list:

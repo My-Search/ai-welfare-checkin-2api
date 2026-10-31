@@ -1,19 +1,19 @@
-"""OfficeAce / 商汤小浣熊 / AutoClaw → OpenAI 兼容反代。
+"""自定义提供商 / 商汤小浣熊 / AutoClaw → OpenAI 兼容反代。
 
-三家的上游**本身就是 OpenAI chat/completions 协议**，因此共用一套透传编排，
+这些上游**本身就是 OpenAI chat/completions 协议**，因此共用一套透传编排，
 差异只在端点、鉴权头与少量请求体规整：
 
-* **OfficeAce 果办**：``{base}/v2/chat/completions`` + ``Authorization: Basic``；
-  上游恒流式，``max_tokens`` 是「推理 + 正文」总预算，小值会被推理吃光导致
-  空正文 —— 这里按参考实现**追加** 1024（不是取 max）。
+* **自定义提供商**（``custom:<providerId>``）：``{baseUrl}/chat/completions``
+  + ``Authorization: Bearer``，body 原样透传；``baseUrl`` 冗余存在账号凭证里
+  （由提供商记录派生，改 baseUrl 时同步刷账号），已归一到 ``/v1`` 一级。
 * **商汤小浣熊**：``{llmBase}/chat/completions`` + Bearer，body 原样透传。
 * **AutoClaw（国内版 / 国际版）**：``{upstreamBase}/chat/completions``；
   鉴权头是 ``X-Authorization``（不是 Authorization），``X-Request-Model`` 填
-  完整路由 ID，body.model ��裸模型 ID；上游还有两道闸——``max_tokens`` 小值
+  完整路由 ID，body.model 用裸模型 ID；上游还有两道闸——``max_tokens`` 小值
   预校验拒收（归一到 10000）、system 首句必须是 OpenClaw 身份句且带
   ``## Tooling`` 段（外来 harness 身份句会 406）。
 
-参考：Agent2API ``providers/{officeace,raccoon,autoclaw}``。
+参考：Agent2API ``providers/{raccoon,autoclaw}``。
 """
 import json
 import time
@@ -21,9 +21,6 @@ import uuid
 
 from . import http
 
-#: OfficeAce 推理预算追加量 / 小值透传阈值
-_OFFICEACE_ALLOWANCE = 1024
-_OFFICEACE_TINY = 16
 #: AutoClaw 的 max_tokens 安全下限（实测 8192 拒 / 10000 过）
 _AUTOCLAW_MAX_TOKENS_FLOOR = 10000
 
@@ -82,30 +79,17 @@ def _prepare(account: dict, body: dict, token: str) -> tuple[str, dict, dict, st
     payload = json.loads(json.dumps(body or {}))
     requested = str(payload.get("model") or "")
 
-    if platform == "officeace":
-        from ...clients.officeace import basic_authorization, normalize_base
-        base = normalize_base(str(cred.get("baseUrl") or cred.get("base_url") or ""))
-        key = str(cred.get("modelAppKey") or cred.get("appKey") or "")
-        secret = str(cred.get("modelAppSecret") or cred.get("appSecret") or "")
-        if not base or not key or not secret:
-            raise UpstreamError(401, "OfficeAce 账号缺少网关凭据（baseUrl/AppKey/AppSecret）")
+    if platform.startswith("custom:"):
+        from ...clients.custom_provider import chat_base_url
+        base = chat_base_url(str(cred.get("baseUrl") or ""))
+        if not base or not token:
+            raise UpstreamError(401, "自定义提供商账号缺少 baseUrl 或 API Key，无法转发")
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
-            "Authorization": basic_authorization(key, secret),
-            "Chat-Id": _hex(16),
-            "Session-Id": _hex(16),
-            "lang": "en",
+            "Authorization": f"Bearer {token}",
         }
         payload["stream"] = True
-        options = payload.get("stream_options")
-        if not isinstance(options, dict):
-            options = {}
-        options.setdefault("include_usage", True)
-        payload["stream_options"] = options
-        limit = payload.get("max_tokens")
-        if isinstance(limit, int) and limit >= _OFFICEACE_TINY:
-            payload["max_tokens"] = limit + _OFFICEACE_ALLOWANCE
         return f"{base}/chat/completions", headers, payload, requested
 
     if platform == "raccoon":

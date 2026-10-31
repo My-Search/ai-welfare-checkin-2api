@@ -8,30 +8,44 @@
     └── 账号 2
   Trae (平台根)
     └── ...
+  <自定义提供商> (动态平台根 custom:<id>)
+    └── ...
 
 每个用户看到的是自己的分组与账号；所有 {gid}/{aid} 操作都按 user_id 校验归属，
-非本人资源一律 404（不暴露存在性）。
+非本人资源一律 404（不暴露存在性）。自定义提供商平台根按用户的 provider
+记录动态生成（``_user_platforms``）。
 """
 from fastapi import APIRouter, Depends, HTTPException
 
 from .. import db
 from ..clients.trae_device import device_id_of, mask_device_id
 from ..core.auth import require_user
-from ..services import quota_service
+from ..services import providers, quota_service
 from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
 
 PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-             "officeace", "raccoon", "autoclaw", "autoclaw-intl")
+             "raccoon", "autoclaw", "autoclaw-intl")
 
 # 凭证形态相近的平台：展示 accessToken 掩码即可
 _TOKEN_MASK_PLATFORMS = ("raccoon", "autoclaw", "autoclaw-intl")
 
 
-def _assert_platform(platform: str) -> None:
-    if platform not in PLATFORMS:
-        raise HTTPException(400, f"不支持的平台: {platform}（仅支持 {'/'.join(PLATFORMS)}）")
+def _user_platforms(user_id: str) -> tuple[str, ...]:
+    """固定平台 + 该用户的自定义提供商平台（树根与平台校验的唯一来源）。"""
+    return PLATFORMS + tuple(providers.user_platform_ids(user_id))
+
+
+def _assert_platform(user_id: str, platform: str) -> None:
+    if platform not in _user_platforms(user_id):
+        raise HTTPException(400, f"不支持的平台: {platform}")
+
+
+def _platform_root_name(user_id: str, platform: str) -> str:
+    if providers.is_custom(platform):
+        return providers.label_of(user_id, platform)
+    return catalog.PLATFORM_LABELS.get(platform, platform)
 
 
 def _cred_of(account: dict) -> dict:
@@ -99,12 +113,10 @@ def _account_view(a: dict) -> dict:
         cred = _cred_of(a)
         view["token_masked"] = mask_token(cred.get("accessToken") or "")
         view["token_expires_at"] = cred.get("expiresAt") or None
-    elif a["platform"] == "officeace":
-        # OfficeAce：网关 key 掩码；控制面临时 AK/SK 约 2 小时过期
+    elif providers.is_custom(a["platform"]):
+        # 自定义提供商：API Key 掩码（不过期，无到期时间）
         from ..clients.qoder_client import mask_token
-        cred = _cred_of(a)
-        view["token_masked"] = mask_token(cred.get("modelAppKey") or "")
-        view["token_expires_at"] = cred.get("expiresAt") or None
+        view["token_masked"] = mask_token(_cred_of(a).get("apiKey") or "")
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
     # 带 platform：Trae 有 solo + work 两池，状态展示需按双通道判定「部分冷却」
     view["proxy"] = proxy_pool.account_state(a["id"], platform=a["platform"])
@@ -140,7 +152,7 @@ def _build_platform_tree(user_id: str, platform: str) -> dict:
     return {
         "type": "platform",
         "platform": platform,
-        "name": catalog.PLATFORM_LABELS.get(platform, platform),
+        "name": _platform_root_name(user_id, platform),
         "id": f"root:{platform}",
         "children": root_children,
     }
@@ -153,7 +165,8 @@ async def get_tree(user=Depends(require_user)):
         quota_service.ensure_auto_refresh(user["id"])
     except Exception:
         pass
-    return {"platforms": [_build_platform_tree(user["id"], p) for p in PLATFORMS]}
+    return {"platforms": [_build_platform_tree(user["id"], p)
+                          for p in _user_platforms(user["id"])]}
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +186,7 @@ async def create_group(body: dict, user=Depends(require_user)):
     if parent in (None, "") or root.startswith("root:"):
         # 顶层分组：parent 为 root:<platform>（留空回退历史默认 workbuddy）
         platform = root.split(":", 1)[1] if root.startswith("root:") else "workbuddy"
-        _assert_platform(platform)
+        _assert_platform(uid, platform)
         parent_id = f"root:{platform}"
         group = db.create_group(uid, name, parent_id, platform=platform)
     else:

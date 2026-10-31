@@ -31,7 +31,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from .. import db
 from ..clients import workbuddy_intl
-from ..clients import autoclaw_oauth, officeace_oauth, raccoon_oauth
+from ..clients import autoclaw_oauth, raccoon_oauth
 from ..clients.base import PlatformError, http_request
 from ..core.auth import require_user
 from . import trae_callback_server
@@ -418,67 +418,6 @@ async def raccoon_poll(flow_id: str, user=Depends(require_user)):
         db.finish_oauth_flow(flow["state"], "failed",
                              json.dumps({"error": str(e)}, ensure_ascii=False))
         return {"status": "failed", "error": str(e)}
-    result = {"uid": credentials.get("uid", ""), "credentials": credentials}
-    db.finish_oauth_flow(flow["state"], "done", json.dumps(result, ensure_ascii=False))
-    return {"status": "done", **result}
-
-
-# ---------------------------------------------------------------------------
-# OfficeAce 果办：PKCE + DPoP，云端回调（服务端轮询，无本机回调）
-# ---------------------------------------------------------------------------
-@router.post("/officeace/start")
-async def officeace_start(body: dict | None = None, user=Depends(require_user)):
-    account = _reauth_account((body or {}).get("account_id"), user["id"])
-    _assert_platform_match(account, "officeace")
-    try:
-        context = await run_in_threadpool(officeace_oauth.start_flow)
-    except PlatformError as e:
-        raise HTTPException(502, f"发起 OfficeAce 登录失败：{e}")
-    except Exception as e:
-        raise HTTPException(502, f"发起 OfficeAce 登录失败：{e}")
-    flow_id = _new_flow_id()
-    context["account_id"] = account.get("id", "")
-    db.create_oauth_flow(
-        user["id"], "officeace", context["state"], flow_id, ttl_seconds=FLOW_TTL,
-        context=json.dumps(context, ensure_ascii=False))
-    return {"flow_id": flow_id, "auth_url": context["auth_url"]}
-
-
-@router.get("/officeace/poll")
-async def officeace_poll(flow_id: str, user=Depends(require_user)):
-    flow = db.get_oauth_flow_by_flow_id(flow_id, user["id"])
-    if not flow or flow["platform"] != "officeace":
-        raise HTTPException(404, "流程不存在")
-    if flow["status"] == "done":
-        return {"status": "done", **json.loads(flow["result"] or "{}")}
-    if flow["status"] == "failed":
-        result = json.loads(flow["result"] or "{}")
-        return {"status": "failed", "error": result.get("error", "未知错误")}
-    if flow["expires_at"] < db.now_ts():
-        db.finish_oauth_flow(flow["state"], "expired", "")
-        return {"status": "expired"}
-
-    context = _flow_context(flow)
-    try:
-        code = await run_in_threadpool(officeace_oauth.poll_code, context.get("state", ""))
-    except PlatformError as e:
-        db.finish_oauth_flow(flow["state"], "failed",
-                             json.dumps({"error": str(e)}, ensure_ascii=False))
-        return {"status": "failed", "error": str(e)}
-    if code is None:
-        return {"status": "pending"}
-
-    claimed = _claim_or_result(flow, flow_id, user)
-    if claimed is not None:
-        return claimed
-    try:
-        credentials = await run_in_threadpool(
-            officeace_oauth.finish_flow, context, code)
-    except Exception as e:
-        error = str(e) or "换取 OfficeAce 凭证失败"
-        db.finish_oauth_flow(flow["state"], "failed",
-                             json.dumps({"error": error}, ensure_ascii=False))
-        return {"status": "failed", "error": error}
     result = {"uid": credentials.get("uid", ""), "credentials": credentials}
     db.finish_oauth_flow(flow["state"], "done", json.dumps(result, ensure_ascii=False))
     return {"status": "done", **result}

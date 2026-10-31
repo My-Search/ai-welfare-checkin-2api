@@ -1,29 +1,37 @@
 /* AI福利自动签到系统 前端逻辑 */
-const PLATFORM_LABEL = { workbuddy: "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版", trae: "Trae", qoder: "Qoder", zcode: "ZCode", officeace: "OfficeAce 果办", raccoon: "商汤小浣熊", autoclaw: "AutoClaw 国内版", "autoclaw-intl": "AutoClaw 国际版", "opencode-zen": "OpenCode Zen" };
+const PLATFORM_LABEL = { workbuddy: "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版", trae: "Trae", qoder: "Qoder", zcode: "ZCode", raccoon: "商汤小浣熊", autoclaw: "AutoClaw 国内版", "autoclaw-intl": "AutoClaw 国际版", "opencode-zen": "OpenCode Zen" };
 /* 分组根目录 / 额度统计等处的平台展示顺序。
    opencode-zen 是无账号平台（免费层按指纹校验，不能添加账号），
    故刻意不进本列表——避免出现「OpenCode Zen 根目录」和添加账号入口。 */
 const PLATFORM_ORDER = ["workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-  "officeace", "raccoon", "autoclaw", "autoclaw-intl"];
+  "raccoon", "autoclaw", "autoclaw-intl"];
 /* 备注名前缀：与展示名分开——「WorkBuddy 国际版」当备注前缀太长，用 WorkBuddy-Intl。
    未列出的平台沿用展示名。 */
 const PLATFORM_NAME_PREFIX = {
   "workbuddy-intl": "WorkBuddy-Intl",
-  officeace: "OfficeAce",
   raccoon: "小浣熊",
   autoclaw: "AutoClaw",
   "autoclaw-intl": "AutoClaw-Intl",
 };
 /* 无 OAuth 入口、只能粘贴凭证的平台（AutoClaw 国内版上游没有 OAuth，只有手机验证码）。
-   OfficeAce / 小浣熊 / AutoClaw 国际版有 OAuth，但仍保留「粘贴凭证」作为兜底。 */
+   小浣熊 / AutoClaw 国际版有 OAuth，但仍保留「粘贴凭证」作为兜底。
+   自定义提供商（custom:<id>）同样只有粘贴 API Key 一种方式，动态判断。 */
 const MANUAL_PLATFORMS = ["autoclaw"];
-const OAUTH_PASTE_FALLBACK = ["officeace", "raccoon", "autoclaw-intl"];
+const OAUTH_PASTE_FALLBACK = ["raccoon", "autoclaw-intl"];
 /* 账号行展开面板里展示 token 掩码/到期的平台（与是否 OAuth 无关） */
-const TOKEN_INFO_PLATFORMS = ["officeace", "raccoon", "autoclaw", "autoclaw-intl"];
+const TOKEN_INFO_PLATFORMS = ["raccoon", "autoclaw", "autoclaw-intl"];
+
+const isCustomPlatform = (platform) => String(platform || "").startsWith("custom:");
+/* 自定义提供商平台标签（custom:<id> → 提供商名称），由 Tree 数据填充 */
+const CUSTOM_LABELS = {};
+function platformLabel(platform) {
+  if (isCustomPlatform(platform)) return CUSTOM_LABELS[platform] || platform;
+  return PLATFORM_LABEL[platform] || platform || "";
+}
 
 /** 平台的备注名前缀（「添加账号」输入框默认值 / 前缀替换用） */
 function platformNamePrefix(platform) {
-  return PLATFORM_NAME_PREFIX[platform] || PLATFORM_LABEL[platform] || platform || "";
+  return PLATFORM_NAME_PREFIX[platform] || platformLabel(platform) || platform || "";
 }
 
 /** 静态资源 URL 带版本号破缓存（window.STATIC_VER 由模板注入；缺省则原样返回） */
@@ -42,7 +50,6 @@ const PLATFORM_LOGO = {
   trae: logoUrl("/static/logos/trae.svg", "trae"),
   qoder: logoUrl("/static/logos/qoder.svg", "qoder"),
   zcode: logoUrl("/static/logos/zcode.svg", "zcode"),
-  officeace: logoUrl("/static/logos/officeace.png", "officeace"),
   raccoon: logoUrl("/static/logos/raccoon.png", "raccoon"),
   autoclaw: logoUrl("/static/logos/autoclaw.png", "autoclaw"),
   "autoclaw-intl": logoUrl("/static/logos/autoclaw.png", "autoclaw"),
@@ -145,7 +152,14 @@ function svgIcon(name, cls = "") {
 /** 平台 logo：优先官方图片 logo（Trae 深色），其次统计块同款字形（WorkBuddy）；
     未知平台回退到通用图标，避免空白 */
 function platformIcon(platform, cls = "") {
-  const label = PLATFORM_LABEL[platform] || platform || "平台";
+  const label = platformLabel(platform) || "平台";
+  /* 自定义提供商：用自动抓取的站点图标（favicon），加载失败回退通用图标 */
+  if (isCustomPlatform(platform)) {
+    const pid = String(platform).split(":")[1] || "";
+    return `<img class="platform-icon ${cls}" src="/api/providers/${encodeURIComponent(pid)}/icon"
+      alt="${esc(label)}" title="${esc(label)}" draggable="false"
+      onerror="customIconFallback(this)">`;
+  }
   const src = PLATFORM_LOGO[platform];
   if (src) {
     return `<img class="platform-icon ${platform} ${cls}" src="${src}" alt="${esc(label)}" title="${esc(label)}" draggable="false">`;
@@ -156,6 +170,18 @@ function platformIcon(platform, cls = "") {
   }
   return `<span class="platform-icon ${platform} ${cls}" role="img" aria-label="${esc(label)}" title="${esc(label)}">${svgIcon(glyph)}</span>`;
 }
+
+/* 自定义提供商图标加载失败（404/尚未抓到）→ 退回通用文件夹图标。
+   供 platformIcon 生成内联 onerror 用；无缓存的提供商同时会触发服务端懒重抓。 */
+window.customIconFallback = function (img) {
+  if (!img || !img.parentNode) return;
+  const span = document.createElement("span");
+  span.className = "platform-icon group";
+  span.setAttribute("role", "img");
+  span.setAttribute("aria-label", img.getAttribute("alt") || "");
+  span.innerHTML = svgIcon("folder");
+  img.replaceWith(span);
+};
 
 /* ---------- 工具 ---------- */
 async function api(url, opts = {}) {
@@ -513,6 +539,97 @@ function statusClassFor(platform, status, ok) {
           || s.includes("完成")) ? "ok" : "fail";
 }
 
+/* ---------- 自定义提供商管理（新建 / 编辑 / 删除） ---------- */
+const ProviderModal = {
+  /** 编辑目标：null = 新建；custom:<id> = 编辑该提供商 */
+  editing: null,
+  providers: [],
+  open() {
+    this.editing = null;
+    const row = document.getElementById("provider-icon-row");
+    if (row) row.hidden = true;
+    document.getElementById("provider-title").textContent = "添加自定义提供商";
+    document.getElementById("provider-name").value = "";
+    document.getElementById("provider-base-url").value = "";
+    document.getElementById("provider-slug").value = "";
+    document.getElementById("provider-static-models").value = "";
+    document.getElementById("provider-slug-hint").textContent =
+      "选填：客户端用「前缀/模型」指定该提供商的模型（如 myrelay/gpt-x），留空按名称自动生成";
+    document.getElementById("modal-provider").hidden = false;
+  },
+  async edit(platform) {
+    try {
+      const res = await api("/api/providers");
+      this.providers = res.providers || [];
+    } catch (e) { toast(e.message, "err"); return; }
+    const pid = String(platform).split(":")[1];
+    const p = this.providers.find((x) => x.id === pid);
+    if (!p) { toast("提供商不存在", "err"); return; }
+    this.editing = p;
+    const row = document.getElementById("provider-icon-row");
+    if (row) row.hidden = false;
+    const preview = document.getElementById("provider-icon-preview");
+    if (preview) {
+      preview.style.display = "";
+      preview.src = `/api/providers/${encodeURIComponent(pid)}/icon?v=${Date.now()}`;
+      preview.dataset.pid = pid;
+    }
+    document.getElementById("provider-title").textContent = "编辑自定义提供商";
+    document.getElementById("provider-name").value = p.name || "";
+    document.getElementById("provider-base-url").value = p.baseUrl || "";
+    document.getElementById("provider-slug").value = p.slug || "";
+    document.getElementById("provider-static-models").value = (p.staticModels || []).join("\n");
+    document.getElementById("provider-slug-hint").textContent =
+      `当前前缀：${p.slug}（修改后客户端需改用新前缀）`;
+    document.getElementById("modal-provider").hidden = false;
+  },
+  close() {
+    document.getElementById("modal-provider").hidden = true;
+    this.editing = null;
+  },
+  async save() {
+    const name = document.getElementById("provider-name").value.trim();
+    const baseUrl = document.getElementById("provider-base-url").value.trim();
+    const slug = document.getElementById("provider-slug").value.trim();
+    const staticModels = document.getElementById("provider-static-models").value;
+    if (!name) { toast("请填写提供商名称", "err"); return; }
+    if (!baseUrl) { toast("请填写 baseUrl", "err"); return; }
+    try {
+      if (this.editing) {
+        await api(`/api/providers/${this.editing.id}`, {
+          method: "PATCH",
+          body: { name, baseUrl, slug: slug || undefined, staticModels },
+        });
+        toast("提供商已更新", "ok");
+      } else {
+        await api("/api/providers", {
+          method: "POST",
+          body: { name, baseUrl, slug: slug || undefined, staticModels },
+        });
+        toast("提供商已创建，可在其根目录下添加 API Key 账号", "ok");
+      }
+      this.close();
+      Tree.load();
+    } catch (e) { toast(e.message, "err"); }
+  },
+  async refreshIcon() {
+    const preview = document.getElementById("provider-icon-preview");
+    if (!preview || !preview.dataset.pid) return;
+    const pid = preview.dataset.pid;
+    try {
+      const res = await api(`/api/providers/${pid}/refresh-icon`, { method: "POST" });
+      if (res.ok) {
+        preview.style.display = "";
+        preview.src = `/api/providers/${pid}/icon?v=${Date.now()}`;
+        toast("图标已更新", "ok");
+      } else {
+        toast("上游没有可识别的图标（favicon）", "err");
+      }
+      Tree.load();
+    } catch (e) { toast(e.message, "err"); }
+  },
+};
+
 /* ---------- 树 ---------- */
 const Tree = {
   data: null,
@@ -526,6 +643,9 @@ const Tree = {
     if (!document.getElementById("tree")) return;   // 非账号管理页无需渲染
     try {
       this.data = await api("/api/tree");
+      for (const p of this.data.platforms || []) {
+        if (isCustomPlatform(p.platform)) CUSTOM_LABELS[p.platform] = p.name;
+      }
       this.restoreExpanded();
       this.render();
       Quota.load();   // 树变化后同步顶部额度总览（仅在账号管理页生效）
@@ -583,6 +703,8 @@ const Tree = {
           ${!isPlatform ? `<button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${node.id}" data-type="group">${svgIcon("pencil")}</button>` : ""}
           <button class="icon-btn" title="添加子分组" data-addgroup="${node.id}" data-platform="${node.platform}">${svgIcon("folder-plus")}</button>
           ${!isPlatform ? `<button class="icon-btn danger" title="删除分组" data-delgroup="${node.id}">${svgIcon("trash")}</button>` : ""}
+          ${isPlatform && isCustomPlatform(node.platform) ? `<button class="icon-btn" title="编辑提供商（名称 / baseUrl / 模型表）" data-edit-provider="${esc(node.platform)}">${svgIcon("pencil")}</button>
+          <button class="icon-btn danger" title="删除提供商（连同其分组与账号）" data-del-provider="${esc(node.platform)}">${svgIcon("trash")}</button>` : ""}
         </span>
       </div>
       <div class="tree-children ${collapsed ? "collapsed-tree" : ""}">${childrenHtml}${emptyHint}</div>
@@ -639,12 +761,11 @@ const Tree = {
       const exp = a.zcode_jwt_expires_at;
       const expText = exp ? fmtDateTime(exp) : "未声明（服务端判定）";
       metaRows.push(`<div class="account-meta-row" title="ZCode 业务 JWT（Plan 通道凭证）。该凭证无免交互续期途径，失效时请重新授权"><span class="account-meta-label">Plan JWT</span><span class="account-meta-value">${esc(expText)}</span></div>`);
-    } else if (TOKEN_INFO_PLATFORMS.includes(a.platform) && a.token_masked) {
-      const label = a.platform === "officeace" ? "网关 Key" : "Token";
-      const expText = a.token_expires_at
-        ? fmtDateTime(a.token_expires_at)
-        : (a.platform === "officeace" ? "控制面 AK/SK 约 2 小时" : "未声明");
-      metaRows.push(`<div class="account-meta-row" title="${esc(PLATFORM_LABEL[a.platform] || a.platform)} 凭证（脱敏）"><span class="account-meta-label">${label}</span><code>${esc(a.token_masked)}</code><span class="account-meta-value muted">${esc(expText)}</span></div>`);
+    } else if ((TOKEN_INFO_PLATFORMS.includes(a.platform) || isCustomPlatform(a.platform))
+               && a.token_masked) {
+      const label = isCustomPlatform(a.platform) ? "API Key" : "Token";
+      const expText = a.token_expires_at ? fmtDateTime(a.token_expires_at) : "不过期";
+      metaRows.push(`<div class="account-meta-row" title="${esc(platformLabel(a.platform))} 凭证（脱敏）"><span class="account-meta-label">${label}</span><code>${esc(a.token_masked)}</code><span class="account-meta-value muted">${esc(expText)}</span></div>`);
     }
     metaRows.push(`<div class="account-meta-row" title="账号添加时间"><span class="account-meta-label">添加时间</span><span class="account-meta-value">${a.created_at ? fmtDateTime(a.created_at) : "—"}</span></div>`);
     metaRows.push(`<div class="account-meta-row" title="最近签到时间"><span class="account-meta-label">最近签到</span><span class="account-meta-value" data-last-checkin>${a.last_checkin_at ? fmtDateTime(a.last_checkin_at) : "从未签到"}</span></div>`);
@@ -666,7 +787,7 @@ const Tree = {
           <button class="icon-btn quota-refresh" title="${refreshing ? "正在查询额度…" : "刷新额度"}" data-quota-refresh="${a.id}" ${refreshing ? "disabled aria-busy=\"true\"" : ""}>${svgIcon("refresh-fill")}</button>
         </span>
         <span class="tree-actions">
-          <button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>
+          ${isCustomPlatform(a.platform) ? "" : `<button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>`}
           ${a.platform === "zcode" ? `<button class="icon-btn claim-btn" title="领取活动套餐（需人机验证）" data-zcode-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
           <button class="icon-btn" title="${a.enabled ? "停用（仅退出反代，签到/续期照常）" : "启用"}" data-toggle-enable="${a.id}" data-enabled="${a.enabled}">${toggleIcon}</button>
@@ -778,6 +899,26 @@ const Tree = {
         if (!confirm("删除该分组？子分组与账号将移动到上一级。")) return;
         try { await api(`/api/tree/group/${el.dataset.delgroup}`, { method: "DELETE" }); toast("已删除", "ok"); this.load(); }
         catch (e) { toast(e.message, "err"); }
+      };
+    });
+    // 编辑/删除自定义提供商（平台根上的按钮）
+    root.querySelectorAll("[data-edit-provider]").forEach((el) => {
+      el.onclick = async (ev) => {
+        ev.stopPropagation();
+        await ProviderModal.edit(el.dataset.editProvider);
+      };
+    });
+    root.querySelectorAll("[data-del-provider]").forEach((el) => {
+      el.onclick = async (ev) => {
+        ev.stopPropagation();
+        const platform = el.dataset.delProvider;
+        const label = platformLabel(platform);
+        if (!confirm(`确定删除提供商「${label}」？其分组与账号（含凭证、签到记录）将一并删除。`)) return;
+        try {
+          await api(`/api/providers/${platform.split(":")[1]}`, { method: "DELETE" });
+          toast("提供商已删除", "ok");
+          this.load();
+        } catch (e) { toast(e.message, "err"); }
       };
     });
     // Trae 设备号：每账号独立随机；遇到「当前设备今日已签到」可换设备后重试
@@ -1223,7 +1364,6 @@ const AuthFlow = {
     if (ctx.platform === "qoder") return this.startQoder();
     if (ctx.platform === "zcode") return this.startZcode();
     if (ctx.platform === "raccoon") return this.startRaccoon();
-    if (ctx.platform === "officeace") return this.startOfficeAce();
     if (ctx.platform === "autoclaw-intl") return this.startAutoClawIntl();
     return this.startTrae();
   },
@@ -1341,22 +1481,6 @@ const AuthFlow = {
     });
     this.poll(`/api/oauth/raccoon/poll?flow_id=${res.flow_id}`, 2000, "raccoon");
   },
-  async startOfficeAce() {
-    const { accountId } = this.ctx;
-    const res = await api("/api/oauth/officeace/start", {
-      method: "POST", body: { account_id: accountId || "" },
-    });
-    this.openAuth(res.auth_url);
-    this.ctx.onStarted?.({
-      authUrl: res.auth_url,
-      manual: false,
-      flowId: res.flow_id,
-      hint: "1. 已打开华为云登录页（若被拦截，点击下方链接）。<br>"
-        + "2. 完成登录后会回到 OfficeAce 云端回调页，本窗口自动检测并保存凭证"
-        + "（首次登录会自动开通果办服务，可能稍慢）。",
-    });
-    this.poll(`/api/oauth/officeace/poll?flow_id=${res.flow_id}`, 3000, "officeace");
-  },
   async startAutoClawIntl() {
     const { accountId, vendor } = this.ctx;
     const cfg = await api("/api/oauth/autoclaw-intl/captcha-config");
@@ -1426,14 +1550,12 @@ const AuthFlow = {
   },
 };
 
-/* ---------- 手动凭证（OfficeAce / 小浣熊 / AutoClaw） ---------- */
+/* ---------- 手动凭证（自定义提供商 / 小浣熊 / AutoClaw） ---------- */
 function manualTip(platform) {
-  if (platform === "officeace") {
-    return "也可以不授权、直接粘贴网关凭据：<code>baseUrl</code>、<code>appKey</code>、"
-      + "<code>appSecret</code>；再补控制面凭据 <code>accessKeyId</code>、"
-      + "<code>secretAccessKey</code>、<code>securityToken</code>、<code>projectId</code>"
-      + " 即可签到与查询额度（OAuth 登录会自动带上这些）。"
-      + "<br>支持逐行 <code>键=值</code>，也支持整段 JSON。";
+  if (isCustomPlatform(platform)) {
+    return "直接粘贴该提供商的 API Key（Bearer 鉴权），保存时会先请求 "
+      + "<code>{baseUrl}/models</code> 校验连通性。"
+      + "<br>支持裸 Key、逐行 <code>apiKey=值</code>，或整段 JSON。";
   }
   if (platform === "raccoon") {
     return "也可以不网页登录、直接粘贴 <code>accessToken</code>（JWT）；"
@@ -1446,15 +1568,7 @@ function manualTip(platform) {
 }
 
 function manualPlaceholder(platform) {
-  if (platform === "officeace") {
-    return "baseUrl=https://modelgw-xxxx.officeace.cn-southwest-2.huaweicloud-agentarts.com/v2\n"
-      + "appKey=你的 model app key\n"
-      + "appSecret=你的 model app secret\n"
-      + "accessKeyId=HSTA...\n"
-      + "secretAccessKey=...\n"
-      + "securityToken=...\n"
-      + "projectId=...";
-  }
+  if (isCustomPlatform(platform)) return "sk-...（API Key）或 apiKey=...";
   if (platform === "raccoon") return "eyJhbGciOi...（accessToken）或 accessToken=... / refreshToken=...";
   return "accessToken=...\nrefreshToken=...\ndeviceId=...";
 }
@@ -1478,9 +1592,7 @@ function parseManualCreds(platform, text) {
     out[m[1]] = m[2].replace(/^["']|["']$/g, "");
   }
   if (!Object.keys(out).length) {
-    if (platform === "officeace") {
-      throw new Error("OfficeAce 请按 baseUrl= / appKey= / appSecret= 逐行粘贴");
-    }
+    if (isCustomPlatform(platform)) return normalizeManualCreds(platform, { apiKey: raw });
     return { accessToken: raw };
   }
   return normalizeManualCreds(platform, out);
@@ -1496,25 +1608,12 @@ function normalizeManualCreds(platform, src) {
     }
     return "";
   };
-  if (platform === "officeace") {
+  if (isCustomPlatform(platform)) {
+    const key = pick("apiKey", "api_key", "key", "token", "accessToken", "access_token");
+    if (!key) throw new Error("缺少 API Key");
+    const out = { apiKey: key };
     const base = pick("baseUrl", "base_url", "api_base", "apiBase");
-    const key = pick("modelAppKey", "appKey", "model_app_key");
-    const secret = pick("modelAppSecret", "appSecret", "model_app_secret");
-    const ak = pick("accessKeyId", "access_key_id", "accessKey");
-    const sk = pick("secretAccessKey", "secret_access_key", "secretKey");
-    const st = pick("securityToken", "security_token");
-    const pid = pick("projectId", "project_id");
-    if (!base || !key || !secret) {
-      throw new Error("OfficeAce 缺少 baseUrl / appKey / appSecret");
-    }
-    const out = {
-      baseUrl: base, modelAppKey: key, modelAppSecret: secret,
-      accessKeyId: ak, secretAccessKey: sk, securityToken: st, projectId: pid,
-    };
-    // 从本系统导出的 OAuth 账号会带续期材料；粘贴整段 JSON 时一并保留
-    for (const k of ["refreshToken", "dpopKey", "expiresAt", "uid", "name"]) {
-      if (c[k] !== undefined && c[k] !== null && c[k] !== "") out[k] = c[k];
-    }
+    if (base) out.baseUrl = base;
     return out;
   }
   const access = pick("accessToken", "access_token", "token", "access");
@@ -1583,11 +1682,16 @@ const AddModal = {
     try {
       const data = await api("/api/tree");
       this.tree = data;
-      let html = PLATFORM_ORDER.map((p) =>
-        `<option value="root:${p}">${PLATFORM_LABEL[p]} 根目录</option>`).join("\n");
+      for (const p of data.platforms || []) {
+        if (isCustomPlatform(p.platform)) CUSTOM_LABELS[p.platform] = p.name;
+      }
+      // 平台根直接取树数据（自定义提供商根天然动态）；树拉取失败才退固定表
+      const roots = (data.platforms || []).filter((p) => p.type === "platform");
+      let html = roots.map((p) =>
+        `<option value="root:${esc(p.platform)}">${esc(p.name)} 根目录</option>`).join("\n");
       const walk = (node, prefix) => {
         if (node.type !== "group") return;
-        html += `<option value="${node.id}">${prefix}${esc(node.name)}（${PLATFORM_LABEL[node.platform]}）</option>`;
+        html += `<option value="${node.id}">${prefix}${esc(node.name)}（${esc(platformLabel(node.platform))}）</option>`;
         for (const c of node.children || []) walk(c, prefix + "　");
       };
       for (const p of data.platforms) for (const c of p.children || []) walk(c, "");
@@ -1608,7 +1712,8 @@ const AddModal = {
     const newPrefix = `${platformNamePrefix(platform)}-`;
     if (!cur) { input.value = newPrefix; return; }
     // 长前缀优先匹配：「WorkBuddy-Intl-主号」不能被「WorkBuddy-」先截走
-    const hit = Object.keys(PLATFORM_LABEL).map(platformNamePrefix)
+    const hit = [...Object.keys(PLATFORM_LABEL), ...Object.keys(CUSTOM_LABELS)]
+      .map(platformNamePrefix)
       .sort((a, b) => b.length - a.length)
       .find((l) => cur.startsWith(`${l}-`));
     if (hit) input.value = newPrefix + cur.slice(hit.length + 1);
@@ -1640,13 +1745,16 @@ const AddModal = {
     };
     (this.tree?.platforms || []).forEach((p) => walk(p, p.platform));
     if (owner === platform) return group;
-    toast(`所选分组属于 ${PLATFORM_LABEL[owner || "?"]}，已自动改存到 ${PLATFORM_LABEL[platform]} 根目录`);
+    toast(`所选分组属于 ${platformLabel(owner)}，已自动改存到 ${platformLabel(platform)} 根目录`);
     return `root:${platform}`;
   },
-  // 根据所选分组解析所属平台（root:xxx 或树中分组节点）
+  // 根据所选分组解析所属平台（root:xxx 或树中分组节点）。
+  // ⚠️ 自定义提供商的平台根是 root:custom:<id>（含第二个冒号），必须只截掉
+  // "root:" 前缀——用 split(":")[1] 会得到 "custom"，isCustomPlatform 判定失败，
+  // 添加弹窗就会既没有授权按钮也没有粘贴框。
   platformOfGroup() {
     const { group } = this.groupName();
-    if (String(group).startsWith("root:")) return group.split(":")[1];
+    if (String(group).startsWith("root:")) return group.slice("root:".length);
     let owner = null;
     const walk = (node, pf) => {
       const cur = node.type === "platform" ? node.platform : pf;
@@ -1668,18 +1776,19 @@ const AddModal = {
     btn.classList.toggle("btn-trae", platform === "trae");
     btn.classList.toggle("btn-qoder", platform === "qoder");
     btn.classList.toggle("btn-zcode", platform === "zcode");
-    btn.classList.toggle("btn-officeace", platform === "officeace");
     btn.classList.toggle("btn-raccoon", platform === "raccoon");
     btn.classList.toggle("btn-autoclaw", platform === "autoclaw" || platform === "autoclaw-intl");
-    label.textContent = `${PLATFORM_LABEL[platform] || ""} 授权添加`;
+    label.textContent = `${platformLabel(platform)} 授权添加`;
 
     // OAuth 按钮 / 粘贴兜底 / 国际版登录方式
     const oauthCapable = ["workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-      "officeace", "raccoon", "autoclaw-intl"].includes(platform);
+      "raccoon", "autoclaw-intl"].includes(platform);
     const manualOnly = MANUAL_PLATFORMS.includes(platform);
-    btn.hidden = manualOnly || !oauthCapable;
+    const isCustom = isCustomPlatform(platform);
+    btn.hidden = manualOnly || isCustom || !oauthCapable;
     const pasteToggle = document.getElementById("add-paste-toggle");
     if (pasteToggle) {
+      // custom 平台的粘贴框默认常驻（无 OAuth 可切换），切换钮只给 OAuth+兜底平台
       pasteToggle.hidden = !(manualOnly || OAUTH_PASTE_FALLBACK.includes(platform));
       pasteToggle.textContent = manualOnly ? "填写凭证" : "或粘贴凭证添加";
     }
@@ -1697,7 +1806,7 @@ const AddModal = {
       if (phone) phone.value = "";
       if (code) code.value = "";
     }
-    if (manualOnly) {
+    if (manualOnly || isCustom) {
       box.hidden = false;
       document.getElementById("add-manual-tip").innerHTML = manualTip(platform);
       document.getElementById("add-manual-input").placeholder = manualPlaceholder(platform);
@@ -1712,7 +1821,7 @@ const AddModal = {
       document.getElementById("add-manual-tip").innerHTML = manualTip(platform);
       document.getElementById("add-manual-input").placeholder = manualPlaceholder(platform);
       document.getElementById("add-oauth-btn").hidden = true;
-    } else if (!MANUAL_PLATFORMS.includes(platform)) {
+    } else if (!MANUAL_PLATFORMS.includes(platform) && !isCustomPlatform(platform)) {
       document.getElementById("add-oauth-btn").hidden = false;
     }
   },
@@ -1773,13 +1882,11 @@ const AddModal = {
     // 点击时先同步开窗，避免异步返回后被弹窗拦截
     const popup = openPlaceholderWindow();
     this.popup = popup;
-    // 这两家初始化较慢（OfficeAce 创建 state；AutoClaw 要过风控验证码），
-    // 先把进度展示出来，避免用户以为按钮没反应
-    const slow = platform === "officeace" || platform === "autoclaw-intl";
+    // AutoClaw 国际版要过风控验证码，初始化较慢：先把进度展示出来，
+    // 避免用户以为按钮没反应
+    const slow = platform === "autoclaw-intl";
     if (slow) {
-      this.showStep2(platform === "autoclaw-intl"
-        ? "正在准备风控验证…"
-        : "正在创建登录会话…", false);
+      this.showStep2("正在准备风控验证…", false);
       document.getElementById("oauth-link").parentElement.hidden = true;
     }
     const vendor = document.getElementById("add-autoclaw-vendor")?.value || "zai";
@@ -1811,7 +1918,7 @@ const AddModal = {
       else toast(e.message, "err");
     }
   },
-  // 粘贴凭证添加（OfficeAce / 小浣熊 / AutoClaw）：把文本解析成凭证对象后走同一保存链路
+  // 粘贴凭证添加（自定义提供商 / 小浣熊 / AutoClaw）：把文本解析成凭证对象后走同一保存链路
   async submitManual() {
     const platform = this.flow?.platform || this.platformOfGroup();
     // 用户可能没点「授权添加」就直接填凭证：这里补一份 flow（分组/备注名按当前选择）
@@ -1831,6 +1938,15 @@ const AddModal = {
     if (!credentials || !Object.keys(credentials).length) {
       toast("没有解析到有效凭证", "err");
       return;
+    }
+    // 自定义提供商：入库前用 Key 实际请求一次 {base}/models，失败不出库
+    if (isCustomPlatform(platform)) {
+      const pid = platform.split(":")[1] || "";
+      try {
+        const check = await api(`/api/providers/${pid}/check-key`,
+                                { method: "POST", body: { apiKey: credentials.apiKey } });
+        if (!check.ok) { toast(`Key 校验失败：${check.error || "未知错误"}`, "err"); return; }
+      } catch (e) { toast(`Key 校验失败：${e.message}`, "err"); return; }
     }
     // 切到 step2 显示保存/首次签到进度
     document.getElementById("add-step1").hidden = true;
@@ -1949,13 +2065,20 @@ const AddModal = {
     const typed = (this.flow?.name || "").trim();
     const isPlaceholder = !typed || typed === shortPrefix || typed === longPrefix;
     const name = isPlaceholder
-      ? (uid ? shortPrefix + uid : (PLATFORM_LABEL[platform] || platform))
+      ? (uid ? shortPrefix + uid : platformLabel(platform))
       : typed;
     try {
       const res = await api("/api/accounts", {
         method: "POST",
         body: { platform, name, uid, group_id: group, credentials },
       });
+      if (isCustomPlatform(platform)) {
+        // 自定义提供商无签到概念：后端仅后台刷新额度，直接收尾
+        toast("账号添加成功", "ok");
+        document.getElementById("oauth-status-text").textContent = "账号已保存";
+        setTimeout(() => { this.close(); Tree.load(); }, 600);
+        return;
+      }
       toast("账号添加成功，正在执行首次签到…", "ok");
       // 后端已自动触发首次签到；弹窗保持在「签到中」状态直到出结果
       this.pollFirstCheckin(res.id, platform, uid);
@@ -2014,11 +2137,11 @@ const ReauthModal = {
        <span class="reauth-account-name">${esc(a.name)}</span>
        ${a.uid ? `<span class="muted">${esc(a.uid)}</span>` : ""}`;
     const tip = document.getElementById("reauth-tip");
-    const manualPlatform = MANUAL_PLATFORMS.includes(a.platform);
+    const manualPlatform = MANUAL_PLATFORMS.includes(a.platform) || isCustomPlatform(a.platform);
     tip.innerHTML = manualPlatform
-      ? "AutoClaw 国内版没有 OAuth：请粘贴新的凭证覆盖该账号（也可用手机验证码登录后复制凭证），<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
-      : a.platform === "officeace"
-      ? "将打开华为云登录页重新授权，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
+      ? (isCustomPlatform(a.platform)
+        ? "请粘贴新的 API Key 覆盖该账号（保存时会先校验连通性），<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
+        : "AutoClaw 国内版没有 OAuth：请粘贴新的凭证覆盖该账号（也可用手机验证码登录后复制凭证），<b>不会新建账号</b>，原分组、备注名与启用状态均保留。")
       : a.platform === "raccoon"
       ? "将打开小浣熊网页登录，登录后把浏览器地址栏里的 <code>office-raccoon://…</code> 完整链接粘贴回来，完成后覆盖该账号，<b>不会新建账号</b>。"
       : a.platform === "autoclaw-intl"
@@ -2077,7 +2200,7 @@ const ReauthModal = {
       document.getElementById("reauth-cred-input")?.focus();
       return;
     }
-    const slow = a.platform === "officeace" || a.platform === "autoclaw-intl";
+    const slow = a.platform === "autoclaw-intl";
     const popup = openPlaceholderWindow();
     this.popup = popup;
     if (slow) {
@@ -2085,9 +2208,7 @@ const ReauthModal = {
       status.hidden = false;
       status.className = "oauth-status";
       document.getElementById("reauth-status-text").textContent =
-        a.platform === "autoclaw-intl"
-          ? "正在准备风控验证…"
-          : "正在创建登录会话…";
+        "正在准备风控验证…";
       document.getElementById("reauth-link-row").hidden = true;
     }
     const btn = document.getElementById("reauth-btn");
@@ -2686,7 +2807,21 @@ const Users = {
 
 /* ---------- 日志页 ---------- */
 const Logs = {
+  /* 平台过滤下拉：固定平台之外动态补自定义提供商（按用户） */
+  async syncPlatformOptions() {
+    const sel = document.getElementById("log-filter-platform");
+    if (!sel || sel.dataset.customSynced) return;
+    try {
+      const res = await api("/api/providers");
+      const opts = (res.providers || [])
+        .map((p) => `<option value="${esc(p.platform)}">${esc(p.name)}</option>`)
+        .join("");
+      if (opts) sel.insertAdjacentHTML("beforeend", opts);
+      sel.dataset.customSynced = "1";
+    } catch (e) { /* 忽略：非致命 */ }
+  },
   async load() {
+    await this.syncPlatformOptions();
     const platform = document.getElementById("log-filter-platform")?.value || "";
     try {
       const res = await api(`/api/logs?limit=300${platform ? `&platform=${platform}` : ""}`);
@@ -3201,11 +3336,12 @@ const Quota = {
         <div class="quota-stat-value" title="${esc(ZCODE_UNIT_HINT)}">${fmtCredits(s.zcode)}</div>
         <div class="quota-stat-sub" title="${esc(ZCODE_UNIT_HINT)}">token：${fmtCredits(s.zcode_tokens)}</div>
       </div>
-      <div class="quota-stat stat-officeace">
-        <div class="stat-bg"><img src="${PLATFORM_LOGO.officeace}" alt=""></div>
-        <div class="quota-stat-label"><img class="stat-logo" src="${PLATFORM_LOGO.officeace}" alt=""> OfficeAce 果办</div>
-        <div class="quota-stat-value">${fmtCredits(s.officeace)}</div>
-      </div>
+      ${(Object.entries(s.custom || {})).map(([pid, c]) => `
+      <div class="quota-stat stat-custom">
+        <div class="stat-bg"><img src="/api/providers/${encodeURIComponent(pid)}/icon" alt="" onerror="this.style.display='none'"></div>
+        <div class="quota-stat-label"><img class="stat-logo" src="/api/providers/${encodeURIComponent(pid)}/icon" alt="" onerror="this.style.display='none'"> ${esc(c.label || pid)}</div>
+        <div class="quota-stat-value">${fmtCredits(c.credits)}</div>
+      </div>`).join("")}
       <div class="quota-stat stat-raccoon">
         <div class="stat-bg"><img src="${PLATFORM_LOGO.raccoon}" alt=""></div>
         <div class="quota-stat-label"><img class="stat-logo" src="${PLATFORM_LOGO.raccoon}" alt=""> 商汤小浣熊</div>

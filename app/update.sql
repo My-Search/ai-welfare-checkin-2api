@@ -385,3 +385,24 @@ CREATE INDEX IF NOT EXISTS idx_entry_stats_user ON entry_member_stats(user_id);
 
 UPDATE entry_models SET routing_mode = 'ordered'
 WHERE routing_mode NOT IN ('ordered', 'sticky');
+
+-- ========================================
+-- VERSION:v1.1.0
+-- 自定义提供商：用户自定义 OpenAI 兼容上游（名称 + baseUrl + 路由前缀 slug），
+-- 每个 API Key 是一个账号（accounts.platform = "custom:<providerId>"）。
+-- static_models 为选填的静态模型表（JSON 数组），模型清单动态拉取失败时的兜底。
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS custom_providers (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    base_url      TEXT NOT NULL,
+    slug          TEXT NOT NULL,
+    static_models TEXT NOT NULL DEFAULT '[]',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    created_at    REAL NOT NULL,
+    UNIQUE(user_id, slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_custom_providers_user ON custom_providers(user_id);

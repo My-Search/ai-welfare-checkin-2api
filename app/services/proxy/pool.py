@@ -1401,8 +1401,6 @@ def classify(status: int, body: str = "") -> str:
     AutoClaw ``810000/810001`` 是免费额度用完/无权使用该模型（**不是**登录失效，
     换 flash/auto 或开会员即可）；``410000/400000`` 才是登录失效。
     小浣熊的 200 错误帧 ``user_model_rate_limited`` 属限流。
-    OfficeAce 的 ``ModelArts.81004/81009`` 是模型无权限/名字不认（请求侧，不罚账号）；
-    ``APIG.1009`` 才是网关凭据失效。
     """
     lower = (body or "").lower()
     # ⚠️ code 必须在循环外初始化：下面的文本兜底分支还会引用它。body 里没有数字
@@ -1491,14 +1489,6 @@ def classify(status: int, body: str = "") -> str:
     if ("user_model_rate_limited" in lower or "rate_limit_error" in lower
             or "请求频率超限" in body):
         return ERR_SOFT_RATE
-    # OfficeAce：模型级 81004（没权限）/ 81009（名字不认）是请求侧问题，
-    # 换号/换账号都不会好，别按 403 判成登录失效把账号硬禁用。
-    if "modelarts.81004" in lower or "modelarts.81009" in lower:
-        return ERR_CLIENT
-    # OfficeAce：网关 Basic 凭据无效（APIG.1009）。这是凭证问题，不是额度；
-    # 通常要重新授权/重新开通，按登录失效处理（禁用该账号，等重新授权后 reset）。
-    if "apig.1009" in lower or "appkey or appsecret is invalid" in lower:
-        return ERR_SESSION_DEAD
     # Qoder 业务侧额度不足（cosy 信封 body 内的文案）
     if ("credit" in lower and ("insufficient" in lower or "not enough" in lower)
             or "积分不足" in body or "余额不足" in body):

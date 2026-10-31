@@ -13,17 +13,17 @@ from ..clients import jwt_util
 from ..clients.raccoon import user_id_of_token as raccoon_uid
 from ..clients.trae_device import device_id_of, mask_device_id, reset_trae_device
 from ..core.auth import require_user
-from ..services import checkin_service, quota_service
+from ..services import checkin_service, providers, quota_service
 from ..services.proxy import pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
 PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-             "officeace", "raccoon", "autoclaw", "autoclaw-intl")
+             "raccoon", "autoclaw", "autoclaw-intl")
 
 # 历史脏数据里 uid 列被写成平台名本身（当年没有真实用户 ID），这类值不参与去重判定
 PLACEHOLDER_UIDS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-                    "officeace", "raccoon", "autoclaw", "autoclaw-intl")
+                    "raccoon", "autoclaw", "autoclaw-intl")
 
 # 凭证中一定属于「本次授权结果」的字段：重新授权时整体替换这些键，
 # 其余历史字段（如企业 ID、设备指纹等）保留，避免授权后丢信息。
@@ -31,17 +31,22 @@ AUTH_CREDENTIAL_KEYS = ("accessToken", "refreshToken", "expiresAt", "domain",
                         "uid", "name", "email")
 
 # 各平台的主鉴权字段（校验凭证是否可用）：多数为 accessToken，Qoder 为 deviceToken，
-# OfficeAce 用网关 key（签到/额度另需控制面 AK/SK）。
+# 自定义提供商（custom:<id>）用 apiKey。
 _TOKEN_FIELD = {"workbuddy": "accessToken", "workbuddy-intl": "accessToken",
                 "trae": "accessToken",
                 "qoder": "deviceToken", "zcode": "zcodejwttoken",
-                "officeace": "modelAppKey", "raccoon": "accessToken",
+                "raccoon": "accessToken",
                 "autoclaw": "accessToken", "autoclaw-intl": "accessToken"}
 
 
+def _token_field(platform: str) -> str:
+    if providers.is_custom(platform):
+        return "apiKey"
+    return _TOKEN_FIELD.get(platform, "accessToken")
+
+
 def _has_primary_token(platform: str, credentials: dict) -> bool:
-    field = _TOKEN_FIELD.get(platform, "accessToken")
-    return bool((credentials or {}).get(field))
+    return bool((credentials or {}).get(_token_field(platform)))
 
 
 def _uid_from_credentials(platform: str, credentials: dict) -> str:
@@ -80,7 +85,9 @@ async def create_account(body: dict, user=Depends(require_user)):
     uid = user["id"]
     platform = body.get("platform")
     if platform not in PLATFORMS:
-        raise HTTPException(400, f"不支持的平台: {platform}")
+        # 自定义提供商平台（custom:<id>）：须归属当前用户
+        if not providers.owns_platform(uid, platform):
+            raise HTTPException(400, f"不支持的平台: {platform}")
     name = str(body.get("name", "")).strip()
     if not name:
         raise HTTPException(400, "账号名称不能为空")
@@ -88,7 +95,13 @@ async def create_account(body: dict, user=Depends(require_user)):
         raise HTTPException(400, "账号名称过长")
     credentials = body.get("credentials") or {}
     if not _has_primary_token(platform, credentials):
-        raise HTTPException(400, f"凭证缺少{_TOKEN_FIELD.get(platform, 'accessToken')}")
+        raise HTTPException(400, f"凭证缺少{_token_field(platform)}")
+    if providers.is_custom(platform):
+        # baseUrl 从提供商记录注入（冗余进凭证，反代热路径免查库）；
+        # 客户端传什么都不采纳，以提供商当前配置为准。
+        provider = providers.get_provider(uid, providers.provider_id_of(platform))
+        credentials = dict(credentials)
+        credentials["baseUrl"] = provider["baseUrl"]
 
     acc_uid = _pick_uid(credentials, str(body.get("uid") or ""), platform)
 
@@ -114,8 +127,12 @@ async def create_account(body: dict, user=Depends(require_user)):
 
     aid = db.create_account(uid, platform, name, acc_uid, credentials, group_id)
 
-    # 添加成功后立即触发一次首次签到（后台执行，失败不影响账号保存）
-    checkin_service.run_account_async(aid, uid)
+    # 添加成功后立即触发一次首次签到（后台执行，失败不影响账号保存）；
+    # 自定义提供商无签到概念：改为后台刷新一次额度（尝试 one-api 余额接口）。
+    if providers.is_custom(platform):
+        quota_service.refresh_account_async(aid, uid)
+    else:
+        checkin_service.run_account_async(aid, uid)
 
     return {"id": aid, "ok": True}
 
@@ -134,7 +151,7 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
 
     credentials = body.get("credentials") or {}
     if not _has_primary_token(a["platform"], credentials):
-        raise HTTPException(400, f"凭证缺少{_TOKEN_FIELD.get(a['platform'], 'accessToken')}")
+        raise HTTPException(400, f"凭证缺少{_token_field(a['platform'])}")
 
     acc_uid = _pick_uid(credentials, str(body.get("uid") or ""),
                         a["platform"]).strip()
@@ -178,9 +195,11 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
     # 不重置的话该账号要等服务重启才会重新参与反代调度）
     pool.reset(aid)
 
-    # 后台立即刷新额度并触发一次签到（失败不影响授权结果）
+    # 后台立即刷新额度并触发一次签到（失败不影响授权结果）；
+    # 自定义提供商无签到概念，只刷额度。
     quota_service.refresh_account_async(aid, uid)
-    checkin_service.run_account_async(aid, uid)
+    if not providers.is_custom(a["platform"]):
+        checkin_service.run_account_async(aid, uid)
 
     return {"id": aid, "uid": acc_uid, "ok": True}
 

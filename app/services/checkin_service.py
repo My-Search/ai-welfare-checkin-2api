@@ -6,7 +6,7 @@ import time
 from .. import db
 from ..clients.autoclaw import AutoClawClient, AutoClawIntlClient
 from ..clients.base import BaseClient
-from ..clients.officeace import OfficeAceClient
+from ..clients.custom_provider import CustomProviderClient
 from ..clients.qoder_client import QoderClient
 from ..clients.raccoon import RaccoonClient
 from ..clients.trae import TraeClient
@@ -24,7 +24,7 @@ _state_lock = threading.Lock()
 
 CLIENTS = {"workbuddy": WorkBuddyClient, "workbuddy-intl": WorkBuddyIntlClient,
            "trae": TraeClient, "qoder": QoderClient, "zcode": ZCodeClient,
-           "officeace": OfficeAceClient, "raccoon": RaccoonClient,
+           "raccoon": RaccoonClient,
            "autoclaw": AutoClawClient, "autoclaw-intl": AutoClawIntlClient}
 
 
@@ -70,7 +70,12 @@ def make_client(account: dict) -> BaseClient:
         state["expected"] = fresh.get("credentials") or ""
         return True
 
-    client = CLIENTS[account["platform"]](json.loads(account["credentials"]), on_change)
+    platform = account["platform"]
+    if platform.startswith("custom:"):
+        # 自定义提供商：API Key 不过期，统一客户端（模型清单/one-api 余额查询）
+        client = CustomProviderClient(json.loads(account["credentials"]), on_change)
+    else:
+        client = CLIENTS[platform](json.loads(account["credentials"]), on_change)
     client.account_id = aid
     client.reload = reload
     return client
@@ -82,6 +87,10 @@ def checkin_account(account: dict) -> dict:
     「签到中」状态覆盖到额度快照刷新完成：前端轮询到 checking=false 时，
     最近签到时间与额度快照均已落库，直接重拉即可展示最新数据。
     """
+    if str(account.get("platform") or "").startswith("custom:"):
+        # 自定义提供商无签到概念：静默返回，不写状态/日志（批量入口已过滤，
+        # 这里兜底直连调用）。
+        return {"ok": True, "status": "自定义提供商无需签到", "credits": ""}
     with _state_lock:
         _account_states[account["id"]] = {"checking": True, "ts": time.time()}
     try:
@@ -135,10 +144,13 @@ def run_checkin_all_locked(user_id: str,
 
     停用（enabled=0）账号同样签到：停用只表示不参与 API 反代调度，
     定时签到 / token 续期 / 额度刷新都不受停用影响。
+    自定义提供商（custom:<id>）无签到概念，跳过——不产生签到日志噪音。
     """
     results = []
     for a in db.list_accounts(user_id):
         if account_ids is not None and a["id"] not in account_ids:
+            continue
+        if a["platform"].startswith("custom:"):
             continue
         r = checkin_account(a)
         results.append({"id": a["id"], "name": a["name"],

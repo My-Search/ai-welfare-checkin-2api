@@ -30,6 +30,7 @@
   <h2>账号管理</h2>
   <div class="page-actions">
     <button class="btn btn-ghost" onclick="Tree.runAll(this)">{{ icon('play') }} 全部签到</button>
+    <button class="btn btn-ghost" onclick="ProviderModal.open()">{{ icon('folder-plus') }} 添加提供商</button>
     <button class="btn btn-primary" onclick="AddModal.open()">{{ icon('plus') }} 添加账号</button>
   </div>
 </div>
@@ -39,6 +40,39 @@
   <div id="tree" class="tree">加载中…</div>
 </div>
 {% endblock %}</main>
+</div>
+
+<!-- 自定义提供商弹窗（新建/编辑） -->
+<div class="modal-mask" id="modal-provider" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="provider-title">添加自定义提供商</h3>
+      <button class="modal-close" onclick="ProviderModal.close()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <label class="field-label">提供商名称</label>
+      <input id="provider-name" class="input" placeholder="例如：MyRelay / 公司中转">
+      <label class="field-label">Base URL（填到域名或 /v1 一级均可，系统请求 {base}/chat/completions 与 {base}/models）</label>
+      <input id="provider-base-url" class="input" placeholder="例如：https://api.example.com 或 https://api.example.com/v1">
+      <label class="field-label">路由前缀（选填）</label>
+      <input id="provider-slug" class="input" placeholder="例如：myrelay">
+      <div class="muted" id="provider-slug-hint" style="font-size:12px;margin:4px 0 8px"></div>
+      <div class="add-vendor-row" id="provider-icon-row" hidden>
+        <label class="field-label">图标（自动从上游站点抓取）</label>
+        <img id="provider-icon-preview" class="stat-logo" alt="" style="width:28px;height:28px;border-radius:6px;vertical-align:middle"
+          onerror="this.style.display='none'">
+        <button class="btn btn-ghost btn-sm" onclick="ProviderModal.refreshIcon()"
+          style="margin-left:8px">{{ icon('refresh') }} 重新获取</button>
+      </div>
+      <label class="field-label">静态模型表（选填，每行一个；模型清单拉取失败时兜底）</label>
+      <textarea id="provider-static-models" class="input" rows="4"
+        placeholder="gpt-4o&#10;deepseek-v4-pro"></textarea>
+      <div class="add-actions">
+        <button class="btn btn-primary" onclick="ProviderModal.save()">{{ icon('check') }} 保存</button>
+        <button class="btn btn-ghost" onclick="ProviderModal.close()">取消</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <!-- 添加账号弹窗 -->
@@ -65,7 +99,7 @@
             <option value="zai">Zai（当前上游不稳定）</option>
           </select>
         </div>
-        <!-- 无 OAuth 平台（OfficeAce / 小浣熊 / AutoClaw）：粘贴凭证添加 -->
+        <!-- 无 OAuth 平台（自定义提供商 / 小浣熊 / AutoClaw）：粘贴凭证添加 -->
         <div class="oauth-manual" id="add-manual" hidden>
           <div class="oauth-manual-tip" id="add-manual-tip"></div>
           <textarea id="add-manual-input" class="input oauth-manual-input" rows="6"
@@ -260,7 +294,6 @@
   qoder: "{{ static_ver('logos/qoder.svg') }}",
   "qoder-light": "{{ static_ver('logos/qoder-light.svg') }}",
   zcode: "{{ static_ver('logos/zcode.svg') }}",
-  officeace: "{{ static_ver('logos/officeace.png') }}",
   raccoon: "{{ static_ver('logos/raccoon.png') }}",
   autoclaw: "{{ static_ver('logos/autoclaw.png') }}",
   "opencode-zen": "{{ static_ver('logos/opencode.svg') }}",

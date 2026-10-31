@@ -26,7 +26,6 @@ WORKBUDDY_INTL = "workbuddy-intl"   # WorkBuddy 国际版（www.workbuddy.ai）
 TRAE = "trae"
 QODER = "qoder"
 ZCODE = "zcode"        # ZCode（zcode.z.ai）：Anthropic Messages 上游 + 验证码通道
-OFFICEACE = "officeace"   # OfficeAce 果办（华为云 OfficeClaw）：OpenAI 兼容网关
 RACCOON = "raccoon"       # 商汤小浣熊（xiaohuanxiong.com）：OpenAI 兼容
 AUTOCLAW = "autoclaw"     # AutoClaw 国内版（智谱 autoglm）
 AUTOCLAW_INTL = "autoclaw-intl"  # AutoClaw 国际版（autoglm.ai）
@@ -52,10 +51,6 @@ PLATFORM_ALIASES = {
     "zai": ZCODE,
     "bigmodel": ZCODE,
     "glm": ZCODE,
-    "officeace": OFFICEACE,
-    "office-ace": OFFICEACE,
-    "officeclaw": OFFICEACE,
-    "guoban": OFFICEACE,
     "raccoon": RACCOON,
     "xiaohuanxiong": RACCOON,
     "xhx": RACCOON,
@@ -70,13 +65,14 @@ PLATFORM_ALIASES = {
 
 PLATFORM_LABELS = {WORKBUDDY: "WorkBuddy", WORKBUDDY_INTL: "WorkBuddy 国际版",
                    TRAE: "Trae", QODER: "Qoder",
-                   ZCODE: "ZCode", OFFICEACE: "OfficeAce 果办",
+                   ZCODE: "ZCode",
                    RACCOON: "商汤小浣熊", AUTOCLAW: "AutoClaw 国内版",
                    AUTOCLAW_INTL: "AutoClaw 国际版", ZEN: "OpenCode Zen"}
 
-# 全部平台（/v1/models、目录快照、管理页遍历的唯一来源）
+# 全部固定平台（/v1/models、目录快照、管理页遍历的基础来源；
+# 用户的自定义提供商平台（custom:<id>）按需追加，见 user_platforms()）
 ALL_PLATFORMS = (WORKBUDDY, WORKBUDDY_INTL, TRAE, QODER, ZCODE,
-                 OFFICEACE, RACCOON, AUTOCLAW, AUTOCLAW_INTL, ZEN)
+                 RACCOON, AUTOCLAW, AUTOCLAW_INTL, ZEN)
 
 # WorkBuddy（CodeBuddy 国内版）静态兜底表。
 # 来源：9router open-sse/providers/registry/codebuddy-cn.js
@@ -149,9 +145,6 @@ from ...clients.zcode import constants as _zcode_constants  # noqa: E402
 
 ZCODE_MODELS = list(_zcode_constants.ZCODE_MODELS)
 
-# OfficeAce 果办：网关模型随账号套餐变化，静态表故意留空（由动态 /models 拉取）。
-OFFICEACE_MODELS = []
-
 # 商汤小浣熊：静态兜底（参考实现 FALLBACK_MODELS 的 5 条）。
 RACCOON_MODELS = [
     "raccoon-8c4485", "raccoon-19b265", "raccoon-405a1c",
@@ -166,7 +159,7 @@ AUTOCLAW_MODELS = ["auto", "glm-5.3", "glm-5.3-flash"]
 _STATIC_TABLES = {WORKBUDDY: WORKBUDDY_MODELS, WORKBUDDY_INTL: WORKBUDDY_INTL_MODELS,
                   TRAE: TRAE_MODELS,
                   QODER: QODER_MODELS, ZCODE: ZCODE_MODELS, ZEN: ZEN_MODELS,
-                  OFFICEACE: OFFICEACE_MODELS, RACCOON: RACCOON_MODELS,
+                  RACCOON: RACCOON_MODELS,
                   AUTOCLAW: AUTOCLAW_MODELS,
                   AUTOCLAW_INTL: AUTOCLAW_MODELS}
 
@@ -181,12 +174,14 @@ DEFAULT_CONTEXT_LENGTH = 1_000_000
 DYNAMIC_TTL = 3600
 FAIL_COOLDOWN = 300
 
-# 实际接入动态拉取的平台。
+# 实际接入动态拉取的固定平台。
 # OpenCode Zen 无需账号：`_fetch_dynamic` 对它特判直调 zen_chat.fetch_models()
 # （GET /zen/v1/models 只需 UA），不走 pool.pick 选号。
 # Qoder 走账号池（cosy 签名 GET /model/list）。
+# 自定义提供商（custom:<id>）不在本表：dynamic_models() 对 custom: 前缀放行，
+# 走通用账号池路径（make_client → fetch_models = GET {base}/models）。
 DYNAMIC_PLATFORMS = (WORKBUDDY, WORKBUDDY_INTL, TRAE, QODER, ZCODE,
-                     OFFICEACE, RACCOON, AUTOCLAW, AUTOCLAW_INTL, ZEN)
+                     RACCOON, AUTOCLAW, AUTOCLAW_INTL, ZEN)
 
 _cache_lock = threading.Lock()
 # (user_id, platform) -> {"models": [...], "fetched": ts}
@@ -195,17 +190,58 @@ _dynamic: dict[tuple[str, str], dict] = {}
 _last_fail: dict[tuple[str, str], dict] = {}
 
 
-def _static_models(platform: str) -> list[dict]:
+def _static_models(platform: str, user_id: str = "") -> list[dict]:
+    """静态兜底模型表；自定义提供商读 provider 记录上手填的 ``staticModels``。"""
+    if platform.startswith("custom:") and user_id:
+        from ..providers import get_provider
+        provider = get_provider(user_id, platform.split(":", 1)[1])
+        if provider:
+            return [{"id": m, "name": ""} for m in provider.get("static_models") or []]
+        return []
     table = _STATIC_TABLES.get(platform)
     if table is None:
         return []
     return [{"id": m, "name": ""} for m in table]
 
 
-def resolve_model(model: str) -> tuple[str, str]:
+def platform_label(user_id: str, platform: str) -> str:
+    """平台显示名：固定平台查表；自定义提供商用 provider 名称，缺失回退原串。"""
+    if platform.startswith("custom:") and user_id:
+        from ..providers import get_provider
+        provider = get_provider(user_id, platform.split(":", 1)[1])
+        if provider:
+            return str(provider.get("name") or platform)
+    return PLATFORM_LABELS.get(platform, platform)
+
+
+def user_platforms(user_id: str) -> tuple[str, ...]:
+    """该用户可见的全部平台：固定平台 + 其自定义提供商平台（custom:<id>）。"""
+    if not user_id:
+        return ALL_PLATFORMS
+    from ..providers import list_providers
+    return ALL_PLATFORMS + tuple(f"custom:{p['id']}" for p in list_providers(user_id))
+
+
+def _model_prefix(user_id: str, platform: str) -> str:
+    """模型对外 ID 的平台前缀：固定平台用平台串；自定义提供商用**路由前缀**（slug）。
+
+    客户端-facing 的模型名（/v1/models、目录快照）形如 ``<slug>/<model>``；
+    成员/直连请求按 slug 解析回 ``custom:<id>``（见 resolve_model）。
+    """
+    if platform.startswith("custom:") and user_id:
+        from ..providers import get_provider
+        provider = get_provider(user_id, platform.split(":", 1)[1])
+        if provider:
+            return str(provider["slug"] or platform)
+    return platform
+
+
+def resolve_model(model: str, user_id: str = "") -> tuple[str, str]:
     """解析客户端传入的模型名 → (platform, model_id)。
 
     - 带平台前缀：``workbuddy/x``、``trae/x``、``cbcn/x`` 等。
+    - 前缀不在别名表时，尝试解析为该用户的自定义提供商：路由前缀（slug，
+      如 ``myrelay/x``）或内部平台串（``custom:<id>/x``，管理页遗留引用）。
     - 不带前缀：使用默认平台。
     - 空模型名返回空串，由调用方拒绝——**不做默认模型兜底**。
     """
@@ -213,9 +249,19 @@ def resolve_model(model: str) -> tuple[str, str]:
     platform = config.PROXY_DEFAULT_PLATFORM or WORKBUDDY
     if "/" in raw:
         prefix, _, rest = raw.partition("/")
-        mapped = PLATFORM_ALIASES.get(prefix.strip().lower())
+        prefix = prefix.strip().lower()
+        mapped = PLATFORM_ALIASES.get(prefix)
         if mapped:
             platform, raw = mapped, rest.strip()
+        elif user_id:
+            from ..providers import get_provider, owns_platform, resolve_slug
+            if owns_platform(user_id, prefix):
+                platform, raw = prefix, rest.strip()
+            else:
+                provider = resolve_slug(user_id, prefix) \
+                    or get_provider(user_id, prefix.split(":", 1)[-1])
+                if provider:
+                    platform, raw = f"custom:{provider['id']}", rest.strip()
     return platform, raw
 
 
@@ -366,7 +412,7 @@ def dynamic_models(user_id: str, platform: str, force: bool = False) -> list[dic
     返回 ``[{"id","name"}, ...]``；不可用时返回空列表（由调用方回退静态表）。
     """
     key = _cache_key(user_id, platform)
-    if platform not in DYNAMIC_PLATFORMS:
+    if platform not in DYNAMIC_PLATFORMS and not platform.startswith("custom:"):
         return []
     now = time.time()
     with _cache_lock:
@@ -398,8 +444,8 @@ def model_entries(user_id: str, platform: str) -> dict:
     - ``builtin`` 该平台未接入动态清单，恒用内置表
     """
     key = _cache_key(user_id, platform)
-    if platform not in DYNAMIC_PLATFORMS:
-        return {"source": "builtin", "models": _static_models(platform),
+    if platform not in DYNAMIC_PLATFORMS and not platform.startswith("custom:"):
+        return {"source": "builtin", "models": _static_models(platform, user_id),
                 "fetched_at": None, "error": ""}
     with _cache_lock:
         cached = _dynamic.get(key)
@@ -408,9 +454,9 @@ def model_entries(user_id: str, platform: str) -> dict:
                     "fetched_at": cached.get("fetched"), "error": ""}
         failed = _last_fail.get(key)
     if failed:
-        return {"source": "static", "models": _static_models(platform),
+        return {"source": "static", "models": _static_models(platform, user_id),
                 "fetched_at": None, "error": failed.get("error", "")}
-    return {"source": "none", "models": _static_models(platform),
+    return {"source": "none", "models": _static_models(platform, user_id),
             "fetched_at": None, "error": ""}
 
 
@@ -473,7 +519,7 @@ def _context_length_for(platform: str, model: dict) -> int:
         # 上游清单无窗口字段：保守配置值（默认 128K），0 才退回 DEFAULT
         if config.PROXY_ZEN_CONTEXT_LENGTH > 0:
             return config.PROXY_ZEN_CONTEXT_LENGTH
-    elif platform in (OFFICEACE, RACCOON):
+    elif platform == RACCOON or platform.startswith("custom:"):
         val = model.get("max_input_tokens") or model.get("context_length")
         if isinstance(val, (int, float)) and val > 0:
             return int(val)
@@ -548,18 +594,19 @@ def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
     每个模型带 ``context_length``，让下游客户端（Trae/Cline 等）按窗口控制
     上下文长度——默认即渠道模型最大上下文。
     """
-    platforms = [platform] if platform else list(ALL_PLATFORMS)
+    platforms = [platform] if platform else list(user_platforms(user_id))
     out = []
     for pf in platforms:
         model_dicts = dynamic_models(user_id, pf)
         if not model_dicts:
-            model_dicts = _static_models(pf)
+            model_dicts = _static_models(pf, user_id)
+        prefix = _model_prefix(user_id, pf)
         for m in model_dicts:
             entry = {
-                "id": f"{pf}/{m['id']}",
+                "id": f"{prefix}/{m['id']}",
                 "object": "model",
                 "created": MODEL_CREATED,
-                "owned_by": PLATFORM_LABELS.get(pf, pf),
+                "owned_by": platform_label(user_id, pf),
                 "context_length": _context_length_for(pf, m),
             }
             rate = _rate_of(m)
@@ -572,18 +619,19 @@ def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
 def catalog_snapshot(user_id: str) -> list[dict]:
     """分平台模型目录快照（管理页「可用模型」块）。"""
     out = []
-    for pf in ALL_PLATFORMS:
+    for pf in user_platforms(user_id):
         info = model_entries(user_id, pf)
         models = []
+        prefix = _model_prefix(user_id, pf)
         for m in info["models"]:
-            item = {"id": f"{pf}/{m['id']}", "name": m.get("name") or ""}
+            item = {"id": f"{prefix}/{m['id']}", "name": m.get("name") or ""}
             rate = _rate_of(m)
             if rate is not None:
                 item["rate"] = rate
             models.append(item)
         out.append({
             "platform": pf,
-            "label": PLATFORM_LABELS.get(pf, pf),
+            "label": platform_label(user_id, pf),
             "source": info["source"],
             "fetched_at": info["fetched_at"],
             "error": info["error"],
@@ -598,7 +646,7 @@ def refresh_all(user_id: str) -> dict:
     拉取失败时回退静态表，避免前端显示成「0 个模型」。
     """
     out = {}
-    for pf in ALL_PLATFORMS:
-        models = dynamic_models(user_id, pf, force=True) or _static_models(pf)
+    for pf in user_platforms(user_id):
+        models = dynamic_models(user_id, pf, force=True) or _static_models(pf, user_id)
         out[pf] = len(models)
     return out

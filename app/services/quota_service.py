@@ -307,18 +307,23 @@ def ensure_auto_refresh(user_id: str, force_missing: bool = False) -> bool:
 
 
 def summary(user_id: str) -> dict:
-    """聚合**该用户**账号额度：总剩余、按平台、通用/Work 拆分、最近到期。"""
+    """聚合**该用户**账号额度：总剩余、按平台、通用/Work 拆分、最近到期。
+
+    自定义提供商（``custom:<id>``）不占固定键：聚进 ``custom`` 字典
+    （providerId → {label, credits}），由前端动态渲染卡片。
+    """
     total = general = work = 0.0
     by_platform: dict[str, float] = {"workbuddy": 0.0, "workbuddy-intl": 0.0,
                                      "trae": 0.0,
                                      "qoder": 0.0, "zcode": 0.0,
-                                     "officeace": 0.0, "raccoon": 0.0,
+                                     "raccoon": 0.0,
                                      "autoclaw": 0.0, "autoclaw-intl": 0.0}
     earliest = None
     unlimited_count = 0
     expired_count = 0
     missing = 0
     zcode_tokens = 0.0
+    custom: dict[str, dict] = {}
     for a in db.list_accounts(user_id):
         data = _parsed(a)
         if not data:
@@ -339,7 +344,13 @@ def summary(user_id: str) -> dict:
             zcode_tokens += remaining
             remaining = remaining / config.ZCODE_TOKENS_PER_CREDIT
         total += remaining
-        by_platform[a["platform"]] = by_platform.get(a["platform"], 0.0) + remaining
+        platform = a["platform"] or ""
+        if platform.startswith("custom:"):
+            pid = platform.split(":", 1)[1]
+            entry = custom.setdefault(pid, {"credits": 0.0})
+            entry["credits"] += remaining
+        else:
+            by_platform[platform] = by_platform.get(platform, 0.0) + remaining
         if data.get("general") is not None:
             general += float(data.get("general") or 0)
         if data.get("work") is not None:
@@ -348,6 +359,11 @@ def summary(user_id: str) -> dict:
             exp = seg.get("expires_at")
             if exp:
                 earliest = exp if earliest is None else min(earliest, exp)
+    # 自定义提供商卡片标签：provider 名称（已删除的 provider 回退平台串）
+    from .providers import label_of
+    for pid, entry in custom.items():
+        entry["label"] = label_of(user_id, f"custom:{pid}")
+        entry["credits"] = round(entry["credits"], 2)
     return {
         "total": round(total, 2),
         "workbuddy": round(by_platform.get("workbuddy", 0.0), 2),
@@ -356,10 +372,10 @@ def summary(user_id: str) -> dict:
         "qoder": round(by_platform.get("qoder", 0.0), 2),
         "zcode": round(by_platform.get("zcode", 0.0), 2),        # 已折算积分
         "zcode_tokens": round(zcode_tokens, 2),                    # 原始 token（副显）
-        "officeace": round(by_platform.get("officeace", 0.0), 2),
         "raccoon": round(by_platform.get("raccoon", 0.0), 2),
         "autoclaw": round(by_platform.get("autoclaw", 0.0), 2),
         "autoclaw_intl": round(by_platform.get("autoclaw-intl", 0.0), 2),
+        "custom": custom,
         "general": round(general, 2),
         "work": round(work, 2),
         "earliest_expire": earliest,

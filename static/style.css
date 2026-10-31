@@ -70,7 +70,6 @@
   --trae: #c93c3c;
   --qoder: #7c3aed;
   --zcode: #4d8bff;
-  --officeace: #0b8f6a;
   --raccoon: #e8781f;
   --autoclaw: #7b61ff;
   --workbuddy-fg: #6ea1ff;
@@ -78,7 +77,6 @@
   --qoder-fg: #ae92ff;
   --zcode-fg: #7aa8ff;
   --trae-fg: #3ddc8c;
-  --officeace-fg: #33d6a6;
   --raccoon-fg: #ffab5e;
   --autoclaw-fg: #a996ff;
   /* 语义浅底（徽章 / 提示条 / 状态） */
@@ -107,8 +105,6 @@
   --tag-zcode-fg: #7aa8ff;
   --tag-zen-bg: #262b34;
   --tag-zen-fg: #a9b4c6;
-  --tag-officeace-bg: #331c3a;
-  --tag-officeace-fg: #cf8ae8;
   --tag-raccoon-bg: #1c2145;
   --tag-raccoon-fg: #8b97f5;
   --tag-autoclaw-bg: #12303b;
@@ -214,7 +210,6 @@ html[data-theme="light"] {
   --trae: #c93c3c;
   --qoder: #7c3aed;
   --zcode: #4d8bff;
-  --officeace: #0b8f6a;
   --raccoon: #e8781f;
   --autoclaw: #7b61ff;
   --workbuddy-fg: #0f6bff;
@@ -222,7 +217,6 @@ html[data-theme="light"] {
   --qoder-fg: #7c3aed;
   --zcode-fg: #4d8bff;
   --trae-fg: #2ccf7a;
-  --officeace-fg: #0b8f6a;
   --raccoon-fg: #e8781f;
   --autoclaw-fg: #7b61ff;
   --tint-blue-bg: #e8f0ff;
@@ -249,8 +243,6 @@ html[data-theme="light"] {
   --tag-zcode-fg: #2563eb;
   --tag-zen-bg: #eceff2;
   --tag-zen-fg: #3d4650;
-  --tag-officeace-bg: #f6e6fc;
-  --tag-officeace-fg: #9c3bc4;
   --tag-raccoon-bg: #e8eafd;
   --tag-raccoon-fg: #3d4cc8;
   --tag-autoclaw-bg: #e0f3fa;
@@ -453,13 +445,11 @@ html.theme-changing .rt-lane-mem {
 .btn-danger-ghost { background: var(--tint-red-bg); color: var(--err); }
 .btn-danger-ghost:hover { background: var(--tint-red-bg-2); }
 .btn-sm { padding: 5px 10px; font-size: 12.5px; }
-.btn-workbuddy, .btn-workbuddy-intl, .btn-trae, .btn-qoder, .btn-zcode, .btn-officeace, .btn-raccoon, .btn-autoclaw { color: var(--on-accent); flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .btn-workbuddy { background: var(--workbuddy); }
 .btn-workbuddy-intl { background: var(--workbuddy-intl); }
 .btn-trae { background: var(--trae); }
 .btn-qoder { background: var(--qoder); }
 .btn-zcode { background: var(--zcode); }
-.btn-officeace { background: var(--officeace); }
 .btn-raccoon { background: var(--raccoon); }
 .btn-autoclaw { background: var(--autoclaw); }
 .btn .icon { width: 14px; height: 14px; }
@@ -510,7 +500,6 @@ img.platform-icon { display: block; object-fit: cover; }
 .platform-icon.workbuddy-intl { color: var(--workbuddy-intl-fg); }
 .platform-icon.qoder { color: var(--qoder-fg); }
 .platform-icon.zcode { color: var(--zcode-fg); }
-.platform-icon.officeace { color: var(--officeace-fg); }
 .platform-icon.raccoon { color: var(--raccoon-fg); }
 .platform-icon.autoclaw, .platform-icon.autoclaw-intl { color: var(--autoclaw-fg); }
 .platform-icon.group { background: var(--platform-group); color: var(--on-accent); }
@@ -645,7 +634,6 @@ img.platform-icon { display: block; object-fit: cover; }
 .stat-trae .quota-stat-label .icon { color: var(--trae-fg); }  /* Trae 实心 logo 用品牌绿，避免默认主题蓝走样 */
 /* Qoder 统计块右侧水印也用浅色 logo 文件（与标题同款字形），不用内联紫色字形 */
 .stat-qoder .quota-stat-label img.stat-logo { display: block; width: 14px; height: 14px; flex-shrink: 0; }
-.stat-officeace .quota-stat-label img.stat-logo,
 .stat-raccoon .quota-stat-label img.stat-logo,
 .stat-autoclaw .quota-stat-label img.stat-logo { display: block; width: 14px; height: 14px; flex-shrink: 0; }
 .stat-zcode .stat-bg { color: var(--zcode-fg); }
@@ -798,7 +786,6 @@ img.platform-icon { display: block; object-fit: cover; }
 .tag.qoder { background: var(--tag-qoder-bg); color: var(--tag-qoder-fg); }  /* Qoder：靛紫，与 Trae 品红紫拉开明度 */
 .tag.zcode { background: var(--tag-zcode-bg); color: var(--tag-zcode-fg); }  /* ZCode：品牌蓝偏深，与 WorkBuddy 蓝区分明度 */
 .tag.opencode-zen { background: var(--tag-zen-bg); color: var(--tag-zen-fg); }  /* OpenCode Zen：中性深灰，避开三平台色与状态色 */
-.tag.officeace { background: var(--tag-officeace-bg); color: var(--tag-officeace-fg); }  /* OfficeAce：紫红，与状态色（红/黄/绿）完全拉开 */
 .tag.raccoon { background: var(--tag-raccoon-bg); color: var(--tag-raccoon-fg); }  /* 商汤小浣熊：靛蓝，与状态色（红/黄/绿）完全拉开 */
 .tag.autoclaw { background: var(--tag-autoclaw-bg); color: var(--tag-autoclaw-fg); }  /* AutoClaw 国内版：青蓝 */
 .tag.autoclaw-intl { background: var(--tag-autoclaw-intl-bg); color: var(--tag-autoclaw-intl-fg); }  /* 国际版：深青蓝，与国内版同族不同明度 */

@@ -24,12 +24,13 @@ from ..clients.trae_device import new_device_fingerprint
 from ..clients.workbuddy_intl import CN_MARKERS as WB_CN_MARKERS
 from ..clients.workbuddy_intl import INTL_MARKERS as WB_INTL_MARKERS
 from ..core import backup_crypto
+from . import providers
 
 # 平台 → 9router provider 名
 PLATFORM_TO_PROVIDER = {"workbuddy": "codebuddy-cn", "workbuddy-intl": "codebuddy-ai",
                         "trae": "trae",
                         "qoder": "qoder", "zcode": "zcode",
-                        "officeace": "officeace", "raccoon": "raccoon",
+                        "raccoon": "raccoon",
                         "autoclaw": "autoclaw", "autoclaw-intl": "autoclaw-intl"}
 PROVIDER_TO_PLATFORM = {
     "codebuddy-cn": "workbuddy",
@@ -51,9 +52,6 @@ PROVIDER_TO_PLATFORM = {
     "zcode-cn": "zcode",
     "zai": "zcode",
     "bigmodel": "zcode",
-    "officeace": "officeace",
-    "office-ace": "officeace",
-    "officeclaw": "officeace",
     "raccoon": "raccoon",
     "xiaohuanxiong": "raccoon",
     "autoclaw": "autoclaw",
@@ -64,12 +62,12 @@ PROVIDER_TO_PLATFORM = {
 PLATFORM_LABEL = {"workbuddy": "WorkBuddy", "workbuddy-intl": "WorkBuddy 国际版",
                   "trae": "Trae",
                   "qoder": "Qoder", "zcode": "ZCode",
-                  "officeace": "OfficeAce 果办", "raccoon": "商汤小浣熊",
+                  "raccoon": "商汤小浣熊",
                   "autoclaw": "AutoClaw 国内版", "autoclaw-intl": "AutoClaw 国际版"}
 
-# 导入/导出支持的全部平台
+# 导入/导出支持的全部**固定**平台；custom:<id> 平台按用户 provider 记录动态放行
 SUPPORTED_PLATFORMS = ("workbuddy", "workbuddy-intl", "trae", "qoder", "zcode",
-                       "officeace", "raccoon", "autoclaw", "autoclaw-intl")
+                       "raccoon", "autoclaw", "autoclaw-intl")
 
 EXPORT_VERSION = 1
 
@@ -209,13 +207,19 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
             "apiKey": cred.get("apiKey", ""),
         }
         conn["wcCredentials"] = dict(cred)
-    elif platform in ("officeace", "raccoon", "autoclaw", "autoclaw-intl"):
-        # 新平台没有 9router 对应字段，凭证完整放进 wcCredentials 往返；
-        # accessToken 槽位只填能代表「登录态」的那一个（OfficeAce 用网关 key）。
+    elif providers.is_custom(platform):
+        # 自定义提供商：无 9router 对应概念，provider 用平台串原样导出；
+        # apiKey 走 accessToken 槽位，baseUrl 与完整凭证都进扩展字段往返。
         conn["uid"] = uid
-        conn["accessToken"] = (cred.get("accessToken") or cred.get("modelAppKey") or "")
+        conn["accessToken"] = cred.get("apiKey") or ""
+        conn["providerSpecificData"] = {"baseUrl": cred.get("baseUrl", "")}
+        conn["wcCredentials"] = dict(cred)
+    elif platform in ("raccoon", "autoclaw", "autoclaw-intl"):
+        # 新平台没有 9router 对应字段，凭证完整放进 wcCredentials 往返；
+        # accessToken 槽位只填能代表「登录态」的那一个。
+        conn["uid"] = uid
+        conn["accessToken"] = cred.get("accessToken") or ""
         conn["providerSpecificData"] = {
-            "baseUrl": cred.get("baseUrl", ""),
             "deviceId": cred.get("deviceId", ""),
             "region": cred.get("region", ""),
         }
@@ -305,6 +309,9 @@ def export_backup(user_id: str) -> dict:
                 for g in groups
             ],
             "accounts": accounts_plain,
+            # 自定义提供商（其它工具忽略）：导入时按原 id 还原，
+            # 账号的 platform=custom:<id> 才能重新挂上树
+            "customProviders": providers.list_providers(user_id),
         },
     }
 
@@ -407,8 +414,8 @@ class _Importer:
         if uid and (platform, str(uid)) in self.existing:
             self.report.skip(source_name or name, provider, "账号已存在（UID 重复）")
             return False
-        token_field = {"qoder": "deviceToken",
-                       "officeace": "modelAppKey"}.get(platform, "accessToken")
+        token_field = ("apiKey" if providers.is_custom(platform)
+                       else {"qoder": "deviceToken"}.get(platform, "accessToken"))
         if not credentials.get(token_field):
             self.report.skip(source_name or name, provider,
                              f"缺少 {token_field}，无法签到")
@@ -418,7 +425,8 @@ class _Importer:
         # 这里统一重新随机分配，保证导入后每个账号一台「设备」。
         if platform == "trae":
             _assign_fresh_device(credentials)
-        label = (name or "").strip() or f"{PLATFORM_LABEL[platform]}-{uid or '未命名'}"
+        label = (name or "").strip() or (
+            f"{providers.label_of(self.user_id, platform)}-{uid or '未命名'}")
         aid = db.create_account(
             self.user_id, platform, label, uid or "", credentials, group_id,
             created_at=created_at, enabled=1 if enabled else 0,
@@ -503,7 +511,17 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
         cred["domain"] = domain or "codebuddy.cn"
         return cred, uid
 
-    if platform in ("officeace", "raccoon", "autoclaw", "autoclaw-intl"):
+    if providers.is_custom(platform):
+        wc_cred = conn.get("wcCredentials")
+        if isinstance(wc_cred, dict) and wc_cred.get("apiKey"):
+            return dict(wc_cred), str(conn.get("wcUid") or wc_cred.get("uid") or "")
+        psd = conn.get("providerSpecificData") or {}
+        if not isinstance(psd, dict):
+            psd = {}
+        # 裸连接条目：apiKey 在 accessToken 槽位，baseUrl 在扩展数据里
+        return {"apiKey": access, "baseUrl": psd.get("baseUrl") or ""}, ""
+
+    if platform in ("raccoon", "autoclaw", "autoclaw-intl"):
         wc_cred = conn.get("wcCredentials")
         if isinstance(wc_cred, dict) and wc_cred:
             cred = dict(wc_cred)
@@ -520,18 +538,7 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
             "expiresAt": exp,
             "uid": uid,
         }
-        if platform == "officeace":
-            cred.update({
-                "baseUrl": psd.get("baseUrl") or "",
-                "modelAppKey": psd.get("modelAppKey") or "",
-                "modelAppSecret": psd.get("modelAppSecret") or "",
-                "accessKeyId": psd.get("accessKeyId") or "",
-                "secretAccessKey": psd.get("secretAccessKey") or "",
-                "securityToken": psd.get("securityToken") or "",
-                "projectId": psd.get("projectId") or "",
-            })
-        else:
-            cred["deviceId"] = psd.get("deviceId") or ""
+        cred["deviceId"] = psd.get("deviceId") or ""
         return cred, uid
 
     if platform == "qoder":
@@ -613,9 +620,6 @@ def _looks_intl(cred: dict, token: str = "") -> bool:
 def _guess_platform(cred: dict, hint: str = "") -> str | None:
     """识别裸凭证属于哪个平台（含文件名提示）。"""
     token = cred.get("accessToken") or ""
-    # OfficeAce：网关凭据是一对 modelAppKey/modelAppSecret（或 baseUrl + 二者）
-    if cred.get("modelAppKey") or (cred.get("baseUrl") and cred.get("modelAppSecret")):
-        return "officeace"
     # 文件名提示优先识别小浣熊 / AutoClaw（两家都没有可区分的固定字段）
     low = (hint or "").lower()
     if "raccoon" in low or "xiaohuanxiong" in low or "xhx" in low:
@@ -670,6 +674,15 @@ def _import_native(wc: dict, imp: _Importer) -> None:
     groups = wc.get("groups") or []
     accounts = wc.get("accounts") or []
 
+    # 自定义提供商先于分组/账号还原（账号 platform=custom:<id> 引用它）。
+    # 覆盖模式：先清掉本用户现有提供商（wipe 只清账号与分组，不清 provider）。
+    if imp.mode == "replace":
+        for row in db.list_custom_providers(imp.user_id):
+            db.delete_custom_provider(row["id"], imp.user_id)
+    for p in wc.get("customProviders") or []:
+        if isinstance(p, dict):
+            providers.restore_provider(imp.user_id, p)
+
     # 覆盖模式下保留原 id；合并模式下重新生成 id 并重映射引用
     if imp.mode == "replace":
         id_map = {g["id"]: g["id"] for g in groups if g.get("id")}
@@ -698,7 +711,8 @@ def _import_native(wc: dict, imp: _Importer) -> None:
                 continue
             new_id = id_map.get(g["id"], db.new_id())
             platform = g.get("platform")
-            if platform not in SUPPORTED_PLATFORMS:
+            if (platform not in SUPPORTED_PLATFORMS
+                    and not providers.is_custom(platform)):
                 parent = str(new_parent)
                 platform = "trae" if parent.endswith("trae") else "workbuddy"
             db.create_group(
@@ -712,7 +726,7 @@ def _import_native(wc: dict, imp: _Importer) -> None:
 
     for a in accounts:
         platform = a.get("platform")
-        if platform not in SUPPORTED_PLATFORMS:
+        if platform not in SUPPORTED_PLATFORMS and not providers.is_custom(platform):
             imp.report.skip(a.get("name"), platform, "不支持的平台")
             continue
         gid = a.get("group_id")
@@ -752,6 +766,13 @@ def _import_connections(conns: list, imp: _Importer) -> None:
         provider = conn.get("provider")
         auth = str(conn.get("authType") or "").lower()
         platform = _platform_of(provider)
+        if platform is None and providers.is_custom(str(provider or "").strip().lower()):
+            # 本系统导出的自定义提供商连接（provider = custom:<id>）
+            platform = str(provider).strip().lower()
+            if not providers.owns_platform(imp.user_id, platform):
+                imp.report.skip(conn.get("name") or "", provider,
+                                "自定义提供商不存在（请用 wcCheckin 原生段导入）")
+                continue
         name = conn.get("name") or ""
         if platform is None:
             imp.report.skip(
@@ -812,10 +833,6 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
             }
             if platform == "workbuddy-intl":
                 normalized["realm"] = "intl"
-        elif platform == "officeace":
-            # 网关 Basic +（可选）控制面 AK/SK；字段原样保留
-            normalized = dict(cred)
-            uid = str(cred.get("uid") or "")
         elif platform in ("raccoon", "autoclaw", "autoclaw-intl"):
             uid = str(cred.get("uid") or "")
             normalized = {
@@ -986,7 +1003,13 @@ def _missing_account_ids(user_id: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # 孤儿账号（平台已不受支持 → 不在账号管理树里，用户看不见也删不掉）
 # ---------------------------------------------------------------------------
-def _orphan_summary(orphans: list) -> dict:
+def _supported_for(user_id: str) -> tuple:
+    """固定平台 + 该用户自定义提供商平台（孤儿判定的动态口径）。"""
+    return SUPPORTED_PLATFORMS + tuple(providers.user_platform_ids(user_id))
+
+
+def _orphan_summary(orphans: list, supported=SUPPORTED_PLATFORMS,
+                    user_id: str = "") -> dict:
     """把孤儿账号聚合成「按平台分组」的预览结构（供前端确认弹窗展示）。"""
     by_platform: dict[str, list] = {}
     for a in orphans:
@@ -1002,8 +1025,9 @@ def _orphan_summary(orphans: list) -> dict:
             }
             for pf, items in sorted(by_platform.items())
         ],
-        "supported": list(SUPPORTED_PLATFORMS),
-        "supported_labels": [PLATFORM_LABEL.get(p, p) for p in SUPPORTED_PLATFORMS],
+        "supported": list(supported),
+        "supported_labels": [providers.label_of(user_id, p) if providers.is_custom(p)
+                             else PLATFORM_LABEL.get(p, p) for p in supported],
     }
 
 
@@ -1011,14 +1035,15 @@ def list_orphans(user_id: str) -> dict:
     """预览该用户名下的孤儿账号（不修改数据）。"""
     if not user_id:
         raise ValueError("缺少用户上下文")
-    return _orphan_summary(db.list_orphan_accounts(user_id, SUPPORTED_PLATFORMS))
+    return _orphan_summary(db.list_orphan_accounts(user_id, _supported_for(user_id)),
+                           _supported_for(user_id), user_id)
 
 
 def cleanup_orphans(user_id: str) -> dict:
     """删除该用户名下全部孤儿账号（凭证与签到记录一并清除），返回清理结果。"""
     if not user_id:
         raise ValueError("缺少用户上下文")
-    removed = db.delete_orphan_accounts(user_id, SUPPORTED_PLATFORMS)
-    result = _orphan_summary(removed)
+    removed = db.delete_orphan_accounts(user_id, _supported_for(user_id))
+    result = _orphan_summary(removed, _supported_for(user_id), user_id)
     result["removed"] = len(removed)
     return result

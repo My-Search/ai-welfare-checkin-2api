@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 
 from .. import db
 from ..core.auth import require_user
+from ..services import providers
 from ..services.proxy import (catalog, flow as flow_bus, member_stats, pool,
                               routing, service)
 
@@ -87,13 +88,21 @@ def _validate_effort(body: dict) -> tuple[str, str]:
     return effort, mode
 
 
-def _parse_platform_model(raw: str) -> tuple[str, str]:
-    """把 ``平台/模型`` 拆成 (platform, model)，平台必须可识别。"""
+def _parse_platform_model(raw: str, user_id: str = "") -> tuple[str, str]:
+    """把 ``平台/模型`` 拆成 (platform, model)，平台必须可识别。
+
+    固定平台查别名表；未命中时尝试解析为该用户的自定义提供商路由前缀。
+    """
     text = (raw or "").strip()
     prefix, sep, rest = text.partition("/")
     if not sep or not rest.strip():
         raise HTTPException(400, "成员格式应为 平台/模型，例如 workbuddy/glm-5.2")
     platform = catalog.PLATFORM_ALIASES.get(prefix.strip().lower())
+    if not platform and user_id:
+        from ..services import providers
+        provider = providers.resolve_slug(user_id, prefix)
+        if provider:
+            platform = provider["platform"]
     if not platform:
         raise HTTPException(400, f"未知平台前缀：{prefix}")
     return platform, rest.strip()
@@ -285,11 +294,14 @@ async def add_members(eid: str, body: dict, user=Depends(require_user)):
             continue
         raw = str(item.get("ref") or "")
         if raw:
-            platform, model = _parse_platform_model(raw)
+            platform, model = _parse_platform_model(raw, uid)
         else:
             platform = str(item.get("platform") or "").strip()
             model = str(item.get("model") or "").strip()
-            if platform not in catalog.ALL_PLATFORMS or not model:
+            if platform not in catalog.ALL_PLATFORMS \
+                    and not providers.owns_platform(uid, platform):
+                raise HTTPException(400, "成员需要合法的 platform 与 model")
+            if not model:
                 raise HTTPException(400, "成员需要合法的 platform 与 model")
         try:
             weight = max(1, int(item.get("weight") or 1))
