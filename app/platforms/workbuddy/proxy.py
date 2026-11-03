@@ -25,6 +25,10 @@ from . import tool_contract
 CHAT_URL = "https://copilot.tencent.com/v2/chat/completions"
 INTL_CHAT_URL = "https://www.workbuddy.ai/v2/chat/completions"
 
+# 国际版（CLI 身分）请求体的 Content-Encoding：body 由
+# ``workbuddy_intl.prepare_cli_body`` 预压缩（见 _encode_payload）。
+CLI_CONTENT_ENCODING = "gzip"
+
 CHAT_HEADERS = {
     "User-Agent": "CLI/2.108.1 CodeBuddy/2.108.1",
     "X-Product": "SaaS",
@@ -41,7 +45,9 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
 
     国际版的身份头由 ``workbuddy_intl.chat_headers`` 单点给出（CLI 身分 + 会话
     头族 + stainless 指纹）：缺会话头族上游直接 HTTP 400 ``code 11128``
-    「没有通过渠道校验」；国内版沿用原样头不动。
+    「没有通过渠道校验」；国内版沿用原样头不动。国际版对话请求体按官方 CLI
+    契约走（``prepare_cli_body``：剔客户端字段 + cache_retention + 紧凑 JSON +
+    gzip），调用方据 ``headers.get("Content-Encoding")`` 判断是否已编码。
     """
     if account.get("platform") == "workbuddy-intl":
         from ..workbuddy_intl.client import chat_headers
@@ -49,6 +55,7 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
         cred["accessToken"] = access_token
         headers = chat_headers(cred, session_key=account.get("_session_key") or "")
         headers["Accept"] = "text/event-stream"
+        headers["Content-Encoding"] = CLI_CONTENT_ENCODING
         return INTL_CHAT_URL, headers
 
     headers = dict(CHAT_HEADERS)
@@ -147,6 +154,21 @@ def prepare_body(body: dict, platform: str = "workbuddy") -> dict:
     return out
 
 
+def _encode_payload(payload: dict, headers: dict) -> bytes:
+    """把 chat body 编码成与 ``headers`` 声明一致的字节。
+
+    CLI 身分（国际版）：官方 RequestBodyGzip=true，body 走
+    ``workbuddy_intl.prepare_cli_body``（剔客户端字段 + cache_retention +
+    紧凑 JSON + gzip），``Content-Encoding`` 已由 ``_endpoint`` 写进 headers。
+    国内版维持 json=payload 原样（httpx 自行序列化）。
+    返回 None 表示未预编码（调用方继续用 ``json=payload``）。
+    """
+    if headers.get("Content-Encoding") != CLI_CONTENT_ENCODING:
+        return None
+    from ..workbuddy_intl.client import prepare_cli_body
+    return prepare_cli_body(payload)
+
+
 async def stream_chat(account: dict, body: dict, access_token: str):
     """向上游发起流式请求，yield 已清洗的 OpenAI SSE 文本（含结尾 [DONE]）。
 
@@ -155,11 +177,13 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     """
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
+    encoded = _encode_payload(payload, headers)
 
     emitted = False  # 是否已输出过有效内容（决定错误能否换号重试）
     client = http.get_client()
-    async with client.stream("POST", url, json=payload, headers=headers,
-                             timeout=http.STREAM_TIMEOUT) as resp:
+    req = (dict(content=encoded, headers=headers) if encoded is not None
+           else dict(json=payload, headers=headers))
+    async with client.stream("POST", url, timeout=http.STREAM_TIMEOUT, **req) as resp:
         if resp.status_code >= 400:
             raw = (await resp.aread()).decode("utf-8", errors="replace")
             raise UpstreamError(resp.status_code, raw)
@@ -243,6 +267,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     """非流式：聚合上游 SSE 为单个 chat.completion。"""
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
+    encoded = _encode_payload(payload, headers)
 
     client = http.get_client()
     content: list[str] = []
@@ -251,8 +276,9 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     finish_reason = "stop"
     usage = None
     model = payload.get("model") or ""
-    async with client.stream("POST", url, json=payload, headers=headers,
-                             timeout=http.STREAM_TIMEOUT) as resp:
+    req = (dict(content=encoded, headers=headers) if encoded is not None
+           else dict(json=payload, headers=headers))
+    async with client.stream("POST", url, timeout=http.STREAM_TIMEOUT, **req) as resp:
         if resp.status_code >= 400:
             raw = (await resp.aread()).decode("utf-8", errors="replace")
             raise UpstreamError(resp.status_code, raw)

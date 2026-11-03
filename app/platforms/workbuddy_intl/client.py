@@ -13,7 +13,9 @@
 协议来源：wb-proxy（WorkBuddy2API-Hub）的 intl realm 实现。
 """
 import base64
+import gzip
 import hashlib
+import io
 import json
 import os
 import platform
@@ -177,6 +179,38 @@ def trace_headers() -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# CLI 请求体契约（官方 CLI 的 chat body 形态；反代与活跃对话共用）
+# ---------------------------------------------------------------------------
+# 官方 CLI（product.json RequestBodyGzip=true）的 chat 请求：body 剔掉
+# Responses API 的字段 / 客户端 metadata、注入 ``cache_retention``、紧凑
+# JSON（Node JSON.stringify 无空格）后整体 gzip（带 ``Content-Encoding``）。
+# 对齐 wb-proxy 上游 main（CLI 身份 wire 形态），缺了这些是「非官方 SDK」
+# 的机器特征。
+CLI_BODY_DROP_FIELDS = ("metadata", "conversation_id", "previous_response_id")
+CLI_CACHE_RETENTION = "long"
+REQUEST_CONTENT_ENCODING = "gzip"
+
+
+def prepare_cli_body(body: dict) -> bytes:
+    """把已规整的 OpenAI chat body 序列化成官方 CLI 的线上字节形态。
+
+    步骤：深拷贝剔除（metadata 等客户端字段）→ 注入 cache_retention →
+    紧凑 JSON（token 间无空格，对齐 JSON.stringify）→ gzip（mtime=0，
+    同一 body 每次压出同样字节）。调用方配套发
+    ``Content-Encoding: gzip``（``REQUEST_CONTENT_ENCODING``）。
+    """
+    out = json.loads(json.dumps(body, ensure_ascii=False))
+    for field in CLI_BODY_DROP_FIELDS:
+        out.pop(field, None)
+    out.setdefault("cache_retention", CLI_CACHE_RETENTION)
+    compact = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as fh:
+        fh.write(compact)
+    return buf.getvalue()
+
+
 def session_headers(conv_id: str) -> dict:
     """一轮对话的会话头族（``conv_id`` 由调用方按会话粘性给出）。
 
@@ -239,7 +273,12 @@ def chat_headers(cred: dict, conversation_id: str = "",
     - ``enterprise``：None 时按凭证里有没有 ``enterpriseId`` 判定（官方语义是
       个人号 false、企业号 true），调用方不必重复判断；
     - 官方 CLI 的对话请求**不带** ``X-Machine-ID`` / ``X-Session-ID``（那两个
-      只用于反馈上报），带上反而是一处网关特征，故不再发送。
+      只用于反馈上报），带上反而是一处网关特征，故不再发送；
+    - 官方 CLI 的对话请求也**不带浏览器头**（``Origin`` / ``Referer`` /
+      ``X-Requested-With`` / ``Accept-Language`` / ``X-CodeBuddy-Request``，
+      对齐 wb-proxy 上游 bc04509 的消融结论：CLI 走 SDK 而非浏览器，带上反而
+      是网关特征）。``Accept`` 保留默认值，流式调用方自行覆盖为
+      ``text/event-stream``。
     """
     uid = str(cred.get("uid") or "")
     conv = conversation_id or conversation_id_for(uid, session_key)
@@ -248,11 +287,6 @@ def chat_headers(cred: dict, conversation_id: str = "",
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/plain, */*",
-        "X-Requested-With": "XMLHttpRequest",
-        "Origin": WEB_ORIGIN,
-        "Referer": WEB_ORIGIN + "/",
-        "X-CodeBuddy-Request": "1",
-        "Accept-Language": "en-US",
         "X-Agent-Intent": "craft",
         "X-Agent-Purpose": "conversation",
         "X-Agent-Type": "main",
@@ -482,8 +516,14 @@ class WorkBuddyIntlClient(BaseClient):
             "max_tokens": 10,
             "reasoning_effort": "none",
         }
-        resp = http_request("POST", f"{BASE}{CHAT_PATH}", chat_headers(self.cred),
-                            body=body, timeout=20)
+        headers = chat_headers(self.cred)
+        # CLI 身分的线上字节契约：剔客户端字段 + cache_retention + 紧凑 JSON +
+        # gzip（官方 RequestBodyGzip=true）。缺这套是「非官方 SDK」的机器特征，
+        # 上游按此做账号级风控（11140）关联（对齐 wb-proxy 上游 main）。
+        data = prepare_cli_body(body)
+        headers["Content-Encoding"] = REQUEST_CONTENT_ENCODING
+        resp = http_request("POST", f"{BASE}{CHAT_PATH}", headers,
+                            body=data, timeout=20)
         if is_restricted(resp):
             raise PlatformError(RESTRICTED_HINT)
         if _is_dead(resp):

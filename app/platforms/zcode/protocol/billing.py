@@ -149,6 +149,12 @@ def _request(method: str, url: str, headers: dict, *, params=None,
         if "captcha" not in text and "verify" not in text:
             raise ZCodeBillingError("登录已失效，请重新授权", code=res.status_code,
                                     expired=True)
+    if res.status_code == 429:
+        # WAF 时段性限流（响应体为空，2026-11-02 实证）。记录冷却期：冷却内
+        # ``preview_plans`` 直接快速失败，不再逐版本候选硬撞加重 WAF 判定。
+        _mark_rate_limited()
+        raise ZCodeBillingError("上游限流（HTTP 429），已进入冷却，稍后自动恢复",
+                                code=429)
     if res.status_code >= 400:
         raise ZCodeBillingError(f"上游 HTTP {res.status_code}: {res.text[:160]}")
     try:
@@ -359,6 +365,21 @@ def latest_client_version(profile: DeviceProfile | None = None) -> str | None:
 # GET（签到频率低，可接受）。
 _version_cache: dict = {"working": ""}
 
+# WAF 限流冷却（模块级，跨账号共享——429 是 WAF 对出口的判定，不限账号）。
+# 冷却内 preview/claim 直接快速失败，等冷却结束再恢复真实请求。
+_rate_limit_until: list = [0.0]
+_RATE_LIMIT_COOLDOWN = 30 * 60       # 30 分钟冷却（时段性限流的观察值）
+
+
+def _mark_rate_limited() -> None:
+    """记录一次 429：冷却起点从现在起算（连续 429 会顺延）。"""
+    _rate_limit_until[0] = time.time() + _RATE_LIMIT_COOLDOWN
+
+
+def is_rate_limited() -> bool:
+    """当前是否处于 WAF 限流冷却期（供签到/反代侧提前短路）。"""
+    return time.time() < _rate_limit_until[0]
+
 
 def _preview_once(token: str, profile: DeviceProfile | None,
                   app_version: str) -> list[dict]:
@@ -380,17 +401,27 @@ def preview_plans(token: str, profile: DeviceProfile | None = None) -> list[dict
     """拉取当前可领套餐（**免验证码**），按优先级降序。
 
     活动可见性按 app_version 门槛过滤：候选依次为**官方最新版**（自动跟随）
-    → 上次命中版本（缓存）→ 钉定版本 → 高版本兜底
-    （``constants.APP_VERSION_FALLBACKS``，manifest 不可达时保底），返回首个
-    非空结果并缓存该版本；全部为空才是真的无可领活动。
+    → 上次命中版本（缓存）→ 钉定版本，返回首个非空结果并缓存该版本。
+
+    请求预算控制（2026-11-02 实证稳态下逐版本候选会撞 WAF 429）：
+
+    - 冷却期（``is_rate_limited()``）内直接抛 429 错误，不发真实请求；
+    - 高版本兜底列表（``APP_VERSION_FALLBACKS``）不再逐个硬试——只有
+      ``latest_client_version`` 失败时才取兜底列表的**第一个**作为候选，
+      单轮 preview 至多 2 次真实请求（最新版 + 缓存/钉定版）。
     """
+    if is_rate_limited():
+        raise ZCodeBillingError("上游限流冷却中，跳过本轮检查", code=429)
     candidates: list[str] = []
+    latest = None
     try:
         latest = latest_client_version(profile)
     except Exception:   # 防御：版本解析永远不阻断签到
         latest = None
-    for v in (latest, _version_cache["working"], constants.CLIENT_APP_VERSION,
-              *constants.APP_VERSION_FALLBACKS):
+    if latest is None:
+        # manifest 不可达：只补一个高版本兜底，不再逐个硬试（见 docstring）
+        latest = constants.APP_VERSION_FALLBACKS[0]
+    for v in (latest, _version_cache["working"], constants.CLIENT_APP_VERSION):
         if v and v not in candidates:
             candidates.append(v)
     for v in candidates:
