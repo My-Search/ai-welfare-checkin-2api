@@ -1,4 +1,4 @@
-"""聚合路由失败重试冒烟：任何成员失败都跳过继续下一个，客户端连接不断开。
+"""聚合路由失败重试冒烟：任何成员失败都无视并继续下一个可用成员，调用端无失败感知。
 
 运行：python -m tests.smoke_entry_failover
 
@@ -7,7 +7,11 @@
 - 流式中途失败（业务错误帧 / 网络异常）：已输出正文拼进上下文，
   下一个成员「接着写」，客户端收到一条连续 SSE 流（无错误帧、有 [DONE]）；
 - 空响应（零 chunk）：视为失败换下一个成员，不再把空回复发给客户端；
-- 账号级风控（restricted）：仍然立即停手，不把请求打向下一个成员；
+- 账号级风控（restricted）：不放大到**同平台**其它成员（跳过），其它平台
+  照常继续；只剩同平台成员时整单仍报 429；
+- 请求中熔断翻转：前面成员失败把平台打进熔断，同平台后续成员开跑前
+  即时跳过（不空跑一次 pick）；
+- 无总尝试预算：多个成员耗尽各自账号后，仍继续到后面的可用成员；
 - 全部成员失败：客户端收到 OpenAI 风格错误事件 + [DONE]（而非悄悄断流）。
 """
 import asyncio
@@ -24,10 +28,11 @@ os.environ["AUTHS_DIR"] = str(TMP / "auths")
 os.environ["LOG_DIR"] = str(TMP / "logs")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import db  # noqa: E402
+from app import db, platforms  # noqa: E402
 db.init_db()
 
-from app.services.proxy import member_stats, pool, routing, service  # noqa: E402
+from app.services.proxy import (  # noqa: E402
+    flow as flow_bus, member_stats, pool, routing, service)
 
 REAL_RUN_ONCE = service._run_once
 UID = "u-failover"
@@ -141,9 +146,9 @@ async def main():
 
         service._run_once = fake
 
-    async def call(stream=False):
+    async def call(stream=False, model="agg"):
         return await service.chat_completions(
-            {"model": "agg", "messages": [{"role": "user", "content": "hi"}],
+            {"model": model, "messages": [{"role": "user", "content": "hi"}],
              "stream": stream}, {}, api_key)
 
     async def collect(gen):
@@ -212,7 +217,7 @@ async def main():
     check("空响应之后" in text and frames[-1] == "data: [DONE]\n\n",
           "流式：空响应成员被跳过，客户端拿到第二个成员的回复")
 
-    # ---- 5. 风控（restricted）仍立即停手 ----
+    # ---- 5. 风控（restricted）：不放大到同平台，其它平台继续（调用端无感知）----
     thaw(uid)
     install(non_stream=[
         {"ok": False, "kind": pool.ERR_RESTRICTED, "error": "unusual activity",
@@ -220,14 +225,32 @@ async def main():
         None,
     ])
     calls.clear()
+    out = await call()
+    check(out.get("result") is not None,
+          "风控：其它平台成员接手成功（不再整单 429）")
+    check([c["platform"] for c in calls] == ["workbuddy", "trae"],
+          f"风控：继续尝试其它平台成员（实际 {[c['platform'] for c in calls]}）")
+
+    # ---- 5b. 风控不放大到同平台：同平台第二成员被跳过，整单仍报风控 ----
+    thaw(uid)
+    eid_same = db.create_entry_model(uid, "agg-same", routing_mode="ordered")
+    db.add_entry_member(eid_same, uid, "workbuddy", "glm-a")
+    db.add_entry_member(eid_same, uid, "workbuddy", "glm-b")
+    routing.invalidate(uid)
+    install(non_stream=[
+        {"ok": False, "kind": pool.ERR_RESTRICTED, "error": "unusual activity",
+         "status": 403, "attempts": 1},
+        None,  # 同平台第二成员应被门禁跳过，不会用到
+    ])
+    calls.clear()
     try:
-        await call()
-        check(False, "风控：应抛 ProxyError")
+        await call(model="agg-same")
+        check(False, "风控同平台：应抛 ProxyError")
     except service.ProxyError as e:
         check(e.status == 429 and e.code == "account_restricted",
-              f"风控：立即停手并报 429（实际 {e.status} {e.code}）")
+              f"风控同平台：无其它平台时整单仍报风控 429（实际 {e.status} {e.code}）")
     check([c["platform"] for c in calls] == ["workbuddy"],
-          f"风控：不继续打下一个成员（实际 {[c['platform'] for c in calls]}）")
+          f"风控同平台：第二个同平台成员被跳过（实际 {[c['platform'] for c in calls]}）")
 
     # ---- 6. 全部成员失败：客户端收到错误事件 + [DONE]，不断流 ----
     thaw(uid)
@@ -241,28 +264,89 @@ async def main():
     check(frames[-1] == "data: [DONE]\n\n" and any('"error"' in f for f in frames),
           "流式：全失败时客户端收到错误事件 + [DONE]")
 
-    # ---- 7. _run_once 真实路径：零 chunk 流映射为失败（空响应契约）----
+    # ---- 7. 请求中熔断翻转：成员失败把平台打进熔断，同平台后续成员即时跳过 ----
+    thaw(uid)
+    eid3 = db.create_entry_model(uid, "agg3", routing_mode="ordered")
+    db.add_entry_member(eid3, uid, "workbuddy", "glm-x")
+    db.add_entry_member(eid3, uid, "workbuddy", "glm-y")
+    db.add_entry_member(eid3, uid, "trae", "deepseek-z")
+    routing.invalidate(uid)
+
+    async def cooling_fail_once(platform, account, body, stream,
+                                model_meta=None, user_id=""):
+        calls.append({"platform": platform, "model": body.get("model")})
+        if platform == "trae":
+            return {"ok": True, "result": {"usage": {"completion_tokens": 3}},
+                    "ttfb_ms": 5.0}
+        # 对齐真实 _run_once：失败把账号打进冷却（ERR_SERVER → 30s），
+        # 平台的最后一个健康账号消失 → 平台熔断
+        pool.note_error(account["id"], pool.ERR_SERVER, channel=pool.CH_SOLO,
+                        platform=platform, user_id=user_id)
+        return {"ok": False, "kind": pool.ERR_SERVER, "error": "上游 5xx",
+                "status": 502}
+
+    service._run_once = cooling_fail_once
+    calls.clear()
+    out = await call(model="agg3")
+    check(out.get("result") is not None,
+          "熔断翻转：熔断平台的后续成员被跳过，其它平台接手成功")
+    check([c["platform"] for c in calls] == ["workbuddy", "trae"],
+          f"熔断翻转：同平台第二成员不再空跑（实际 {[c['platform'] for c in calls]}）")
+    flow3 = next((f for f in flow_bus.snapshot(uid) if f.get("entry") == "agg3"),
+                 {})
+    states = [m.get("state") for m in (flow3.get("members") or [])]
+    check(states == ["failed", "circuit_open", "ok"],
+          f"熔断翻转：flow 槽位标注 failed/circuit_open/ok（实际 {states}）")
+
+    # ---- 8. 无总尝试预算：两个 6 账号成员全败后，仍继续到后面可用成员 ----
+    thaw(uid)
+    for i in range(2, 9):  # workbuddy-2..8：单成员能吃满 MAX_ATTEMPTS=6 次
+        db.create_account(uid, "workbuddy", f"workbuddy-{i}", "1",
+                          {"accessToken": "t"}, None)
+    eid4 = db.create_entry_model(uid, "agg4", routing_mode="ordered")
+    db.add_entry_member(eid4, uid, "workbuddy", "glm-1")
+    db.add_entry_member(eid4, uid, "workbuddy", "glm-2")
+    db.add_entry_member(eid4, uid, "trae", "deepseek-9")
+    routing.invalidate(uid)
+
+    async def plan_limit_once(platform, account, body, stream,
+                              model_meta=None, user_id=""):
+        calls.append({"platform": platform, "model": body.get("model")})
+        if platform == "workbuddy":
+            return {"ok": False, "kind": pool.ERR_PLAN_LIMIT,
+                    "error": "额度不足", "status": 429}
+        return {"ok": True, "result": {"usage": {"completion_tokens": 3}},
+                "ttfb_ms": 5.0}
+
+    service._run_once = plan_limit_once
+    calls.clear()
+    out = await call(model="agg4")
+    check(out.get("result") is not None,
+          "无预算上限：前两个成员全败后仍继续第三个成员（旧预算 12 会中断）")
+    check(len(calls) == 13,
+          f"无预算上限：6+6+1 次真实尝试（实际 {len(calls)}）")
+
+    # ---- 9. _run_once 真实路径：零 chunk 流映射为失败（空响应契约）----
+    # （原用例打补丁的 service.MODULES 已被插件化迁移移除：改为安装 zen 平台，
+    #   就地替换其 proxy.stream_chat 为零 chunk 生成器。）
     service._run_once = REAL_RUN_ONCE
+    from app.platforms import installed as _installed
+    _installed.save_installed(["opencode-zen"])
+    zen_proxy = platforms.get("opencode-zen").proxy
 
-    class _Stub:
-        class UpstreamError(Exception):
-            pass
+    async def _empty_stream(account, body, token):
+        return
+        yield  # pragma: no cover
 
-        @staticmethod
-        async def stream_chat(account, body, token):
-            return
-            yield  # pragma: no cover
-
-    original = service.MODULES.get("opencode-zen")
-    service.MODULES["opencode-zen"] = _Stub
+    original_stream = zen_proxy.stream_chat
+    zen_proxy.stream_chat = _empty_stream
     try:
         outcome = await service._run_once(
             "opencode-zen",
             {"_virtual": True, "id": "virtual:zen", "platform": "opencode-zen"},
             {"model": "x", "messages": []}, True)
     finally:
-        if original is not None:
-            service.MODULES["opencode-zen"] = original
+        zen_proxy.stream_chat = original_stream
     check(outcome.get("ok") is False and outcome.get("kind") == pool.ERR_SERVER
           and "空响应" in (outcome.get("error") or ""),
           f"_run_once：零 chunk 流按失败处理（实际 {outcome.get('ok')}/{outcome.get('kind')}）")

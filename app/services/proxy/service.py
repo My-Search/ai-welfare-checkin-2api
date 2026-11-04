@@ -6,12 +6,21 @@
 显式请求 Work 模型（``*-Official`` / 含 ``work``）时优先调度到 work 通道。
 
 **聚合路由（入口模型）**：客户端填入口模型名时，请求先落到入口模型，再按
-``routing.order_members`` 给出的顺序（顺序 / 粘性）依次尝试成员；任何一类成员
-失败——包括请求级错误（4xx）与**流式中途失败**——都跳过该成员继续下一个：
-流中已输出的正文会拼进上下文（追加一条 assistant 消息）交给后续成员「接着写」，
-客户端拿到的是一条连续的 SSE 流，不会因为某个成员失败而断开（语义对齐参考
-实现 my-ai-api 的候选循环 + BuildRequestWithContext）。唯一的例外是账号级风控
-（ERR_RESTRICTED）：立即停手，不把同一条请求继续打向其它账号（防风控放大）。
+``routing.order_members`` 给出的顺序（顺序 / 粘性）依次尝试成员。核心语义是
+**调用端无失败感知**：只要下面还有可用成员，前面的失败一律无视、继续往下——
+
+- **熔断中的成员不试**：请求前按平台可用性整平台剔除（``order_members``）；
+  请求中前面成员的失败把平台打进熔断的，同平台后续成员开跑前重查可用性、
+  即时跳过（``_gate_member``），不再空跑；
+- 任何一类成员失败——包括请求级错误（4xx）与**流式中途失败**——都跳过该
+  成员继续下一个：流中已输出的正文会拼进上下文（追加一条 assistant 消息）
+  交给后续成员「接着写」，客户端拿到的是一条连续的 SSE 流，不会因为某个
+  成员失败而断开（语义对齐参考实现 my-ai-api 的候选循环 +
+  BuildRequestWithContext）。**不设整条请求的总尝试预算**：失败账号立刻进
+  冷却、平台随之熔断被即时跳过，真实上游尝试天然有界；
+- 唯一的保留是账号级风控（ERR_RESTRICTED）不放大到**同平台**其它成员
+  （``_gate_member`` 把同平台后续成员标 skipped），其它平台的成员照常继续。
+
 直连 ``平台/模型`` 不经过入口模型。两条路径都会向 ``flow`` 事件总线
 发布流向，供「聚合路由」页实时观测；入口模型成员的首字节耗时 / 输出速度 / 成败
 会写入 ``member_stats``，仅供管理页展示，不参与路由决策。
@@ -28,10 +37,11 @@ from ...platforms.base import PlatformError
 from . import (catalog, flow as flow_bus, member_stats, openai_compat, pool,
                routing)
 
-# 单个成员的最大尝试次数（同一成员的多个账号轮转）
+# 单个成员的最大尝试次数（同一成员的多个账号轮转）。不设整条请求的总尝试
+# 上限：成员失败一律无视并继续往下试可用成员（调用端无失败感知），而失败
+# 账号立刻进冷却、平台随之熔断被 _gate_member 即时跳过，整条请求的真实
+# 上游尝试天然有界（≈ 各成员当前健康账号数之和）。
 MAX_ATTEMPTS = 6
-# 整条请求的总尝试上限：入口模型可能有多个成员，逐个成员 × 6 次会放大上游压力
-TOTAL_MAX_ATTEMPTS = 12
 
 
 class ProxyError(Exception):
@@ -560,6 +570,39 @@ def _member_running(flow_rec: dict, user_id: str, idx: int, platform: str,
     flow_bus.publish(user_id, flow_rec)
 
 
+def _gate_member(flow_rec: dict, user_id: str, idx: int, member: dict,
+                 dirty_platforms: set[str], restricted_platforms: set[str]) -> bool:
+    """成员开跑前的即时门禁，返回 True 表示**跳过该成员**（槽位已标注并广播）。
+
+    两类跳过都发生在请求进行中（请求开始前的熔断剔除由 ``order_members``
+    在排序时完成）：
+
+    - **同平台风控**：本次请求里该平台已有成员被上游风控（ERR_RESTRICTED），
+      不把同一条请求再打向该平台的其它成员（防风控放大）；其它平台照常继续，
+      调用端仍无失败感知。
+    - **熔断即时跳过**：前面成员的失败可能已把该平台打进熔断（最后一个健康
+      账号进入冷却），同平台后续成员不再空跑一次 ``pick``。只对本请求里
+      **有成员失败过**的平台（``dirty_platforms``）重查可用性，避免每个成员
+      都打一次库；外因（并发请求）造成的翻转交给 ``pick`` 返回空自然跳过。
+    """
+    platform = member["platform"]
+    slot = flow_rec["members"][idx]
+    if platform in restricted_platforms:
+        slot["state"] = "skipped"
+        slot["note"] = "同平台已触发风控，本次请求跳过"
+        flow_bus.publish(user_id, flow_rec)
+        return True
+    if platform in dirty_platforms:
+        fresh = (pool.platform_availability_map(user_id, {platform})
+                 .get(platform) or {})
+        if fresh.get("state") == pool.PLATFORM_CIRCUIT_OPEN:
+            slot["state"] = "circuit_open"
+            slot["note"] = fresh.get("reason") or "平台熔断中"
+            flow_bus.publish(user_id, flow_rec)
+            return True
+    return False
+
+
 async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
                           user_id: str, session_key: str, key_id, key_name):
     """入口模型路由：按路由方式给出成员顺序，依次尝试，任一成员成功即返回。
@@ -567,11 +610,13 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
     - 顺序：严格按配置顺序从上到下，某个成员失败才换下一个；
     - 粘性：首个成员由会话哈希（加权）决定（``sticky`` 标注），其后成员为回退。
 
-    **任何失败都跳过当前成员继续下一个**（对齐参考实现的候选循环），包括：
+    **任何失败都无视并继续下一个可用成员**（调用端无失败感知），包括：
     账号轮转耗尽、请求级错误（4xx：换号不好但换平台/换模型可能好）、以及
     流式中途失败（流式由 ``_entry_stream`` 处理，已输出正文拼进上下文续写）。
-    唯一例外是账号级风控（ERR_RESTRICTED）：立即停手，防止一条请求遍历账号池
-    放大风控（该账号已在 _run_once 打进 2h 冷却，下一次请求自然落到别的账号）。
+    不设总尝试预算：失败账号立刻进冷却，熔断平台由 ``_gate_member`` 即时
+    跳过，真实上游尝试天然有界。唯一保留是账号级风控（ERR_RESTRICTED）不
+    放大到同平台其它成员（``_gate_member`` 跳过同平台，其它平台照常）——
+    该账号已在 _run_once 打进 2h 冷却，下一次请求自然落到别的账号。
     """
     mode = routing.routing_mode_of(entry)
     sticky = mode == routing.ROUTING_STICKY
@@ -648,13 +693,19 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
             user_id, key_id, key_name, requested, entry, body, session_key,
             ordered, flow_rec)}
 
-    budget = TOTAL_MAX_ATTEMPTS
     last: dict | None = None
     last_source = ""
+    # 请求内的即时门禁状态（见 _gate_member）：失败过的平台可能已翻转成熔断；
+    # 触发过风控的平台不再接收同一条请求，其它平台照常。
+    dirty_platforms: set[str] = set()
+    restricted_platforms: set[str] = set()
 
     for member, source in ordered:
         idx, model, prefer = _member_ctx(flow_rec, member, body)
         member_id = member.get("id") or ""
+        if _gate_member(flow_rec, user_id, idx, member, dirty_platforms,
+                        restricted_platforms):
+            continue
         member_body = dict(body)
         member_body["model"] = model
 
@@ -662,10 +713,9 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
 
         outcome = await _run_member(member["platform"], model, prefer,
                                     member_body, stream, user_id, session_key,
-                                    min(MAX_ATTEMPTS, budget), flow_rec,
+                                    MAX_ATTEMPTS, flow_rec,
                                     member_index=idx, entry_id=entry["id"],
                                     member_id=member_id)
-        budget -= max(1, outcome.get("attempts") or 1)
         last, last_source = outcome, source
         if outcome["ok"]:
             flow_rec["members"][idx]["state"] = "ok"
@@ -675,10 +725,9 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
                             ttfb_ms=outcome.get("ttfb_ms"))
         flow_rec["members"][idx]["state"] = "failed"
         if outcome.get("kind") == pool.ERR_RESTRICTED:
-            break
-        if budget <= 0:
-            break
-        # 其余（含请求级错误 / 权益不足）：跳过该成员继续下一个
+            restricted_platforms.add(member["platform"])
+        dirty_platforms.add(member["platform"])
+        # 其余（含请求级错误 / 权益不足 / 风控）：跳过该成员继续下一个可用成员
         continue
 
     return _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
@@ -699,23 +748,30 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
       而不是重头写（对齐参考实现 BuildRequestWithContext）；
     - 客户端看到的是一条连续的 SSE 流。
 
+    成员开跑前的即时跳过（同请求内熔断翻转 / 同平台风控）与非流式共用
+    ``_gate_member``；同样不设总尝试预算，只要下面还有可用成员就一直续写。
+
     全部成员失败：HTTP 头已发出、改不了状态码，发一帧 OpenAI 风格错误事件 +
     [DONE] 收尾。客户端主动断开则立即终止，不重试、不记成员统计。
     """
     entry_id = entry["id"]
-    budget = TOTAL_MAX_ATTEMPTS
     last: dict = {}
     last_source = ""
     acc_text: list[str] = []
     finished = False
     interrupted = False
     reason = ""
+    dirty_platforms: set[str] = set()
+    restricted_platforms: set[str] = set()
 
     try:
         for member, source in ordered:
             idx, model, prefer = _member_ctx(flow_rec, member, body)
             platform = member["platform"]
             member_id = member.get("id") or ""
+            if _gate_member(flow_rec, user_id, idx, member, dirty_platforms,
+                            restricted_platforms):
+                continue
             member_body = dict(body)
             member_body["model"] = model
             if acc_text:
@@ -729,18 +785,16 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
 
             outcome = await _run_member(platform, model, prefer, member_body,
                                         True, user_id, session_key,
-                                        min(MAX_ATTEMPTS, budget), flow_rec,
+                                        MAX_ATTEMPTS, flow_rec,
                                         member_index=idx, entry_id=entry_id,
                                         member_id=member_id)
-            budget -= max(1, outcome.get("attempts") or 1)
 
             if not outcome["ok"]:
                 flow_rec["members"][idx]["state"] = "failed"
                 last, last_source = outcome, source
                 if outcome.get("kind") == pool.ERR_RESTRICTED:
-                    break
-                if budget <= 0:
-                    break
+                    restricted_platforms.add(platform)
+                dirty_platforms.add(platform)
                 continue
 
             account = outcome["account"]
@@ -805,8 +859,9 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
                 "ok": False, "kind": "stream_interrupted", "error": error,
                 "account": account, "platform": platform, "status": 502,
             }, source
-            if budget <= 0:
-                break
+            # 流中失败的账号已被模块/上面记入冷却，平台可能随之熔断：
+            # 标记 dirty 让同平台后续成员走 _gate_member 即时跳过
+            dirty_platforms.add(platform)
 
         # 全部成员失败：对客户端发一帧错误事件 + [DONE]（而非悄悄断流）
         reason, code, _status = _failure_verdict(last, user_id)
