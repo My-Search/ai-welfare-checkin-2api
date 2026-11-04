@@ -35,6 +35,15 @@ BILLING_CURRENT_PATH = "/billing/current"
 BILLING_PREVIEW_PATH = "/billing/preview"
 BILLING_CLAIM_PATH = "/billing/claim"
 
+# ── v3.17 可领套餐发现源：marketing/touch banner feed ──────────────────────
+# 桌面端 v3.17 起「old preview polling is gone」，可领套餐（WEEKEND /
+# GLOBAL BUILD 等 banner 专属）只出现在 feed 的 deliveries 里，按钮 action
+# 形如 {"type":"claim_zcode_plan","args":{"plan_id":…}}。seq 是客户端自进程
+# 启动起的 feed 请求计数（仅供服务端日志定位，不改变投放判断），一轮签到
+# 只问一次（magpie packages/zcode 0.1.50 index.mjs:758-838）。
+MARKETING_TOUCH_PATH = "/api/v1/marketing/touch"
+CLAIM_ACTION = "claim_zcode_plan"
+
 # ── 免鉴权客户端配置（验证码 scene/region/prefix 的来源）────────────────────
 CLIENT_CONFIGS_URL = f"{ZCODE_ORIGIN}/api/v1/client/configs"
 
@@ -50,15 +59,16 @@ EVENT_REPORT_URL = f"{ZCODE_ORIGIN}/api/v1/event/report"
 ACTIVATION_ELEMENTS = ("app_launch", "app_daily_active")
 
 # ── 客户端版本（单一真相源；上游按版本门槛投放活动，升版先改这里）──────────
-# 2026-10-24 实证：3.14.4 的 billing/preview 恒空（「ZCode 1024 Dev Day」等新
-# 活动按版本门槛投放，3.16.3 起可见），表现为「当前无可领活动套餐」。
-# preview 侧另有 APP_VERSION_FALLBACKS 探测兜底，见 billing.preview_plans。
-CLIENT_APP_VERSION = "3.16.3"
-# preview 活动可见性按 app_version 过滤：钉死的版本迟早再落后，故在
-# preview_plans 里依次探测这些高版本兜底（TraeSign 2026-10-23 实测三档均可见
-# 1024 活动）。仅影响 preview 的 app_version 参数与对应请求头，其余调用仍用
-# CLIENT_APP_VERSION。
-APP_VERSION_FALLBACKS = ("3.30.0", "3.20.0", "3.17.0")
+# 2026-11-04 起 ZCode 桌面端 v3.17 把「可领套餐发现」从 billing/preview 换成
+# marketing/touch banner feed，且该 feed 与 claim 都按 X-ZCode-App-Version 卡
+# 投放：钉在 3.16.3 时 feed 恒空、claim 全员 1004（magpie packages/zcode
+# 0.1.50 的 11-04 六账号实证，换 3.17.2 后领取成功）。故全链路统一 3.17.2。
+# 官方最新桌面端版本仍由 billing.latest_client_version 双通道 manifest 跟随，
+# 仅用于 preview 兜底探测，不改变这里的钉定值。
+CLIENT_APP_VERSION = "3.17.2"
+# preview 兜底探测的高版本候选（仅影响 preview 的 app_version 参数与对应请求
+# 头；manifest 不可达时仍以 CLIENT_APP_VERSION 为准）。
+APP_VERSION_FALLBACKS = ("3.30.0", "3.20.0")
 USER_AGENT = f"ZCode/{CLIENT_APP_VERSION}"
 BILLING_TITLE = "Z Code@electron"
 RELEASE_CHANNEL = "stable"

@@ -107,8 +107,9 @@ class ZCodeClient(BaseClient):
     def run_checkin(self) -> dict:
         """「签到」= **发现并领取**活动套餐（ZCode 没有签到接口，福利以活动形式投放）。
 
-        流程：``billing/preview`` 拉可领计划 → 逐个 ``billing/claim``（需验证码）
-        → 汇报入账。
+        流程：``marketing/touch`` banner feed（v3.17 官方发现源）拉可领计划
+        → 逐个 ``billing/claim``（需验证码）→ 汇报入账。feed 故障时回退
+        ``billing/preview``（旧链路，见 billing.discover_plans）。
 
         **自动过码**：领取必须带阿里云无痕验证参数。求解器就绪
         （``captcha.available()``）时本方法直接求解并完成领取；不可用时降级为
@@ -122,7 +123,7 @@ class ZCodeClient(BaseClient):
             return {"ok": False, "status": "缺少业务 JWT，请重新授权", "credits": ""}
         profile = self.profile()
         try:
-            plans = billing.preview_plans(self.jwt, profile)
+            plans = billing.discover_plans(self.jwt, profile)
         except billing.ZCodeBillingError as e:
             if e.code == 429:
                 # 上游限流：本轮跳过（惩罚窗口小时级，原地重试只会加深），
@@ -172,6 +173,9 @@ class ZCodeClient(BaseClient):
                     return {"ok": False, "status": "登录已失效，请重新授权", "credits": ""}
                 failed.append(f"{name}（{e.message}）")
                 if e.code == 3007:      # 换区重试后仍被拒：清池，本轮止步
+                    # 部分 banner 套餐的阿里云验证码由 ZCode 桌面端渲染器签发，
+                    # 外部求解器两区都过不了（magpie 11-03 七账号实证）。
+                    failed[-1] = f"{name}（{e.message}；该套餐需在 ZCode 桌面端领取）"
                     captcha.invalidate()
                     break
                 continue                # 1002/1004 等终态：其余套餐或仍可领

@@ -7,8 +7,9 @@
 - 版本梯子（最多 4 个候选）逐账号各打一遍曾在 5 秒内发出 ~16 次 preview，
   触发 WAF 429（body 为空，惩罚窗口小时级）。
 
-回归点：429 独立识别 / preview 结论按轮共享 / 1005 窗口解析与文案 /
-版本双通道取最大。
+回归点：429 独立识别 / preview 兜底链路的结论按轮共享 / 1005 窗口解析
+与文案 / 版本双通道取最大。（v3.17 起签到主发现源已改为 marketing/touch
+feed，见 test_zcode_touch_feed.py；本文件保留旧 preview 兜底链路的回归。）
 """
 import pytest
 
@@ -206,7 +207,7 @@ def test_checkin_run_reports_429_gracefully(monkeypatch):
     from app.platforms.zcode.client import ZCodeClient
 
     client = ZCodeClient({"zcodejwttoken": "jwt-x"})
-    monkeypatch.setattr(billing, "preview_plans",
+    monkeypatch.setattr(billing, "discover_plans",
                         lambda token, profile=None: (_ for _ in ()).throw(
                             ZCodeBillingError("上游限流（429），请稍后再试", code=429)))
     res = client.run_checkin()
@@ -222,7 +223,8 @@ def test_checkin_run_reports_1005_with_window(monkeypatch):
     from app.platforms.zcode.protocol import captcha as zcaptcha
 
     plan = {"plan_id": "p1", "name": "活动A", "priority": 10, "grants": []}
-    monkeypatch.setattr(billing, "preview_plans", lambda token, profile=None: [plan])
+    monkeypatch.setattr(billing, "discover_plans",
+                        lambda token, profile=None: [plan])
 
     def fake_claim(token, plan_id, param, region, profile):
         assert plan_id == "p1"

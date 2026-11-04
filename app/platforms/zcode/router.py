@@ -190,10 +190,10 @@ async def claim_preview(account_id: str, user=Depends(require_user)):
                     await run_in_threadpool(
                         zcode_billing.report_activation, uid, profile, element)
                 except Exception:
-                    break   # 上报失败不阻断 preview
+                    break   # 上报失败不阻断套餐发现
 
     try:
-        plans = await run_in_threadpool(zcode_billing.preview_plans, jwt, profile)
+        plans = await run_in_threadpool(zcode_billing.discover_plans, jwt, profile)
     except zcode_billing.ZCodeBillingError as e:
         if e.expired:
             _mark_expired(account)

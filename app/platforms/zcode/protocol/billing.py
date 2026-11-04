@@ -1,11 +1,14 @@
 """ZCode 额度查询与活动套餐领取。
 
-额度（``billing/balance``）与领取（``billing/preview`` + ``billing/claim``）
-两个族共用同一套 billing 身份头；区别是 claim 必须携带阿里云无痕验证参数。
+额度（``billing/balance``）与领取（``marketing/touch`` 发现 +
+``billing/claim``）两个族共用同一套 billing 身份头；区别是 claim 必须携带
+阿里云无痕验证参数。桌面端 v3.17 起可领套餐只出现在 banner feed，
+``billing/preview`` 仅作 feed 故障时的兜底（见 ``discover_plans``）。
 
 上游响应的包裹层级不统一（实测三种约定），解析一律宽容下钻：
 
 - ``billing/balance``：``data.balances[]``，但先剥最多 4 层 ``data``/``result``
+- ``marketing/touch``：``data.deliveries[]``（内嵌 ``claim_zcode_plan`` 动作）
 - ``billing/preview``：固定 ``data.plans[]``
 - ``client/configs``：``data.configs.captcha``
 
@@ -174,11 +177,34 @@ def _request(method: str, url: str, headers: dict, *, params=None,
                                     expired=True)
     if res.status_code == 429:
         # WAF 时段性限流（响应体为空，2026-11-02 实证）。记录冷却期：冷却内
-        # ``preview_plans`` 直接快速失败，不再逐版本候选硬撞加重 WAF 判定。
+        # ``discover_plans`` / ``preview_plans`` 直接快速失败，不再逐版本候选
+        # 硬撞加重 WAF 判定。
         _mark_rate_limited()
         raise ZCodeBillingError("上游限流（HTTP 429），已进入冷却，稍后自动恢复",
                                 code=429)
     if res.status_code >= 400:
+        # 上游把业务码放在 HTTP 4xx 的 JSON body 里（如 claim 的 1004 不符合
+        # 资格、3007 验证码失败，均为 HTTP 400）。先解 body 的 code 再抛，
+        # 否则下游 1004/3007 分支与 claim_error_from 全部落空（magpie
+        # claimOne 亦按 body code 判定，不看 HTTP 状态）。非 JSON 才退回通用
+        # HTTP 错误。
+        try:
+            err_body = res.json()
+        except ValueError:
+            err_body = None
+        if isinstance(err_body, dict) and err_body.get("code") not in (None, ""):
+            code = err_body.get("code")
+            # 上游有时把 code 写成字符串（"1004"）；下游 _CLAIM_FAIL /
+            # BIZ_AUTH_FAIL 用 int 键，字符串数字统一归一为 int。
+            if isinstance(code, str) and code.strip().isdigit():
+                code = int(code.strip())
+            msg = (err_body.get("msg") or err_body.get("message")
+                   or err_body.get("error") or "")
+            raise ZCodeBillingError(
+                f"上游业务错误 code={code}{(' ' + str(msg)) if msg else ''}"
+                f"（HTTP {res.status_code}）",
+                code=code, expired=code in constants.BIZ_AUTH_FAIL,
+                body=err_body)
         raise ZCodeBillingError(f"上游 HTTP {res.status_code}: {res.text[:160]}")
     try:
         body = res.json()
@@ -439,7 +465,11 @@ def _mark_rate_limited() -> None:
 
 
 def is_rate_limited() -> bool:
-    """当前是否处于 WAF 限流冷却期（供签到/反代侧提前短路）。"""
+    """当前是否处于 WAF 限流冷却期（供签到/反代侧提前短路）。
+
+    feed（v3.17 主发现源）与 preview 兜底共用这一冷却，避免 429 后继续
+    发真实请求加深出口级惩罚。
+    """
     return time.time() < _rate_limit_until[0]
 
 
@@ -510,6 +540,126 @@ def preview_plans(token: str, profile: DeviceProfile | None = None) -> list[dict
         _version_cache["working"] = hit_version
     _preview_round_cache.update({"at": now, "ok_version": hit_version})
     return plans
+
+
+# ── v3.17 marketing/touch 发现源 ────────────────────────────────────────────
+# 桌面端 v3.17 起可领套餐只出现在 banner feed，preview 恒空。feed 的 seq 只
+# 用于服务端日志定位（不改变投放判断），按客户端形态每个进程从 0 自增；一轮
+# 签到只问一次（magpie packages/zcode 0.1.50 index.mjs:771、#676）。
+_touch_seq: list = [0]
+
+
+def _walk_claim_actions(node, ids: list[str], plans: list[dict],
+                        depth: int = 0) -> None:
+    """递归从 feed 节点收集 ``claim_zcode_plan`` 的 plan_id 与套餐详情。
+
+    banner 结构层级不固定（按钮可能嵌在 banner 内层），故按 magpie 同款做
+    深度优先遍历（深度上限 12），不依赖具体路径。``zcode_plan`` 若带
+    entitlements（官方 fixture 有完整授权项），复用 ``parse_plan`` 解析，
+    让签到日志能显示实际领取额度。
+    """
+    if depth > 12:
+        return
+    if isinstance(node, list):
+        for item in node:
+            _walk_claim_actions(item, ids, plans, depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+    if node.get("type") == constants.CLAIM_ACTION:
+        args = node.get("args")
+        plan_id = str(args.get("plan_id") or "").strip() if isinstance(args, dict) else ""
+        if plan_id:
+            ids.append(plan_id)
+    plan = node.get("zcode_plan")
+    if isinstance(plan, dict):
+        parsed = parse_plan(plan)
+        if parsed:
+            plans.append(parsed)
+    for value in node.values():
+        if isinstance(value, (dict, list)):
+            _walk_claim_actions(value, ids, plans, depth + 1)
+
+
+def touch_plans(body: dict) -> list[dict] | None:
+    """解析 feed 响应 → 可领套餐列表（形状与 ``parse_plan`` 一致）。
+
+    - ``[]``：feed 读到了但当前无投放（``deliveries`` 缺失或为空）；
+    - ``None``：feed 不可读（响应非 dict / ``deliveries`` 非列表）——调用方
+      可据此决定是否回退旧链路，不能当成「无可领套餐」。
+    """
+    if not isinstance(body, dict):
+        return None
+    data = body.get("data")
+    deliveries = data.get("deliveries") if isinstance(data, dict) else None
+    if deliveries is None:
+        deliveries = body.get("deliveries")  # 兼容无 data 包裹
+    if deliveries is None:
+        return []
+    if not isinstance(deliveries, list):
+        return None
+    out: list[dict] = []
+    for delivery in deliveries:
+        ids: list[str] = []
+        details: list[dict] = []
+        _walk_claim_actions(delivery, ids, details)
+        by_id = {p["plan_id"]: p for p in details}
+        for plan_id in ids:
+            if any(p["plan_id"] == plan_id for p in out):
+                continue
+            # 优先用 banner 自带的 zcode_plan 详情（含授权项）；缺失时
+            # 至少保留 plan_id，让签到仍能发起领取。
+            out.append(by_id.get(plan_id)
+                       or {"plan_id": plan_id, "name": plan_id,
+                           "description": "", "priority": 0, "grants": []})
+    return out
+
+
+def _touch_once(token: str, profile: DeviceProfile | None) -> list[dict] | None:
+    """打一次 marketing/touch feed（v3.17 官方形态头），返回可领套餐。
+
+    ``None`` 表示 feed 响应不可读（区别于「读到了但无投放」的空列表）。
+    """
+    seq = _touch_seq[0]
+    _touch_seq[0] += 1
+    # feed 的语言只认官方客户端的两个 UI 语言 zh-CN / en-US（magpie
+    # clientLanguage 实证），本机 profile 的 zh-Hans-CN 之类需先归一。
+    raw_lang = (profile.language if profile else "") or "zh-CN"
+    language = "zh-CN" if str(raw_lang).lower().startswith("zh") else "en-US"
+    headers = identity.billing_headers(
+        token, profile,
+        extra={"Accept": "application/json",
+               "X-Client-Language": language})
+    body = _request("GET", constants.ZCODE_ORIGIN + constants.MARKETING_TOUCH_PATH,
+                    headers, params={"seq": seq})
+    return touch_plans(body)
+
+
+def discover_plans(token: str, profile: DeviceProfile | None = None) -> list[dict]:
+    """当前可领套餐的统一入口：**v3.17 feed 独任，preview 仅故障兜底**。
+
+    桌面端 v3.17 起可领套餐只出现在 marketing/touch feed（banner 专属
+    WEEKEND / GLOBAL BUILD 等），preview 已不再返回这些活动。故：
+
+    - feed 正常读到（含「无投放」的空结果）即定案，**不再打 preview**——
+      每账号每轮只发一发请求，正是避免旧版逐账号版本梯子撞 WAF 429 的关键；
+    - 仅当 feed 请求失败 / 响应不可读时回退 ``preview_plans``（保留按轮共享、
+      版本梯子与 429 冷却），保证旧形态客户端下签到不至于完全失效。
+
+    WAF 冷却期内直接快速失败；429 / 凭证失效等业务异常原样上抛，由调用方
+    按既有语义处理。
+    """
+    if is_rate_limited():
+        raise ZCodeBillingError("上游限流冷却中，跳过本轮检查", code=429)
+    try:
+        plans = _touch_once(token, profile)
+    except ZCodeBillingError:
+        raise                       # 429 / 凭证失效：不掩盖，交调用方处理
+    except Exception:
+        plans = None                # 防御：解析异常按「不可读」处理
+    if plans is not None:
+        return plans
+    return preview_plans(token, profile)
 
 
 def parse_plan(raw) -> dict | None:

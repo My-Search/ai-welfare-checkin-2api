@@ -295,15 +295,21 @@ _SYSTEM_JSON: str | None = None  # 旧快照保留作诊断，不再用于请求
 
 
 def _prompt() -> dict:
-    """加载 Start Plan 着装用的官方 prompt 文本（zcode_prompt.json）。"""
+    """加载 Start Plan 着装用的官方 prompt 文本（zcode_prompt.json）。
+
+    插件化迁移（b768007）后该 JSON 已随平台一起搬到 ``protocol/`` 子目录；
+    路径必须以本文件为基准解析，不能再拼旧的 ``app/clients/zcode/``
+    （那会让着装静默失效：读到 "{}" → ``dress_plan_body`` 原样返回 body）。
+    """
     global _SYSTEM_JSON
     if _SYSTEM_JSON is None:
         from pathlib import Path
-        p = (Path(__file__).resolve().parent.parent.parent
-             / "clients" / "zcode" / "zcode_prompt.json")
+        p = Path(__file__).resolve().parent / "protocol" / "zcode_prompt.json"
         try:
             _SYSTEM_JSON = p.read_text(encoding="utf-8")
-        except OSError:
+        except OSError as e:
+            print(f"[zcode] Start Plan prompt 文本不可读，着装将跳过: {e}",
+                  flush=True)
             _SYSTEM_JSON = "{}"
     try:
         return json.loads(_SYSTEM_JSON)
@@ -505,8 +511,10 @@ def prepare_plan_body(body: dict, user_id: str = "", device_mid: str = "",
     out = json.loads(json.dumps(body, ensure_ascii=False))
     try:
         out = dress_plan_body(out, device_mid or user_id, site)
-    except Exception:
-        pass   # 变换永不放大请求失败
+    except Exception as e:
+        # 变换永不放大请求失败，但不能静默吞掉——着装失效会被上游风控
+        # 405/3012 拒绝，必须留痕便于发现（插件化路径 bug 曾静默数日）。
+        print(f"[zcode] Start Plan 着装失败，使用原始请求体: {e}", flush=True)
     return out
 
 
