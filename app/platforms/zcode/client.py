@@ -124,6 +124,11 @@ class ZCodeClient(BaseClient):
         try:
             plans = billing.preview_plans(self.jwt, profile)
         except billing.ZCodeBillingError as e:
+            if e.code == 429:
+                # 上游限流：本轮跳过（惩罚窗口小时级，原地重试只会加深），
+                # 下一轮签到自动再试；不判失效（429 与凭证无关）
+                return {"ok": False, "status": "上游限流（429），本轮跳过，稍后自动重试",
+                        "credits": ""}
             if e.expired:
                 self.cred["_refresh_rejected"] = True
                 self._persist()
@@ -157,6 +162,9 @@ class ZCodeClient(BaseClient):
                 break   # 求解环节失败：后续套餐同样过不了，本轮止步
             except billing.ZCodeBillingError as e:
                 if e.code == 1003:      # 已领取过：幂等，跳过不算失败
+                    continue
+                if e.code == 1005:      # 场次名额抢空：记下窗口，其余套餐或仍可领
+                    failed.append(billing.quota_exhausted_text(name, e))
                     continue
                 if e.expired:
                     self.cred["_refresh_rejected"] = True

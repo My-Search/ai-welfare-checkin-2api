@@ -140,13 +140,21 @@ def run_checkin_all_locked(user_id: str,
     停用（enabled=0）账号同样签到：停用只表示不参与 API 反代调度，
     定时签到 / token 续期 / 额度刷新都不受停用影响。
     自定义提供商（custom:<id>）无签到概念，跳过——不产生签到日志噪音。
+
+    时效敏感平台**优先**（稳定排序，不打乱组内原序）：ZCode 的活动套餐
+    名额按场次投放、开放后几分钟内即被抢空（2026-11-02 实证 23:00 场次
+    ~23:20 抢完），排在队列前部才能赶在名额耗尽前完成 preview → claim。
     """
-    results = []
+    accounts = []
     for a in db.list_accounts(user_id):
         if account_ids is not None and a["id"] not in account_ids:
             continue
         if a["platform"].startswith("custom:"):
             continue
+        accounts.append(a)
+    accounts.sort(key=lambda a: 0 if a["platform"] == "zcode" else 1)
+    results = []
+    for a in accounts:
         r = checkin_account(a)
         results.append({"id": a["id"], "name": a["name"],
                         "platform": a["platform"], **r})

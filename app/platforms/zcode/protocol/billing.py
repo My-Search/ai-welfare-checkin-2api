@@ -25,15 +25,38 @@ TIMEOUT = 25
 
 
 class ZCodeBillingError(Exception):
-    """billing 调用失败（面向用户；``code`` 为上游业务码，缺失为 -1）。"""
+    """billing 调用失败（面向用户；``code`` 为上游业务码，缺失为 -1）。
+
+    ``body`` 为业务错误时的原始响应体：1005（场次名额抢空）时上游把**下一
+    投放窗口**放在 ``data.plan.ends_at``（秒），这里顺手解析进 ``next_at``
+    （毫秒），供 ``quota_exhausted_text`` / ``claim_error_from`` 出文案。
+    """
 
     def __init__(self, message: str, code: int = -1, expired: bool = False,
-                 next_at: int | None = None):
+                 next_at: int | None = None, body: dict | None = None):
         super().__init__(message)
         self.message = message
         self.code = code
         self.expired = expired          # 凭证失效（须重新授权）
         self.next_at = next_at          # 仅 1005：名额恢复时间（毫秒）
+        if self.next_at is None and code == 1005:
+            self.next_at = _quota_window_from_body(body)
+
+
+def _quota_window_from_body(body: dict | None) -> int | None:
+    """1005 响应体 → 下一投放窗口毫秒（``data.plan.ends_at``，秒）；缺失 None。
+
+    2026-11-03 实证：场次名额抢空时上游随 1005 带回 ``data.plan``（含下一场
+    ``ends_at``）。层级不统一老问题，照旧宽容下钻。
+    """
+    if not isinstance(body, dict):
+        return None
+    node = unwrap(body)
+    plan = node.get("plan") if isinstance(node, dict) else None
+    if not isinstance(plan, dict):
+        return None
+    ends = parse_ts(plan.get("ends_at"))
+    return int(round(ends * 1000)) if ends else None
 
 
 # ── 解析工具 ────────────────────────────────────────────────────────────────
@@ -169,7 +192,7 @@ def _request(method: str, url: str, headers: dict, *, params=None,
         expired = code in constants.BIZ_AUTH_FAIL
         raise ZCodeBillingError(
             f"上游业务错误 code={code}{(' ' + str(msg)) if msg else ''}",
-            code=code, expired=expired)
+            code=code, expired=expired, body=body)
     return body
 
 
@@ -294,11 +317,26 @@ _CLAIM_FAIL = {
     1002: "活动已结束或套餐暂不可领取",
     1003: "该套餐已经领取过",
     1004: "不符合领取条件",
-    1005: "今日领取名额已用完",
+    # 场次名额抢空（"The claim quota for this plan has run out."）：整场名额池
+    # 几分钟内被抢空（2026-11-03 实证 23:00 场 ~23:20 抢完），不是当日额度
+    1005: "本期名额已被抢完",
     3001: "领取参数错误，请刷新后重试",
     3007: "验证码校验失败，请重试",
     401: "请先登录后再领取",
 }
+
+
+def _next_window_text(next_at: int) -> str:
+    """1005 带窗口时的补充文案：下一投放窗口的本地时间。"""
+    ts = time.strftime("%m-%d %H:%M", time.localtime(next_at / 1000))
+    return f"{_CLAIM_FAIL[1005]}，下一窗口 {ts}"
+
+
+def quota_exhausted_text(name: str, exc: ZCodeBillingError) -> str:
+    """签到失败条目的 1005 文案：名额按场次投放，抢空后带下一窗口。"""
+    if exc.next_at:
+        return f"{name}（{_next_window_text(exc.next_at)}）"
+    return f"{name}（{_CLAIM_FAIL[1005]}）"
 
 
 # ── 官方最新版本号（自动跟随，防版本门槛再杀）───────────────────────────────
@@ -321,13 +359,42 @@ def _manifest_platform(profile: DeviceProfile | None) -> str:
             f"{_ARCH_MAP.get(arch, 'x86_64')}")
 
 
+def _manifest_version(profile: DeviceProfile | None, channel: str) -> str | None:
+    """拉一个更新通道的 manifest 并解析 ``version:``（失败/异常返回 None）。"""
+    try:
+        with httpx.Client(timeout=_LATEST_TIMEOUT, trust_env=False) as client:
+            res = client.get(constants.RELEASES_MANIFEST_URL,
+                             params={"platform": _manifest_platform(profile),
+                                     "channel": channel})
+        if res.status_code < 400:
+            m = re.search(r"^version:\s*[\"']?(\d+(?:\.\d+){1,3})", res.text,
+                          re.MULTILINE)
+            if m:
+                parts = m.group(1).split(".")
+                # 服务端只认三段版本号（TraeSign 实证四段返回空活动）
+                return ".".join(parts[:3])
+    except (httpx.HTTPError, OSError):
+        pass
+    return None
+
+
+def _max_semver(versions: list[str]) -> str | None:
+    """按数值段取最高版本号（空列表返回 None）。"""
+    if not versions:
+        return None
+    return max(versions, key=lambda v: tuple(int(p) for p in v.split(".")))
+
+
 def latest_client_version(profile: DeviceProfile | None = None) -> str | None:
     """官方最新桌面端版本号，取自官方检查更新端点（免鉴权）。
 
-    ``GET /api/v1/releases/electron/manifest?platform=windows-x86_64&channel=1``
-    响应 YAML 首行 ``version: x.y.z``（与官方桌面端「检查更新」同一来源，
-    app.asar 实证）。preview 活动可见性按版本门槛过滤，用它跟随官方新版，
-    避免钉死版本再度落后。
+    ``GET /api/v1/releases/electron/manifest``（与官方桌面端「检查更新」同一
+    来源，app.asar 实证）响应 YAML 首行 ``version: x.y.z``。preview 活动可见
+    性按版本门槛过滤，用它跟随官方新版，避免钉死版本再度落后。
+
+    **双通道取最大**（2026-11-03 实证：stable=3.16.3 时 preview=3.17.2，preview
+    通道恒领先）：同时查 stable（channel=1）与 preview（channel=3），取 semver
+    最高——版本门槛抬到 preview 档时不再落后；单通道失败回退另一通道结果。
 
     成功缓存 6 小时，失败返回 None 并短缓存 10 分钟；**任何异常都不上抛**，
     调用方（``preview_plans``）自然回退钉定版本。⚠️ GitHub 仓库 tags 落后于
@@ -339,31 +406,26 @@ def latest_client_version(profile: DeviceProfile | None = None) -> str | None:
         return cache["value"]
     if not cache["ok"] and now - cache["at"] < _LATEST_FAIL_TTL:
         return None
-    version = None
-    try:
-        with httpx.Client(timeout=_LATEST_TIMEOUT, trust_env=False) as client:
-            res = client.get(constants.RELEASES_MANIFEST_URL,
-                             params={"platform": _manifest_platform(profile),
-                                     "channel": "1"})
-        if res.status_code < 400:
-            m = re.search(r"^version:\s*[\"']?(\d+(?:\.\d+){1,3})", res.text,
-                          re.MULTILINE)
-            if m:
-                parts = m.group(1).split(".")
-                # 服务端只认三段版本号（TraeSign 实证四段返回空活动）
-                version = ".".join(parts[:3])
-    except (httpx.HTTPError, OSError):
-        pass
+    versions = [v for v in (_manifest_version(profile, "1"),
+                            _manifest_version(profile, "3")) if v]
+    version = _max_semver(versions)
     cache.update({"at": now, "ok": version is not None, "value": version})
     return version
 
 
 # preview 活动可见性按 app_version 门槛过滤（2026-10-24 实证 3.14.4 看不到
 # 1024 活动），钉死的 CLIENT_APP_VERSION 迟早再落后。策略：官方最新版优先
-# （``latest_client_version``，自动跟随），命中即缓存；钉定版本与高版本兜底
-# 仅作 manifest 不可达时的降级。无活动是稳态，代价只是稳态下多 3-4 次轻量
-# GET（签到频率低，可接受）。
+# （``latest_client_version``，双通道自动跟随），命中即缓存；钉定版本与高版本
+# 兜底仅作 manifest 不可达时的降级。
 _version_cache: dict = {"working": ""}
+
+# preview 结论按轮共享（2026-11-02 实证：版本梯子逐账号各打一遍，4 账号 5 秒
+# 内 ~16 发 preview 触发 WAF 429，惩罚窗口小时级）。一轮内首个账号打满版本
+# 梯子，结论（命中版本 / 全空）共享给后续账号——它们只补一发复核；TTL 过期
+# 后重新打满（活动按场次投放，窗口不能太长）。
+_preview_round_cache: dict = {"at": 0.0, "ok_version": ""}
+_ROUND_TTL = 600
+_CANDIDATE_PACING = 1.5              # 完整梯子候选间节流（防 WAF 429）
 
 # WAF 限流冷却（模块级，跨账号共享——429 是 WAF 对出口的判定，不限账号）。
 # 冷却内 preview/claim 直接快速失败，等冷却结束再恢复真实请求。
@@ -397,39 +459,57 @@ def _preview_once(token: str, profile: DeviceProfile | None,
     return plans
 
 
-def preview_plans(token: str, profile: DeviceProfile | None = None) -> list[dict]:
-    """拉取当前可领套餐（**免验证码**），按优先级降序。
-
-    活动可见性按 app_version 门槛过滤：候选依次为**官方最新版**（自动跟随）
-    → 上次命中版本（缓存）→ 钉定版本，返回首个非空结果并缓存该版本。
-
-    请求预算控制（2026-11-02 实证稳态下逐版本候选会撞 WAF 429）：
-
-    - 冷却期（``is_rate_limited()``）内直接抛 429 错误，不发真实请求；
-    - 高版本兜底列表（``APP_VERSION_FALLBACKS``）不再逐个硬试——只有
-      ``latest_client_version`` 失败时才取兜底列表的**第一个**作为候选，
-      单轮 preview 至多 2 次真实请求（最新版 + 缓存/钉定版）。
-    """
-    if is_rate_limited():
-        raise ZCodeBillingError("上游限流冷却中，跳过本轮检查", code=429)
-    candidates: list[str] = []
-    latest = None
+def _ladder_candidates(profile: DeviceProfile | None) -> list[str]:
+    """完整版本梯子：官方最新版 → 上轮命中 → 钉定版本 → 高版本兜底（去重）。"""
     try:
         latest = latest_client_version(profile)
     except Exception:   # 防御：版本解析永远不阻断签到
         latest = None
-    if latest is None:
-        # manifest 不可达：只补一个高版本兜底，不再逐个硬试（见 docstring）
-        latest = constants.APP_VERSION_FALLBACKS[0]
-    for v in (latest, _version_cache["working"], constants.CLIENT_APP_VERSION):
+    candidates: list[str] = []
+    for v in (latest, _version_cache["working"], constants.CLIENT_APP_VERSION,
+              *constants.APP_VERSION_FALLBACKS):
         if v and v not in candidates:
             candidates.append(v)
-    for v in candidates:
+    return candidates
+
+
+def preview_plans(token: str, profile: DeviceProfile | None = None) -> list[dict]:
+    """拉取当前可领套餐（**免验证码**），按优先级降序。
+
+    活动可见性按 app_version 门槛过滤，候选为完整版本梯子（``_ladder_candidates``）。
+    请求预算控制（2026-11-02 实证逐账号打满梯子会撞 WAF 429）：
+
+    - 冷却期（``is_rate_limited()``）内直接抛 429 错误，不发真实请求；
+    - **结论按轮共享**（``_preview_round_cache``，TTL ``_ROUND_TTL``）：一轮内
+      首个账号打满梯子（候选间 ``_CANDIDATE_PACING`` 节流），后续账号只补一发
+      复核（命中版本直接复验，全空结论用梯子首候选探新场次）；TTL 过期重新
+      打满——活动按场次投放，窗口不能太长。
+    """
+    if is_rate_limited():
+        raise ZCodeBillingError("上游限流冷却中，跳过本轮检查", code=429)
+    now = time.time()
+    if now - _preview_round_cache["at"] < _ROUND_TTL:
+        # 同轮：只补一发。命中版本直接复验；全空结论用首候选探新场次。
+        version = (_preview_round_cache["ok_version"]
+                   or _ladder_candidates(profile)[0])
+        plans = _preview_once(token, profile, version)
+        if plans:
+            _version_cache["working"] = version
+            _preview_round_cache.update({"at": time.time(), "ok_version": version})
+        return plans
+    # 新一轮：打满版本梯子，结论入轮缓存
+    hit_version, plans = "", []
+    for i, v in enumerate(_ladder_candidates(profile)):
+        if i:
+            time.sleep(_CANDIDATE_PACING)
         plans = _preview_once(token, profile, v)
         if plans:
-            _version_cache["working"] = v
-            return plans
-    return []
+            hit_version = v
+            break
+    if hit_version:
+        _version_cache["working"] = hit_version
+    _preview_round_cache.update({"at": now, "ok_version": hit_version})
+    return plans
 
 
 def parse_plan(raw) -> dict | None:
@@ -497,6 +577,7 @@ def claim_error_from(exc: ZCodeBillingError, plan_id: str = "") -> dict:
     next_at = None
     if exc.code == 1005 and exc.next_at:
         next_at = exc.next_at
+        message = _next_window_text(exc.next_at)
     return {"plan_id": plan_id, "ok": False, "code": exc.code,
             "message": message, "next_at": next_at, "expired": exc.expired}
 

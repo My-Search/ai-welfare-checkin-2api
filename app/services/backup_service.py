@@ -29,24 +29,24 @@ from . import providers
 # 平台 ↔ 9router provider 名 / 展示名：唯一来源是平台注册表（spec 的
 # backup_provider + backup_aliases）。以下保留同名函数供旧调用点使用。
 def PLATFORM_TO_PROVIDER(platform: str) -> str:
-    from . import platforms
+    from .. import platforms
     return platforms.provider_name(platform)
 
 
 def PROVIDER_TO_PLATFORM(provider: str) -> str | None:
-    from . import platforms
+    from .. import platforms
     return platforms.platform_from_provider(provider)
 
 
 def PLATFORM_LABEL(platform: str) -> str:
-    from . import platforms
+    from .. import platforms
     p = platforms.available(platform)
     return p.label if p else platform
 
 
 def _supported_platforms() -> tuple[str, ...]:
     """导入/孤儿判定支持的**可用**平台（不论是否安装——卸载不应导致数据被判孤儿）。"""
-    from . import platforms
+    from .. import platforms
     return tuple(p.key for p in platforms.available_platforms())
 
 
