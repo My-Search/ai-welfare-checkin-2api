@@ -175,11 +175,25 @@ class WorkBuddyClient(BaseClient):
 
     # --- 业务接口 -----------------------------------------------------------
     def _auth_headers(self) -> dict:
-        return {
+        """billing/meter 族请求头（对齐 magpie workbuddy 0.2.20 meterAsked）。
+
+        签到/额度端点与聊天端点同主机，官方客户端在这族请求上同样带身份与
+        归因头族；此前只发 UA/Authorization，实测可用但比官方形态少四个头，
+        按主参考补齐（domain 以 token 返回为准，缺省 codebuddy.cn）。
+        """
+        headers = {
             "User-Agent": UA,
             "Authorization": f"Bearer {self.cred.get('accessToken')}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Domain": str(self.cred.get("domain") or "codebuddy.cn"),
+            "X-Product": "SaaS",
+            "X-IDE-Type": "WorkBuddy",
         }
+        uid = str(self.cred.get("uid") or self.cred.get("userId") or "").strip()
+        if uid:
+            headers["X-User-Id"] = uid
+        return headers
 
     def check_status(self) -> dict:
         return http_request(
