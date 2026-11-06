@@ -197,13 +197,14 @@ def _load() -> dict[str, Platform]:
     global _builtin_keys
     from . import (
         autoclaw as _autoclaw, autoclaw_intl as _autoclaw_intl,
-        qoder as _qoder, raccoon as _raccoon, trae as _trae,
+        codearts as _codearts, loomy as _loomy, qoder as _qoder,
+        raccoon as _raccoon, trae as _trae,
         workbuddy as _wb, workbuddy_intl as _wbintl, zen as _zen,
         zcode as _zcode,
     )
     out: dict[str, Platform] = {}
     for mod in (_wb, _wbintl, _trae, _qoder, _zcode, _raccoon,
-                _autoclaw, _autoclaw_intl, _zen):
+                _autoclaw, _autoclaw_intl, _loomy, _codearts, _zen):
         spec = mod.SPEC
         out[spec.key] = Platform(spec)
     _builtin_keys = frozenset(out)

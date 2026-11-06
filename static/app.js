@@ -22,6 +22,12 @@ function platformMeta(key) {
   return PLATFORM_META_LIST.find((p) => p.key === key) || null;
 }
 
+/** 平台 manifest 的 auth.sms 声明（type=sms 的平台必有）。
+ *  端点/字段名全部来自 manifest，前端不再按平台名硬编码。 */
+function smsFlowOf(platform) {
+  return (platformMeta(platform)?.auth?.sms) || null;
+}
+
 function applyPlatformMeta(list) {
   PLATFORM_META_LIST.length = 0;
   PLATFORM_META_LIST.push(...list);
@@ -1684,7 +1690,8 @@ function validateCallbackUrl(platform, raw) {
 
 /* ---------- 添加账号弹窗 ---------- */
 const AddModal = {
-  flow: null, timer: null, groups: [], tree: null, smsDeviceId: "",
+  flow: null, timer: null, groups: [], tree: null,
+  smsDeviceId: "", smsMsgId: "",
   async open() {
     document.getElementById("modal-add").hidden = false;
     document.getElementById("add-step1").hidden = false;
@@ -1739,6 +1746,7 @@ const AddModal = {
     this.popup = null;
     this.flow = null;
     this.smsDeviceId = "";
+    this.smsMsgId = "";
   },
   groupName() {
     const v = document.getElementById("add-group").value;
@@ -1811,8 +1819,10 @@ const AddModal = {
     box.hidden = true;
     const smsBox = document.getElementById("add-sms");
     if (smsBox) {
-      smsBox.hidden = platform !== "autoclaw";
+      const smsFlow = smsFlowOf(platform);
+      smsBox.hidden = !smsFlow;
       this.smsDeviceId = "";
+      this.smsMsgId = "";
       const phone = document.getElementById("add-sms-phone");
       const code = document.getElementById("add-sms-code");
       if (phone) phone.value = "";
@@ -1838,15 +1848,19 @@ const AddModal = {
     }
   },
   async sendSmsCode() {
+    const platform = this.platformOfGroup();
+    const smsFlow = smsFlowOf(platform);
+    if (!smsFlow?.send) { toast("该平台不支持验证码登录", "err"); return; }
     const phone = document.getElementById("add-sms-phone").value.trim();
     if (!phone) { toast("请先填写手机号", "err"); return; }
     const btn = document.getElementById("add-sms-send");
     btn.disabled = true;
     try {
-      const res = await api("/api/oauth/autoclaw/sms/send", {
+      const res = await api(smsFlow.send, {
         method: "POST", body: { phone },
       });
       this.smsDeviceId = res.device_id || "";
+      this.smsMsgId = res.msgid || res.msg_id || "";
       toast("验证码已发送", "ok");
       document.getElementById("add-sms-code").focus();
     } catch (e) {
@@ -1856,7 +1870,9 @@ const AddModal = {
     }
   },
   async loginSms() {
-    const platform = "autoclaw";
+    const platform = this.platformOfGroup();
+    const smsFlow = smsFlowOf(platform);
+    if (!smsFlow?.login) { toast("该平台不支持验证码登录", "err"); return; }
     const phone = document.getElementById("add-sms-phone").value.trim();
     const code = document.getElementById("add-sms-code").value.trim();
     if (!phone || !code) { toast("请填写手机号与验证码", "err"); return; }
@@ -1865,8 +1881,12 @@ const AddModal = {
     const btn = document.getElementById("add-sms-login");
     btn.disabled = true;
     try {
-      const res = await api("/api/oauth/autoclaw/sms/login", {
-        method: "POST", body: { phone, code, device_id: this.smsDeviceId },
+      // 会话键由平台声明（autoclaw=device_id，loomy=msgid），没有就不带
+      const body = { phone, code };
+      const sessionVal = this.smsDeviceId || this.smsMsgId || "";
+      if (sessionVal) body[smsFlow.session_body || "device_id"] = sessionVal;
+      const res = await api(smsFlow.login, {
+        method: "POST", body,
       });
       toast("登录成功，正在保存账号…", "ok");
       this.showStep2("登录成功，正在保存账号并执行首次签到…", false);

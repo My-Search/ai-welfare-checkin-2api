@@ -35,6 +35,8 @@ _stateless: list[dict] = []
 _raccoon_pending: dict[str, dict] = {}
 # AutoClaw 国际版：/auth/callback-google|zai?code=…&state=…
 _autoclaw_pending: dict[str, dict] = {}
+# CodeArts：/oauth/callback?code=…&state=…（华为云门户授权回调）
+_codearts_pending: dict[str, dict] = {}
 
 
 def take_callback(state: str) -> dict | None:
@@ -53,6 +55,12 @@ def take_autoclaw_callback(state: str) -> dict | None:
     """取走 AutoClaw 国际版 loopback 回调（一次性）。"""
     with _bridge_lock:
         return _autoclaw_pending.pop(state, None)
+
+
+def take_codearts_callback(state: str) -> dict | None:
+    """取走 CodeArts（华为云门户）loopback 回调（一次性）。"""
+    with _bridge_lock:
+        return _codearts_pending.pop(state, None)
 
 
 def take_stateless() -> dict | None:
@@ -91,6 +99,25 @@ class _CallbackHandler(BaseHTTPRequestHandler):
                 print(f"[autoclaw-callback] 捕获 {vendor} 回调（state={state[:8]}…）",
                       flush=True)
                 self._respond_ok("AutoClaw 登录成功，已捕获授权码")
+            else:
+                self._respond_ok("回调参数不完整，请从原页面重新发起登录", ok=False)
+            return
+
+        # CodeArts：华为云门户授权回调 /oauth/callback?code=…&state=…
+        if (parsed.path or "").rstrip("/") == "/oauth/callback":
+            code = query.get("code") or ""
+            state = query.get("state", "")
+            if code and state:
+                with _bridge_lock:
+                    _codearts_pending[state] = query
+                print(f"[codearts-callback] 捕获回调（state={state[:8]}…）",
+                      flush=True)
+                # 门户自己的登录结果页（307 跳转，参数不可控）
+                self.send_response(307)
+                self.send_header("Location",
+                                 "https://codearts.huaweicloud.com/portal/login"
+                                 "?login_succeed=1&uri_scheme=codearts-agent&locale=zh-cn")
+                self.end_headers()
             else:
                 self._respond_ok("回调参数不完整，请从原页面重新发起登录", ok=False)
             return

@@ -849,6 +849,165 @@ def parse_oneapi(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Loomy（讯飞 loomyad.xunfei.cn）
+# ---------------------------------------------------------------------------
+_LOOMY_AUTH_CODES = ("020002", "100002")   # 账号域 / 积分网关两套失效口径
+
+
+def parse_loomy(payload) -> dict:
+    """解析 ``GET /api/v2/points/records``（records 载荷捎带双钱包余额）。
+
+    双钱包：每日赠送积分 = ``dailyLimitPoints/dailyRemainingPoints`` 数对
+    （limit-remaining 即已用）；缺数对时 ``dailyBalance`` 是无上限余额。
+    永久积分 = ``balance``。记录列表类端点**不回余额字段是真实场景**——
+    缺失时返回错误（「查不到」），绝不把未知读成确凿的 0。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新登录", expired=True)
+    code = str(payload.get("code") or "").strip()
+    if code in _LOOMY_AUTH_CODES:
+        return error_result("登录已失效，请重新登录", expired=True)
+    if code not in ("", "000000"):
+        return error_result(str(payload.get("desc") or payload.get("message")
+                                or f"额度接口返回 code={code}"))
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+    if not isinstance(inner, dict):
+        return error_result("额度响应格式异常")
+
+    daily_limit = _num(inner.get("dailyLimitPoints"))
+    daily_left = _num(inner.get("dailyRemainingPoints"))
+    daily_balance = _num(inner.get("dailyBalance"))
+    permanent = _num(inner.get("balance"))
+
+    segments = []
+    if daily_limit is not None and daily_left is not None:
+        segments.append({
+            "remaining": _r2(max(0.0, daily_left)),
+            "total": _r2(max(0.0, daily_limit)),
+            "expires_at": None, "source": "每日赠送积分", "kind": "daily",
+            "package_code": "daily",
+        })
+    if daily_balance is not None and daily_limit is None and daily_left is None:
+        segments.append({
+            "remaining": _r2(max(0.0, daily_balance)),
+            "total": _r2(max(0.0, daily_balance)),
+            "expires_at": None, "source": "每日赠送积分", "kind": "daily",
+            "package_code": "daily",
+        })
+    if permanent is not None:
+        segments.append({
+            "remaining": _r2(max(0.0, permanent)),
+            "total": _r2(max(0.0, permanent)),
+            "expires_at": None, "source": "永久积分", "kind": "",
+            "package_code": "permanent",
+        })
+    if not segments:
+        return error_result(
+            f"积分响应没有返回余额字段（{str(inner)[:120]}）")
+
+    remaining = _r2(sum(seg["remaining"] for seg in segments))
+    capacity = _r2(sum(seg["total"] for seg in segments))
+    return _base_result(
+        remaining=remaining,
+        capacity=capacity,
+        used=_r2(max(0.0, capacity - remaining)),
+        segments=_sort_segments(segments),
+        quota_parsed=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CodeArts（华为云码道 snap-access）
+# ---------------------------------------------------------------------------
+_CODEARTS_METRIC_LABELS = {
+    "usageTotalPackageCredit": "总积分",
+    "usageBasicPackageCredit": "基础积分包",
+    "usageOnDemandPackageCredit": "按需积分包",
+    "usageBonusPackageCredit": "赠送积分包",
+}
+_CODEARTS_TOTAL = "usageTotalPackageCredit"
+
+
+def parse_codearts(payload) -> dict:
+    """解析 ``GET /snap-manager/v1/statistics/plugin``（分桶积分）+ 免费池。
+
+    - 分桶在 ``data.metrics[]``（name/package_credit_amount/
+      package_credit_remain）；「总积分」= 账号可用额（决定是否冻结），
+      其余分桶只是明细，segments 展示。
+    - ``_benefit``（可选）：每日免费 token 池
+      ``result.daily_token_limit / daily_tokens_used``。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新授权", expired=True)
+    if payload.get("code") not in (None, 0, "0"):
+        return error_result(str(payload.get("message") or payload.get("msg")
+                                or f"额度接口返回 code={payload.get('code')}"))
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return error_result("额度响应格式异常")
+    metrics = data.get("metrics")
+    if not isinstance(metrics, list):
+        return error_result("额度响应缺少 metrics")
+
+    segments = []
+    total_remaining = None
+    for item in metrics:
+        if not isinstance(item, dict):
+            continue
+        label = _CODEARTS_METRIC_LABELS.get(str(item.get("name") or ""))
+        if not label:
+            continue
+        limit = _num(item.get("package_credit_amount"))
+        remain = _num(item.get("package_credit_remain"))
+        if limit <= 0 and remain <= 0:
+            continue
+        if str(item.get("name")) == _CODEARTS_TOTAL:
+            total_remaining = remain
+        segments.append({
+            "remaining": _r2(max(0.0, remain)),
+            "total": _r2(max(0.0, limit)),
+            "expires_at": None, "source": label, "kind": "",
+            "package_code": str(item.get("name") or ""),
+        })
+    if not segments:
+        return error_result("该账号无积分额度")
+
+    # 每日免费 token 池（best effort，缺失不编造）
+    benefit = payload.get("_benefit")
+    if isinstance(benefit, dict):
+        rec = benefit.get("result") if isinstance(benefit.get("result"), dict) \
+            else (benefit.get("data") if isinstance(benefit.get("data"), dict) else benefit)
+        pool_limit = _num(rec.get("daily_token_limit")) if isinstance(rec, dict) else 0
+        pool_used = _num(rec.get("daily_tokens_used")) if isinstance(rec, dict) else 0
+        if pool_limit > 0:
+            left = max(0.0, pool_limit - min(pool_used, pool_limit))
+            segments.append({
+                "remaining": _r2(left), "total": _r2(pool_limit),
+                "expires_at": None, "source": "每日免费额度", "kind": "daily",
+                "package_code": "benefit_tokens",
+            })
+
+    remaining = _r2(total_remaining if total_remaining is not None
+                    else sum(seg["remaining"] for seg in segments
+                             if seg["package_code"] != "benefit_tokens"))
+    capacity = _r2(max(remaining, max((seg["total"] for seg in segments
+                                       if seg["package_code"] != "benefit_tokens"),
+                                      default=0.0)))
+    return _base_result(
+        remaining=remaining,
+        capacity=capacity,
+        used=_r2(max(0.0, capacity - remaining)),
+        segments=_sort_segments(segments),
+        quota_parsed=True,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 商汤小浣熊（xiaohuanxiong.com）
 # ---------------------------------------------------------------------------
 _RACCOON_WALLETS = (("daily_points", "每日积分"), ("monthly_points", "每月会员积分"),
@@ -1036,6 +1195,10 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_zcode(payload)
     if platform == "raccoon":
         return parse_raccoon(payload)
+    if platform == "loomy":
+        return parse_loomy(payload)
+    if platform == "codearts":
+        return parse_codearts(payload)
     if platform in ("autoclaw", "autoclaw-intl"):
         return parse_autoclaw(payload)
     if platform.startswith("custom:"):

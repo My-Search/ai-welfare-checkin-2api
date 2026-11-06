@@ -52,7 +52,10 @@ SPEC = PlatformSpec(
         auth=AuthFlow(
         type="sms",
         sms={"send": "/api/oauth/autoclaw/sms/send",
-             "login": "/api/oauth/autoclaw/sms/login"},
+             "login": "/api/oauth/autoclaw/sms/login",
+             # 发送响应里的会话字段名 + 登录请求体里回传它的键名
+             # （loomy 是 msgid/msgid；前端据此通用组装登录请求）
+             "session_field": "device_id", "session_body": "device_id"},
     ),
     paste=PasteSpec(
         enabled=True,

@@ -104,6 +104,22 @@ def _prepare(account: dict, body: dict, token: str) -> tuple[str, dict, dict, st
         payload["stream"] = True
         return f"{llm_base_url()}/chat/completions", headers, payload, requested
 
+    if platform == "loomy":
+        from ...platforms.loomy import constants as loomy
+        if not token:
+            raise UpstreamError(401, "Loomy 账号缺少 session，无法转发")
+        # 双头会话（token + Bearer）；charset=utf-8 是关键：无 charset 时上游
+        # 按 GBK 解码 body，中文会乱码（magpie 注释 load-bearing）
+        headers = {
+            "Content-Type": "application/json;charset=utf-8",
+            "Accept": "text/event-stream",
+            "token": token,
+            "Authorization": f"Bearer {token}",
+        }
+        loomy.adapt_chat_body(payload)
+        payload["stream"] = True
+        return f"{loomy.MODEL_BASE}/chat/completions", headers, payload, requested
+
     if platform in ("autoclaw", "autoclaw-intl"):
         from ...platforms.autoclaw.client import (CLIENT_VERSION, resolve_route,
                                           upstream_base)

@@ -647,6 +647,14 @@ def _guess_platform(cred: dict, hint: str = "") -> str | None:
         return "workbuddy"
     if "zcode" in low or "zai" in low or "bigmodel" in low:
         return "zcode"
+    # loomy 的裸凭证只有 session 串（无结构可辨），靠文件名提示兜底
+    if "loomy" in low or "xfyun" in low:
+        return "loomy"
+    # codearts 裸凭证的华为 STS 字段（access_key_id+security_token 同在）
+    if "security_token" in cred and "access_key_id" in cred:
+        return "codearts"
+    if "codearts" in low or "huawei" in low:
+        return "codearts"
     return None
 
 
@@ -814,6 +822,31 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
             }
             if platform == "workbuddy-intl":
                 normalized["realm"] = "intl"
+        elif platform == "loomy":
+            # 讯飞 session（无 refreshToken，14 天绝对有效期）
+            uid = str(cred.get("uid") or "")
+            normalized = {
+                "uid": uid,
+                "accessToken": cred.get("accessToken") or cred.get("session") or "",
+                "expiresAt": _normalize_transfer(cred.get("expiresAt")),
+            }
+            if cred.get("phoneTail"):
+                normalized["phoneTail"] = cred["phoneTail"]
+        elif platform == "codearts":
+            # 华为云 STS 三元组 + 一次性刷新链材料（缺一不可续期）
+            uid = str(cred.get("uid") or cred.get("user_id") or "")
+            normalized = {
+                "uid": uid,
+                "access_key_id": cred.get("access_key_id") or "",
+                "secret_access_key": cred.get("secret_access_key") or "",
+                "security_token": cred.get("security_token") or "",
+                "refreshToken": cred.get("refreshToken") or "",
+                "expiresAt": _normalize_transfer(cred.get("expiresAt")),
+            }
+            for key in ("code_verifier", "dpop_private_jwk", "session_id",
+                        "domain_id", "user_id", "user_name", "user_phone"):
+                if cred.get(key):
+                    normalized[key] = cred[key]
         elif platform in ("raccoon", "autoclaw", "autoclaw-intl"):
             uid = str(cred.get("uid") or "")
             normalized = {
