@@ -1048,8 +1048,10 @@ def parse_codearts(payload) -> dict:
         label = _CODEARTS_METRIC_LABELS.get(str(item.get("name") or ""))
         if not label:
             continue
-        limit = _num(item.get("package_credit_amount"))
-        remain = _num(item.get("package_credit_remain"))
+        # 字段缺失/空值按 0 读（真实响应里见过 null）：_num 的 None 不能直接
+        # 参与比较（None <= 0 会 TypeError）
+        limit = _num(item.get("package_credit_amount")) or 0.0
+        remain = _num(item.get("package_credit_remain")) or 0.0
         if limit <= 0 and remain <= 0:
             continue
         if str(item.get("name")) == _CODEARTS_TOTAL:
@@ -1063,15 +1065,19 @@ def parse_codearts(payload) -> dict:
     if not segments:
         return error_result("该账号无积分额度")
 
-    # 每日免费 token 池（best effort，缺失不编造）
+    # 每日免费 token 池（best effort，缺失不编造）。上游对「该账号无福利数据」
+    # 是显式状态而非 0（Agent2API balance.rs 的 wallets/benefitAbsent/benefitError
+    # 三态）：result 缺失或 daily_token_limit 非数值都按「没有免费池」处理，
+    # 绝不让 None 参与 > 比较（曾致「查询异常: '>' not supported…」）
     benefit = payload.get("_benefit")
     if isinstance(benefit, dict):
         rec = benefit.get("result") if isinstance(benefit.get("result"), dict) \
             else (benefit.get("data") if isinstance(benefit.get("data"), dict) else benefit)
-        pool_limit = _num(rec.get("daily_token_limit")) if isinstance(rec, dict) else 0
-        pool_used = _num(rec.get("daily_tokens_used")) if isinstance(rec, dict) else 0
-        if pool_limit > 0:
-            left = max(0.0, pool_limit - min(pool_used, pool_limit))
+        pool_limit = _num(rec.get("daily_token_limit")) if isinstance(rec, dict) else None
+        pool_used = _num(rec.get("daily_tokens_used")) if isinstance(rec, dict) else None
+        if pool_limit and pool_limit > 0:
+            used = pool_used if pool_used is not None else 0.0
+            left = max(0.0, pool_limit - min(used, pool_limit))
             segments.append({
                 "remaining": _r2(left), "total": _r2(pool_limit),
                 "expires_at": None, "source": "每日免费额度", "kind": "daily",

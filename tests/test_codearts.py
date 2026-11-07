@@ -1012,3 +1012,37 @@ def test_uid_of_credentials_runs_without_name_error():
     assert uid_of_credentials(raw) == "d-1"
     assert uid_of_credentials(json.dumps(raw)) == "d-1"   # JSON 字符串形态
     assert uid_of_credentials({"access_key_id": "AK2"}) == "AK2"
+
+
+def test_parse_codearts_null_fields_do_not_crash():
+    """真实响应里 metrics 数值字段与福利池都可能缺/null：None 参与 > 比较曾把
+    额度查询整个打挂（「查询异常: '>' not supported…」）。"""
+    payload = {"code": 0, "data": {"metrics": [
+        {"name": "usageTotalPackageCredit",
+         "package_credit_amount": None, "package_credit_remain": None},
+        {"name": "usageBasicPackageCredit",
+         "package_credit_amount": 10000, "package_credit_remain": 8000},
+    ]}}
+    parsed = credit_parse.parse_codearts(payload)
+    assert parsed["ok"] and parsed["quota_parsed"]
+    assert parsed["remaining"] == 8000            # 总桶缺失回退明细之和
+
+
+def test_parse_codearts_benefit_without_result_is_absent_not_crash():
+    """上游对「无福利数据」是显式状态：result 缺失/数值为 null 按没有免费池读。"""
+    base = {"code": 0, "data": {"metrics": [
+        {"name": "usageTotalPackageCredit",
+         "package_credit_amount": 30000, "package_credit_remain": 25000}]}}
+    for benefit in ({"code": "4005"}, {"result": None},
+                    {"result": {"daily_token_limit": None,
+                                "daily_tokens_used": None}}):
+        payload = dict(base, _benefit=benefit)
+        parsed = credit_parse.parse_codearts(payload)
+        assert parsed["ok"], parsed
+        assert not any(seg["package_code"] == "benefit_tokens"
+                       for seg in parsed["segments"])
+    # 数值齐全时照常出免费池
+    ok = credit_parse.parse_codearts(dict(base, _benefit={
+        "result": {"daily_token_limit": 1000000, "daily_tokens_used": 200000}}))
+    assert any(seg["package_code"] == "benefit_tokens"
+               and seg["remaining"] == 800000 for seg in ok["segments"])
