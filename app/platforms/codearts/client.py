@@ -285,6 +285,49 @@ class CodeArtsClient(BaseClient):
                 return f"当前积分: {C.format_credit(remain)}"
         return ""
 
+    # ── 福利（免费额度）权益 ────────────────────────────────────────────────
+    def claim_benefit(self) -> dict:
+        """领取当日免费权益：``POST /api/v1/benefit/claim``，空 JSON 体。
+
+        magpie claimBenefit（index.mjs L2216-2228）同款：成功判据
+        ``error_code == "0000"``（:data:`~.constants.BENEFIT_OK`）；永不抛，
+        ``network: True`` 表示请求没到上游（调用方保留上次结论，不计入
+        失败重试窗口）。
+        """
+        try:
+            resp = self.signed_request("POST", C.BENEFIT_CLAIM_URL, payload={})
+        except PlatformError as e:
+            return {"ok": False, "network": True, "code": "", "message": str(e)}
+        status = resp.get("_status")
+        if status and status >= 400:
+            return {"ok": False, "network": False, "code": f"HTTP {status}",
+                    "message": str(first_of(resp.get("error_msg"),
+                                            resp.get("message")) or f"HTTP {status}")}
+        code = str(resp.get("error_code") or "").strip() or f"HTTP {status or 200}"
+        return {"ok": code == C.BENEFIT_OK, "network": False, "code": code,
+                "message": str(first_of(resp.get("error_msg"),
+                                        resp.get("message")) or "")}
+
+    def ensure_benefit_claimed(self) -> bool:
+        """确保当日免费权益已领取（magpie ensureBenefitClaimed，index.mjs
+        L2239-2252 同口径）：每天一次；被拒一小时后才重试；网络不通保留
+        上一次结论。并发触发用模块级锁去重（上游 sharing promise 等价）。"""
+        seed = C.benefit_seed(self.cred)
+        if not C.claim_due(seed):
+            rec = C.claim_record(seed)
+            return bool(rec and rec.get("ok"))
+        with C.claim_lock():
+            # 拿到锁后复查：别的线程可能已把领取结论写进台账
+            if not C.claim_due(seed):
+                rec = C.claim_record(seed)
+                return bool(rec and rec.get("ok"))
+            result = self.claim_benefit()
+            if result.get("network"):
+                rec = C.claim_record(seed)
+                return bool(rec and rec.get("ok"))
+            C.note_claim(seed, bool(result.get("ok")))
+            return bool(result.get("ok"))
+
     # ── 模型清单 ────────────────────────────────────────────────────────────
     def _agent_models(self) -> list[dict] | None:
         """主智能体的模型（带消耗系数）。详见 magpie fetchAgentModels。"""
@@ -342,10 +385,56 @@ class CodeArtsClient(BaseClient):
                       or params.get("display_enabled") is False,
         }
 
+    def _gateway_model_rows(self) -> list[dict] | None:
+        """opengw gateway/config 的免费模型行（``result.models``）。
+
+        读取失败 / 形状不对返回 None（与 magpie signedGet→extractArray 的
+        undefined 语义一致：**不动**账号已知的免费集合）；读到空列表返回
+        空表（账号没有免费活动，同样是"读过"的结论）。
+        """
+        try:
+            resp = self.signed_request("GET", C.OPENGW_GATEWAY_CONFIG_URL)
+        except PlatformError:
+            return None
+        if resp.get("_status") and resp.get("_status") >= 400:
+            return None
+        result = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+        rows = result.get("models")
+        return rows if isinstance(rows, list) else None
+
     def fetch_models(self) -> list[dict]:
-        """实时模型清单：builtin 为主，主智能体清单补倍率/补漏。"""
+        """实时模型清单：gateway/config 免费模型 + builtin + 主智能体。
+
+        magpie fetchRemoteModels（index.mjs L2331-2392）同序同语义：
+
+        - 免费模型（gateway/config）排最前，**当日权益领取后才列出**（领取
+          失败整段跳过；否则这些 id 会按 builtin 同名条目转发，必吃
+          ``benefit not found``）；清单读取成功即回填账号状态（含空表）；
+        - builtin 居中；主智能体清单补倍率/补漏；
+        - 任何一段失败只少列那一节，不致整链失败（上游同款）。
+        """
         found: list[dict] = []
         seen: set[str] = set()
+        seed = C.benefit_seed(self.cred)
+
+        # ① opengw gateway/config：免费模型（领取后才列；上游 claimed 判定）
+        benefit_ids: list[str] = []
+        gateway_rows = self._gateway_model_rows()
+        if gateway_rows is not None:
+            if gateway_rows and self.ensure_benefit_claimed():
+                for entry in gateway_rows:
+                    parsed = self._parse_model_entry(entry, seen)
+                    if parsed:
+                        parsed["benefit"] = True    # 免费池标记（上游 mi.benefit）
+                        benefit_ids.append(parsed["id"])
+                        found.append(parsed)
+            # 读到即回填（未领取 → 空表）：没有免费权益的账号之后一律不带
+            # benefit 头（上游 state.benefit = new Set(benefitIds) 同款）
+            C.remember_benefit_models(seed, benefit_ids)
+
+        # ② builtin（顺带收集普通模型 id，供 benefit 头的判据使用）
+        regular_ids: list[str] = []
+        builtin_read = False
         try:
             builtin = self.signed_request(
                 "GET", C.SNAP_MODEL_BUILTIN_URL,
@@ -354,16 +443,23 @@ class CodeArtsClient(BaseClient):
             items = builtin.get("builtinModels") if isinstance(
                 builtin.get("builtinModels"), list) else []
             for entry in items:
-                parsed = self._parse_builtin_model(entry, seen)
+                if isinstance(entry, dict) and isinstance(entry.get("model_id"), str):
+                    regular_ids.append(entry["model_id"])
+                parsed = self._parse_model_entry(entry, seen)
                 if parsed:
                     found.append(parsed)
+            builtin_read = True
         except PlatformError:
             pass
+
+        # ③ 主智能体清单：倍率/参数补充，独有模型追加（agent 独有 id 也记入
+        # regular；与 builtin/gateway 重复的不重复记，上游 fetchRemoteModels
+        # 只在 else-if 追加分支里 push regularIds）
         agent = self._agent_models()
         for a in agent or []:
             hit = next((m for m in found if m["id"] == a["id"]), None)
             if hit:
-                if a["rate"] > 0:
+                if a["rate"] > 0 and not hit.get("benefit"):
                     hit["rate"] = f"x{a['rate']:g}"
                 if a["reasoning"]:
                     hit["reasoning"] = True
@@ -378,13 +474,20 @@ class CodeArtsClient(BaseClient):
                 if a["context"] > 0:
                     item["max_input_tokens"] = int(a["context"])
                 found.append(item)
+                regular_ids.append(a["id"])
+        if builtin_read:
+            C.remember_regular_models(seed, regular_ids)
         if not found:
             raise PlatformError("模型接口返回空列表")
         return found
 
     @staticmethod
-    def _parse_builtin_model(entry: dict, seen: set) -> dict | None:
-        """builtin 条目 → 模型行（id 照发；隐藏 -vl 视觉模型）。"""
+    def _parse_model_entry(entry: dict, seen: set) -> dict | None:
+        """gateway/builtin 条目 → 模型行（id 照发；隐藏 -vl 视觉模型）。
+
+        id 是官方发布的原样 id，**不剥日期**（带日期 id 与裸 id 是两个模型、
+        计费相反，magpie parseModelInfo 同款）；按精确 id 去重。
+        """
         if not isinstance(entry, dict):
             return None
         mid = entry.get("model_id")

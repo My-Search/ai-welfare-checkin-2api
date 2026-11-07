@@ -1,4 +1,5 @@
-"""平台清单与代码钩子声明。静态兜底（参考实现 FALLBACK_MODELS 的 5 条）。"""
+"""平台清单与代码钩子声明。静态兜底（参考实现 FALLBACK_MODELS 的 10 条，
+magpie packages/raccoon/index.mjs L34-45）。"""
 from .. import AuthFlow, PasteSpec, PlatformSpec
 
 SPEC = PlatformSpec(
@@ -19,8 +20,13 @@ SPEC = PlatformSpec(
     uid_extractor="app.platforms.raccoon.client:user_id_of_token",
     models_fetch="client",
     static_models=(
+        # magpie FALLBACK_MODELS 全表（packages/raccoon/index.mjs L34-45）：
+        # 原 5 条补齐到 10 条（缺的 sn-glm-5-3 / sn-kimi-k3 / sn-glm-5-3-flash /
+        # sn-deepseek-v4-1-flash / sn-sensenova-6-8-flash 以上游静态表为准）
         "raccoon-8c4485", "raccoon-19b265", "raccoon-405a1c",
-        "raccoon-chat-ml-5-5", "sn-sensenova-6-8-flash-lite",
+        "sn-sensenova-6-8-flash", "sn-sensenova-6-8-flash-lite",
+        "sn-glm-5-3", "sn-kimi-k3", "sn-glm-5-3-flash", "sn-deepseek-v4-1-flash",
+        "raccoon-chat-ml-5-5",
     ),
     routers=("app.platforms.raccoon.router",),
         auth=AuthFlow(

@@ -10,8 +10,24 @@ from datetime import datetime
 from ..base import BaseClient, PlatformError, http_request
 
 AUTH_BASE = "https://copilot.tencent.com"
+# 官方 meter 前门是 copilot.tencent.com（magpie SITES L66）；本项目实测
+# www.codebuddy.cn 这条前门同样可用且更稳，故保持不动——出问题（404/405/10085
+# 之类）第一切换点就是改回 copilot.tencent.com（W6，2026-11-07 记录）。
 CHECKIN_BASE = "https://www.codebuddy.cn"
-UA = "CLI/2.63.2 CodeBuddy/2.63.2"
+# meter 族（签到/额度/活动状态）与刷新统一走官方桌面 UA（W6，magpie meterAsked
+# L1919 / call L199：UA = "WorkBuddy/" + site.app；5.9.3 = 2026-10-28 更新源当前
+# 包）。上游按 UA 校验客户端身份：不以 WorkBuddy/<版本> 开头回 error 10085
+# （magpie 文件头注释 L8-10），旧 CLI/2.63.2 CodeBuddy/2.63.2 形态迟早会被卡。
+UA = "WorkBuddy/5.9.3"
+
+# 签到协议状态机（W5，magpie checkinOf L2142-2201，0.2.24）：
+CHECKIN_CODE_DONE = 1001        # 今日已领取（活动状态 / 领取接口都会用它回答）
+CHECKIN_CODE_INELIGIBLE = 1002  # 无资格（含「签到要官方 App」的降级判定）
+CHECKIN_CODE_INACTIVE = 1003    # 活动未开启 / 账号不在活动范围
+CHECKIN_TRANSIENT_CODE = 10000  # 网关瞬时错误码（与 HTTP 5xx 一样可重试）
+# 瞬时失败的重试间隔（秒）：2 次（2s/4s，上游「bounded retry」实测节奏）。
+# 测试可 monkeypatch 本常量归零。
+CHECKIN_RETRY_WAITS = (2.0, 4.0)
 
 # 模型清单接口（国内站走 copilot.tencent.com，与推理同主机）。
 # 参考：CodeRelay-tools CLIProxyAPI internal/auth/codebuddy/codebuddy.go
@@ -48,6 +64,16 @@ def parse_credits_multiplier(raw) -> float | None:
     except ValueError:
         return None
     return val if val >= 0 else None
+
+
+def num_or_none(value) -> float | None:
+    """安全转 float（签到 credit/streak 字段可能是字符串 / 缺失）；bool 不算数。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def normalize_model_list(raw_models: list) -> list[dict]:
@@ -137,6 +163,8 @@ class WorkBuddyClient(BaseClient):
 
         refreshToken 走 **X-Refresh-Token 头**（+ X-Auth-Refresh-Source: plugin
         + X-Domain）；body 里保留一份做旧形态兼容——两种形态服务端均接受。
+        企业账号带企业头（W2，magpie renew L267 对 refresh 也统一带
+        enterpriseHeaders）。
         """
         headers = {
             "User-Agent": UA,
@@ -145,6 +173,11 @@ class WorkBuddyClient(BaseClient):
             "X-Auth-Refresh-Source": "plugin",
             "X-Domain": str(self.cred.get("domain") or "codebuddy.cn"),
         }
+        enterprise = str(self.cred.get("enterpriseId")
+                         or self.cred.get("tenantId") or "").strip()
+        if enterprise:
+            headers["X-Enterprise-Id"] = enterprise
+            headers["X-Tenant-Id"] = enterprise
         body = {"refreshToken": self.cred.get("refreshToken")}
         try:
             data = http_request("POST", f"{AUTH_BASE}/v2/plugin/auth/token/refresh",
@@ -165,6 +198,11 @@ class WorkBuddyClient(BaseClient):
             code = data.get("code")
             if code not in (0, 200, None):
                 self.mark_refresh_rejected(True)
+            elif data.get("_status") == 401 or "invalid_grant" in str(data).lower():
+                # W7（magpie refreshRefused L1998-2003）：HTTP 401 或
+                # invalid_grant = 刷新令牌本身被拒，与报文是否 JSON 无关，都要
+                # 标记——非 JSON 报文的 401 此前会被当成瞬时失败漏标。
+                self.mark_refresh_rejected(True)
             return False
 
         self.cred["accessToken"] = new_access
@@ -175,11 +213,12 @@ class WorkBuddyClient(BaseClient):
 
     # --- 业务接口 -----------------------------------------------------------
     def _auth_headers(self) -> dict:
-        """billing/meter 族请求头（对齐 magpie workbuddy 0.2.20 meterAsked）。
+        """billing/meter 族请求头（对齐 magpie workbuddy meterAsked L1916-1925）。
 
         签到/额度端点与聊天端点同主机，官方客户端在这族请求上同样带身份与
-        归因头族；此前只发 UA/Authorization，实测可用但比官方形态少四个头，
-        按主参考补齐（domain 以 token 返回为准，缺省 codebuddy.cn）。
+        归因头族（X-User-Id / X-Domain / X-Product / X-IDE-Type）与企业头
+        （W2：meterAsked L1921 对**所有** meter 调用统一带 enterpriseHeaders；
+        缺企业头时企业号会按个人账号回答，企业 meter 直接 400）。
         """
         headers = {
             "User-Agent": UA,
@@ -193,6 +232,11 @@ class WorkBuddyClient(BaseClient):
         uid = str(self.cred.get("uid") or self.cred.get("userId") or "").strip()
         if uid:
             headers["X-User-Id"] = uid
+        enterprise = str(self.cred.get("enterpriseId")
+                         or self.cred.get("tenantId") or "").strip()
+        if enterprise:
+            headers["X-Enterprise-Id"] = enterprise
+            headers["X-Tenant-Id"] = enterprise
         return headers
 
     def check_status(self) -> dict:
@@ -285,7 +329,81 @@ class WorkBuddyClient(BaseClient):
             "POST", f"{CHECKIN_BASE}/v2/billing/meter/get-user-resource",
             headers, body=body)
 
-    # --- 主流程 -------------------------------------------------------------
+    # --- 主流程（W5 签到协议状态机，magpie checkinOf L2142-2201） ------------
+    @staticmethod
+    def _meter_env(resp: dict) -> dict:
+        """把 meter 族原始响应归一成 ``{status, code, msg, data, raw}``。
+
+        ``status``：HTTP 状态（http_request 对 2xx 成功响应不带 _status，按 200
+        记）；``code``：信封业务码（缺失按 0）。网络层异常（PlatformError）不进
+        这里——「没有回信」与「有回信」在上游语义里要分开（前者才可重试/离线退避）。
+        """
+        resp = resp if isinstance(resp, dict) else {}
+        status = resp.get("_status")
+        try:
+            status = int(status) if status is not None else 200
+        except (TypeError, ValueError):
+            status = 200
+        try:
+            code = int(resp.get("code")) if resp.get("code") is not None else 0
+        except (TypeError, ValueError):
+            code = 0
+        msg = str(resp.get("msg") or resp.get("message") or "")
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        return {"status": status, "code": code, "msg": msg, "data": data,
+                "raw": resp}
+
+    def _summary_probe_ok(self) -> bool:
+        """探一次 get-user-resource-summary（无 /v2 前缀，magpie L2182）是否通着。
+
+        401 降级判定用：探得通（2xx 且信封无错）说明登录态是好的、只是签到入口
+        不对网页客户端开放（「签到要官方 App」）；探不通（HTTP 错误 / 业务错误 /
+        网络异常）说明会话真失效。
+        """
+        try:
+            resp = http_request(
+                "POST", f"{CHECKIN_BASE}/billing/meter/get-user-resource-summary",
+                self._auth_headers(), body={})
+        except PlatformError:
+            return False
+        env = self._meter_env(resp)
+        return env["status"] < 400 and env["code"] in (0, 200)
+
+    def _claim_verdict(self, env: dict) -> tuple[bool, str]:
+        """领取响应 → ``(ok, 文案)``：三码语义 + 401 降级（不含瞬时重试）。
+
+        对齐 magpie checkinOf L2176-2197：1001=已领取（done）、1002=无资格
+        （ineligible）、1003=活动未开启（inactive）；401 时探 summary，探得通
+        →「签到要官方 App」，探不通 → 会话失效；有回信一律 failed，不抛异常。
+        """
+        code, msg = env["code"], env["msg"]
+        if env["status"] < 400 and code in (0, 200):
+            data = env["data"]
+            credit = num_or_none(data.get("credit"))
+            streak = num_or_none(data.get("streak_days"))
+            if credit is not None and credit > 0:
+                extra = f"，连续{int(streak)}天" if streak and streak > 0 else ""
+                return True, f"签到成功 +{credit:g}积分{extra}"
+            if data.get("message"):
+                return True, f"签到成功（{data['message']}）"
+            return True, "签到成功"
+        if code == CHECKIN_CODE_DONE:
+            return True, "今日已签到"
+        if code == CHECKIN_CODE_INELIGIBLE:
+            return False, f"今日签到无资格: {msg}" if msg else "今日签到无资格（1002）"
+        if code == CHECKIN_CODE_INACTIVE:
+            return False, f"签到活动未开启: {msg}" if msg else "签到活动未开启（1003）"
+        if env["status"] == 401:
+            if self._summary_probe_ok():
+                # 登录态是好的：签到入口只认官方 App（magpie L2186 的 ineligible）
+                return False, "签到需在官方 WorkBuddy App 内领取（网页端无此入口）"
+            return False, "会话已失效，请重新登录"
+        raw_text = json.dumps(env["raw"], ensure_ascii=False)
+        if any(m in raw_text for m in DEAD_MARKERS):
+            return False, "会话已失效，请重新登录"
+        head = f"HTTP {env['status']} " if env["status"] >= 400 else ""
+        return False, f"签到失败: {head}code={code} {msg}".strip()
+
     def run_checkin(self) -> dict:
         result = {"platform": "workbuddy", "uid": self.cred.get("uid", "")}
 
@@ -298,27 +416,79 @@ class WorkBuddyClient(BaseClient):
             else:
                 self._persist()
 
+        # --- 活动状态（checkinOf L2143-2159） --------------------------------
         try:
             st = self.check_status()
         except PlatformError as e:
+            # 没有回信：网络失败，沿用既有文案交由上层退避重试
             result["ok"] = False
             result["status"] = f"查询状态失败: {e}"
             return result
 
-        raw = json.dumps(st, ensure_ascii=False)
-        if st.get("_status") == 401 or any(m in raw for m in DEAD_MARKERS):
+        env = self._meter_env(st)
+        if env["code"] == CHECKIN_CODE_DONE:
+            # 1001 = 今日已领取：状态接口被拒也算 done（L2147）
+            result["ok"] = True
+            result["status"] = "今日已签到"
+            result["credits"] = self.query_credits_only()
+            return result
+        raw_text = json.dumps(st, ensure_ascii=False)
+        if env["status"] == 401 or any(m in raw_text for m in DEAD_MARKERS):
             result["ok"] = False
             result["status"] = "会话已失效，请重新登录"
             return result
-
-        try:
-            r = self.do_checkin()
-        except PlatformError as e:
+        if env["status"] >= 400 or env["code"] not in (0, 200):
+            # 上游有回信：一律 failed 不抛（L2148-2151）
+            head = f"HTTP {env['status']} " if env["status"] >= 400 else ""
             result["ok"] = False
-            result["status"] = f"签到请求失败: {e}"
+            result["status"] = (f"签到状态查询失败: {head}code={env['code']} "
+                                f"{env['msg']}").strip()
             return result
-        result["status"] = self._parse_checkin_result(r)
-        result["ok"] = ("签到成功" in result["status"]) or ("今日已签到" in result["status"])
+
+        status_data = env["data"]
+        if not status_data.get("active"):
+            # active/today_checked_in 判定（两种命名都认，L2153-2154）
+            result["ok"] = False
+            result["status"] = "签到活动未开启或账号不在活动范围"
+            return result
+        # 上游 ``today_checked_in ?? todayCheckedIn`` 的 nullish 语义：键存在但为
+        # None 时也要落到备用命名（get 的默认值参数做不到这点）
+        checked = status_data.get("today_checked_in")
+        if checked is None:
+            checked = status_data.get("todayCheckedIn")
+        if checked:
+            # today_credit 是今天实际到账（built-in 口径），daily_credit 是当日
+            # 应发（L2155-2158），同为 nullish 回退
+            credit_raw = status_data.get("today_credit")
+            if credit_raw is None:
+                credit_raw = status_data.get("daily_credit")
+            credit = num_or_none(credit_raw)
+            result["ok"] = True
+            result["status"] = (f"今日已签到（+{credit:g}积分）"
+                                if credit is not None and credit > 0 else "今日已签到")
+            result["credits"] = self.query_credits_only()
+            return result
+
+        # --- 领取（checkinOf L2160-2200：瞬时重试 2 次，2s/4s） ---------------
+        attempt = 0
+        while True:
+            try:
+                r = self.do_checkin()
+            except PlatformError as e:
+                result["ok"] = False
+                result["status"] = f"签到请求失败: {e}"
+                return result
+            claim_env = self._meter_env(r)
+            transient = (claim_env["status"] >= 500
+                         or claim_env["code"] == CHECKIN_TRANSIENT_CODE)
+            if transient and attempt < len(CHECKIN_RETRY_WAITS):
+                time.sleep(CHECKIN_RETRY_WAITS[attempt])
+                attempt += 1
+                continue
+            ok, text = self._claim_verdict(claim_env)
+            result["ok"] = ok
+            result["status"] = text
+            break
 
         try:
             cr = self.query_credits()
@@ -334,26 +504,6 @@ class WorkBuddyClient(BaseClient):
             return self._parse_credits(self.query_credits())
         except PlatformError:
             return ""
-
-    @staticmethod
-    def _parse_checkin_result(r: dict) -> str:
-        code = r.get("code")
-        msg = r.get("message") or r.get("msg") or ""
-        data = r.get("data") or {}
-        if code in (0, 200) or r.get("success"):
-            credit = data.get("credit")
-            streak = data.get("streak_days")
-            if credit is not None:
-                extra = f"，连续{streak}天" if streak else ""
-                return f"签到成功 +{credit}积分{extra}"
-            return "签到成功"
-        for kw in ("已签到", "已领取", "明日", "already", "claimed", "checked",
-                   "today_checked_in"):
-            if kw in str(msg) or kw in str(r):
-                if data.get("today_checked_in") or data.get("checked_in"):
-                    return "今日已签到"
-                return f"今日已签到 ({msg})"
-        return f"签到结果: code={code} msg={msg}"
 
     @staticmethod
     def _parse_credits(r: dict) -> str:

@@ -27,6 +27,14 @@ USERINFO_BASE = "https://openapi.qoder.com.cn/api/v1/userinfo"
 PLAN_URL = "https://openapi.qoder.com.cn/api/v2/user/plan"
 QUOTA_URL = "https://openapi.qoder.com.cn/api/v2/quota/usage"
 
+# 额度新端点（上游已迁移，magpie qoder index.mjs L2479-2500 fetchUsage）：
+#   GET /sash/api/v2/me/usage —— Bearer + Cosy-ClientType: 10 + UA "Qoder"，
+#   信封 {displayMode, qoderUsage}。旧端点灰度期仍可用，双读兼容：先新端点，
+#   404/形态不符回落 QUOTA_URL。
+QUOTA_URL_V2 = "https://openapi.qoder.com.cn/sash/api/v2/me/usage"
+QUOTA_USAGE_UA = "Qoder"
+QUOTA_USAGE_CLIENT_TYPE = "10"
+
 # OAuth 设备授权（PKCE）
 DEVICE_LOGIN_BASE = "https://qoder.com.cn/device/selectAccounts"
 POLL_ENDPOINT = "https://openapi.qoder.com.cn/api/v1/deviceToken/poll"

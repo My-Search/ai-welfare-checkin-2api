@@ -94,6 +94,41 @@ def signed_auth_headers(token: str) -> dict:
     return headers
 
 
+#: user-info 的活动奖励指纹（magpie callUserInfo，packages/autoclaw/index.mjs
+#: L806-831）：服务端只在这套「AutoClaw20 渠道 / 2.2.0 / win-x64」桌面指纹下
+#: 记录 ``autoclaw_user_active`` 并发放「登录领积分」类活动奖励。2026-11-06
+#: 五账号消融（magpie README）：极简头（official/2.1.0）与旧 biz 头都 code=0
+#: 但**不发奖励**；AutoClaw20/2.2.0 头五账号全部到账（国际 +4000 Weekly
+#: Perks、国内 +5000 登录奖励）。注意 X-Tm 是 ``win-x64`` 而非 ``win``。
+USERINFO_CHANNEL = "AutoClaw20"
+USERINFO_CLIENT_VERSION = "2.2.0"
+
+
+def user_info_headers(token: str) -> dict:
+    """user-info 单列一套头：signed_auth_headers 之上覆盖渠道指纹并重签。
+
+    签名族（X-Auth-Appid/TimeStamp/Sign = MD5(appId&ts&appKey)）不参与渠道
+    指纹头的取值——参与签名的只有 appId/时间戳/appKey 三者，覆盖
+    X-Channel/X-Version/UA/X-Tm 后按新时间戳重算即可。X-Harness-Type 在
+    user-info 上不发（magpie callUserInfo 的实证指纹里没有它；Agent2API
+    refresh.rs 的口径是 userapi 路保留、chat 路不发，本端点按 magpie 实证
+    从严）。
+    """
+    headers = signed_auth_headers(token)
+    timestamp = str(int(time.time()))
+    headers.update({
+        "User-Agent": f"AutoClaw/{USERINFO_CLIENT_VERSION} (win-x64)",
+        "X-Version": USERINFO_CLIENT_VERSION,
+        "X-Tm": "win-x64",
+        "X-Channel": USERINFO_CHANNEL,
+        "X-Auth-TimeStamp": timestamp,
+        "X-Auth-Sign": hashlib.md5(
+            f"{AUTH_APP_ID}&{timestamp}&{AUTH_APP_KEY}".encode()).hexdigest(),
+    })
+    headers.pop("X-Harness-Type", None)
+    return headers
+
+
 def _is_route_id(value: str) -> bool:
     """合法路由 ID：``[a-z][a-z0-9]*_[A-Za-z0-9._:-]{1,127}``。"""
     if not value or not value[0].islower():
@@ -229,9 +264,11 @@ class AutoClawClient(BaseClient):
         return True
 
     # --- userapi 封装 ------------------------------------------------------
-    def _post(self, path: str, body: dict, timeout: int = 20) -> dict:
+    def _post(self, path: str, body: dict, timeout: int = 20,
+              headers: dict | None = None) -> dict:
         return http_request("POST", f"{userapi_base(self.region)}{path}",
-                            signed_auth_headers(self.token), body=body, timeout=timeout)
+                            headers or signed_auth_headers(self.token),
+                            body=body, timeout=timeout)
 
     def _get(self, path: str, timeout: int = 20) -> dict:
         return http_request("GET", f"{userapi_base(self.region)}{path}",
@@ -325,12 +362,16 @@ class AutoClawClient(BaseClient):
             result["status"] = "签到未领取"
 
         # 活动福利（Weekly Perks / 登录奖励）挂在「登录」动作上：补一次 user-info
-        # 让服务端把当天福利发出来（幂等；失败不影响签到结论）。
+        # 让服务端把当天福利发出来。**必须带 user_info_headers 的活动奖励指纹**
+        # （AutoClaw20 渠道 / 2.2.0 / win-x64）：2026-11-06 五账号消融实证，
+        # 极简头与旧 biz 头都 code=0 但不发奖励（magpie callUserInfo L806-831）。
+        # 幂等；失败不影响签到结论。
         try:
             body = {"source_id": "autoclaw"}
             if self._device_id():
                 body["device_id"] = self._device_id()
-            self._post("/userapi/v1/user-info", body, timeout=15)
+            self._post("/userapi/v1/user-info", body, timeout=15,
+                       headers=user_info_headers(self.token))
         except PlatformError:
             pass
 

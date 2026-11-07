@@ -448,6 +448,111 @@ def run_due_checkin(now: datetime) -> bool:
     return triggered
 
 
+# ── ZCode「无可领 / 1004 / 1005」当日 30 分钟复读 ──────────────────────────
+# 上游 magpie index.mjs:916-933（RECHECK_MS = 30*60_000）与 README 291-325：
+# ZCode 按自己节奏往 feed 投放套餐（周末套餐 19:00 才开场；11-04 实证 banner
+# 比登录晚 28 分钟才出现），而本服务的当日 cron 时段（默认 7:00/14:00/18:00）
+# 在 run_due_checkin 里执行前就被标记完成——19:00 投放的活动当天再也捞不到。
+# 故 run_checkin 返回「无可领/1004/1005 终态」（client 里带 ``recheck`` 标记）
+# 时，安排 now+30 分钟的当日复读；ok 且已领到的当天不再复读（上游：claimed/
+# done 等 settled 答案 stand for the day）。状态放进程内存（与上游 hold 一致，
+# 服务重启即复位）；只补当天，不跨天。
+ZCODE_RECHECK_SECONDS = 30 * 60        # 上游 RECHECK_MS（index.mjs:932）
+ZCODE_RECHECK_MAX_PER_DAY = 16         # 每账号当日复读次数封顶（防呆：30 分钟
+                                       # 一档到 23:50 理论可 30+ 次，封顶足够覆盖）
+ZCODE_RECHECK_DAY_END = (23, 50)       # 当日 23:50 之后不再排复读，避免跨天
+
+_zcode_recheck: dict[str, dict] = {}   # account_id -> {"at": float, "day": str, "count": int}
+_zcode_recheck_lock = threading.Lock()
+
+
+def _zcode_recheck_due(now: datetime) -> datetime | None:
+    """下一次复读时刻：now+30 分钟，封顶当日 23:50；已过线则当天不再排。"""
+    limit = now.replace(hour=ZCODE_RECHECK_DAY_END[0],
+                        minute=ZCODE_RECHECK_DAY_END[1], second=0, microsecond=0)
+    if now >= limit:
+        return None
+    return min(now + timedelta(seconds=ZCODE_RECHECK_SECONDS), limit)
+
+
+def note_zcode_recheck(account: dict, res: dict) -> None:
+    """按 run_checkin 的结果维护该 zcode 账号的当日复读计划。
+
+    由 ``checkin_service.checkin_account``（所有签到路径的唯一漏斗：定时、
+    手动、复读自身）在拿到原始结果后调用：
+
+    - 结果带 ``recheck`` 标记（无可领 / 全员 1004 / 全员 1005 终态）→ 排
+      now+30 分钟的复读（当日次数封顶、23:50 封顶）；
+    - ``ok`` 且不带标记（已领到 / 均已领过 / 发现可领等 settled 答案）→
+      清掉未触发的复读（上游：这些答案 stand for the day）；
+    - 其它失败（限流 / 网络 / 登录失效）→ 既有计划原样保留（瞬时失败不打断
+      当天的复读链）；若该条目刚被复读执行摘除（见 ``run_zcode_recheck``），
+      则当天自然终止，交给下一档 cron 兜底。
+    """
+    if (account.get("platform") != "zcode"
+            or not res.get("recheck") and not res.get("ok")):
+        return
+    aid = str(account.get("id") or "")
+    if not aid:
+        return
+    now = datetime.now()
+    day = now.date().isoformat()
+    with _zcode_recheck_lock:
+        if res.get("recheck"):
+            due = _zcode_recheck_due(now)
+            if due is None:
+                return
+            entry = _zcode_recheck.get(aid) or {}
+            # 跨天条目直接重置（昨天的投放窗已过，计数也随天重置）
+            count = entry["count"] + 1 if entry.get("day") == day else 1
+            if count > ZCODE_RECHECK_MAX_PER_DAY:
+                return
+            _zcode_recheck[aid] = {"at": due.timestamp(), "day": day,
+                                   "count": count}
+        else:
+            _zcode_recheck.pop(aid, None)   # ok 且已领到：当天不再复读
+
+
+def run_zcode_recheck(now: datetime) -> int:
+    """执行到期的 zcode 当日复读：对到期账号补一轮签到检查。
+
+    调度 tick（``scheduler_loop``，每 20 秒）调用；无到期账号时只做一次内存
+    扫描即返回。与定时签到共用同一把执行权（``checkin_service.try_acquire``），
+    取不到就本轮跳过、条目保留下轮再试——不与 ``run_checkin_all_locked`` 并发。
+    执行前先摘除条目：结果是否续排完全交给 ``checkin_account`` →
+    ``note_zcode_recheck``（仍是终态 → 续排 +30 分钟；已领到 → 清除；限流/
+    网络等瞬时失败 → 当天终止复读链，交给下一档 cron 兜底——不搞「失败也
+    每 20 秒重放」，避免故障账号被调度 tick 反复空打）。
+
+    返回本轮实际执行的账号数（供日志）。
+    """
+    ts = time.time()
+    day = now.date().isoformat()
+    with _zcode_recheck_lock:
+        due = [aid for aid, entry in _zcode_recheck.items()
+               if entry.get("day") == day and entry.get("at", 0.0) <= ts]
+    if not due:
+        return 0
+    if not checkin_service.try_acquire():
+        return 0        # 已有签到任务在执行：条目保留，下轮（约 20 秒后）再试
+    ran = 0
+    try:
+        for aid in due:
+            with _zcode_recheck_lock:
+                _zcode_recheck.pop(aid, None)   # 先摘除：续排/清除由结果决定
+            account = db.get_account_by_id(aid)
+            if account is None or account.get("platform") != "zcode":
+                continue        # 账号已删/平台变动：条目已摘，自然终止
+            try:
+                checkin_service.checkin_account(account)
+                ran += 1
+            except Exception as e:      # 防御：单个账号失败不拖垮本轮
+                print(f"[scheduler] ZCode 复读执行失败 id={aid}: {e}", flush=True)
+    finally:
+        checkin_service.release()
+    return ran
+
+
 def _snapshot(account: dict) -> dict:
     try:
         data = json.loads(account.get("quota_json") or "{}")
@@ -668,6 +773,14 @@ def scheduler_loop() -> None:
     while True:
         try:
             run_due_checkin(datetime.now())
+            # ZCode「无可领/1004/1005」当日复读（见 run_zcode_recheck）：无到期
+            # 账号时只有一次内存扫描，不查库不发请求
+            try:
+                rechecked = run_zcode_recheck(datetime.now())
+                if rechecked:
+                    print(f"[scheduler] ZCode 当日复读 {rechecked} 个账号", flush=True)
+            except Exception as e:
+                print(f"[scheduler] ZCode 当日复读异常: {e}", flush=True)
             # 冷却到期复核：刷新额度确认账号是否真的恢复，仍为 0 且平台冷却
             # 消除非「无差别消除」则继续长冷却（见 pool.recheck_expired_cooldowns）
             try:

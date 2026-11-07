@@ -11,7 +11,15 @@
   前者会让所有账号共用一个设备号，第 2 个账号起必然返回
   「今日已领取 (当前设备今日已经签到，请明日再来哦～)」；
   后者会让「重置设备号」算回同一个值。详见 trae_device.py。
+
+9074 二次领取（对齐 magpie trae checkin，index.mjs L3330-3348）：
+  claim 9074 且账号不骑本机客户端设备时，立即用 clientShape 形态（trae-mate /
+  providers-hub / wild-work 三件签到工具同款请求）再 claim 一次：body {}、
+  设备号/市场号/会话号全部由 uid 派生（15 位设备号是 Trae 判定的关键，
+  plugins#709 实测 16 位拒、15 位收）。9074 表示上游没入账，二次不会重复
+  领取；仍 9074 才算当日终结。
 """
+import hashlib
 import time
 import secrets
 import uuid
@@ -56,6 +64,45 @@ _storage_candidates = [
     Path.home() / "AppData" / "Roaming" / "Trae CN",
     Path.home() / "AppData" / "Roaming" / "Trae",
 ]
+
+# ---------------------------------------------------------------------------
+# clientShape：无客户端签到工具（trae-mate / providers-hub / wild-work）的
+# 请求形态，逐头对齐 magpie trae clientShapeHeaders（index.mjs L823-895）。
+# 设备/市场/会话号全部由 uid 派生（seeded：sha256(salt:seed + 计数器) 级联），
+# 与那三件工具同源，账号因此落在「它们一直在用的那台设备」上。
+# ---------------------------------------------------------------------------
+
+
+def _seeded(seed: str, salt: str, n: int) -> bytes:
+    """上游 seeded（index.mjs L842-849）：sha256(salt:seed ‖ BE32 计数器) 级联取 n 字节。"""
+    out = bytearray()
+    i = 0
+    while len(out) < n:
+        h = hashlib.sha256()
+        h.update(f"{salt}:{seed}".encode())
+        h.update(i.to_bytes(4, "big"))
+        out.extend(h.digest())
+        i += 1
+    return bytes(out[:n])
+
+
+def shape_device(uid: str) -> str:
+    """上游 shapeDevice：uid 派生 15 位数字设备号（15 收、16 拒，plugins#709）。"""
+    return "".join(str(b % 10) for b in _seeded(str(uid), "devid", 15))
+
+
+def shape_market_user(uid: str) -> str:
+    """上游 shapeMarketUser：uid 派生 UUID v4 形态的市场用户号。"""
+    b = bytearray(_seeded(str(uid), "market", 16))
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    h = bytes(b).hex()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
+def shape_session(uid: str) -> str:
+    """上游 clientShapeHeaders 的 vscode-sessionid：uid 派生 32 字节 hex。"""
+    return _seeded(str(uid), "sess", 32).hex()
 
 
 class TraeClient(BaseClient):
@@ -285,6 +332,54 @@ class TraeClient(BaseClient):
             "POST", f"{BASE}/trae/api/v2/ug/checkin_credits/status",
             self._ug_headers(), body={"req_source": 1})
 
+    def _client_shape_headers(self) -> dict:
+        """clientShape（trae-mate 等）形态请求头——逐头对齐上游
+        clientShapeHeaders（magpie trae index.mjs L858-880），值以它为准：
+        UA "VSCode 1.107.1 (TRAE SOLO CN)"、x-market-client-id 是**不带平台
+        后缀**的 "VSCode 1.107.1"、设备/市场/会话号由 uid 派生、body 另发 {}。
+        """
+        uid = str(self.user_id or "")
+        at = self.cred.get("accessToken", "")
+        return {
+            "accept": "*/*",
+            "accept-language": "zh-CN",
+            "content-type": "application/json",
+            "authorization": f"Cloud-IDE-JWT {at}",
+            "user-agent": QUOTA_UA,                    # "VSCode 1.107.1 (TRAE SOLO CN)"
+            "x-market-client-id": "VSCode 1.107.1",
+            "x-market-user-id": shape_market_user(uid),
+            "x-user-region": "CN",
+            "x-device-id": shape_device(uid),
+            "x-lgw-req-sdk-type": "3",
+            "package-type": "stable_cn",
+            "x-lscbd-aid": "787976",
+            "x-lscbd-platform": "windows",
+            "app-version": QUOTA_APP_VERSION,          # "0.1.45"
+            "x-tt-trace-id": f"00-{uuid.uuid4().hex[:16]}-01",
+            "vscode-sessionid": shape_session(uid),
+            "x-request-id": uuid.uuid4().hex,
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "no-cors",
+            "sec-fetch-site": "none",
+        }
+
+    def _client_shape_reclaim(self) -> dict | None:
+        """9074 后以 clientShape 形态补一发 claim（上游 L3330-3348）。
+
+        返回上游响应 dict；没发（缺 uid）或网络失败返回 None（调用方按原
+        9074 终结处理）。上游还有「本机客户端正登录该号则跳过」的判定
+        （clientDevice）：我方设备号一律是账号独立随机值（旧共用号已迁移，
+        见 _resolve_device_id），不存在骑本机客户端设备的情况，故不做该判定。
+        """
+        if not str(self.user_id or "").strip():
+            return None
+        try:
+            return http_request(
+                "POST", f"{BASE}/trae/api/v2/ug/checkin_credits/claim",
+                self._client_shape_headers(), body={})
+        except PlatformError:
+            return None
+
     def do_claim(self) -> dict:
         return http_request(
             "POST", f"{BASE}/trae/api/v2/ug/checkin_credits/claim",
@@ -391,6 +486,14 @@ class TraeClient(BaseClient):
             self._query_credits_safe(result)
             return result
 
+        # 活动未开启（上游 checkin：!body.enable → outcome "inactive"，
+        # magpie trae index.mjs L3316）：不是失败，当天也不会再有。
+        if st.get("enable") is False:
+            result["ok"] = False
+            result["status"] = "签到活动未开启（inactive，今日不再重试）"
+            self._query_credits_safe(result)
+            return result
+
         # 领取积分（服务端可能限流返回 9074，重试几次）
         r = None
         auth_retried = False
@@ -410,10 +513,18 @@ class TraeClient(BaseClient):
                 # 9074 多为指纹/名额问题，sleep 重试无效（magpie 实证「当天不再问」）；
                 # 9095 按码判断，不再靠消息关键词。
                 if code == 9074:
-                    result["ok"] = False
-                    result["status"] = "9074 参与用户太多（当日不再重试，明日再试或到客户端签到）"
-                    self._query_credits_safe(result)
-                    return result
+                    # 上游 L3330-3348：9074 且账号不骑本机客户端设备时，立即
+                    # 用 clientShape 形态（trae-mate 等三件工具同款请求）再
+                    # claim 一次——plugins#709/#722 实测全收；9074 表示上游
+                    # 没入账，二次不会重复领取。仍 9074 才算当日终结。
+                    r2 = self._client_shape_reclaim()
+                    if r2 is None or r2.get("code") == 9074:
+                        result["ok"] = False
+                        result["status"] = "9074 参与用户太多（含 clientShape 二次领取，当日不再重试，明日再试或到客户端签到）"
+                        self._query_credits_safe(result)
+                        return result
+                    r = r2  # 二次结果按常规解析（code 0 仍须回读确认，见下）
+                    code = r.get("code")
                 if code == 9095:
                     result["ok"] = True
                     result["status"] = "今日已领取（9095 本设备已签）"
@@ -433,11 +544,59 @@ class TraeClient(BaseClient):
                 result["status"] = f"领取请求失败: {e}"
                 return result
 
+        # 上游 checkin（magpie trae index.mjs L3376-3397）：真 claim 只回
+        # {"code":0,"message":"success"} 无 credits，且 code 0 也可能什么都没
+        # 登记——成功以 claim 后**回读 status** 的 checked_in 为准；未入账
+        # 按 ineligible 处理（当天不再重试，claim 已发出，不能再补领）。
+        if self._claim_says_ok(r):
+            try:
+                back = self.check_status()
+            except PlatformError:
+                back = {}
+            if not (isinstance(back, dict) and back.get("checked_in")):
+                result["ok"] = False
+                result["status"] = "上游回成功但未入账，今日不再重试"
+                self._query_credits_safe(result)
+                return result
+            credit = self._claim_credit(r, back)
+            result["ok"] = True
+            result["status"] = f"领取成功 +{credit}" if credit else "领取成功（status 回读确认）"
+            self._query_credits_safe(result)
+            return result
+
         result["status"] = self._parse_claim_result(r)
         result["ok"] = ("领取成功" in result["status"]) or ("今日已领取" in result["status"])
 
         self._query_credits_safe(result)
         return result
+
+    @staticmethod
+    def _claim_says_ok(r: dict | None) -> bool:
+        """claim 响应自称成功（code 0/200 / success 标记）——还不算数，须回读。"""
+        if not isinstance(r, dict):
+            return False
+        data = r.get("data") or r.get("Result") or {}
+        return r.get("code") in (0, 200) or bool(r.get("success")) \
+            or bool(isinstance(data, dict) and data.get("success"))
+
+    @staticmethod
+    def _claim_credit(r: dict, back: dict) -> int:
+        """入账积分（上游 L3394-3397）：answer.credits || answer.extra_credits
+        || status.credits（不叠加——credits 与 extra_credits 实测同为 100，
+        实得 100；10-25 有用户按相加显示 200 的教训）。"""
+        ans = {}
+        if isinstance(r, dict):
+            ans = r.get("data") or r.get("Result") or r
+            if not isinstance(ans, dict):
+                ans = {}
+
+        def n(v):
+            try:
+                return int(v) if v is not None and str(v).strip() != "" else 0
+            except (TypeError, ValueError):
+                return 0
+
+        return n(ans.get("credits")) or n(ans.get("extra_credits")) or n(back.get("credits"))
 
     def _handle_auth_failure(self, where: str) -> str | None:
         """1001 时刷新一次。返回 None 表示刷新成功可重试；返回字符串表示应结束。"""

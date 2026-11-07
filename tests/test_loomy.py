@@ -1,8 +1,9 @@
 """Loomy（讯飞）纯逻辑回归：签名 / 登录链 / 签到差值 / 双钱包解析 / 聊天体适配。
 
-不联网（mock ``http_request``）。签名校验复刻 magpie fake.mjs 的重签比对——
-path/date/nonce/md5 全部参与待签串，客户端与服务端各算一遍必须一致。
+不联网（mock ``http_request`` / 假异步客户端）。签名校验复刻 magpie fake.mjs
+的重签比对——path/date/nonce/md5 全部参与待签串，客户端与服务端各算一遍必须一致。
 """
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -277,6 +278,37 @@ def test_non_deepseek_images_untouched():
     assert body["messages"][0]["content"][0]["type"] == "image_url"
 
 
+def test_catalog_vision_bit_overrides_name_rule(monkeypatch):
+    """目录 vision 位优先于模型名：声明 vision 的 DeepSeek 系保持 image_url。"""
+    monkeypatch.setattr(C, "_SUPPORTS_IMAGES", {}, None)
+    # 上游目录口径：DeepSeek-V4.1-Flash 声明 vision；0731 不带能力位
+    C.remember_catalog_supports_images([
+        {"id": "DeepSeek-V4.1-Flash",
+         "capabilities": {"vision": True, "input_modalities": ["text", "image"]}},
+        {"id": "deepseek-v4-flash-0731", "capabilities": {"vision": False}},
+        {"id": "qwen-3.8-max", "capabilities": {}},
+        {"id": "Kimi-k2.6", "capabilities": {"input_modalities": ["text", "image"]}},
+    ])
+    assert not C.prefers_tag_format("DeepSeek-V4.1-Flash")
+    assert not C.prefers_tag_format("deepseek-v4.1-flash")   # 大小写不敏感
+    assert C.prefers_tag_format("deepseek-v4-flash-0731")
+    assert C.prefers_tag_format("qwen-3.8-max")              # 记录在但没声明 → 转
+    assert not C.prefers_tag_format("Kimi-k2.6")             # input_modalities 双读
+    # 目录查不到 → 回落旧名判据（冷启动不静默改变转发形态）
+    assert C.prefers_tag_format("deepseek-v4-somthing-new")
+    assert not C.prefers_tag_format("GLM-5.3-Flash")
+
+
+def test_empty_catalog_refresh_keeps_old_table(monkeypatch):
+    """目录刷新失败/返回空时不清空既有能力表（保留最后一次成功口径）。"""
+    monkeypatch.setattr(C, "_SUPPORTS_IMAGES", {}, None)
+    C.remember_catalog_supports_images(
+        [{"id": "A", "capabilities": {"vision": True}}])
+    C.remember_catalog_supports_images([])
+    C.remember_catalog_supports_images(None)
+    assert C._SUPPORTS_IMAGES == {"a": True}
+
+
 # ---------------------------------------------------------------------------
 # 反代请求构造
 # ---------------------------------------------------------------------------
@@ -333,3 +365,206 @@ def test_loomy_platform_registered():
     assert p.spec.client_class.endswith("LoomyClient")
     assert p.spec.credit_parser.endswith("parse_loomy")
     assert p.spec.renewable is False
+
+
+# ---------------------------------------------------------------------------
+# L4 legacy 图片判据排除 v4.1（magpie 0.1.4 prefersTagFormat）
+# ---------------------------------------------------------------------------
+def test_legacy_prefers_tag_format_excludes_v4_1():
+    """目录查不到时回落旧名判据：v4.1 系不转标记（负向先行不误伤 v4.10）。"""
+    assert C.prefers_tag_format("deepseek-v4-flash-0731")
+    assert not C._legacy_prefers_tag_format("deepseek-v4.1-flash")
+    assert not C._legacy_prefers_tag_format("DeepSeek-V4.1-Flash")   # 大小写无关
+    assert not C._legacy_prefers_tag_format("deepseek-v4.1-preview")
+    assert C._legacy_prefers_tag_format("deepseek-v4.10-later")      # 非负向先行
+    assert C._legacy_prefers_tag_format("deepseek-v4-pro-new")
+    assert not C._legacy_prefers_tag_format("Kimi-k2.6")
+    # 目录为空时整条回落链：v4.1 不转、v4 其它转
+    C.remember_catalog_supports_images([])
+    assert not C.prefers_tag_format("deepseek-v4.1-whatever-new")
+    assert C.prefers_tag_format("deepseek-v4-something-new")
+
+
+# ---------------------------------------------------------------------------
+# L2 过长拒答文案改写（magpie retryableRefusal）
+# ---------------------------------------------------------------------------
+def test_loomy_retryable_refusal_rewrite():
+    rewrite = openai_compat._loomy_retryable_refusal
+    body = '{"error":{"message":"内容太长了，请精简输入或开启新对话"}}'
+    out = rewrite(400, body)
+    assert "上下文超出长度限制" in out and "内容太长" not in out
+    assert rewrite(413, "内容过长") == "上下文超出长度限制"
+    assert rewrite(413, "请求内容太长(了)") == "请求上下文超出长度限制(了)"
+    # status 原样透传，文案不在名单的不改
+    assert rewrite(500, body) == body
+    assert rewrite(400, "other error") == "other error"
+    # 上游 JS replace 只换第一处命中
+    assert rewrite(422, "内容太长 内容太长") == "上下文超出长度限制 内容太长"
+    assert rewrite(400, "") == ""
+
+
+# ---------------------------------------------------------------------------
+# L1 生图端点转发（/images/generations，普通 JSON 直传）
+# ---------------------------------------------------------------------------
+class _LoomyResp:
+    def __init__(self, status_code=200, text="", lines=()):
+        self.status_code = status_code
+        self._text = text
+        self._lines = list(lines)
+        self.headers = {}
+
+    @property
+    def text(self):
+        return self._text
+
+    def json(self):
+        return json.loads(self._text)
+
+    async def aread(self):
+        return self._text.encode("utf-8")
+
+    async def aiter_lines(self):
+        for ln in self._lines:
+            yield ln
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _LoomyFakeClient:
+    def __init__(self, stream_responses=(), post_response=None):
+        self.responses = list(stream_responses)
+        self.post_response = post_response
+        self.requests = []
+
+    def stream(self, method, url, timeout=None, **kwargs):
+        self.requests.append({"method": method, "url": url,
+                              "headers": kwargs.get("headers"),
+                              "json": kwargs.get("json")})
+        return self.responses.pop(0)
+
+    async def post(self, url, json=None, headers=None, timeout=None):
+        self.requests.append({"method": "POST", "url": url, "headers": headers,
+                              "json": json})
+        return self.post_response
+
+
+_LOOMY_ACCOUNT = {"id": "lm-1", "platform": "loomy",
+                  "credentials": json.dumps({"accessToken": "sess-1"})}
+_LOOMY_DRAW = {"model": "seedream-4.0", "prompt": "一只猫",
+               "size": "1024x1024"}
+
+
+def test_openai_compat_loomy_images_prepare():
+    url, headers, payload, requested = openai_compat._prepare(
+        _LOOMY_ACCOUNT, dict(_LOOMY_DRAW), "sess-1")
+    assert url == f"{C.MODEL_BASE}/images/generations"
+    # Accept 是 application/json（非 SSE）+ 双头会话 + charset=utf-8
+    assert headers["Accept"] == "application/json"
+    assert headers["Content-Type"] == "application/json;charset=utf-8"
+    assert headers["token"] == "sess-1"
+    assert headers["Authorization"] == "Bearer sess-1"
+    # body 原样透传：不注入 stream，也不做聊天体的 reasoning/图片改写
+    assert payload == _LOOMY_DRAW
+    assert "stream" not in payload
+    assert requested == "seedream-4.0"
+
+
+def test_loomy_chat_prepare_unchanged_for_messages_body():
+    url, headers, payload, _ = openai_compat._prepare(
+        _LOOMY_ACCOUNT, {"model": "Kimi-k2.6", "prompt": "x",
+                         "messages": [{"role": "user", "content": "hi"}]},
+        "sess-1")
+    assert url.endswith("/chat/completions")       # 带 messages 仍是聊天
+    assert payload["stream"] is True
+
+
+def test_loomy_images_collect_chat_passthrough(monkeypatch):
+    answer = {"created": 1760000000,
+              "data": [{"url": "https://img.example/1.png"}],
+              "points_consumed": 110}
+    fake = _LoomyFakeClient(post_response=_LoomyResp(200, text=json.dumps(answer)))
+    monkeypatch.setattr(openai_compat.http, "get_client", lambda: fake)
+
+    async def run():
+        return await openai_compat.collect_chat(_LOOMY_ACCOUNT, dict(_LOOMY_DRAW), "sess-1")
+
+    result = asyncio.run(run())
+    assert result == answer                        # 原样直传，不包 chat.completion
+    req = fake.requests[0]
+    assert req["url"] == f"{C.MODEL_BASE}/images/generations"
+    assert req["headers"]["Accept"] == "application/json"
+    assert req["json"] == _LOOMY_DRAW
+
+
+def test_loomy_images_http_errors(monkeypatch):
+    fake = _LoomyFakeClient(post_response=_LoomyResp(401, text="expired"))
+    monkeypatch.setattr(openai_compat.http, "get_client", lambda: fake)
+
+    async def run():
+        await openai_compat.collect_chat(_LOOMY_ACCOUNT, dict(_LOOMY_DRAW), "sess-1")
+
+    with pytest.raises(openai_compat.UpstreamError) as ei:
+        asyncio.run(run())
+    assert ei.value.status == 401                  # 401/403 → 登录失效语义
+
+    fake = _LoomyFakeClient(post_response=_LoomyResp(429, text="rate limited"))
+    monkeypatch.setattr(openai_compat.http, "get_client", lambda: fake)
+    with pytest.raises(openai_compat.UpstreamError) as ei:
+        asyncio.run(run())
+    assert ei.value.status == 429                  # 其余状态照上游透传
+
+
+def test_loomy_images_stream_chat_rejected():
+    """生图没有流式形态：被当聊天流式调用时给可执行的 400（防御）。"""
+
+    async def run():
+        async for _ in openai_compat.stream_chat(
+                _LOOMY_ACCOUNT, dict(_LOOMY_DRAW), "sess-1"):
+            pass
+
+    with pytest.raises(openai_compat.UpstreamError) as ei:
+        asyncio.run(run())
+    assert ei.value.status == 400
+
+
+def test_loomy_chat_error_rewrites_too_long(monkeypatch):
+    """L2：聊天出错的 ≥400 路径做同款改写（仅 loomy 平台）。"""
+    too_long = json.dumps({"error": {"message": "内容太长了，请精简输入"}},
+                          ensure_ascii=False)
+    fake = _LoomyFakeClient(stream_responses=[_LoomyResp(400, text=too_long)])
+    monkeypatch.setattr(openai_compat.http, "get_client", lambda: fake)
+
+    async def run_collect():
+        await openai_compat.collect_chat(
+            _LOOMY_ACCOUNT, {"model": "Kimi-k2.6", "messages": []}, "sess-1")
+
+    with pytest.raises(openai_compat.UpstreamError) as ei:
+        asyncio.run(run_collect())
+    assert ei.value.status == 400                  # status 不变
+    assert "上下文超出长度限制" in ei.value.body
+    assert "内容太长" not in ei.value.body
+
+    async def run_stream():
+        async for _ in openai_compat.stream_chat(
+                _LOOMY_ACCOUNT, {"model": "Kimi-k2.6", "messages": []}, "sess-1"):
+            pass
+
+    fake = _LoomyFakeClient(stream_responses=[_LoomyResp(400, text=too_long)])
+    monkeypatch.setattr(openai_compat.http, "get_client", lambda: fake)
+    with pytest.raises(openai_compat.UpstreamError) as ei:
+        asyncio.run(run_stream())
+    assert ei.value.status == 400 and "上下文超出长度限制" in ei.value.body
+
+    # 仅 loomy 生效：raccoon 同样的报错不改写
+    raccoon = {"id": "rc-1", "platform": "raccoon",
+               "credentials": json.dumps({"accessToken": "t"})}
+    fake = _LoomyFakeClient(stream_responses=[_LoomyResp(400, text=too_long)])
+    monkeypatch.setattr(openai_compat.http, "get_client", lambda: fake)
+    with pytest.raises(openai_compat.UpstreamError) as ei:
+        asyncio.run(openai_compat.collect_chat(
+            raccoon, {"model": "m", "messages": []}, "t"))
+    assert "内容太长" in ei.value.body              # 原样保留

@@ -141,11 +141,19 @@ def fetch_model_list_raw(session: cosy.Session, timeout: int = 15) -> dict:
 # quota 端点只认 **普通 Bearer device token**，加 cosy 签名反而 401
 # ``TOKEN_INVALID``。cosy 签名仅用于 ``gateway.qoder.com.cn/algo`` 的
 # 模型清单 / 聊天 / jobToken。参考 qoder2api account/oauth.go FetchQuota。
-def bearer_get(url: str, device_token: str, timeout: int = 30) -> dict:
-    """普通 Bearer 鉴权的 GET（不签名）。非 200 抛 CosyError。"""
+def bearer_get(url: str, device_token: str, timeout: int = 30,
+               extra: dict | None = None) -> dict:
+    """普通 Bearer 鉴权的 GET（不签名）。非 200 抛 CosyError。
+
+    ``extra``：附加头（新额度端点 sash v2 usage 要 Cosy-ClientType: 10 与
+    UA "Qoder"，见 region.QUOTA_URL_V2 注释）。
+    """
     req = urllib.request.Request(url, method="GET")
     req.add_header("Authorization", f"Bearer {device_token}")
     req.add_header("accept", "application/json")
+    if extra:
+        for k, v in extra.items():
+            req.add_header(k, v)
     try:
         with _get_opener().open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")

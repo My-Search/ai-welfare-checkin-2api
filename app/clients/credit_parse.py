@@ -278,6 +278,12 @@ UPSTREAM_HINTS = {
 #: 避免同一个结论在各链路各写一套。
 RESTRICTED_HINT = ("账号被上游风控限制（11140 账号存在异常行为），"
                    "请勿反复重试，按官方渠道申诉，通常 1-3 个工作日自动解除")
+
+#: AutoClaw 账号级封禁提示（410004 / 封禁词表；magpie BANNED_CODES 口径：
+#: 统一转 403 permission_error、signIn=kept）。与「登录失效」必须分开：
+#: 封禁重登无用（拿到的是同一个账号与同一个拒绝）。
+AUTOCLAW_BANNED_HINT = ("AutoClaw 账号已被封禁（410004）：重新授权无用，"
+                        "请勿反复重试，按官方渠道申诉")
 #: 实测到的限制用语（对齐参考实现 wb-proxy 的 ``_RESTRICTION_403_MARKERS``），
 #: 只收实测措辞、不猜，避免把普通错误误判成风控。反代侧对**文本 body** 做兜底
 #: 时也复用这份清单（见 ``pool.classify``）。
@@ -291,6 +297,34 @@ _RESTRICTED_TEXT_KEYS = ("msg", "message", "displayMsg", "displayTips", "error")
 #: （810001，pay-view）。**不是**登录失效；反代与额度链路都要按「换模型/开通
 #: 会员」处理。注意它们是 6 位码——解析时必须整段匹配，不能截成 5 位。
 AUTOCLAW_PLAN_LIMIT_CODES = (810000, 810001)
+
+#: AutoClaw 账号级封禁：HTTP 403 ``{"code":410004,"message":"The account has
+#: been banned"}``，**每条路由**都同样拒绝（小八/Discord 2026-10-23；magpie
+#: packages/autoclaw/index.mjs BANNED_CODES/BANNED_WORDS L279-280）。这不是
+#: 登录失效：重新授权拿到的是同一个账号与同一个拒绝；判过期会丢 token 且
+#: 用户看不到真实原因。上游统一转 403 permission_error、signIn=kept。
+AUTOCLAW_BANNED_CODES = (410004,)
+#: 封禁词表：上游 BANNED_WORDS 正则拆成字面清单（匹配时对文本**小写化后
+#: contains**）。对应上游 ``\bbanned\b``、封禁/封号/账号异常/账户异常、
+#: ``account (has been |is |was )?(suspended|frozen|disabled|blocked|
+#: restricted)``、``账[号户](已|已被|被)?(冻结|停用|禁用)``（含可省略
+#: 「has been/is/was」的短形）。
+AUTOCLAW_BANNED_MARKERS = (
+    "banned", "封禁", "封号", "账号异常", "账户异常",
+    "账号已冻结", "账号被冻结", "账号冻结", "账户已冻结", "账户被冻结", "账户冻结",
+    "账号已停用", "账号被停用", "账号停用", "账户已停用", "账户被停用", "账户停用",
+    "账号已禁用", "账号被禁用", "账号禁用", "账户已禁用", "账户被禁用", "账户禁用",
+    "account suspended", "account has been suspended", "account is suspended",
+    "account was suspended",
+    "account frozen", "account has been frozen", "account is frozen",
+    "account was frozen",
+    "account disabled", "account has been disabled", "account is disabled",
+    "account was disabled",
+    "account blocked", "account has been blocked", "account is blocked",
+    "account was blocked",
+    "account restricted", "account has been restricted", "account is restricted",
+    "account was restricted",
+)
 
 
 #: 错误信封的常见层级。**不做全量递归下钻**——`dig` 会误命中 Accounts 等对象里
@@ -347,6 +381,23 @@ def is_plan_limit(payload) -> bool:
     return isinstance(payload, dict) and _code_num(payload) in AUTOCLAW_PLAN_LIMIT_CODES
 
 
+def is_autoclaw_banned(payload) -> bool:
+    """响应是否为 AutoClaw 账号级封禁（410004 / 封禁词表；上游 bannedSaid）。
+
+    只读 body 的 ``code`` 与 ``message``/``msg`` 字段（上游 bannedSaid 的口径，
+    绝不整包扫文本——避免把 hex requestId 之类误判），词表对 message 小写化
+    后 contains。
+    """
+    if not isinstance(payload, dict):
+        return False
+    if _code_num(payload) in AUTOCLAW_BANNED_CODES:
+        return True
+    message = str(_envelope_get(payload, "message")
+                  or _envelope_get(payload, "msg") or "")
+    lowered = message.lower()
+    return bool(lowered) and any(m in lowered for m in AUTOCLAW_BANNED_MARKERS)
+
+
 def upstream_hint(payload) -> str:
     """已知上游业务码对应的可读原因；不认识返回空串。"""
     if not isinstance(payload, dict):
@@ -355,6 +406,9 @@ def upstream_hint(payload) -> str:
     # 否则额度卡片显示「登录已失效」，用户重新授权也是白做。
     if is_restricted(payload):
         return RESTRICTED_HINT
+    # AutoClaw 账号级封禁（410004/封禁词表）：同理，重登无用，如实说原因。
+    if is_autoclaw_banned(payload):
+        return AUTOCLAW_BANNED_HINT
     num = _code_num(payload)
     if num in UPSTREAM_HINTS:
         return UPSTREAM_HINTS[num]
@@ -642,22 +696,33 @@ def parse_trae(payload) -> dict:
 # ---------------------------------------------------------------------------
 # 注意大小写：上游（及 qoder2api account/oauth.go）下发的是 ``addOnQuota``（大写 O），
 # 小写 ``addonQuota`` 仅为兼容旧抓包样本；两种都收，避免拓展包额度被漏算。
+# orgResourcePackage：团队共享加量包（上游 SPENT_IN_TURN 的 "Shared credits"，
+# magpie qoder index.mjs L2757-2765）。
 _QODER_BUCKETS = (
     ("userQuota", "套餐额度"),
     ("addOnQuota", "拓展包"),
     ("addonQuota", "拓展包"),
+    ("orgResourcePackage", "团队共享"),
+    ("org_resource_package", "团队共享"),
 )
+# dedicatedResourcePackages：专属包（**数组**，可多张，逐张入池）
+_QODER_DEDICATED_KEYS = ("dedicatedResourcePackages", "dedicated_resource_packages")
 # Qoder 对「长期有效/免费」账号的会员到期下发 9999 年（253402214400000 ms），
 # 超过此阈值即视为长期有效（展示为「长期」而非一个荒谬的远期日期）。
 _QODER_LONG_TERM_SENTINEL = 4102444800.0  # 2100-01-01
 
 
 def _qoder_bucket(obj) -> dict | None:
-    """解析 Qoder 额度桶 ``{used,total,remaining,resetTime}``。"""
+    """解析 Qoder 额度桶 ``{used,total/cap,remaining,resetTime}``。
+
+    ``cap`` 是新端点（sash v2 usage）的总量别名（上游 add()：total ?? cap，
+    magpie qoder index.mjs L2785）。"""
     if not isinstance(obj, dict):
         return None
     used = _num(obj.get("used"))
     total = _num(obj.get("total"))
+    if total is None:
+        total = _num(obj.get("cap"))
     remaining = _num(obj.get("remaining"))
     if used is None and total is None and remaining is None:
         return None
@@ -670,27 +735,36 @@ def _qoder_bucket(obj) -> dict | None:
 
 
 def parse_qoder(payload) -> dict:
-    """解析 Qoder ``/api/v2/quota/usage`` 响应。
+    """解析 Qoder 额度响应（旧 ``/api/v2/quota/usage`` 与新 sash v2 usage 双形态）。
 
-    结构（参考 qoder2api account.QuotaInfo）：``{isQuotaExceeded, expiresAt,
+    旧结构（参考 qoder2api account.QuotaInfo）：``{isQuotaExceeded, expiresAt,
     userQuota:{used,total,remaining,resetTime}, addonQuota:{...}}``。
-    可能被 data/result 包裹，故用宽松下钻兜底。
+    新结构（上游 fetchUsage 信封，magpie qoder index.mjs L2479-2500）：
+    ``{displayMode, qoderUsage:{userQuota, addOnQuota, orgResourcePackage,
+    dedicatedResourcePackages:[…], expiresAt, …}}``。
+
+    四个池全算（套餐 + 加量包 + 团队共享 + 专属包）：套餐用尽但加量包有余
+    **不算耗尽**（plugins#454），耗尽判定按所有池之和。可能被 data/result
+    包裹，故用宽松下钻兜底。
     """
     if not isinstance(payload, dict):
         return error_result("响应格式异常")
     if payload.get("_status") in (401, 403):
         return error_result("登录已失效", expired=True)
 
+    # 新信封把池子包在 qoderUsage 里：先下钻，旧形态原样读
+    src = payload.get("qoderUsage")
+    if not isinstance(src, dict):
+        src = payload
+
     remaining = capacity = used = 0.0
     segments = []
     found = False
-    for key, label in _QODER_BUCKETS:
-        raw = payload.get(key)
-        if raw is None:
-            raw = dig(payload, [key])
-        bucket = _qoder_bucket(raw)
+
+    def take(bucket, label):
+        nonlocal remaining, capacity, used, found
         if bucket is None:
-            continue
+            return
         found = True
         capacity += bucket["total"]
         used += bucket["used"]
@@ -703,11 +777,23 @@ def parse_qoder(payload) -> dict:
                 "source": label, "kind": "", "package_code": "",
             })
 
+    for key, label in _QODER_BUCKETS:
+        raw = src.get(key)
+        if raw is None:
+            raw = dig(src, [key])
+        take(_qoder_bucket(raw), label)
+    # 专属包：数组逐张（缺字段/非数组跳过）
+    for key in _QODER_DEDICATED_KEYS:
+        raw = src.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                take(_qoder_bucket(item), "专属包")
+
     if not found:
         return error_result("额度响应缺少 userQuota/addOnQuota")
 
     # 会员到期：Qoder 对 Free/长期有效账号下发 9999 年（ms），归一为 None（长期）。
-    expires = parse_ts(payload.get("expiresAt"))
+    expires = parse_ts(payload.get("expiresAt") or src.get("expiresAt"))
     if expires is not None and expires > _QODER_LONG_TERM_SENTINEL:
         expires = None
     return _base_result(
@@ -1018,11 +1104,22 @@ def parse_raccoon(payload) -> dict:
     """解析 ``GET /api/web/points/v1/balance``（``{code, data:{...}}``）。"""
     if not isinstance(payload, dict):
         return error_result("响应格式异常")
-    if payload.get("_status") in (401, 403):
+    # 登录失效口径：HTTP 401，或业务码 200001/200003（桌面客户端登录第二个
+    # 账号会吊销第一个的 session；上游 apiGetJson L590-596 归 signIn=expired）。
+    if payload.get("_status") == 401 or str(payload.get("code")) in ("200001", "200003"):
         return error_result("登录已失效，请重新授权", expired=True)
     if payload.get("code") not in (None, 0, "0"):
         return error_result(str(payload.get("message") or payload.get("msg")
                                 or f"额度接口返回 code={payload.get('code')}"))
+    # 其余 403 **不判失效**（R1）：balance 连官方网页也会被拒（magpie
+    # plugins#520，availablePoints 注释），client 侧已回退 setting_info 兜底；
+    # 走到这里的 403 只有 data 里带 available_points 才照常出数，否则如实
+    # 报错、账号不标失效。
+    if payload.get("_status") == 403:
+        data403 = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        if data403.get("available_points") is None:
+            return error_result(str(payload.get("message") or payload.get("msg")
+                                    or "额度接口返回 HTTP 403"))
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     if not isinstance(data, dict):
         return error_result("额度响应格式异常")
@@ -1134,6 +1231,13 @@ def parse_autoclaw(payload) -> dict:
     # 额度/会员类 403 必须先于「401/403 = 登录失效」判定：免费额度用完时
     # 上游同样用 403 下发，误判会让账号被标成要重新授权。
     if code_num in AUTOCLAW_PLAN_LIMIT_CODES:
+        return error_result(upstream_hint(payload)
+                            or str(payload.get("msg") or payload.get("message")
+                                   or f"额度接口返回 code={code}"))
+    # 账号级封禁（410004/封禁词表）同样先于「401/403 = 登录失效」：封禁是
+    # 账号侧问题，每条路由都同样拒绝，重新授权无用（magpie accountRefusal：
+    # 403 permission_error、signIn=kept）。expired=False → 不标登录失效。
+    if is_autoclaw_banned(payload):
         return error_result(upstream_hint(payload)
                             or str(payload.get("msg") or payload.get("message")
                                    or f"额度接口返回 code={code}"))

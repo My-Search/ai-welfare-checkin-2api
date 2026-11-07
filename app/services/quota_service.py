@@ -60,6 +60,11 @@ def _is_auth_error(payload: dict) -> bool:
     # 该模型没额度，不是登录失效——否则换模型/开会员就能解决的账号会被标死。
     if credit_parse.is_plan_limit(payload):
         return False
+    # AutoClaw 账号级封禁（410004/封禁词表）同样以 401/403 下发，但凭证没坏
+    # （重新授权拿到的是同一个账号与同一个拒绝），不能判「登录失效」引用户
+    # 重做无用功（magpie 口径：403 permission_error、signIn=kept）。
+    if credit_parse.is_autoclaw_banned(payload):
+        return False
     if payload.get("_status") in (401, 403):
         return True
     # 兼容 code 被 data/result 等包裹

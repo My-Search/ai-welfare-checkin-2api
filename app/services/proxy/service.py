@@ -76,6 +76,18 @@ def _channel_of(account: dict) -> str:
     return account.get("_channel") or pool.CH_SOLO
 
 
+def _zcode_edge_held() -> bool:
+    """ZCode Edge WAF 封锁 hold 是否生效（状态在 zcode.spec，见 classify_extra）。"""
+    from ...platforms.zcode import spec as _zcode_spec
+    return _zcode_spec.edge_held()
+
+
+def _zcode_edge_message() -> str:
+    """封锁 hold 期的统一错误文案（剩余恢复分钟数动态计算）。"""
+    from ...platforms.zcode import spec as _zcode_spec
+    return _zcode_spec.edge_hold_message()
+
+
 def _is_work_model(model: str) -> bool:
     """是否 Work 专属模型（对齐 trae2api isWorkModel）：含 ``work`` 或 ``Flash-Official``。"""
     m = (model or "").lower()
@@ -143,6 +155,17 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
                             platform=platform, user_id=user_id)
             return {"ok": False, "kind": pool.ERR_SESSION_DEAD, "error": e.message,
                     "status": 401}
+        # ZCode Edge WAF 封锁 hold（标记见 zcode.spec.classify_extra）：封锁期内
+        # zcode.z.ai（Plan 通道）的请求**本地快速失败**，不发网络请求——每账号
+        # 共享出口地址，继续敲只会让防火墙继续计数（上游 magpie edgeHeldAnswer
+        # 同语义，index.mjs:2061/2072）。不冷却账号：封锁是出口维度的，凭证没坏；
+        # API Key 通道（api.z.ai）不受影响（上游 README 48："on api.z.ai, is
+        # never held"）——走 Plan 通道的判据与 proxy._resolve_channel 一致（有
+        # JWT 即 Plan 通道）。
+        if platform == "zcode" and client is not None and client.jwt \
+                and _zcode_edge_held():
+            return {"ok": False, "kind": pool.ERR_SOFT_RATE,
+                    "error": _zcode_edge_message(), "status": 405}
 
     # 供 trae_solo / trae_work 读取稳定设备指纹
     if client is not None:
@@ -180,6 +203,12 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
                 "status": 502, "elapsed_ms": elapsed_ms()}
     except module.UpstreamError as e:
         kind = pool.classify(e.status, e.body, platform=platform)
+        if getattr(e, "auth_kept", False) and kind == pool.ERR_SESSION_DEAD:
+            # WorkBuddy 裸 401（无 WWW-Authenticate invalid_token 挑战，且已刷新
+            # 重发一次仍 401）：magpie invalidToken(L1987-1996) 的语义是「上游对
+            # 已接受的登录态也会回裸 401，不算 token 被拒」，expired=false 账号
+            # 保留。按限流短冷却等下一轮，不硬禁用（真失效走刷新被拒链路）。
+            kind = pool.ERR_SOFT_RATE
         if account.get("_captcha_challenge") and kind == pool.ERR_SESSION_DEAD:
             # ZCode Plan 通道的 403 多为验证码挑战（无痕验证过期），不是凭证
             # 失效：硬禁用会让账号永久退出调度。按限流短冷却，等前端重新过码。
@@ -191,7 +220,12 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
             kind = pool.ERR_SOFT_RATE
         pool.note_error(account["id"], kind, channel=channel,
                         platform=platform, user_id=user_id)
-        return {"ok": False, "kind": kind, "error": _short(e.body),
+        error = _short(e.body)
+        if platform == "zcode" and _zcode_edge_held():
+            # Edge WAF 封锁页（本请求可能正是标记 hold 的那一发）：拦截页正文
+            # 是防火墙 HTML，换成人话，避免客户端收到一屏无意义的标记语言。
+            error = _zcode_edge_message()
+        return {"ok": False, "kind": kind, "error": error,
                 "status": e.status if e.status >= 400 else 502,
                 "elapsed_ms": elapsed_ms()}
     except PlatformError as e:

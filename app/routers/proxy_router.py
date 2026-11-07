@@ -113,3 +113,36 @@ async def chat_completions(request: Request, key=Depends(require_api_key)):
         return StreamingResponse(outcome["stream"], media_type="text/event-stream",
                                  headers=SSE_HEADERS)
     return JSONResponse(outcome["result"])
+
+
+@router.post("/images/generations")
+@root_router.post("/images/generations")
+async def images_generations(request: Request, key=Depends(require_api_key)):
+    """生图入口（OpenAI images 形态）。
+
+    上游生图应答是**普通 JSON**（``{"created":…,"data":[{"url":…}],"points_consumed":…}``，
+    magpie loomy #609 实测，index.mjs L396-401），没有流式形态——恒按非流式
+    转发（剥掉 stream 再进编排，命中 openai_compat 的 loomy 生图分流
+    ``_loomy_images_once``）。编排完全复用 chat_completions：Key 校验、模型
+    解析、账号轮转、错误分类与日志都是同一套；不支持生图的平台在各自
+    proxy 模块里得到语义错误（400/502）而非 404。
+    """
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return _error("请求体不是合法 JSON", 400, "invalid_request")
+    if not isinstance(body, dict):
+        return _error("请求体应为 JSON 对象", 400, "invalid_request")
+    body.pop("stream", None)     # 生图无流式形态：强制非流式 JSON 直传
+
+    try:
+        outcome = await proxy_service.chat_completions(body, request.headers, key)
+    except proxy_service.ProxyError as e:
+        status = e.status if 400 <= e.status < 600 else 502
+        return _error(e.message, status, e.code)
+
+    if outcome.get("stream") is not None:
+        # 防御：模块仍回了流（生图分流未生效的平台），照常按流式交付
+        return StreamingResponse(outcome["stream"], media_type="text/event-stream",
+                                 headers=SSE_HEADERS)
+    return JSONResponse(outcome["result"])

@@ -1,9 +1,10 @@
 """CodeArts（华为云码道）纯逻辑回归：华为签名 / DPoP / 刷新 / 签到 / 额度 / 聊天体。
 
-不联网（mock ``http_request``）。华为 SDK-HMAC-SHA256 签名按 magpie 测试的
-向量语义验证：规范请求七段拼接、待签串三行、SignedHeaders 排序、附加头
-参与签名。DPoP 用自生成密钥自签自验（cryptography）。
+不联网（mock ``http_request`` / 假异步客户端）。华为 SDK-HMAC-SHA256 签名按
+magpie 测试的向量语义验证：规范请求七段拼接、待签串三行、SignedHeaders 排序、
+附加头参与签名。DPoP 用自生成密钥自签自验（cryptography）。
 """
+import asyncio
 import json
 
 import pytest
@@ -12,6 +13,14 @@ from app.clients import credit_parse
 from app.platforms.codearts import constants as C
 from app.platforms.codearts.client import CodeArtsClient
 from app.platforms.codearts import proxy as codearts_proxy
+
+
+@pytest.fixture(autouse=True)
+def _reset_benefit_state():
+    """福利状态是进程级台账：每条测试从干净状态开始，互不串台。"""
+    C._BENEFIT_STATE.clear()
+    yield
+    C._BENEFIT_STATE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -357,7 +366,7 @@ def test_build_request_signs_exact_bytes(monkeypatch):
         "access_key_id": "AK", "secret_access_key": "SK",
         "security_token": "ST", "session_id": "s1"}}
     body = {"model": "codearts/glm", "messages": [{"role": "user", "content": "你好"}]}
-    body_bytes, headers, requested = codearts_proxy._build_request(account, body)
+    body_bytes, headers, requested, tool_names = codearts_proxy._build_request(account, body)
     # 签名必须覆盖发出的确切字节：用同样字节重算签名应一致
     expect = C.sign_huawei("AK", "SK", "ST", "POST",
                            codearts_proxy.CHAT_URL, body_bytes)
@@ -366,6 +375,8 @@ def test_build_request_signs_exact_bytes(monkeypatch):
         account["_cred"])[0]
     assert requested == "codearts/glm"
     assert json.loads(body_bytes)["stream"] is True
+    assert tool_names is None                 # 无工具不裁剪
+    assert "maas_type" not in headers         # 普通模型不带 benefit 头
 
 
 # ---------------------------------------------------------------------------
@@ -408,3 +419,445 @@ def test_codearts_platform_registered():
     assert p.spec.proxy_module.endswith("codearts.proxy")
     assert p.spec.credit_parser.endswith("parse_codearts")
     assert p.spec.callback_route is not None
+
+
+# ---------------------------------------------------------------------------
+# C1 福利（免费额度）模型：账号状态 / 领取 / 清单合并
+# ---------------------------------------------------------------------------
+def test_benefit_model_fallback_set():
+    """兜底清单口径：带日期 id 才是注册的免费模型（裸 v4-flash 是付费模型）。"""
+    seed = "acct-a"
+    assert C.is_benefit_model(seed, "glm-5.3-flash")
+    assert C.is_benefit_model(seed, "deepseek-v4.1-flash")
+    assert C.is_benefit_model(seed, "deepseek-v4-flash-0731")
+    assert C.is_benefit_model(seed, "deepseek-v4-pro-0813")
+    assert not C.is_benefit_model(seed, "deepseek-v4-flash")       # 裸 id 不在清单
+    assert not C.is_benefit_model(seed, "glm-5.2")
+    assert not C.is_benefit_model(seed, "codearts/glm-5.3-flash")  # 前缀由调用方剥
+
+
+def test_benefit_state_is_per_account():
+    """免费集合是账号自己的答案：读过 gateway/config 的账号不再回落兜底表。"""
+    C.remember_benefit_models("acct-a", ["glm-5.3-flash"])
+    assert C.is_benefit_model("acct-a", "glm-5.3-flash")
+    assert not C.is_benefit_model("acct-a", "deepseek-v4.1-flash")  # 兜底失效
+    assert C.is_benefit_model("acct-b", "deepseek-v4.1-flash")      # 未读 → 兜底
+    C.remember_benefit_models("acct-a", [])     # 没有免费活动 → 空表也是结论
+    assert not C.is_benefit_model("acct-a", "glm-5.3-flash")
+
+
+def test_benefit_no_benefit_and_regular_sets():
+    seed = "acct-a"
+    assert C.is_regular_model(seed, "anything")     # regular 没读到前按可以处理
+    C.remember_regular_models(seed, ["glm-5.3-flash", "glm-5.2"])
+    assert C.is_regular_model(seed, "glm-5.2")
+    assert not C.is_regular_model(seed, "kimi-k3")
+    C.note_benefit_refused(seed, "glm-5.3-flash")
+    assert not C.is_benefit_model(seed, "glm-5.3-flash")   # 被拒过 → 不再带头
+
+
+def test_claim_due_window():
+    seed = "acct-a"
+    assert C.claim_due(seed)                        # 没领过 → 该领
+    C.note_claim(seed, True)
+    assert not C.claim_due(seed)                    # 当天已领
+    C.claim_record(seed)["day"] = "2000-01-01"      # 昨天的结论过期
+    assert C.claim_due(seed)
+    C.note_claim(seed, False)                       # 失败：一小时窗口内不重试
+    assert not C.claim_due(seed)
+    import time as _time
+    C.claim_record(seed)["at"] = _time.time() - C.CLAIM_RETRY_SECONDS - 1
+    assert C.claim_due(seed)                        # 失败超一小时 → 再试
+
+
+def test_claim_benefit_ok_and_refusal(monkeypatch):
+    calls = []
+
+    def fake_signed(self, method, url, payload=None, **kwargs):
+        calls.append((method, url, payload))
+        if url == C.BENEFIT_CLAIM_URL:
+            return {"error_code": "0000", "error_msg": "ok"}
+        return {"_status": 404}
+
+    monkeypatch.setattr(CodeArtsClient, "signed_request", fake_signed)
+    client = CodeArtsClient({"access_key_id": "AK", "session_id": "s1"})
+    result = client.claim_benefit()
+    assert result["ok"] is True and result["code"] == "0000"
+    assert calls == [("POST", C.BENEFIT_CLAIM_URL, {})]      # 空 JSON 体参与签名
+
+    monkeypatch.setattr(CodeArtsClient, "signed_request",
+                        lambda self, m, u, payload=None, **k:
+                        {"error_code": "4004", "error_msg": "benefit not found"})
+    again = CodeArtsClient({"access_key_id": "AK", "session_id": "s1"}).claim_benefit()
+    assert again["ok"] is False and "benefit not found" in again["message"]
+
+
+def test_claim_benefit_network_failure_keeps_last_verdict(monkeypatch):
+    from app.platforms.base import PlatformError
+
+    def boom(self, method, url, payload=None, **kwargs):
+        raise PlatformError("网络请求失败: unreachable")
+
+    monkeypatch.setattr(CodeArtsClient, "signed_request", boom)
+    client = CodeArtsClient({"access_key_id": "AK", "session_id": "s1"})
+    assert client.ensure_benefit_claimed() is False           # 无上次结论 → False
+    assert C.claim_record(C.benefit_seed(client.cred)) is None  # 不写失败结论
+
+
+def test_ensure_benefit_claimed_once_per_day(monkeypatch):
+    claims = []
+
+    def fake_signed(self, method, url, payload=None, **kwargs):
+        if url == C.BENEFIT_CLAIM_URL:
+            claims.append(url)
+            return {"error_code": "0000"}
+        return {"_status": 404}
+
+    monkeypatch.setattr(CodeArtsClient, "signed_request", fake_signed)
+    client = CodeArtsClient({"access_key_id": "AK", "session_id": "s1"})
+    assert client.ensure_benefit_claimed() is True
+    assert client.ensure_benefit_claimed() is True
+    assert len(claims) == 1                                   # 当天只发一次领取
+
+
+def test_fetch_models_lists_gateway_models_after_claim(monkeypatch):
+    claims = []
+
+    def fake_signed(self, method, url, payload=None, **kwargs):
+        if "gateway/config" in url:
+            return {"result": {"models": [
+                {"model_id": "glm-5.3-flash", "model_name": "GLM 5.3 Flash",
+                 "context_window": 1048576},
+                {"model_id": "kimi-k2.6-vl", "model_name": "Kimi VL"},  # 视觉隐藏
+            ]}}
+        if url == C.BENEFIT_CLAIM_URL:
+            claims.append(url)
+            return {"error_code": "0000"}
+        if "model/builtin" in url:
+            return {"builtinModels": [
+                {"model_id": "deepseek-v4.1-flash",
+                 "model_name": "DeepSeek V4.1 Flash"},
+                {"model_id": "glm-5.3-flash", "model_name": "GLM 5.3 Flash"}]}
+        if "useragents" in url:
+            return {"agents": []}
+        return {"_status": 404}
+
+    monkeypatch.setattr(CodeArtsClient, "signed_request", fake_signed)
+    client = CodeArtsClient({"access_key_id": "AK", "session_id": "s1"})
+    models = client.fetch_models()
+    assert claims == [C.BENEFIT_CLAIM_URL]                    # 列免费模型前先领取
+    assert models[0]["id"] == "glm-5.3-flash"
+    assert models[0]["benefit"] is True
+    assert "kimi-k2.6-vl" not in [m["id"] for m in models]
+    # 免费位与 builtin 重叠时免费条目优先（同 id 不重复列）
+    assert [m["id"] for m in models].count("glm-5.3-flash") == 1
+    seed = C.benefit_seed(client.cred)
+    assert C.is_benefit_model(seed, "glm-5.3-flash")
+    assert C.is_regular_model(seed, "deepseek-v4.1-flash")    # builtin 记入 regular
+
+
+def test_fetch_models_unclaimed_omits_gateway(monkeypatch):
+    def fake_signed(self, method, url, payload=None, **kwargs):
+        if "gateway/config" in url:
+            return {"result": {"models": [
+                {"model_id": "glm-5.3-flash", "model_name": "GLM 5.3 Flash"}]}}
+        if url == C.BENEFIT_CLAIM_URL:
+            return {"error_code": "4004", "error_msg": "benefit not found"}
+        if "model/builtin" in url:
+            return {"builtinModels": [
+                {"model_id": "deepseek-v4.1-flash",
+                 "model_name": "DeepSeek V4.1 Flash"}]}
+        if "useragents" in url:
+            return {"agents": []}
+        return {"_status": 404}
+
+    monkeypatch.setattr(CodeArtsClient, "signed_request", fake_signed)
+    client = CodeArtsClient({"access_key_id": "AK", "session_id": "s1"})
+    models = client.fetch_models()
+    assert [m["id"] for m in models] == ["deepseek-v4.1-flash"]  # 免费段整段跳过
+    seed = C.benefit_seed(client.cred)
+    assert not C.is_benefit_model(seed, "glm-5.3-flash")     # 空表：一律不带 benefit 头
+
+
+def test_build_request_benefit_header_participates_in_signature():
+    account = {"platform": "codearts", "_cred": {
+        "access_key_id": "AK", "secret_access_key": "SK",
+        "security_token": "ST", "session_id": "s1"}}
+    body = {"model": "codearts/glm-5.3-flash",
+            "messages": [{"role": "user", "content": "hi"}]}
+    body_bytes, headers, _, _ = codearts_proxy._build_request(account, body)
+    assert headers["maas_type"] == "benefit"
+    # 头参与签名：按发出的同样字节 + 同样附加头重算必须一致
+    expect = C.sign_huawei("AK", "SK", "ST", "POST", codearts_proxy.CHAT_URL,
+                           body_bytes, extra_headers={"maas_type": "benefit"})
+    assert headers["authorization"] == expect["authorization"]
+    assert "maas_type" in headers["authorization"].split(
+        "SignedHeaders=")[1].split(",")[0]
+
+
+# ---------------------------------------------------------------------------
+# C1 反代纠偏重发（benefit not found → 领取重发 / 去头按 builtin 重发）
+# ---------------------------------------------------------------------------
+class _CAResp:
+    def __init__(self, status_code=200, text="", lines=()):
+        self.status_code = status_code
+        self._text = text
+        self._lines = list(lines)
+        self.headers = {}
+
+    async def aread(self):
+        return self._text.encode("utf-8")
+
+    async def aiter_lines(self):
+        for ln in self._lines:
+            yield ln
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _CAClient:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def stream(self, method, url, timeout=None, **kwargs):
+        self.requests.append({"headers": kwargs.get("headers"),
+                              "content": kwargs.get("content")})
+        return self.responses.pop(0)
+
+
+def _ca_sse(text="hi"):
+    chunk = json.dumps({"choices": [{"delta": {"content": text}}]},
+                       ensure_ascii=False)
+    return [f"data: {chunk}", "", "data: [DONE]", ""]
+
+
+_CA_ACCOUNT = {"id": "ca-1", "platform": "codearts", "_cred": {
+    "access_key_id": "AK", "secret_access_key": "SK",
+    "security_token": "ST", "session_id": "s1"}}
+_BENEFIT_404 = json.dumps({"error_code": "InferHub.4004.200",
+                           "error_msg": "benefit not found"})
+
+
+def _ca_body(**extra):
+    body = {"model": "glm-5.3-flash",
+            "messages": [{"role": "user", "content": "hi"}]}
+    body.update(extra)
+    return body
+
+
+def test_collect_chat_benefit_claim_then_resend(monkeypatch):
+    fake = _CAClient([_CAResp(400, text=_BENEFIT_404),
+                      _CAResp(200, lines=_ca_sse("hi"))])
+    monkeypatch.setattr(codearts_proxy.proxy_http, "get_client", lambda: fake)
+    monkeypatch.setattr(codearts_proxy, "_claim_for_account", lambda acc: True)
+
+    result = asyncio.run(codearts_proxy.collect_chat(_CA_ACCOUNT, _ca_body(), ""))
+    assert result["choices"][0]["message"]["content"] == "hi"
+    assert len(fake.requests) == 2
+    assert fake.requests[0]["headers"]["maas_type"] == "benefit"
+    assert fake.requests[1]["headers"]["maas_type"] == "benefit"  # 领取成功带头重发
+
+
+def test_collect_chat_benefit_falls_back_to_builtin(monkeypatch):
+    fake = _CAClient([_CAResp(400, text=_BENEFIT_404),
+                      _CAResp(200, lines=_ca_sse("hi"))])
+    monkeypatch.setattr(codearts_proxy.proxy_http, "get_client", lambda: fake)
+    monkeypatch.setattr(codearts_proxy, "_claim_for_account", lambda acc: False)
+    seed = C.benefit_seed(_CA_ACCOUNT["_cred"])
+    C.remember_regular_models(seed, ["glm-5.3-flash"])       # 账号有这条 builtin
+
+    result = asyncio.run(codearts_proxy.collect_chat(_CA_ACCOUNT, _ca_body(), ""))
+    assert result["choices"][0]["message"]["content"] == "hi"
+    assert len(fake.requests) == 2
+    assert "maas_type" not in fake.requests[1]["headers"]     # 去头按 builtin 重发
+    assert not C.is_benefit_model(seed, "glm-5.3-flash")      # 记入 no_benefit
+
+
+def test_stream_chat_benefit_no_retry_when_not_regular(monkeypatch):
+    """领取失败且账号没有这条 builtin：不重发，400 透传（上游同款兜底）。"""
+    fake = _CAClient([_CAResp(400, text=_BENEFIT_404)])
+    monkeypatch.setattr(codearts_proxy.proxy_http, "get_client", lambda: fake)
+    monkeypatch.setattr(codearts_proxy, "_claim_for_account", lambda acc: False)
+    seed = C.benefit_seed(_CA_ACCOUNT["_cred"])
+    C.remember_regular_models(seed, ["glm-5.2"])             # 不含 glm-5.3-flash
+
+    async def run():
+        async for _ in codearts_proxy.stream_chat(_CA_ACCOUNT, _ca_body(), ""):
+            pass
+
+    with pytest.raises(codearts_proxy.UpstreamError) as ei:
+        asyncio.run(run())
+    assert ei.value.status == 400
+    assert len(fake.requests) == 1
+
+
+def test_embedded_benefit_error_retries_via_claim(monkeypatch):
+    """200 流内嵌的 benefit not found 同样纠偏（上游 peek 后重发同款）。"""
+    fake = _CAClient([_CAResp(200, lines=["data: " + _BENEFIT_404, ""]),
+                      _CAResp(200, lines=_ca_sse("hi"))])
+    monkeypatch.setattr(codearts_proxy.proxy_http, "get_client", lambda: fake)
+    monkeypatch.setattr(codearts_proxy, "_claim_for_account", lambda acc: True)
+
+    result = asyncio.run(codearts_proxy.collect_chat(_CA_ACCOUNT, _ca_body(), ""))
+    assert result["choices"][0]["message"]["content"] == "hi"
+    assert len(fake.requests) == 2
+
+
+# ---------------------------------------------------------------------------
+# C2 工具名 >64 字符：裁剪 + 还原
+# ---------------------------------------------------------------------------
+def _long_tool_name() -> str:
+    return "mcp__plugin_android-emulator_android-emulator__android_discover_project"
+
+
+def test_shorten_tool_names_cuts_over_limit():
+    long_name = _long_tool_name()
+    assert len(long_name) > 64
+    payload = {"tools": [
+        {"type": "function", "function": {"name": long_name, "parameters": {}}},
+        {"type": "function", "function": {"name": "short_tool", "parameters": {}}},
+    ]}
+    names = codearts_proxy._shorten_tool_names(payload)
+    assert names is not None
+    sent = payload["tools"][0]["function"]["name"]
+    assert sent != long_name and len(sent) == 64             # 正好压到上限
+    assert sent.startswith(long_name[:56]) and sent[56] == "_"
+    assert names[sent] == long_name
+    assert payload["tools"][1]["function"]["name"] == "short_tool"  # 短名不动
+    # 请求内确定性：同输入同输出（多轮重发同名 tools 时映射一致）
+    again = {"tools": [{"type": "function",
+                        "function": {"name": long_name, "parameters": {}}}]}
+    codearts_proxy._shorten_tool_names(again)
+    assert again["tools"][0]["function"]["name"] == sent
+
+
+def test_shorten_tool_names_avoids_collisions():
+    """短名撞上客户端已有名字时换哈希宽度（上游不判重名，撞名更坏）。"""
+    import hashlib
+    head = "a" * 56
+    victim = head + "_bcdefghijklmnop"                       # >64
+    payload = {"tools": [
+        {"type": "function", "function": {"name": victim}},
+        {"type": "function",
+         "function": {"name": f"{head}_{hashlib.sha1(victim.encode()).hexdigest()[:7]}"}},
+    ]}
+    names = codearts_proxy._shorten_tool_names(payload)
+    assert names is not None
+    sent = payload["tools"][0]["function"]["name"]
+    others = {t["function"]["name"] for t in payload["tools"]
+              if t["function"]["name"] != sent}
+    assert sent not in others and len(sent) == 64
+
+
+def test_shorten_tool_names_none_when_all_fit():
+    payload = {"tools": [{"type": "function", "function": {"name": "ok" * 20}}]}
+    assert codearts_proxy._shorten_tool_names(payload) is None
+    assert codearts_proxy._shorten_tool_names({"tools": []}) is None
+    assert codearts_proxy._shorten_tool_names({}) is None
+
+
+def test_shorten_tool_names_does_not_mutate_caller_tools():
+    """入口模型重试会把同一 body 递给下一个成员：调用方原 tools 结构不能被改。"""
+    long_name = _long_tool_name()
+    tools = [{"type": "function", "function": {"name": long_name}}]
+    payload = {"tools": tools}
+    codearts_proxy._shorten_tool_names(payload)
+    assert tools[0]["function"]["name"] == long_name     # 调用方原结构原样
+    assert payload["tools"][0]["function"]["name"] != long_name
+
+
+def test_restore_tool_names_delta_and_message():
+    long_name = _long_tool_name()
+    payload = {"tools": [{"type": "function", "function": {"name": long_name}}]}
+    names = codearts_proxy._shorten_tool_names(payload)
+    sent = next(iter(names))
+    delta = {"choices": [{"index": 0, "delta": {"tool_calls": [
+        {"index": 0, "id": "call_1", "type": "function",
+         "function": {"name": sent, "arguments": ""}}]}}]}
+    codearts_proxy._restore_tool_names(delta, names)
+    got = delta["choices"][0]["delta"]["tool_calls"][0]["function"]["name"]
+    assert got == long_name
+    completion = {"choices": [{"index": 0, "message": {
+        "role": "assistant",
+        "tool_calls": [{"id": "call_1", "type": "function",
+                        "function": {"name": sent, "arguments": "{}"}}]}}]}
+    codearts_proxy._restore_tool_names(completion, names)
+    got = completion["choices"][0]["message"]["tool_calls"][0]["function"]["name"]
+    assert got == long_name
+
+
+def test_stream_chat_restores_tool_names(monkeypatch):
+    long_name = _long_tool_name()
+    payload = {"tools": [{"type": "function",
+                          "function": {"name": long_name, "parameters": {}}}]}
+    names = codearts_proxy._shorten_tool_names(payload)
+    sent = next(iter(names))
+    call = {"index": 0, "id": "call_1", "type": "function",
+            "function": {"name": sent, "arguments": "{}"}}
+    frame = json.dumps({"choices": [{"index": 0,
+                                     "delta": {"tool_calls": [call]}}]})
+    fake = _CAClient([_CAResp(200, lines=[f"data: {frame}", "",
+                                          "data: [DONE]", ""])])
+    monkeypatch.setattr(codearts_proxy.proxy_http, "get_client", lambda: fake)
+
+    async def run():
+        out = []
+        async for ch in codearts_proxy.stream_chat(_CA_ACCOUNT, _ca_body(tools=[
+                {"type": "function",
+                 "function": {"name": long_name, "parameters": {}}}]), ""):
+            out.append(ch)
+        return out
+
+    chunks = asyncio.run(run())
+    assert any(long_name in c for c in chunks), "流式帧里的短名应还原回原名"
+    assert sent not in "".join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# C3 tool_choice 对象形态折叠
+# ---------------------------------------------------------------------------
+def test_forced_tool_choice_object_folds_to_required():
+    body = {"model": "glm", "messages": [],
+            "tool_choice": {"type": "function",
+                            "function": {"name": "read_file"}}}
+    out = codearts_proxy.prepare_chat_body(body)
+    assert out["body"]["tool_choice"] == "required"
+    assert out["folded_choice"] == "read_file"
+
+
+def test_tool_choice_string_and_other_objects_untouched():
+    for choice in ("auto", "none", "required",
+                   {"type": "allowed_tools", "allowed_tools": ["a"]}):
+        body = {"model": "glm", "messages": [], "tool_choice": choice}
+        out = codearts_proxy.prepare_chat_body(body)
+        assert out["body"]["tool_choice"] == choice
+        assert out["folded_choice"] is None
+
+
+# ---------------------------------------------------------------------------
+# C5 not multimodal → 400
+# ---------------------------------------------------------------------------
+def test_embedded_not_multimodal_is_400():
+    err = codearts_proxy._embedded_error({
+        "error_code": "InferHub.001001020.406",
+        "error_msg": "The request model is not multimodal"})
+    assert err is not None and err.status == 400
+    assert "not multimodal" in err.body
+    err2 = codearts_proxy._embedded_error(
+        {"code": "x", "message": "not multimodal"})
+    assert err2 is not None and err2.status == 400
+
+
+def test_http_not_multimodal_is_400_but_401_stays():
+    err = codearts_proxy._http_error(
+        406, '{"error_code":"InferHub.001001020.406","error_msg":"not multimodal"}')
+    assert err.status == 400
+    err401 = codearts_proxy._http_error(401, "not multimodal")
+    assert err401.status == 401                              # 登录失效优先
+
+

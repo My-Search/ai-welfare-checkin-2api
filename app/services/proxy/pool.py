@@ -65,7 +65,8 @@ import threading
 import time
 
 from ... import db, runtime_settings
-from ...clients.credit_parse import RESTRICTED_MARKERS as _RESTRICTED_MARKERS
+from ...clients.credit_parse import (RESTRICTED_MARKERS as _RESTRICTED_MARKERS,
+                                     AUTOCLAW_BANNED_MARKERS as _AUTOCLAW_BANNED_MARKERS)
 
 # 错误类别
 ERR_NONE = "none"
@@ -1402,7 +1403,8 @@ def classify(status: int, body: str = "", platform: str = "") -> str:
     账单拦截）——Qoder 把这些包在 SSE 信封 ``statusCodeValue`` 里，HTTP 仍是 200，
     只能靠 body 判定，漏判会让额度耗尽的账号永远「可用」。
     AutoClaw ``810000/810001`` 是免费额度用完/无权使用该模型（**不是**登录失效，
-    换 flash/auto 或开会员即可）；``410000/400000`` 才是登录失效。
+    换 flash/auto 或开会员即可）；``410004`` 与封禁词表是账号级封禁（**不是**
+    登录失效，重登无用，等解封/申诉）；``410000/400000`` 才是登录失效。
     小浣熊的 200 错误帧 ``user_model_rate_limited`` 属限流。
     """
     lower = (body or "").lower()
@@ -1412,7 +1414,10 @@ def classify(status: int, body: str = "", platform: str = "") -> str:
     try:
         extra = _extra_classifiers.get(platform or "")
         if extra is None:
-            from .. import platforms as _platforms
+            # ⚠️ 必须是三级相对导入（app.platforms）：二级（app.services）没有
+            # platforms 模块，ImportError 会被下面的 except 吞掉，钩子就永远
+            # 不生效（曾是静默 bug：注册了 classify_extra 的平台从未被调用）。
+            from ... import platforms as _platforms
             _p = _platforms.get(platform or "")
             if _p is not None and _p.spec.classify_extra:
                 extra = _p.resolve(_p.spec.classify_extra)
@@ -1443,6 +1448,12 @@ def classify(status: int, body: str = "", platform: str = "") -> str:
         # 归 session_dead 会把账号硬禁用，表现为「登录已失效」而 token 明明有效。
         if code in (810000, 810001):
             return ERR_PLAN_LIMIT
+        # AutoClaw 410004 = 账号级封禁（HTTP 403「The account has been banned」，
+        # 每条路由都同样拒绝；小八/Discord 2026-10-23）。不是登录失效——重新
+        # 授权拿到的是同一个账号与同一个拒绝，归 session_dead 会硬禁用账号并
+        # 引导用户做无用功。归 ERR_RESTRICTED（长冷却 +「等解封/申诉」文案）。
+        if code == 410004:
+            return ERR_RESTRICTED
         if code in (410000, 400000):
             return ERR_SESSION_DEAD
         # Qoder：110 = 当日计费次数上限（Billing daily count exceeded，实测
@@ -1550,6 +1561,14 @@ def classify(status: int, body: str = "", platform: str = "") -> str:
     # 必须在 403→session_dead 之前。
     if any(m in (body or "") or m in lower
            for m in _RESTRICTED_MARKERS):
+        return ERR_RESTRICTED
+    # AutoClaw 账号级封禁的文本兜底（封禁词表 = credit_parse.AUTOCLAW_BANNED_
+    # MARKERS，上游 magpie BANNED_WORDS）：410004 报文变形时靠措辞识别。
+    # **只在 autoclaw 平台生效**——词表是宽口径 contains（"banned"/"账号异常"
+    # 等），对其它平台的 403 做全文匹配会误伤。与 11140 兜底一样必须在
+    # 403→session_dead 之前（封禁不是登录失效，重登无用）。
+    if platform in ("autoclaw", "autoclaw-intl") and (
+            any(m in lower for m in _AUTOCLAW_BANNED_MARKERS)):
         return ERR_RESTRICTED
     if status in (401, 403):
         return ERR_SESSION_DEAD

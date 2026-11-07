@@ -4,23 +4,28 @@
 DeepSeek 统一网关），因此只需：
 - **强制 stream=True**（上游拒绝非流式：HTTP 400 / code 11101），非流式由本地聚合；
 - 中性化 agent system prompt（腾讯内容过滤会拦截 "You are Claude Code..." 类提示）；
-- 推理参数：``none/off`` 删除，显式要求时补 ``reasoning_summary:"auto"``；
-- SSE 透传清洗（删除空 ``tool_calls: []``、补 ``object/created``、确保 ``[DONE]``）。
+- 客户端身份对齐官方 5.9.3 桌面形态（``identity.chat_identity_headers``：UA 不以
+  ``WorkBuddy/<版本>`` 开头回 error 10085，且官方聊天不带 x-codebuddy-request）；
+- 请求体翻译：``max_completion_tokens``→``max_tokens``、历史 ``reasoning_content``
+  折进 ``reasoning``（``tool_contract.translate_upstream_names``）；
+- 推理参数：``none/off`` 删除（OFF_TAKEN 两模型除外，透传 "none"），显式要求时补
+  ``reasoning_summary:"auto"``；
+- SSE 透传清洗（删除空 ``tool_calls: []``、补 ``object/created``、确保 ``[DONE]``）；
+- 401 先刷新重发一次（裸 401 不硬禁用，见 ``_refresh_for_retry``）。
 
 **双区域**：国内版走 ``copilot.tencent.com``，国际版走 ``www.workbuddy.ai``
 （同一套协议、不同主机与身份头），由 ``_endpoint()`` 按账号平台选择。
 
-参考：9router open-sse/executors/codebuddy-cn.js
+参考：9router open-sse/executors/codebuddy-cn.js；magpie workbuddy 0.2.24。
 """
 import json
 import re
 import time
 import uuid
 
-import httpx
-
 from ...services.proxy import http
 from . import tool_contract
+from .identity import APP_NAME_CN, chat_identity_headers
 
 CHAT_URL = "https://copilot.tencent.com/v2/chat/completions"
 INTL_CHAT_URL = "https://www.workbuddy.ai/v2/chat/completions"
@@ -29,25 +34,18 @@ INTL_CHAT_URL = "https://www.workbuddy.ai/v2/chat/completions"
 # ``workbuddy_intl.prepare_cli_body`` 预压缩（见 _encode_payload）。
 CLI_CONTENT_ENCODING = "gzip"
 
-CHAT_HEADERS = {
-    "User-Agent": "CLI/2.108.1 CodeBuddy/2.108.1",
-    "X-Product": "SaaS",
-    "X-IDE-Type": "CLI",
-    "X-IDE-Name": "CLI",
-    "x-requested-with": "XMLHttpRequest",
-    "x-codebuddy-request": "1",
-    "Content-Type": "application/json",
-}
-
 
 def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
     """按账号平台返回 (上游 URL, 请求头)。
 
-    国际版的身份头由 ``workbuddy_intl.chat_headers`` 单点给出（CLI 身分 + 会话
-    头族 + stainless 指纹）：缺会话头族上游直接 HTTP 400 ``code 11128``
-    「没有通过渠道校验」；国内版沿用原样头不动。国际版对话请求体按官方 CLI
-    契约走（``prepare_cli_body``：剔客户端字段 + cache_retention + 紧凑 JSON +
-    gzip），调用方据 ``headers.get("Content-Encoding")`` 判断是否已编码。
+    两个 build 的聊天身份头统一由 ``identity.chat_identity_headers`` 给出
+    （W1，对齐 magpie 0.2.24：UA ``WorkBuddy/5.9.3 <appName>/5.9.3 CLI/2.165.0``、
+    X-IDE-Type/Name WorkBuddy、X-Agent-Runtime local-agent、x-stainless 整族，
+    不带 x-codebuddy-request）。国际版由 ``workbuddy_intl.chat_headers`` 组装
+    （共享生成器 + 会话头族 + 链路头族）：缺会话头族上游直接 HTTP 400
+    ``code 11128``「没有通过渠道校验」；国内版在此补账号侧头。国际版对话请求
+    体按官方 CLI 契约走（``prepare_cli_body``：剔客户端字段 + cache_retention +
+    紧凑 JSON + gzip），调用方据 ``headers.get("Content-Encoding")`` 判断是否已编码。
     """
     if account.get("platform") == "workbuddy-intl":
         from ..workbuddy_intl.client import chat_headers
@@ -58,19 +56,23 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
         headers["Content-Encoding"] = CLI_CONTENT_ENCODING
         return INTL_CHAT_URL, headers
 
-    headers = dict(CHAT_HEADERS)
+    # 国内版：共享身份头 + 账号/会话侧头（对齐 magpie sign()：官方客户端两个
+    # build 都发这套，缺失只会让「使用端归因」为空并加重非官方画像）。
+    headers = chat_identity_headers(APP_NAME_CN)
     headers["Authorization"] = f"Bearer {access_token}"
     headers["Accept"] = "text/event-stream"
-    # 国内版身份/归因/会话头族（对齐 magpie：官方客户端两个 build 都发，缺失
-    # 只会让「使用端归因」为空并加重非官方画像；此前只有国际版发）。
     cred = dict(account.get("_cred") or {})
     uid = str(cred.get("uid") or cred.get("userId") or "")
     if uid:
         headers["X-User-Id"] = uid
     headers.setdefault("X-Domain", str(cred.get("domain") or "codebuddy.cn"))
-    headers["X-Agent-Purpose"] = "conversation"
-    headers["X-Agent-Intent"] = "craft"
-    from ..workbuddy_intl.client import (conversation_id_for, new_message_id,
+    enterprise = str(cred.get("enterpriseId") or cred.get("tenantId") or "").strip()
+    if enterprise:
+        # 企业号聊天也带企业头（magpie sign L362 对每个请求统一带
+        # enterpriseHeaders；缺了按个人账号回答，模型/权益都不对）
+        headers["X-Enterprise-Id"] = enterprise
+        headers["X-Tenant-Id"] = enterprise
+    from ..workbuddy_intl.client import (conversation_id_for,
                                          session_headers)
     conv = conversation_id_for(uid or account.get("id") or "cn",
                                account.get("_session_key") or "")
@@ -81,6 +83,12 @@ NEUTRAL_PROMPT = "You are a helpful AI assistant that helps with software engine
 # 国际版上游要求首条必须是 system 时补的提示（对齐参考实现的 DEFAULT_SYSTEM_PROMPT）
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 INTL_PLATFORM = "workbuddy-intl"
+
+# W4（magpie OFF_TAKEN L123-131，0.2.7 于 2026-10-31 两 build 实测）：这些模型对
+# reasoning_effort "none" 真正关闭思考（0 reasoning tokens，deepseek-v4.1-flash 及
+# 其付费档 id deepseek-v4.1-flash-sg），是官方「关闭思考」形态——透传；其余模型
+# 上游没有 none 档，none/off 一律删字段（否则落默认 high 思考，删了至少不比它差）。
+OFF_TAKEN_MODELS = frozenset({"deepseek-v4.1-flash", "deepseek-v4.1-flash-sg"})
 # 9router 的 agent 特征正则（原样移植）：命中即替换为中性提示，规避内容过滤。
 _AGENT_PATTERN = re.compile(
     r"you are claude code|claude.?code.+official.+cli|anthropic.+official.+cli"
@@ -143,10 +151,24 @@ def prepare_body(body: dict, platform: str = "workbuddy") -> dict:
         print(f"[codebuddy] 请求契约修复 platform={platform or 'workbuddy'} "
               f"items={','.join(sorted(fixed))}", flush=True)
 
+    # W3 请求体翻译（magpie systemOn L946-965 / asReasoning L920-931）：上游只认
+    # max_tokens 字段名、丢弃 reasoning_content（kimi-k2.6/minimax-m3 只认
+    # reasoning）。放在 repair_body 之后：契约规整的 reasoning_content 合并逻辑
+    # （merge_adjacent_tool_calls）先按原字段折好拆散批次，这里再统一换名，不冲突。
+    translated = tool_contract.translate_upstream_names(out)
+    if translated:
+        print(f"[codebuddy] 请求体翻译 platform={platform or 'workbuddy'} "
+              f"items={','.join(sorted(translated))}", flush=True)
+
     # 推理参数：仅当客户端显式要求时带 reasoning_effort + reasoning_summary
     eff = out.get("reasoning_effort")
     if eff in ("none", "off"):
-        out.pop("reasoning_effort", None)
+        if str(out.get("model") or "") in OFF_TAKEN_MODELS:
+            # W4：OFF_TAKEN 两模型真吃 "none"（实测 0 reasoning tokens）；客户端
+            # 的 "off" 上游没有该档位，归一成官方的 "none" 形态透传。
+            out["reasoning_effort"] = "none"
+        else:
+            out.pop("reasoning_effort", None)
     elif eff:
         out["reasoning_summary"] = "auto"
     # 未要求时两者都不设，否则触发内容过滤
@@ -169,11 +191,66 @@ def _encode_payload(payload: dict, headers: dict) -> bytes:
     return prepare_cli_body(payload)
 
 
+# ---------------------------------------------------------------------------
+# 401 的一次刷新重发（W7，对齐 magpie loader send L3844-3865：仅一次）
+# ---------------------------------------------------------------------------
+def _invalid_token_challenge(headers) -> bool:
+    """响应是否带「token 本身被拒」的 WWW-Authenticate 挑战。
+
+    对齐 magpie invalidToken（L1987-1996）：上游前门（APISIX）拒 access token
+    时回 ``401 + WWW-Authenticate: Bearer realm=..., error="invalid_token"``，
+    聊天与 billing 皆然；**裸 401（无该标记）对已接受的登录态也会出现**
+    （如签到路径），不能当登录失效。
+    """
+    challenge = ""
+    try:
+        challenge = str(headers.get("www-authenticate") or "")
+    except Exception:
+        challenge = ""
+    return "invalid_token" in challenge.lower()
+
+
+def _refresh_for_retry(account: dict) -> str:
+    """401 后的一次刷新（qoder proxy ``_relogin`` 同形态，仅此一次）。
+
+    经 ``checkin_service.make_client`` 走账号自己的刷新链路（国内外两 build 各自
+    的客户端）并落库；数据库/服务不可用（离线、测试）退化为内存内刷新。
+    返回新 accessToken；刷新失败（含刷新被拒）返回 ""。
+    """
+    cred = account.get("_cred") if isinstance(account.get("_cred"), dict) else {}
+    if not str(cred.get("refreshToken") or ""):
+        return ""
+    try:
+        from ...services.checkin_service import make_client
+        client = make_client(account)
+        if client.refresh():
+            account["_cred"] = client.cred
+            return str(client.cred.get("accessToken") or "")
+        return ""
+    except Exception:
+        pass
+    try:
+        from ... import platforms as _platforms
+        p = _platforms.get(account.get("platform") or "")
+        client = p.client_cls(dict(cred))
+        if not client.refresh():
+            return ""
+        account["_cred"] = client.cred
+        return str(client.cred.get("accessToken") or "")
+    except Exception:
+        return ""
+
+
 async def stream_chat(account: dict, body: dict, access_token: str):
     """向上游发起流式请求，yield 已清洗的 OpenAI SSE 文本（含结尾 [DONE]）。
 
     上游可能用 HTTP 200 的 SSE 帧下发业务错误（如 14018 额度用尽）。未输出内容
     前抛 ``UpstreamError`` 交给上层换号/冷却；已输出内容后透传错误帧 + [DONE]。
+
+    401 处理（W7，对齐 magpie loader send L3844-3865）：先单飞刷新一次并原样重发
+    （仅一次）；重发仍 401 时——带 invalid_token 挑战 = token 本身被拒（按登录
+    失效上抛，池层硬禁用）；裸 401（无挑战）= 上游「账号保留」语义，带
+    ``auth_kept`` 上抛，service 层降级为短冷却不硬禁用。
     """
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
@@ -183,48 +260,69 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     client = http.get_client()
     req = (dict(content=encoded, headers=headers) if encoded is not None
            else dict(json=payload, headers=headers))
-    async with client.stream("POST", url, timeout=http.STREAM_TIMEOUT, **req) as resp:
-        if resp.status_code >= 400:
-            raw = (await resp.aread()).decode("utf-8", errors="replace")
-            raise UpstreamError(resp.status_code, raw)
-        saw_done = False
-        async for event, data in http.iter_sse(resp):
-            if data == "[DONE]":
-                saw_done = True
-                yield "data: [DONE]\n\n"
-                continue
-            if not isinstance(data, dict):
-                continue
-            if _is_error_frame(data):
-                raw = json.dumps(data, ensure_ascii=False)
-                if not emitted:
-                    raise UpstreamError(200, raw)
-                try:
-                    from ...services.proxy import pool as _pool
-                    _pool.note_error(account["id"], _pool.classify(200, raw),
-                                     platform=account.get("platform", ""),
-                                     user_id=account.get("user_id", ""))
-                except Exception:
-                    pass
-                account["_stream_error"] = raw[:300]
-                yield f"data: {raw}\n\n"
-                yield "data: [DONE]\n\n"
-                saw_done = True
-                break
-            # 仅「有效内容」才阻断重试：role-only 的空 chunk 重发无害
-            for choice in data.get("choices") or []:
-                if not isinstance(choice, dict):
+    refreshed = False  # 401 已刷新重发过一次（仅一次）
+    while True:
+        async with client.stream("POST", url, timeout=http.STREAM_TIMEOUT, **req) as resp:
+            if resp.status_code == 401 and not refreshed:
+                raw = (await resp.aread()).decode("utf-8", errors="replace")
+                refreshed = True
+                new_token = _refresh_for_retry(account)
+                if new_token:
+                    headers["Authorization"] = f"Bearer {new_token}"
+                    req = (dict(content=encoded, headers=headers)
+                           if encoded is not None
+                           else dict(json=payload, headers=headers))
+                    continue  # 单飞刷新成功：原样重发一次
+                if _invalid_token_challenge(resp.headers):
+                    raise UpstreamError(resp.status_code, raw)
+                # 刷新也没救回来且没有 invalid_token 挑战：账号保留，不硬禁用
+                raise UpstreamError(resp.status_code, raw, auth_kept=True)
+            if resp.status_code >= 400:
+                raw = (await resp.aread()).decode("utf-8", errors="replace")
+                if resp.status_code == 401 and not _invalid_token_challenge(resp.headers):
+                    # 刷新重发后仍裸 401：magpie expired=false（账号保留），
+                    # service 层据此降级为短冷却，不走 session_dead 硬禁用。
+                    raise UpstreamError(resp.status_code, raw, auth_kept=True)
+                raise UpstreamError(resp.status_code, raw)
+            saw_done = False
+            async for event, data in http.iter_sse(resp):
+                if data == "[DONE]":
+                    saw_done = True
+                    yield "data: [DONE]\n\n"
                     continue
-                delta = choice.get("delta") or {}
-                if (delta.get("content") or delta.get("reasoning_content")
-                        or delta.get("tool_calls")):
-                    emitted = True
-            if data.get("usage"):
-                account["_stream_usage"] = data["usage"]
-            _clean_chunk(data)
-            yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
-        if not saw_done:
-            yield "data: [DONE]\n\n"
+                if not isinstance(data, dict):
+                    continue
+                if _is_error_frame(data):
+                    raw = json.dumps(data, ensure_ascii=False)
+                    if not emitted:
+                        raise UpstreamError(200, raw)
+                    try:
+                        from ...services.proxy import pool as _pool
+                        _pool.note_error(account["id"], _pool.classify(200, raw),
+                                         platform=account.get("platform", ""),
+                                         user_id=account.get("user_id", ""))
+                    except Exception:
+                        pass
+                    account["_stream_error"] = raw[:300]
+                    yield f"data: {raw}\n\n"
+                    yield "data: [DONE]\n\n"
+                    saw_done = True
+                    break
+                # 仅「有效内容」才阻断重试：role-only 的空 chunk 重发无害
+                for choice in data.get("choices") or []:
+                    if not isinstance(choice, dict):
+                        continue
+                    delta = choice.get("delta") or {}
+                    if (delta.get("content") or delta.get("reasoning_content")
+                            or delta.get("tool_calls")):
+                        emitted = True
+                if data.get("usage"):
+                    account["_stream_usage"] = data["usage"]
+                _clean_chunk(data)
+                yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+            if not saw_done:
+                yield "data: [DONE]\n\n"
+            return
 
 
 def _is_error_frame(data: dict) -> bool:
@@ -264,7 +362,10 @@ def _clean_chunk(chunk: dict) -> None:
 
 
 async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
-    """非流式：聚合上游 SSE 为单个 chat.completion。"""
+    """非流式：聚合上游 SSE 为单个 chat.completion。
+
+    401 的一次刷新重发与 ``stream_chat`` 同语义（W7，见其 docstring）。
+    """
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
     encoded = _encode_payload(payload, headers)
@@ -278,28 +379,46 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     model = payload.get("model") or ""
     req = (dict(content=encoded, headers=headers) if encoded is not None
            else dict(json=payload, headers=headers))
-    async with client.stream("POST", url, timeout=http.STREAM_TIMEOUT, **req) as resp:
-        if resp.status_code >= 400:
-            raw = (await resp.aread()).decode("utf-8", errors="replace")
-            raise UpstreamError(resp.status_code, raw)
-        async for _event, data in http.iter_sse(resp):
-            if not isinstance(data, dict):
-                continue
-            if _is_error_frame(data):
-                raise UpstreamError(200, json.dumps(data, ensure_ascii=False))
-            if data.get("usage"):
-                usage = data["usage"]
-            for choice in data.get("choices") or []:
-                delta = choice.get("delta") or {}
-                if delta.get("content"):
-                    content.append(delta["content"])
-                if delta.get("reasoning_content"):
-                    reasoning.append(delta["reasoning_content"])
-                for tc in delta.get("tool_calls") or []:
-                    if isinstance(tc, dict):
-                        _merge_tool_call(tool_calls, tc)
-                if choice.get("finish_reason"):
-                    finish_reason = choice["finish_reason"]
+    refreshed = False  # 401 已刷新重发过一次（仅一次）
+    while True:
+        async with client.stream("POST", url, timeout=http.STREAM_TIMEOUT, **req) as resp:
+            if resp.status_code == 401 and not refreshed:
+                raw = (await resp.aread()).decode("utf-8", errors="replace")
+                refreshed = True
+                new_token = _refresh_for_retry(account)
+                if new_token:
+                    headers["Authorization"] = f"Bearer {new_token}"
+                    req = (dict(content=encoded, headers=headers)
+                           if encoded is not None
+                           else dict(json=payload, headers=headers))
+                    continue
+                if _invalid_token_challenge(resp.headers):
+                    raise UpstreamError(resp.status_code, raw)
+                raise UpstreamError(resp.status_code, raw, auth_kept=True)
+            if resp.status_code >= 400:
+                raw = (await resp.aread()).decode("utf-8", errors="replace")
+                if resp.status_code == 401 and not _invalid_token_challenge(resp.headers):
+                    raise UpstreamError(resp.status_code, raw, auth_kept=True)
+                raise UpstreamError(resp.status_code, raw)
+            async for _event, data in http.iter_sse(resp):
+                if not isinstance(data, dict):
+                    continue
+                if _is_error_frame(data):
+                    raise UpstreamError(200, json.dumps(data, ensure_ascii=False))
+                if data.get("usage"):
+                    usage = data["usage"]
+                for choice in data.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    if delta.get("content"):
+                        content.append(delta["content"])
+                    if delta.get("reasoning_content"):
+                        reasoning.append(delta["reasoning_content"])
+                    for tc in delta.get("tool_calls") or []:
+                        if isinstance(tc, dict):
+                            _merge_tool_call(tool_calls, tc)
+                    if choice.get("finish_reason"):
+                        finish_reason = choice["finish_reason"]
+            break
 
     message = {"role": "assistant", "content": "".join(content)}
     if reasoning:
@@ -353,7 +472,11 @@ def _error_body(raw: str) -> str:
 
 
 class UpstreamError(Exception):
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, auth_kept: bool = False):
         self.status = status
         self.body = _error_body(body)
+        # W7：裸 401（无 WWW-Authenticate invalid_token 挑战，刷新重发后仍 401）
+        # = 上游「账号保留」语义（magpie signedOut expired=false）。service 层
+        # 据此把 session_dead 降级为短冷却，不硬禁用。
+        self.auth_kept = auth_kept
         super().__init__(f"upstream {status}: {self.body[:200]}")

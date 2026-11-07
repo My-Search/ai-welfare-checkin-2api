@@ -10,11 +10,13 @@
 有账号时 ``X-Platform`` / ``X-Device-Mid`` / 语言 / 时区取自该号 DeviceProfile
 （一号一台），无账号路径回退全局伪装常量。
 
-**通道差异**（关键，误发会触发上游 3012 "unusual activity"）：
-  - Plan 通道（JWT）：只发 ``x-request-id`` / ``x-zcode-session-type`` /
-    ``x-zcode-trace-id`` 三个追踪头；
-  - API Key 通道：额外发 ``x-query-id`` / ``x-session-id``。
+**通道差异**（``x-session-id`` 结论随官方版本演进，勿回退）：
+  - 3.14.3 口径：Plan 通道只发 ``x-request-id`` / ``x-zcode-session-type`` /
+    ``x-zcode-trace-id`` 三个追踪头（当时实证多发 ``x-session-id`` 会 3012）；
+  - 3.16+ 官方每请求带 ``x-session-id``（会话稳定裸 UUID），3.17.2 着装包已
+    同步（``plan_source_headers`` / ``api_key_trace_headers`` 均派生稳定值）。
 """
+import hashlib
 import re
 import uuid
 
@@ -23,6 +25,38 @@ from .fingerprint import DeviceProfile
 
 # 打印可见 ASCII 门（官方 bundle 同款）：任何头值不含此形态即丢弃该头
 _ASCII_PRINTABLE = re.compile(r"^[\x20-\x7e]+$")
+
+# 裸 UUID 门（官方客户端同款，magpie 插件 sessionOf 逐字对齐）：会话键本身就是
+# UUID 时原样（小写）透传，否则由它 sha256 派生一个 v4 形态 UUID
+_SESSION_UUID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def _uuid_of(seed: str) -> str:
+    """sha256(seed) 裁出一个 v4 形态 UUID（上游 magpie 插件 ``uuidOf`` 逐字对齐）：
+    同一 seed 恒得同一 UUID；第 3 组首字符钉 ``4``、第 4 组首字符按 variant 位
+    取 8-b，与官方客户端派生结果完全一致。"""
+    h = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    variant = format((int(h[16], 16) & 0x3) | 0x8, "x")
+    return (f"{h[0:8]}-{h[8:12]}-4{h[13:16]}-{variant}{h[17:20]}-"
+            f"{h[20:32]}")
+
+
+def session_uuid(session_key: str = "", device: str = "") -> str:
+    """会话键 → 稳定裸 UUID（上游 magpie 插件 ``sessionOf`` 逐字对齐）。
+
+    - 会话键本身是 UUID：原样（小写）透传；
+    - 其它会话键（magpie-<hex>、ses_xxx 等）：由 ``"zcode-session\\0" + 键``
+      sha256 派生，同一会话恒同值；
+    - 无会话键：由设备号派生（``"zcode-session-device\\0" + 设备号``），
+      同一台机器恒同值——对齐上游「无会话退设备」的口径。
+    """
+    own = (session_key or "").strip()
+    if own and _SESSION_UUID.match(own):
+        return own.lower()
+    seed = (f"zcode-session\x00{own}" if own
+            else f"zcode-session-device\x00{device or ''}")
+    return _uuid_of(seed)
 
 
 def _clean(value) -> str | None:
@@ -113,7 +147,11 @@ def api_key_headers(api_key: str, profile: DeviceProfile | None = None) -> dict:
 
 
 def plan_trace_headers() -> dict:
-    """Plan 通道追踪头：只发三个（多发 x-query-id / x-session-id 会触发 3012）。"""
+    """Plan 通道追踪头：``x-request-id`` / ``x-zcode-trace-id`` 每请求全新。
+
+    ``x-session-id`` 不在此处（见 ``plan_source_headers``）：3.14.3 口径曾实证
+    多发会触发 3012；3.16+ 官方每请求都带（会话稳定裸 UUID），3.17.2 着装包
+    已同步，勿回退为禁发。"""
     return {
         "x-request-id": str(uuid.uuid4()),
         "x-zcode-session-type": "main",
@@ -122,19 +160,23 @@ def plan_trace_headers() -> dict:
 
 
 # Start Plan（messages）通道：与官方 CLI「着装形态」逐项对齐（参考项目
-# D:\data\users\zhuangjie\Downloads\xfs\zcode 的 startHeaders 实证可用）。
+# D:\data\users\zhuangjie\Downloads\xfs\zcode 与上游 magpie 插件
+# packages/zcode 的 startHeaders 实证可用；3.16+ 起官方每请求还带
+# x-session-id——会话稳定裸 UUID，见 session_uuid）。
 # 与 billing 头的差异点：
 #   - **不带 X-Device-Mid**（官方 messages 不带；设备号进 body 的 metadata）；
 #   - X-Title 为 ``Z Code@cli``、X-Release-Channel 为 ``production``；
 #   - User-Agent 带 ai-sdk 后缀；
-#   - 多 ``x-zcode-query-source: main_turn``；
+#   - 多 ``x-zcode-query-source: main_turn`` 与 ``x-session-id``；
 #   - **不带验证码头**（着装正确的请求不会被挑战；验证码只用于 claim）。
-def plan_source_headers(profile: DeviceProfile | None = None) -> dict:
+def plan_source_headers(profile: DeviceProfile | None = None,
+                        session_key: str = "") -> dict:
     plat, arch = ((profile.platform, profile.arch) if profile
                   else ("win32", "x64"))
     os_ver = (profile.os_version if profile else None) or "10.0.26200"
     language = (profile.language if profile else None) or "zh-CN"
     timezone = (profile.timezone if profile else None) or "Asia/Shanghai"
+    device = (profile.device_mid if profile else None) or ""
     return {
         "content-type": "application/json",
         "anthropic-version": constants.ANTHROPIC_VERSION,
@@ -151,13 +193,28 @@ def plan_source_headers(profile: DeviceProfile | None = None) -> dict:
         "X-Os-Version": os_ver,
         **plan_trace_headers(),
         "x-zcode-query-source": "main_turn",
+        # 会话头（3.16+ 官方每请求带）：会话键派生稳定 UUID，无会话退设备——
+        # 3.14.3 口径曾实证禁发（3012），勿回退
+        "x-session-id": session_uuid(session_key, device),
     }
 
 
-def api_key_trace_headers() -> dict:
-    """API Key 通道追踪头：额外带 x-query-id / x-session-id。"""
+def api_key_trace_headers(session_key: str = "", device: str = "") -> dict:
+    """API Key 通道追踪头：额外带 x-query-id / x-session-id。
+
+    ``x-session-id`` 会话稳定（3.16+ 口径）：优先从调用方会话键派生；该通道
+    拿不到会话键时退用设备号派生的稳定值（同账号恒同值，不再每请求随机——
+    对齐官方「会话内一 UUID」画像）；两者皆缺（无账号上下文的直调）才保留
+    每请求随机兜底。"""
+    own = (session_key or "").strip()
+    if own:
+        sid = session_uuid(own, device)
+    elif (device or "").strip():
+        sid = session_uuid("", device)
+    else:
+        sid = str(uuid.uuid4())
     return {
         **plan_trace_headers(),
         "x-query-id": str(uuid.uuid4()),
-        "x-session-id": str(uuid.uuid4()),
+        "x-session-id": sid,
     }

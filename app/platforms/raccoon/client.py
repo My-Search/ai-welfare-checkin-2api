@@ -13,6 +13,7 @@
 参考：Agent2API ``providers/raccoon``。
 """
 import os
+import time
 from datetime import datetime, timedelta, timezone
 
 from ..base import BaseClient, PlatformError, http_request
@@ -33,6 +34,30 @@ DESKTOP_CLIENT_HEADERS = {
     "X-Client-Platform": "desktop-windows",
     "X-Client-Version": "v1.0.0",
 }
+#: 手机端身份头（官方安卓包逆向；Agent2API balance.rs mobile_client_headers：
+#: 平台值 = App 壳 getPlatform() 加 ``app-`` 前缀）
+MOBILE_CLIENT_HEADERS = {
+    "X-Client-Platform": "app-android",
+    "X-Client-Version": "v1.0.3",
+}
+
+#: 登录态失效业务码：桌面客户端登录第二个账号会吊销第一个的 session，所有
+#: 端点回 401/404 + ``{"code":200003}``（200001 同族；magpie apiGetJson
+#: L590-596 把这两个码归 signIn=expired）。
+RACCOON_SESSION_CODES = ("200001", "200003")
+
+#: 首次登录奖励端点（桌面 / 手机各一条）：**各领一次**、互不共享额度，两端认
+#: 同一把 Bearer token（Agent2API providers/raccoon/onboarding.rs，2026-10
+#: 实测通过；magpie claimDesktopOnboardingGrant 桌面端同款）。响应
+#: ``{code:0, data:{granted: true|false, popup?:{points, ...}}}``：
+#: granted=true 本轮发放（数额以 popup.points 为准）、granted=false 此前已
+#: 发放——**两种都算奖励已落定**。
+ONBOARDING_GRANTS = (
+    ("desktop", "/api/web/desktop/v1/login/points/grant", DESKTOP_CLIENT_HEADERS),
+    ("mobile", "/api/web/mobile/v1/login/points/grant", MOBILE_CLIENT_HEADERS),
+)
+#: 奖励名义分值（响应取不到 popup.points 时按名义值；Agent2API TASK_POINTS）
+ONBOARDING_NOMINAL_POINTS = 3000
 
 
 def _env(name: str, default: str) -> str:
@@ -133,6 +158,10 @@ class RaccoonClient(BaseClient):
         data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
         access = jwt_util.strip_bearer(str(data.get("access_token") or ""))
         if not access:
+            # 登录失效标记：401/403，或业务码非零——200001/200003（多端登录
+            # 互踢吊销 session）常以 **HTTP 404** 承载（所有 refresh 端点 404
+            # + {"code":200003}，magpie 口径归 signIn=expired），body 里带着
+            # 非零 code 时同样落这里；正常 404（无 code）不误伤。
             if status in (401, 403) or str(resp.get("code") or "") not in ("", "0"):
                 self.mark_refresh_rejected(True)
             return False
@@ -160,11 +189,15 @@ class RaccoonClient(BaseClient):
                   timeout: int = 20) -> dict:
         resp = self._request("GET", f"{main_site_url()}{path}", extra_headers,
                              timeout=timeout)
-        if resp.get("_status") == 401:
-            raise PlatformError("登录态已过期，请重新授权")
+        code = resp.get("code")
+        # 200001/200003 = 登录态被吊销（桌面客户端登录第二个账号会吊销第一个
+        # 的 session，refresh 端点还常以 **HTTP 404** 承载这两个码；上游
+        # apiGetJson 归 signIn=expired）。必须在「非 200 → HTTP xxx」之前识别，
+        # 否则 404+200003 会被报成普通 404。401 同理；文案明确「登录态已失效」。
+        if resp.get("_status") == 401 or str(code) in RACCOON_SESSION_CODES:
+            raise PlatformError("登录态已失效，请重新授权")
         if resp.get("_status") and resp["_status"] != 200:
             raise PlatformError(f"小浣熊接口返回 HTTP {resp['_status']}")
-        code = resp.get("code")
         if code not in (None, 0, "0"):
             raise PlatformError(str(resp.get("message") or resp.get("msg")
                                     or f"小浣熊接口返回 code={code}"))
@@ -172,9 +205,44 @@ class RaccoonClient(BaseClient):
         return data if isinstance(data, dict) else resp
 
     # --- 额度 --------------------------------------------------------------
+    def _setting_info_balance(self) -> dict | None:
+        """setting_info 兜底读余额（``available_points``），拿不到返回 None。
+
+        setting_info 是官方客户端打开就会调的口：兜底调用顺带保留**每日积分
+        发放**语义（按天幂等）。登录失效如实抛出（上游 availablePoints 口径：
+        "An expired sign-in is said as such, not read again"）。
+        """
+        try:
+            info = self._get_data("/api/web/office/v3/setting_info")
+        except PlatformError as e:
+            if "登录态" in str(e):
+                raise
+            return None
+        return info if info.get("available_points") is not None else None
+
     def query_credits_detail(self) -> dict:
-        return self._request("GET", f"{main_site_url()}/api/web/points/v1/balance",
+        """余额原始信封（parse_raccoon 消费）。
+
+        /points/v1/balance 会 403——连官方网页也被拒（magpie
+        packages/raccoon availablePoints 注释，plugins#520）。403 时改读
+        /office/v3/setting_info 的 available_points（返回形状兼容现有解析：
+        data 带 available_points 即可被 parse_raccoon 正常解析）；setting_info
+        也没有时保留 403 原样——parse_raccoon 对非 200001/200003 的 403
+        不判失效（R1 ②）。
+        """
+        resp = self._request("GET", f"{main_site_url()}/api/web/points/v1/balance",
                              timeout=20)
+        if resp.get("_status") == 401 or str(resp.get("code")) in RACCOON_SESSION_CODES:
+            resp["_status"] = 401          # parse_raccoon 的失效判定口径
+            return resp
+        if resp.get("_status") == 403:
+            try:
+                info = self._setting_info_balance()
+            except PlatformError:
+                return {"_status": 401}    # setting_info 也登录失效 → 如实上报
+            if info is not None:
+                return {"code": 0, "data": info}
+        return resp
 
     def query_entitlement(self) -> dict | None:
         try:
@@ -192,7 +260,21 @@ class RaccoonClient(BaseClient):
         return f"当前积分: {_to_int(data.get('available_points')) or 0}"
 
     def query_balance(self) -> dict:
-        return self._get_data("/api/web/points/v1/balance")
+        """可用积分数据：balance 仍优先（该调用顺手发放每日积分）；失败时
+        兜底 setting_info（上游 availablePoints，magpie L643-664）。两次都
+        失败抛 balance 的原错误；登录失效不再兜底重读。"""
+        try:
+            return self._get_data("/api/web/points/v1/balance")
+        except PlatformError as exc:
+            if "登录态" in str(exc):
+                raise
+            # except 变量出块即被 Python 删除，先复制一份留作兜底失败时的
+            # 「原错误」（上游 availablePoints 口径：两次都失败抛 first）
+            first = PlatformError(str(exc))
+        info = self._setting_info_balance()
+        if info is None:
+            raise first
+        return info
 
     # --- 每日签到（桌面登录积分）-------------------------------------------
     def run_checkin(self) -> dict:
@@ -235,13 +317,29 @@ class RaccoonClient(BaseClient):
         except PlatformError as e:
             granted, bills_error = 0, str(e)
 
+        # ③ 首次登录奖励（桌面/手机两条一次性，Agent2API onboarding.rs）：
+        # granted 真假都算落定并落台账 onboardingGrants（已落定的端点不再发
+        # 请求）；本轮新领分数计入签到文案。请求失败不落台账，下次签到流程
+        # 顺带再试（magpie 每次签到 probe 一次）。
+        onboarding_pts, onboarding_error = 0, ""
+        try:
+            onboarding_pts = self.probe_onboarding_grants()
+        except PlatformError as e:
+            onboarding_error = str(e)
+            if "登录态" in onboarding_error:
+                result.update(ok=False, status=onboarding_error)
+                return result
+        granted += onboarding_pts
+
         if granted > 0:
             status = f"今日积分 +{granted}"
+            if onboarding_pts > 0:
+                status += f"（含首登奖励 +{onboarding_pts}）"
         elif bills_error:
             status = "未能核对今日入账"
         else:
             status = "今日未见积分入账（可能已领取）"
-        extra = [x for x in (grant_error, bills_error) if x]
+        extra = [x for x in (grant_error, bills_error, onboarding_error) if x]
         if extra:
             status += "；" + "；".join(extra)
         result["ok"] = granted > 0
@@ -253,6 +351,52 @@ class RaccoonClient(BaseClient):
         except PlatformError:
             result["credits"] = ""
         return result
+
+    # --- 首次登录奖励（桌面/手机两条 grant）---------------------------------
+    def probe_onboarding_grants(self) -> int:
+        """两条首登奖励各探测一次（幂等），返回**本轮**新入账积分。
+
+        上游契约（Agent2API providers/raccoon/onboarding.rs，2026-10 实测；
+        magpie claimDesktopOnboardingGrant 桌面端同款）：两端认同一把 Bearer
+        token，``granted=true`` 本轮发放（数额以 ``popup.points`` 为准，取不到
+        按名义 3000）、``granted=false`` 此前已发放——**两种都算奖励已落定**，
+        落台账 ``onboardingGrants`` 后不再对已结算端点发请求（官方客户端对已
+        发放账号幂等返回，但探测本身也省掉）。请求失败不落台账，下次签到流程
+        顺带再试。登录失效（401 / code 200001、200003）直接抛出。
+        """
+        ledger = self.cred.get("onboardingGrants")
+        if not isinstance(ledger, dict):
+            ledger = {}
+        earned = 0
+        settled: dict = {}
+        for key, path, headers in ONBOARDING_GRANTS:
+            if ledger.get(key):
+                continue                   # 已落定：不发请求，也不重复加分
+            try:
+                resp = self._request("POST", f"{main_site_url()}{path}", headers,
+                                     body={}, timeout=20)
+            except PlatformError:
+                continue                   # 网络/网关失败：不落台账，下次再试
+            status = resp.get("_status")
+            code = resp.get("code")
+            if status == 401 or str(code) in RACCOON_SESSION_CODES:
+                raise PlatformError("登录态已失效，请重新授权")
+            if status and status != 200:
+                continue
+            if code not in (None, 0, "0"):
+                continue
+            data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+            # granted=true/false 都表示奖励已落定（false = 此前已发放，本轮
+            # 不加分）；落台账是「已领取」标记的写入点（Agent2API 同款）
+            settled[key] = int(time.time())
+            if data.get("granted") is True:
+                popup = data.get("popup") if isinstance(data.get("popup"), dict) else {}
+                pts = _to_int(popup.get("points"))
+                earned += pts if pts and pts > 0 else ONBOARDING_NOMINAL_POINTS
+        if settled:
+            self.cred["onboardingGrants"] = {**ledger, **settled}
+            self._persist()                # 经 to_cred 落库（备份导出同字段）
+        return earned
 
     # --- 模型清单 ----------------------------------------------------------
     def fetch_models(self) -> list[dict]:
@@ -303,6 +447,10 @@ class RaccoonClient(BaseClient):
         }
         if self.cred.get("name"):
             out["name"] = self.cred["name"]
+        # 首登奖励台账（key → 落定时刻）：有才算——凭证 JSON 里多一个可选
+        # 字段对导入/导出兼容（backup_service 全量透传 credentials JSON）
+        if self.cred.get("onboardingGrants"):
+            out["onboardingGrants"] = self.cred["onboardingGrants"]
         for key in ("office_identity", "office_org_name", "office_org_role", "email"):
             if self.cred.get(key):
                 out[key] = self.cred[key]

@@ -239,6 +239,8 @@ class LoomyClient(BaseClient):
         entries = payload.get("data")
         if not isinstance(entries, list):
             raise PlatformError("模型接口响应格式异常")
+        # 先回填图片能力表（vision 位判据的数据源，见 constants.prefers_tag_format）
+        C.remember_catalog_supports_images(entries)
         found: list[dict] = []
         seen: set[str] = set()
         for entry in entries:

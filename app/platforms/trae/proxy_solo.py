@@ -16,6 +16,7 @@
 参考：trae2api internal/upstream/{payload.go,solosse.go,headers.go}
 """
 import json
+import re
 import time
 import uuid
 
@@ -28,16 +29,28 @@ from ...services.proxy import http
 AGENT_BASE = "https://trae-api-cn.mchost.guru"
 CHAT_URL = f"{AGENT_BASE}/api/agent/v3/llm_utils_chat"
 MODELS_URL = f"{AGENT_BASE}/api/ide/v1/get_detail_param"
+# 五 function 模型面（上游 SITES["trae-cn"].functions，magpie trae index.mjs
+# L77）：SOLO 列表不再是唯一来源——chat_v3/solo_agent 等各有独占模型
+# （deepseek-v4.1-flash 就先上在 TRAE agent，plugins#681）。
+FUNCTIONS = ["chat_v3", "solo_work_lite", "solo_agent", "solo_agent_lite",
+             "solo_coder"]
+BATCH_MODELS_URL = f"{AGENT_BASE}/api/ide/v1/batch_get_detail_param"
 
 APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 # 版本门控：Trae 只把新模型提供给足够新的客户端（magpie 实证 4 月版 IDE 拿不到
 # deepseek-v4.1-flash）。0.1.69/20260917 = TRAE SOLO CN 当前版。
 IDE_VERSION = "0.1.69"
 IDE_VERSION_CODE = "20260917"
+# forward 缺省 FUNCTION 保留 solo_work_lite（向后兼容；对话按模型条目记录的
+# listed_by function 问，见 _chat_functions）
 FUNCTION = "solo_work_lite"
 DEVICE_BRAND = "Apple"
 OS_VERSION = "macOS 15.7.4"
 UA = f"Trae/{IDE_VERSION}"
+
+# 模型/职能不匹配的故障码（上游 wrongFunction，index.mjs L2859-2860）：
+# 这个 function 不认识该模型/没这个能力，换一个 function 重问。
+_WRONG_FUNCTION_CODES = {"4001", "4023", "1005"}
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +83,26 @@ def _normalize_tool_choice(obj: dict) -> None:
         obj.pop("tool_choice", None)
 
 
-def _normalize_tools(obj: dict) -> None:
+def _message_text(content) -> str:
+    """消息 content 的纯文本（str 直取；块数组取 text 块拼接）。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for b in content:
+            if isinstance(b, dict) and isinstance(b.get("text"), str):
+                parts.append(b["text"])
+        return "".join(parts)
+    return ""
+
+
+def _normalize_tools(obj: dict, moonshot: bool = False) -> None:
+    """tools 归一化：parameters 打包为上游要的 JSON 字符串。
+
+    ``moonshot``：Kimi/Moonshot 模型时先在 schema 上补类型/解引用（副本语义
+    由 prepare_body 的整体深拷贝保证），否则 4027 "type is not defined" 会
+    拒掉整个请求（见 moonshot_schema 注释）。
+    """
     tools = obj.get("tools")
     if not isinstance(tools, list) or not tools:
         return
@@ -84,12 +116,244 @@ def _normalize_tools(obj: dict) -> None:
         params = fn.get("parameters")
         # 上游 FunctionDefinition.tools[].function.parameters 是 string 类型
         if isinstance(params, dict):
+            if moonshot:
+                moonshot_schema(params)
             fn["parameters"] = json.dumps(params, ensure_ascii=False)
         out.append(item)
     if out:
         obj["tools"] = out
     else:
         obj.pop("tools", None)
+
+
+# ---------------------------------------------------------------------------
+# Moonshot（Kimi）工具 schema 重写（上游 moonshotSchema，magpie trae
+# index.mjs L1247-1373 的逐条移植）。
+#
+# Kimi 按 自家 "moonshot flavored json schema" 校验 tools，违规**拒整个请求**
+# （Trae 回 code 4027 "tool call failed: Invalid request: tools.function.
+# parameters is not a valid moonshot flavored json schema, details: <At path
+# '…': type is not defined>"）。它容不下的、而 JSON Schema 允许且客户端会发
+# 的形态：enum/const 无 type（Claude Code 的工具常这样）、$ref 与 type 并存、
+# type 与 anyOf 并存。Trae 原样透传 tools，所以这里替它重写——仅对
+# /kimi|moonshot/i 模型、在请求体副本上改；Kimi 本来就能吃的 schema 一字不动。
+# ---------------------------------------------------------------------------
+_MS_MAP_KEYS = ("properties", "$defs", "definitions", "dependentSchemas",
+                "patternProperties")
+_MS_SUB_KEYS = ("items", "additionalProperties", "contains", "propertyNames",
+                "not", "if", "then", "else", "allOf", "anyOf", "oneOf",
+                "prefixItems", "unevaluatedProperties", "unevaluatedItems",
+                "contentSchema")
+_MS_ALL_TYPES = ("string", "number", "integer", "boolean", "object",
+                 "array", "null")
+
+
+def is_moonshot_model(name) -> bool:
+    """上游 moonshotModel：仅 /kimi|moonshot/i 模型走 schema 重写。"""
+    return bool(re.search(r"kimi|moonshot", str(name or ""), re.I))
+
+
+def _ms_each_schema(node, fn) -> None:
+    if isinstance(node, list):
+        for v in node:
+            _ms_each_schema(v, fn)
+        return
+    if not isinstance(node, dict):
+        return
+    fn(node)
+    for k in _MS_MAP_KEYS:
+        sub = node.get(k)
+        if isinstance(sub, dict):
+            for v in sub.values():
+                _ms_each_schema(v, fn)
+    for k in _MS_SUB_KEYS:
+        if k in node:
+            _ms_each_schema(node.get(k), fn)
+
+
+def _ms_ref_target(root, ref):
+    """JSON Pointer 解引用（#/…，~1/~0 转义还原 + 百分号解码）。"""
+    if not isinstance(ref, str) or (ref != "#" and not ref.startswith("#/")):
+        return None
+    cur = root
+    for raw in ref.split("/")[1:]:
+        tok = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict):
+            if tok not in cur:
+                return None
+            cur = cur[tok]
+        elif isinstance(cur, list):
+            try:
+                cur = cur[int(tok)]
+            except (ValueError, IndexError):
+                return None
+        else:
+            return None
+    return cur
+
+
+def _ms_has_ref_inside(s) -> bool:
+    return '"$ref"' in json.dumps(s, ensure_ascii=False)
+
+
+def _ms_value_type(v) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, str):
+        return "string"
+    if isinstance(v, int):
+        return "integer"
+    if isinstance(v, float):
+        return "number"
+    if isinstance(v, list):
+        return "array"
+    return "object"
+
+
+def _ms_enum_type(vals):
+    """enum/const 值集能唯一说出的 type（含 null 时给 [t, "null"]）；说不出给 None。"""
+    t, has_null = None, False
+    for v in vals:
+        vt = _ms_value_type(v)
+        if vt == "null":
+            has_null = True
+            continue
+        if vt in ("array", "object"):
+            return None
+        if t is None or t == vt:
+            t = vt
+        elif (t == "integer" and vt == "number") or (t == "number" and vt == "integer"):
+            t = "number"
+        else:
+            return None
+    if t is None:
+        return None
+    return [t, "null"] if has_null else t
+
+
+def _ms_schema_types(root, s, depth=0):
+    """schema 能说出的 type 集合；说不出给 None（上游 msSchemaTypes）。"""
+    if depth > 16 or not isinstance(s, dict):
+        return None
+    if "type" in s:
+        t = s["type"]
+        return {str(x) for x in (t if isinstance(t, list) else [t])}
+    if "$ref" in s:
+        t = _ms_ref_target(root, s["$ref"])
+        return None if t is None else _ms_schema_types(root, t, depth + 1)
+    if isinstance(s.get("enum"), list) or "const" in s:
+        vals = [s["const"]] if "const" in s else s["enum"]
+        return {_ms_value_type(v) for v in vals}
+    for k in ("oneOf", "anyOf", "allOf"):
+        if not isinstance(s.get(k), list):
+            continue
+        ts = set()
+        for b in s[k]:
+            bt = _ms_schema_types(root, b, depth + 1)
+            if bt is None:
+                if k != "allOf":
+                    return None
+                continue
+            ts |= bt
+        if ts:
+            return ts
+    def has(*ks):
+        return any(k in s for k in ks)
+    if has("properties", "required", "additionalProperties", "patternProperties",
+           "minProperties", "maxProperties", "propertyNames",
+           "dependentRequired", "dependentSchemas", "unevaluatedProperties"):
+        return {"object"}
+    if has("items", "prefixItems", "minItems", "maxItems", "uniqueItems",
+           "contains", "unevaluatedItems"):
+        return {"array"}
+    if has("minLength", "maxLength", "pattern", "format", "contentEncoding",
+           "contentMediaType"):
+        return {"string"}
+    if has("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+           "multipleOf"):
+        return {"number"}
+    return None
+
+
+def _ms_type_for(root, s):
+    """上游 msTypeFor：该 schema 应写的 type（单值或列表；说不出给全类型）。"""
+    if isinstance(s.get("enum"), list):
+        return _ms_enum_type(s["enum"])
+    if "const" in s:
+        return _ms_enum_type([s["const"]])
+    ts = _ms_schema_types(root, s)
+    if not ts:
+        return list(_MS_ALL_TYPES)
+    if "integer" in ts and "number" in ts:
+        ts.discard("integer")
+    names = [t for t in _MS_ALL_TYPES if t in ts]
+    return names[0] if len(names) == 1 else names
+
+
+def _ms_with_type(s: dict, typ) -> None:
+    """同对象把 type 写在最前（客户端工具本来的键序习惯）。"""
+    rest = {k: v for k, v in s.items() if k != "type"}
+    s.clear()
+    s["type"] = typ
+    s.update(rest)
+
+
+def moonshot_schema(root) -> bool:
+    """对 schema（dict，就地修改）做 Kimi 兼容重写，返回是否改动。
+
+    三遍扫描（与上游一致）：
+    1. $ref 与 type 并存：目标无内层 $ref 时内联合并（原键覆盖目标），否则删
+       type；type 与 anyOf 并存：删 type。
+    2. enum/const 无 type：按值集补 type。
+    3. $ref 目标无 type/anyOf/$ref 且非空：按其关键字补 type。
+    """
+    changed = False
+
+    def pass1(s):
+        nonlocal changed
+        if "$ref" in s and "type" in s:
+            t = _ms_ref_target(root, s["$ref"])
+            if isinstance(t, dict) and not _ms_has_ref_inside(t):
+                own = {k: v for k, v in s.items() if k != "$ref"}
+                s.clear()
+                s.update(json.loads(json.dumps(t, ensure_ascii=False)))
+                s.update(own)
+            else:
+                del s["type"]
+            changed = True
+        if isinstance(s.get("anyOf"), list) and "type" in s:
+            del s["type"]
+            changed = True
+
+    def pass2(s):
+        nonlocal changed
+        if "type" in s or not (isinstance(s.get("enum"), list) or "const" in s):
+            return
+        vals = s["enum"] if isinstance(s.get("enum"), list) else [s["const"]]
+        t = _ms_enum_type(vals)
+        if t is not None:
+            _ms_with_type(s, t)
+            changed = True
+
+    def pass3(s):
+        nonlocal changed
+        if not isinstance(s.get("$ref"), str):
+            return
+        t = _ms_ref_target(root, s["$ref"])
+        if (not isinstance(t, dict) or "type" in t or "anyOf" in t
+                or "$ref" in t or not t.keys()):
+            return
+        typ = _ms_type_for(root, t)
+        if typ is not None:
+            _ms_with_type(t, typ)
+            changed = True
+
+    _ms_each_schema(root, pass1)
+    _ms_each_schema(root, pass2)
+    _ms_each_schema(root, pass3)
+    return changed
 
 
 def _estimate_prompt_tokens(obj: dict) -> int:
@@ -214,6 +478,12 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
     obj["stream"] = True
     obj["function"] = FUNCTION
 
+    model = str(obj.get("model") or "").strip()
+    if not model:
+        model = "glm-5.2"
+    obj["config_name"] = model
+    obj["model"] = model
+
     messages = obj.get("messages")
     if isinstance(messages, list):
         for m in messages:
@@ -243,12 +513,11 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
                 continue
             if isinstance(content, str):
                 m["content"] = [{"type": "text", "text": content}]
-
-    model = str(obj.get("model") or "").strip()
-    if not model:
-        model = "glm-5.2"
-    obj["config_name"] = model
-    obj["model"] = model
+            # tool result 无文本必须给占位（上游 traeMessages，index.mjs
+            # L1184-1186）：Trae 拒绝空文本的 tool 轮（4027 读成 calls 未被
+            # 回答），什么都没打印的工具回 "(no output)"。
+            if m.get("role") == "tool" and not _message_text(m.get("content")).strip():
+                m["content"] = [{"type": "text", "text": "(no output)"}]
 
     # reasoning_effort 档位映射：Trae 只认 light/high/extra_high，收到模型没有
     # 的档位名会拒绝（magpie 实证）。OpenAI 常见档位归一：low→light、
@@ -265,7 +534,9 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
             obj.pop("reasoning_effort", None)
 
     _normalize_tool_choice(obj)
-    _normalize_tools(obj)
+    # Kimi/Moonshot 模型：工具 schema 先按其 "moonshot flavored json schema"
+    # 规则重写（副本已由上方整体深拷贝保证），再打包为字符串
+    _normalize_tools(obj, moonshot=is_moonshot_model(model))
 
     # MAX（长上下文）模式参数：**默认一律附加**，与思考强度 / reasoning_effort
     # 等推理参数无关。唯一的关闭途径是客户端显式 `is_max_mode=0`。
@@ -340,6 +611,19 @@ MODELS_BODY = {
     "agent_type": None,
 }
 
+# 五 function 一发的批量请求（上游 batchLists，magpie trae index.mjs
+# L3434-3441）：TRAE SOLO CN 的 ai-agent 就是这么问的
+BATCH_MODELS_BODY = {
+    "functions": FUNCTIONS,
+    "agent_type": "",
+    "current_config_info": {"config_name": "", "is_custom_model": False},
+    "mode_type": 0,
+    "access_type": 0,
+    "ab_force_vids": "",
+    "ab_autotest_advanced_mode": 0,
+    "show_custom_model": True,
+}
+
 
 async def fetch_models(account: dict, access_token: str) -> list[dict]:
     """拉取账号真实可用模型表（get_detail_param）——异步版本。
@@ -397,27 +681,54 @@ def context_window(model: dict) -> int:
 
 
 def fetch_models_sync(account: dict, access_token: str) -> list[dict]:
-    """拉取账号真实可用模型表（get_detail_param）——同步版本。
+    """拉取账号真实可用模型表——**五 function 并集**（同步，供 catalog 用）。
 
-    与 ``fetch_models`` 共用请求头与解析逻辑，但走 ``http.get_sync_client()``
-    （模块级同步客户端，无事件循环归属），供 catalog 等同步上下文直接调用。
+    对齐上游 liveModels（magpie trae index.mjs L3471-3500）：先按 TRAE SOLO CN
+    的 ai-agent 发一发 ``batch_get_detail_param`` 拿全部 function 的清单；
+    拿不到（404/无 groups/解析失败）再逐 function ``get_detail_param``——
+    一个 function 失败不影响其余，全失败才抛错。SOLO 列表不是唯一来源：
+    deepseek-v4.1-flash 就先上在 chat_v3/solo_agent 的清单里（plugins#681）。
+
+    模型由哪个 function 列出记在条目 ``listed_by``（对话按它问，
+    wrongFunction 时换 function 重问一次，见 ``_chat_functions``）。
+    走 ``http.get_sync_client()``（模块级同步客户端，无事件循环归属）。
     """
     uid = str(account.get("uid") or "")
     headers = build_headers(access_token, uid, account.get("_cred"), stream=False)
     client = http.get_sync_client()
-    try:
-        resp = client.post(MODELS_URL, json=MODELS_BODY, headers=headers,
-                           timeout=http.SHORT_TIMEOUT)
-    except httpx.HTTPError as e:
-        raise UpstreamError(502, f"网络请求失败: {e}") from e
-    if resp.status_code >= 400:
-        raise UpstreamError(resp.status_code, resp.text)
 
+    # 一发批量（上游 batchLists）
     try:
-        data = resp.json()
-    except ValueError as e:
-        raise UpstreamError(200, f"models parse: {e}") from e
-    return _parse_models(data)
+        resp = client.post(BATCH_MODELS_URL, json=BATCH_MODELS_BODY, headers=headers,
+                           timeout=http.SHORT_TIMEOUT)
+        if resp.status_code < 400:
+            groups = _batch_groups(resp.json())
+            if groups:
+                return _merge_function_models(groups)
+    except (httpx.HTTPError, ValueError, UpstreamError):
+        pass  # 批量不给力不致命：逐 function 再来
+
+    # 逐 function（上游 listOf）：一个失败留下其余的，全失败才抛
+    groups: dict = {}
+    first_err = None
+    for fn in FUNCTIONS:
+        try:
+            resp = client.post(MODELS_URL, json={**MODELS_BODY, "function": fn},
+                               headers=headers, timeout=http.SHORT_TIMEOUT)
+            if resp.status_code >= 400:
+                raise UpstreamError(resp.status_code, resp.text)
+            try:
+                data = resp.json()
+            except ValueError as e:
+                raise UpstreamError(200, f"models parse: {e}") from e
+            groups.update(_single_group(data, fn))
+        except (httpx.HTTPError, UpstreamError) as e:
+            if isinstance(e, httpx.HTTPError):
+                e = UpstreamError(502, f"网络请求失败: {e}")
+            first_err = first_err or e
+    if not groups:
+        raise first_err or UpstreamError(502, "models: no function answered")
+    return _merge_function_models(groups)
 
 
 def _parse_consumption_rate(raw) -> float | None:
@@ -446,12 +757,173 @@ def _parse_consumption_rate(raw) -> float | None:
     return None
 
 
-def _parse_models(data) -> list[dict]:
-    """解析 get_detail_param 响应 → [{"id","name",...}, ...]。异常抛 UpstreamError。
+def _single_group(data, fn: str) -> dict:
+    """单 function get_detail_param 响应 → {fn: [config,…]}。异常抛 UpstreamError。"""
+    if not isinstance(data, dict):
+        raise UpstreamError(200, "models: unexpected payload")
+    raw = data.get("config_info_list")
+    if raw is None and isinstance(data.get("data"), dict):
+        raw = data["data"].get("config_info_list")
+    if not isinstance(raw, list):
+        raise UpstreamError(200, "models: unexpected payload")
+    return {fn: [c for c in raw
+                 if isinstance(c, dict) and str(c.get("config_name") or "").strip()]}
 
-    除 ``id`` / ``name`` 外，保留上游下发的窗口与模式能力字段，供
-    ``catalog._context_length_for`` 向下游客户端如实上报上下文窗口
-    （这些字段此前被丢弃，导致 Trae 窗口只能用硬编码兜底值）：
+
+def _batch_groups(data) -> dict | None:
+    """batch_get_detail_param 响应 → {function: [config,…]}；无 groups 给 None。
+
+    上游 batchLists（index.mjs L3442-3453）：取 ``function_configs``（或
+    ``data.function_configs``）里每个 function 的 ``config_info_list``，
+    只收我们关心的五 function。
+    """
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("function_configs")
+    if raw is None and isinstance(data.get("data"), dict):
+        raw = data["data"].get("function_configs")
+    if not isinstance(raw, list):
+        return None
+    groups: dict = {}
+    for g in raw:
+        if not isinstance(g, dict):
+            continue
+        fn = str(g.get("function") or "")
+        if fn not in FUNCTIONS or not isinstance(g.get("config_info_list"), list):
+            continue
+        groups.setdefault(fn, []).extend(
+            c for c in g["config_info_list"]
+            if isinstance(c, dict) and str(c.get("config_name") or "").strip())
+    return groups or None
+
+
+def _is_chat_model(cfg: dict) -> bool:
+    """上游 chatModel（index.mj2 L2868-2883）：清单条目是否是可对话模型。
+
+    剔除 IDE 自带辅助配置（summary / fast_apply / 标题生成等
+    ``usage != "chat_completion"``）、被关掉的 ``config_switch === false``、
+    自定义模型槽位（``custom_model_*`` 前缀 / ``is_custom_model``，需要先在
+    IDE 绑 provider 才能用）与 Auto 路由等对用户不可见的条目
+    （``is_invisible_to_user``，CN 站 hidesInvisible）。
+    """
+    cid = str(cfg.get("config_name") or "")
+    if not cid or re.match(r"^custom_model", cid):
+        return False
+    usage = cfg.get("usage")
+    if usage and usage != "chat_completion":
+        return False
+    if cfg.get("config_switch") is False:
+        return False
+    if cfg.get("is_custom_model") is True:
+        return False
+    dc = cfg.get("display_config")
+    if isinstance(dc, dict) and dc.get("is_custom_model") is True:
+        return False
+    if cfg.get("is_invisible_to_user") is True:
+        return False
+    return True
+
+
+def _config_name_of(cfg: dict) -> str:
+    return str(cfg.get("config_name") or "").strip()
+
+
+def _display_name_of(cfg: dict) -> str:
+    dc = cfg.get("display_config")
+    dc = dc if isinstance(dc, dict) else {}
+    return str(dc.get("display_name") or cfg.get("display_name")
+               or cfg.get("display_model_name") or cfg.get("config_name") or "")
+
+
+def _dev_model(cfg: dict) -> dict | None:
+    """上游 devModel：条目 model_detail_list 里 ``__dev`` 结尾的那个真实模型。"""
+    details = cfg.get("model_detail_list")
+    if isinstance(details, list):
+        for d in details:
+            if isinstance(d, dict) and str(d.get("model_name") or "").endswith("__dev"):
+                return d
+    return None
+
+
+def _has_levels(cfg: dict) -> bool:
+    """条目是否带 reasoning_effort_config（思考档位，worth 的同票打破项）。"""
+    rec = cfg.get("reasoning_effort_config")
+    return isinstance(rec, dict) and isinstance(rec.get("options"), list) \
+        and bool(rec["options"])
+
+
+def _merge_function_models(groups: dict) -> list[dict]:
+    """多 function 清单 → 并集模型条目（chatModel 过滤 + 跨 function 消解）。
+
+    对齐上游 liveModels 的收尾（magpie trae index.mjs L3489-3554）：同一个
+    模型多个 function 都列时，挑「最像 Trae 自己会问的那个」——命名
+    ``__dev`` 真实模型的条目 > 未错名的条目 > 展示名与多数派一致的条目
+    （chat_v3 曾把 deepseek-v4.1-flash 叫成别人的名字，plugins#681；
+    Trae 用量页按服务它的那份清单记账）*2，带思考档位的再 +1 打平票。
+    条目记录 ``listed_by``＝它入选时的 function。
+    """
+    per_fn: dict[str, list] = {}
+    name_votes: dict[str, dict] = {}
+    for fn, cfgs in (groups or {}).items():
+        kept = []
+        for cfg in cfgs or []:
+            if not isinstance(cfg, dict) or not _config_name_of(cfg):
+                continue
+            if not _is_chat_model(cfg):
+                continue
+            kept.append(cfg)
+            votes = name_votes.setdefault(_config_name_of(cfg), {})
+            votes[_display_name_of(cfg)] = votes.get(_display_name_of(cfg), 0) + 1
+        per_fn[fn] = kept
+
+    # 展示名多数派（唯一多数才算共识；平票给 ""）
+    agreed = {}
+    for cid, votes in name_votes.items():
+        top = max(votes.values())
+        winners = [n for n, c in votes.items() if c == top]
+        agreed[cid] = winners[0] if len(winners) == 1 else ""
+
+    def misnamed(fn: str, cfg: dict) -> bool:
+        votes = name_votes.get(_config_name_of(cfg)) or {}
+        if len(votes) <= 1:
+            return False
+        name = _display_name_of(cfg)
+        return any(_config_name_of(o) != _config_name_of(cfg)
+                   and _display_name_of(o) == name for o in per_fn.get(fn) or [])
+
+    def worth(fn: str, cfg: dict) -> int:
+        w = ((2 if _dev_model(cfg) else 0)
+             + (0 if misnamed(fn, cfg) else 1)
+             + (1 if _display_name_of(cfg) == agreed.get(_config_name_of(cfg)) else 0))
+        return w * 2 + (1 if _has_levels(cfg) else 0)
+
+    best: dict[str, tuple] = {}
+    for fn in FUNCTIONS:
+        for cfg in per_fn.get(fn) or []:
+            cid = _config_name_of(cfg)
+            w = worth(fn, cfg)
+            if cid not in best or w > best[cid][0]:
+                best[cid] = (w, fn, cfg)
+    if not best:
+        raise UpstreamError(200, "models api returned empty list")
+
+    out = []
+    for fn in FUNCTIONS:  # 按 function 顺序输出，结果稳定
+        for cfg in per_fn.get(fn) or []:
+            cid = _config_name_of(cfg)
+            _, bfn, bcfg = best[cid]
+            if bfn != fn:
+                continue
+            entry = _entry_from_config(bcfg)
+            entry["listed_by"] = bfn
+            out.append(entry)
+    return out
+
+
+def _entry_from_config(cfg: dict) -> dict:
+    """单条 config → 模型条目。除 ``id`` / ``name`` 外，保留上游下发的窗口与
+    模式能力字段，供 ``catalog._context_length_for`` 向下游客户端如实上报
+    上下文窗口（这些字段此前被丢弃，导致 Trae 窗口只能用硬编码兜底值）：
 
     - ``context_window_tokens``：``{"dev": N}`` / ``{"dev": N, "max": M}``
       按模式分键的上下文窗口；有 ``max`` 键说明该模型支持 MAX（长上下文）模式。
@@ -464,49 +936,44 @@ def _parse_models(data) -> list[dict]:
       是**嵌套 JSON 字符串**，需二次解析；倍率块缺失（``custom_model_*`` 自建
       模型、若干 subagent）时不写该键，由调用方按「无倍率数据」处理。
     """
-    if not isinstance(data, dict):
-        raise UpstreamError(200, "models: unexpected payload")
+    cid = _config_name_of(cfg)
+    display = cfg.get("display_config")
+    name = ""
+    if isinstance(display, dict):
+        name = str(display.get("display_name") or "").strip()
 
-    out, seen = [], set()
-    for cfg in data.get("config_info_list") or []:
-        if not isinstance(cfg, dict):
-            continue
-        cid = str(cfg.get("config_name") or "").strip()
-        if not cid or cid in seen:
-            continue
-        seen.add(cid)
-        display = cfg.get("display_config")
-        name = ""
-        if isinstance(display, dict):
-            name = str(display.get("display_name") or "").strip()
+    entry = {"id": cid, "name": name}
 
-        entry = {"id": cid, "name": name}
+    cw = cfg.get("context_window_tokens")
+    if isinstance(cw, dict):
+        entry["context_window_tokens"] = cw
+    if isinstance(display, dict) and display.get("max_mode") is not None:
+        entry["max_mode"] = bool(display.get("max_mode"))
 
-        cw = cfg.get("context_window_tokens")
-        if isinstance(cw, dict):
-            entry["context_window_tokens"] = cw
-        if isinstance(display, dict) and display.get("max_mode") is not None:
-            entry["max_mode"] = bool(display.get("max_mode"))
+    rate = _parse_consumption_rate(cfg.get("display_contact_config"))
+    if rate is not None:
+        entry["rate"] = rate
 
-        rate = _parse_consumption_rate(cfg.get("display_contact_config"))
-        if rate is not None:
-            entry["rate"] = rate
+    details = cfg.get("model_detail_list")
+    if isinstance(details, list) and details:
+        first = details[0]
+        if isinstance(first, dict):
+            pmt = first.get("prompt_max_tokens")
+            if isinstance(pmt, (int, float)) and pmt > 0:
+                entry["prompt_max_tokens"] = int(pmt)
+            mt = first.get("max_tokens")
+            if isinstance(mt, (int, float)) and mt > 0:
+                entry["max_tokens"] = int(mt)
 
-        details = cfg.get("model_detail_list")
-        if isinstance(details, list) and details:
-            first = details[0]
-            if isinstance(first, dict):
-                pmt = first.get("prompt_max_tokens")
-                if isinstance(pmt, (int, float)) and pmt > 0:
-                    entry["prompt_max_tokens"] = int(pmt)
-                mt = first.get("max_tokens")
-                if isinstance(mt, (int, float)) and mt > 0:
-                    entry["max_tokens"] = int(mt)
+    return entry
 
-        out.append(entry)
-    if not out:
-        raise UpstreamError(200, "models api returned empty list")
-    return out
+
+def _parse_models(data) -> list[dict]:
+    """解析单 function get_detail_param 响应 → 条目列表。异常抛 UpstreamError。
+
+    单 function 情形就是并集管线的一个 group（chatModel 过滤等同样生效）。
+    """
+    return _merge_function_models(_single_group(data, FUNCTION))
 
 
 # ---------------------------------------------------------------------------
@@ -541,18 +1008,75 @@ def _solose_tool_calls(raw) -> list | None:
     return out or None
 
 
+def _chat_functions(model_meta: dict | None, default_fn: str = "") -> list[str]:
+    """对话要问的 function 序列（主选 + 一个备选）。
+
+    上游（magpie trae index.mjs L3720/L3771）：模型由哪个 function 列出就从
+    哪个问（listed_by），不认识该模型的 function 会回 4001/4023/1005
+    （wrongFunction），此时换下一个 function 重问。这里按「重问一次」收敛：
+    主选 = 模型条目记录的 listed_by（缺省 solo_work_lite），备选 = FUNCTIONS
+    里下一个不同的。
+    """
+    primary = ""
+    if isinstance(model_meta, dict):
+        primary = str(model_meta.get("listed_by") or "").strip()
+    primary = primary or str(default_fn or "").strip() or FUNCTION
+    if primary not in FUNCTIONS:
+        primary = FUNCTION
+    fallback = next((fn for fn in FUNCTIONS if fn != primary), "")
+    return [primary] + ([fallback] if fallback else [])
+
+
+def _wrong_function_error(body: str) -> bool:
+    """上游 wrongFunction（index.mjs L2859-2860）：该 function 不接这个模型。"""
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    if isinstance(data, dict):
+        if str(data.get("code")) in _WRONG_FUNCTION_CODES:
+            return True
+        err = data.get("error")
+        if isinstance(err, dict) and str(err.get("code")) in _WRONG_FUNCTION_CODES:
+            return True
+    return False
+
+
 async def stream_chat(account: dict, body: dict, access_token: str,
                       model_meta: dict | None = None):
     """向上游发起流式请求，yield OpenAI SSE 文本（含结尾 [DONE]）。
 
-    ``model_meta`` 为模型目录缓存里的元信息（可选，用于 MAX 模式参数）。
+    ``model_meta`` 为模型目录缓存里的元信息（可选，用于 MAX 模式参数与
+    listed_by function）。
 
     流内 ``event: error``（额度 4008 / 权益 1005 / 限流 4011 等）的处理：
     - 未输出任何内容前：抛 ``UpstreamError``，由 service 换号重试 + 冷却记日志；
     - 已输出内容后：HTTP 200 已发给下游无法改状态，注入错误事件 + [DONE] 收尾，
       并顺带把账号标记为对应错误（能冷却就冷却，避免继续被选中）。
+    - 错误是 wrongFunction（4001/4023/1005，function 不接该模型）且还没输出
+      内容：换下一个 function 重问一次（对话按模型条目记录的 function 问）。
     """
     payload = prepare_body(body, model_meta)
+    fns = _chat_functions(model_meta, payload.get("function"))
+    for attempt, fn in enumerate(fns):
+        payload["function"] = fn
+        gen = _stream_once(account, payload, access_token)
+        try:
+            first = await gen.__anext__()
+        except StopAsyncIteration:  # pragma: no cover - 上游空流兜底
+            return
+        except UpstreamError as e:
+            if attempt + 1 < len(fns) and _wrong_function_error(e.body):
+                continue
+            raise
+        yield first
+        async for chunk in gen:
+            yield chunk
+        return
+
+
+async def _stream_once(account: dict, payload: dict, access_token: str):
+    """单次流式请求（function 已定）：SSE → OpenAI chunk。"""
     uid = str(account.get("uid") or "")
     headers = build_headers(access_token, uid, account.get("_cred"))
 
@@ -647,8 +1171,27 @@ def _usage_chunk(cid: str, model: str, usage: dict) -> str:
 
 async def collect_chat(account: dict, body: dict, access_token: str,
                        model_meta: dict | None = None) -> dict:
-    """非流式：聚合 SOLO SSE 为单个 chat.completion（``model_meta`` 同流式）。"""
+    """非流式：聚合 SOLO SSE 为单个 chat.completion（``model_meta`` 同流式）。
+
+    wrongFunction（4001/4023/1005）时换下一个 function 重问一次（与流式一致）。
+    """
     payload = prepare_body(body, model_meta)
+    fns = _chat_functions(model_meta, payload.get("function"))
+    last_err = None
+    for attempt, fn in enumerate(fns):
+        payload["function"] = fn
+        try:
+            return await _collect_once(account, payload, access_token)
+        except UpstreamError as e:
+            last_err = e
+            if attempt + 1 < len(fns) and _wrong_function_error(e.body):
+                continue
+            raise
+    raise last_err  # pragma: no cover - fns 恒非空
+
+
+async def _collect_once(account: dict, payload: dict, access_token: str) -> dict:
+    """单次非流式请求（function 已定）：聚合 SOLO SSE。"""
     uid = str(account.get("uid") or "")
     headers = build_headers(access_token, uid, account.get("_cred"))
     model = payload.get("config_name") or ""

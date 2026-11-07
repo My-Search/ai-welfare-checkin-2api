@@ -18,7 +18,6 @@ import hashlib
 import io
 import json
 import os
-import platform
 import secrets
 import time
 import uuid
@@ -30,18 +29,19 @@ from ..base import BaseClient, PlatformError, http_request
 from ...clients.credit_parse import upstream_hint
 from ..workbuddy.client import (build_credit_resource_body, normalize_model_list,
                         parse_credits_text)
+from ..workbuddy.identity import APP_NAME_INTL, chat_identity_headers
 
 BASE = "https://www.workbuddy.ai"
 AUTH_BASE = BASE
 BILLING_BASE = BASE
 WEB_ORIGIN = BASE
 
-# 身份与 UA：计费/刷新走「桌面版」身分，对话走「CLI」身分，与官方客户端一致。
-BILLING_UA = "WorkBuddy/5.5.2"
-# CLI 身分版本：取官方 npm 包 @tencent-ai/codebuddy-code 解包核对值
-# （参考实现 wb_identity.DEFAULT_IDE_VERSION = 2.168.2）。
-CHAT_IDE_VERSION = "2.168.2"
-CHAT_UA = f"CLI/{CHAT_IDE_VERSION} CodeBuddy/{CHAT_IDE_VERSION}"
+# 身份与 UA：计费/刷新走「桌面版」身分，对话走「桌面 CLI」身分，与官方客户端
+# 一致。对话身份头由 workbuddy.identity.chat_identity_headers 统一给出（W1，
+# 对齐 magpie 0.2.24 的 5.9.3 桌面形态：两 build 同版本，仅 product.json 的
+# applicationName 不同——国内 WorkBuddy / 国际 workbuddy-ai）。
+# meter 族 UA 同步对齐 meterAsked（magpie L1919：UA=WorkBuddy/site.app=5.9.3）。
+BILLING_UA = "WorkBuddy/5.9.3"
 # 网页端会话（console）用真实浏览器 UA：沙箱通道对 UA 敏感。
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0")
@@ -139,30 +139,6 @@ def conversation_id_for(uid: str, session_key: str = "") -> str:
     h[12], h[16] = "4", "a"      # UUID 版本位 / 变体位
     h = "".join(h)
     return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
-
-
-def _identity_os() -> str:
-    return {"Windows": "Windows", "Darwin": "MacOS"}.get(
-        platform.system(), platform.system() or "Linux")
-
-
-def _identity_arch() -> str:
-    return {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64",
-            "arm64": "arm64"}.get((platform.machine() or "").lower(), "x64")
-
-
-def cli_stainless_headers() -> dict:
-    """官方 OpenAI Node SDK 6.25.0 的 ``x-stainless-*`` 指纹头（CLI 身分自带）。"""
-    return {
-        "x-stainless-lang": "js",
-        "x-stainless-package-version": "6.25.0",
-        "x-stainless-os": _identity_os(),
-        "x-stainless-arch": _identity_arch(),
-        "x-stainless-runtime": "node",
-        "x-stainless-runtime-version": "v22.21.1",
-        "x-stainless-retry-count": "0",
-        "x-stainless-timeout": "1200",
-    }
 
 
 def trace_headers() -> dict:
@@ -264,45 +240,41 @@ def billing_headers(cred: dict, extra: dict | None = None) -> dict:
 
 def chat_headers(cred: dict, conversation_id: str = "",
                  session_key: str = "", enterprise: bool | None = None) -> dict:
-    """对话接口的头（CLI 身分；反代与国际版活跃对话共用）。
+    """对话接口的头（桌面 CLI 身分；反代与国际版活跃对话共用）。
 
     这一组头是**上游渠道校验**的输入：缺会话头族直接 HTTP 400 ``code 11128``
-    （「不是官方客户端发出的」），缺 ``x-stainless-*`` 也会被当成非官方 SDK，
-    故按官方 CodeBuddy CLI 2.168.2 的 wire 形态整组给出。
+    （「不是官方客户端发出的」），缺 ``x-stainless-*`` 也会被当成非官方 SDK。
+    身份头（UA ``WorkBuddy/5.9.3 workbuddy-ai/5.9.3 CLI/2.165.0``、
+    X-IDE-Type/Name WorkBuddy、X-Agent-Runtime local-agent、x-stainless 整族）
+    由共享生成器 ``identity.chat_identity_headers`` 统一给出（W1，国内/国际同
+    源，见 workbuddy/identity.py）。
 
     - ``enterprise``：None 时按凭证里有没有 ``enterpriseId`` 判定（官方语义是
       个人号 false、企业号 true），调用方不必重复判断；
     - 官方 CLI 的对话请求**不带** ``X-Machine-ID`` / ``X-Session-ID``（那两个
       只用于反馈上报），带上反而是一处网关特征，故不再发送；
     - 官方 CLI 的对话请求也**不带浏览器头**（``Origin`` / ``Referer`` /
-      ``X-Requested-With`` / ``Accept-Language`` / ``X-CodeBuddy-Request``，
-      对齐 wb-proxy 上游 bc04509 的消融结论：CLI 走 SDK 而非浏览器，带上反而
-      是网关特征）。``Accept`` 保留默认值，流式调用方自行覆盖为
-      ``text/event-stream``。
+      ``Accept-Language`` / ``X-CodeBuddy-Request``）。``Accept`` 用官方聊天
+      的 ``application/json``，流式调用方自行覆盖为 ``text/event-stream``。
     """
     uid = str(cred.get("uid") or "")
     conv = conversation_id or conversation_id_for(uid, session_key)
     if enterprise is None:
         enterprise = bool(str(cred.get("enterpriseId") or "").strip())
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/plain, */*",
-        "X-Agent-Intent": "craft",
-        "X-Agent-Purpose": "conversation",
-        "X-Agent-Type": "main",
-        "X-Agent-Runtime": "other",
-        "X-IDE-Type": "CLI",
-        "X-IDE-Name": "CLI",
-        "X-IDE-Version": CHAT_IDE_VERSION,
-        "X-Product": "SaaS",
+    headers = chat_identity_headers(APP_NAME_INTL)
+    headers.update({
         "X-Domain": str(cred.get("domain") or DOMAIN),
-        "User-Agent": CHAT_UA,
         "X-User-Id": uid,
         "Authorization": f"Bearer {cred.get('accessToken') or ''}",
         "X-Private-Data": "true" if enterprise else "false",
-    }
+    })
+    enterprise_id = str(cred.get("enterpriseId") or "").strip()
+    if enterprise_id:
+        # 企业号聊天也带企业头（magpie sign L362 对每个请求统一带
+        # enterpriseHeaders；缺了按个人账号回答）
+        headers["X-Enterprise-Id"] = enterprise_id
+        headers["X-Tenant-Id"] = enterprise_id
     headers.update(session_headers(conv))
-    headers.update(cli_stainless_headers())
     headers.update(trace_headers())
     return headers
 
@@ -399,12 +371,16 @@ def _is_dead(resp: dict) -> bool:
     ⚠️ 403 不再一律算失效：账号级风控（11140）也是 403，但它不是凭证问题
     （重新登录没用，只有等解封）。混判会让签到状态显示「会话已失效，请重新
     登录」，把用户引向错误动作。
+    ⚠️ 裸 401 也不算失效（W7，magpie invalidToken L1987-1996 / refreshRefused
+    L1998-2003）：上游对**已接受**的登录态也会回裸 401（部分路径如此），真正的
+    失效以「刷新被拒」为准——``refresh()`` 在被拒时 ``mark_refresh_rejected``，
+    ``token_dead()`` 据此判定，错误文案与池层语义不变。
     """
     if not isinstance(resp, dict):
         return False
     if is_restricted(resp):
         return False
-    if resp.get("_status") in (401, 403):
+    if resp.get("_status") == 403:
         return True
     if str(resp.get("code")) == "12153":
         return True
@@ -440,6 +416,11 @@ class WorkBuddyIntlClient(BaseClient):
         if not new_access:
             code = data.get("code")
             if code not in (0, 200, None):
+                self.mark_refresh_rejected(True)
+            elif data.get("_status") == 401 or "invalid_grant" in str(data).lower():
+                # W7（magpie refreshRefused L1998-2003）：HTTP 401 或
+                # invalid_grant = 刷新令牌本身被拒，与报文是否 JSON 无关，
+                # 都要标记（否则非 JSON 报文的 401 会被当成瞬时失败）。
                 self.mark_refresh_rejected(True)
             return False
 

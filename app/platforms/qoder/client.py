@@ -48,6 +48,77 @@ DEAD_MARKERS = ("unauthorized", "invalid token", "token expired",
 # needs_refresh() 空转；新凭证由设备授权/刷新接口下发真实 expiresAt（约 30 天）。
 _LONG_LIVED_TS = 253402214400.0
 
+_DAY_MS = 86_400_000  # 上游 DAY_MS（magpie qoder index.mjs L2730）
+
+
+def qoder_when(v) -> float | None:
+    """上游 when()（magpie qoder index.mjs L2749-2756）移植：活动时刻归一。
+
+    RFC3339 文本或秒/毫秒数字（含数字文本）→ **秒**时刻；无效给 None。
+    campaigns 的 startAt/endAt 实测为毫秒数字，秒与 ISO 文本一并兼容。
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        n = float(v)
+    elif isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        try:
+            n = float(s)
+        except ValueError:
+            try:
+                from datetime import datetime
+                return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    else:
+        return None
+    if n <= 0:
+        return None
+    return n / 1000.0 if n >= 1e12 else n
+
+
+def _campaign_active(c: dict, now: float) -> bool:
+    """上游 checkin 的 active（magpie qoder index.mjs L3393）：
+    startAt <= now < endAt；两端缺失按 -inf/+inf（不给时间戳视为活跃）。"""
+    start = qoder_when(c.get("startAt"))
+    end = qoder_when(c.get("endAt"))
+    lo = start if start is not None else float("-inf")
+    hi = end if end is not None else float("inf")
+    return lo <= now < hi
+
+
+def _next_open_at(campaigns: list, now: float) -> float | None:
+    """下一场每日积分的开启时刻（上游 L3404-3407 语义）。
+
+    nextOpens(c) = max(endAt, startAt + 1 天)（活动跨超过一天时取 endAt）；
+    在全部活动的 startAt 与 nextOpens 里取仍大于 now 的最小值。
+    """
+    cands = []
+    for c in campaigns:
+        if not isinstance(c, dict):
+            continue
+        start = qoder_when(c.get("startAt"))
+        end = qoder_when(c.get("endAt"))
+        if start is not None and start > now:
+            cands.append(start)
+        if start is not None and end is not None:
+            nxt = max(end, start + _DAY_MS / 1000.0)
+            if nxt > now:
+                cands.append(nxt)
+        elif end is not None and end > now:
+            cands.append(end)
+    return min(cands) if cands else None
+
+
+def _fmt_beijing(ts: float) -> str:
+    """活动时刻文案：北京时间（与上游 UTC+8 口径一致）。"""
+    from datetime import datetime, timedelta, timezone
+    tz = timezone(timedelta(hours=8))
+    return datetime.fromtimestamp(ts, tz).strftime("%m-%d %H:%M")
+
 
 class QoderClient(BaseClient):
     platform = "qoder"
@@ -178,6 +249,7 @@ class QoderClient(BaseClient):
         if not isinstance(campaigns, list):
             return {"ok": False, "status": "活动列表格式异常"}
 
+        now = time.time()
         target = None
         already_claimed = False
         window_date = ""
@@ -186,21 +258,32 @@ class QoderClient(BaseClient):
                 continue
             if c.get("actionType") != "CLAIM_BENEFIT":
                 continue
-            start_at = c.get("startAt") or 0
+            start_at = qoder_when(c.get("startAt"))
             if start_at:
-                window_date = time.strftime("%Y-%m-%d", time.localtime(start_at))
+                window_date = time.strftime(
+                    "%Y-%m-%d", time.gmtime(start_at + 8 * 3600))
             status = str(c.get("claimStatus") or "")
             if status == "CLAIMABLE":
                 target = c
                 break
-            if status == "CLAIMED":
+            # 上游 checkin（magpie qoder index.mjs L3393-3402）：只有仍在
+            # 活动窗口内（startAt <= now < endAt）的 CLAIMED 才算「今日已
+            # 领取」——每日积分 10:00（UTC+8）开、次日 09:59 收，10 点前
+            # 不看窗口会把昨天的 CLAIMED 读成今日已领而漏签。
+            if status == "CLAIMED" and _campaign_active(c, now):
                 already_claimed = True
 
         if target is None:
             if already_claimed:
                 return {"ok": True, "status": "今日已领取", "claimed": True,
                         "window_date": window_date}
-            return {"ok": False, "status": "无可用签到活动"}
+            # 无可领：给出下一场开启时刻（上游 nextOpens 语义，北京时间文案）
+            next_ts = _next_open_at(campaigns, now)
+            hint = f"，下一场 {_fmt_beijing(next_ts)} 开启" if next_ts else ""
+            out = {"ok": False, "status": f"无可用签到活动{hint}"}
+            if next_ts:
+                out["next_open_at"] = next_ts
+            return out
 
         campaign_id = str(target.get("campaignId") or "")
         if not campaign_id:
@@ -252,18 +335,35 @@ class QoderClient(BaseClient):
         ``TOKEN_INVALID``，必须用普通 ``Authorization: Bearer <deviceToken>``
         （参考 qoder2api account/oauth.go FetchQuota）。
 
+        **双读兼容**（对齐上游 fetchUsage，magpie qoder index.mjs L2479-2500）：
+        先试新端点 ``GET /sash/api/v2/me/usage``（Bearer + Cosy-ClientType: 10 +
+        UA "Qoder"，信封 {displayMode, qoderUsage}），404/形态不符回落旧端点
+        ``/api/v2/quota/usage``（上游已迁移端点，旧部署/灰度期两形态并存）。
+
         鉴权类失败（401/403）返回带 ``_status`` 的 dict（与其它平台一致，
         交由 quota_service._is_auth_error 判定为「登录已失效」）；其余网络/
         解析错误抛 PlatformError。
         """
         device_token = self._device_token()
+        usage_headers = {"Cosy-ClientType": region.QUOTA_USAGE_CLIENT_TYPE,
+                         "User-Agent": region.QUOTA_USAGE_UA}
+        quota = None
         try:
-            quota = transport.bearer_get(region.QUOTA_URL, device_token, timeout=30)
-        except transport.CosyError as e:
-            if e.status in (401, 403):
-                return {"_status": e.status, "code": "TOKEN_INVALID",
-                        "message": e.body[:200] or "invalid token"}
-            raise PlatformError(f"额度接口失败: {e}") from e
+            quota = transport.bearer_get(region.QUOTA_URL_V2, device_token,
+                                         timeout=30, extra=usage_headers)
+            if not _is_usage_envelope(quota):
+                quota = None  # 形态不符（网关兜底页/未迁移）：回落旧端点
+        except transport.CosyError:
+            quota = None  # 404/401/网络形态异常都回落旧端点再判
+        if quota is None:
+            try:
+                quota = transport.bearer_get(region.QUOTA_URL, device_token,
+                                             timeout=30)
+            except transport.CosyError as e:
+                if e.status in (401, 403):
+                    return {"_status": e.status, "code": "TOKEN_INVALID",
+                            "message": e.body[:200] or "invalid token"}
+                raise PlatformError(f"额度接口失败: {e}") from e
         plan = ""
         try:
             plan_resp = transport.bearer_get(region.PLAN_URL, device_token, timeout=15)
@@ -292,6 +392,12 @@ class QoderClient(BaseClient):
         models = _parse_models(resp)
         if not models:
             raise PlatformError("模型接口返回空列表")
+        # 注册进反代条目缓存：prepare_body 现造 model_config 的数据源
+        try:
+            from . import proxy as _proxy
+            _proxy.register_models(models)
+        except Exception:
+            pass
         return models
 
     # --- 主流程 -------------------------------------------------------------
@@ -388,6 +494,17 @@ def _parse_models(resp: dict) -> list[dict]:
     ``rate`` 来自上游 ``price_factor``（积分消耗倍率，实测 0.0～1.4；0 表示
     免费档如 Qwen3.8-Flash）。统一命名为 ``rate`` 以便 catalog 与另两个平台
     共用同一条透传路径；字段缺失时不写该键，避免把「无数据」显示成免费。
+
+    另保留反代现造 model_config / parameters 所需的条目数据（对齐 magpie
+    qoder 的 modelInfo，index.mjs L924-958）：
+
+    - ``format`` / ``is_vl`` / ``outer_provider`` / ``source``：model_config
+      原样要带的字段（缺省 format=openai、source=system）；
+    - ``thinks`` / ``always_thinks`` / ``efforts`` / ``default_effort``：
+      thinking_config（enabled.efforts）或 reasoning_efforts 数组，缺失时
+      thinks=is_reasoning、always_thinks=False（上游 modelInfo 同口径）；
+    - ``windows`` / ``default_window``：context_config 各 token_count（升序）
+      与 is_default 的那个，供 windowFor 按请求体积挑窗口。
     """
     if not isinstance(resp, dict):
         return []
@@ -403,22 +520,32 @@ def _parse_models(resp: dict) -> list[dict]:
                     continue
                 if it.get("enable") is False:
                     continue
-                ctx_win = 0
-                cc = it.get("context_config")
-                if isinstance(cc, dict):
-                    for cfg in cc.values():
-                        if isinstance(cfg, dict):
-                            ctx_win = int(cfg.get("token_count") or 0)
-                            if cfg.get("is_default"):
-                                break
+                windows, default_window = _parse_windows(it)
                 max_in = int(it.get("max_input_tokens") or 0)
                 entry = {
                     "id": key,
                     "name": str(it.get("display_name") or "").strip(),
                     "is_reasoning": bool(it.get("is_reasoning")),
-                    "context_window": ctx_win or max_in,
+                    "context_window": (default_window or (windows[-1] if windows else 0))
+                                      or max_in,
                     "max_input_tokens": max_in,
                 }
+                if windows:
+                    entry["windows"] = windows
+                if default_window:
+                    entry["default_window"] = default_window
+                fmt = str(it.get("format") or "").strip()
+                if fmt:
+                    entry["format"] = fmt
+                if it.get("is_vl") is not None:
+                    entry["is_vl"] = bool(it.get("is_vl"))
+                outer = str(it.get("outer_provider") or "").strip()
+                if outer:
+                    entry["outer_provider"] = outer
+                source = str(it.get("source") or "").strip()
+                if source:
+                    entry["source"] = source
+                _apply_thinking(entry, it)
                 pf = it.get("price_factor")
                 if isinstance(pf, (int, float)) and pf >= 0:
                     entry["rate"] = float(pf)
@@ -426,6 +553,76 @@ def _parse_models(resp: dict) -> list[dict]:
             if out:
                 return out
     return []
+
+
+def _parse_windows(it: dict) -> tuple[list, int]:
+    """上游 windowsOf（magpie qoder index.mjs L905-922）移植：
+    context_config 的 token_count 列表（升序）与 is_default 的那个。"""
+    windows, default_window = [], 0
+    cc = it.get("context_config") or it.get("contextConfig")
+    if isinstance(cc, dict):
+        for cfg in cc.values():
+            if not isinstance(cfg, dict):
+                continue
+            try:
+                t = int(cfg.get("token_count") or 0)
+            except (TypeError, ValueError):
+                t = 0
+            if t <= 0:
+                continue
+            if t not in windows:
+                windows.append(t)
+            if cfg.get("is_default") in (True, 1, "1"):
+                default_window = t
+    windows.sort()
+    return windows, default_window
+
+
+def _apply_thinking(entry: dict, it: dict) -> None:
+    """上游 modelInfo（magpie qoder index.mjs L924-958）移植：条目的思考档位。
+
+    thinking_config.enabled.efforts 是 {档位名: {is_default: …}}；旧清单可能
+    只给 reasoning_efforts 数组。都没有时 thinks=is_reasoning、无档位清单。
+    """
+    entry["thinks"] = bool(it.get("is_reasoning"))
+    entry["always_thinks"] = False
+    tc = it.get("thinking_config")
+    if not isinstance(tc, dict):
+        if isinstance(it.get("reasoning_efforts"), list):
+            entry["efforts"] = [str(e) for e in it["reasoning_efforts"] if e]
+        return
+    entry["thinks"] = tc.get("enabled") is not None
+    entry["always_thinks"] = entry["thinks"] and tc.get("disabled") is None
+    if not entry["thinks"]:
+        return
+    efforts, default_effort = [], ""
+    enabled = tc.get("enabled")
+    if isinstance(enabled, dict):
+        for name, cfg in (enabled.get("efforts") or {}).items():
+            efforts.append(str(name))
+            if isinstance(cfg, dict) and cfg.get("is_default"):
+                default_effort = str(name)
+    rank = {n: i for i, n in enumerate(
+        ("minimal", "low", "medium", "high", "xhigh", "max"))}
+    efforts.sort(key=lambda s: (rank.get(s, len(rank)), s))
+    entry["efforts"] = efforts
+    if default_effort:
+        entry["default_effort"] = default_effort
+
+
+def _is_usage_envelope(payload) -> bool:
+    """新额度端点（sash v2 usage）的信封形态判定。
+
+    上游 fetchUsage（magpie qoder index.mjs L2496-2498）：``displayMode`` 须为
+    "qoder"/"enterprise"，qoder 模式必须带 ``qoderUsage``。形态不符（如网关
+    兜底页、未开通该端点的 404 页）返回 False，由调用方回落旧端点。
+    """
+    if not isinstance(payload, dict):
+        return False
+    mode = payload.get("displayMode")
+    if mode in ("qoder", "enterprise"):
+        return mode == "enterprise" or "qoderUsage" in payload
+    return False
 
 
 def device_token_of(cred: dict) -> str:

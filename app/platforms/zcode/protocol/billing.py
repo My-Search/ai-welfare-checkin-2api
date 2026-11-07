@@ -20,6 +20,7 @@ import time
 
 import httpx
 
+from .. import spec as zcode_spec
 from . import constants, identity
 from .fingerprint import DeviceProfile
 
@@ -162,7 +163,14 @@ def _request(method: str, url: str, headers: dict, *, params=None,
 
     直连（``trust_env=False``）：参考实现实测 claim 走代理出口会被上游以
     「unusual activity」拒绝，直连才稳定。
+
+    **Edge WAF 封锁 hold**（标记见 ``zcode.spec.classify_extra``）：封锁期内
+    本层直接快速失败，不发网络请求——签到/领取/额度全走这里，与反代发送前
+    的 service 层检查同一口径（上游把 zcode.z.ai 的 gift/start 请求一并停打，
+    index.mjs edgeHeld/edgeHeldAnswer）。
     """
+    if zcode_spec.edge_held():
+        raise ZCodeBillingError(zcode_spec.edge_hold_message())
     try:
         with httpx.Client(timeout=TIMEOUT, trust_env=False) as client:
             res = client.request(method, url, headers=headers, params=params,
@@ -205,6 +213,11 @@ def _request(method: str, url: str, headers: dict, *, params=None,
                 f"（HTTP {res.status_code}）",
                 code=code, expired=code in constants.BIZ_AUTH_FAIL,
                 body=err_body)
+        # Edge WAF 封锁页（405 + 空洞 HTML 等，无业务码可解）：签到/领取路径
+        # 在这里同样能触发平台级 3 分钟停打（判定与 spec.classify_extra 一致，
+        # 上游对封锁页的处理不分端点，见 index.mjs:2721）。
+        if zcode_spec.is_edge_block_page(res.status_code, res.text or ""):
+            zcode_spec.mark_edge_blocked()
         raise ZCodeBillingError(f"上游 HTTP {res.status_code}: {res.text[:160]}")
     try:
         body = res.json()
@@ -240,7 +253,7 @@ def fetch_balance(token: str, profile: DeviceProfile | None = None,
     return normalize_balance(root if isinstance(root, dict) else {})
 
 
-def normalize_balance(root: dict) -> dict:
+def normalize_balance(root: dict, now: float | None = None) -> dict:
     """把 billing/balance 的响应体归一化为前端可渲染的额度结构。
 
     - ``balances[]`` 每条 = 一个额度桶（``total_units`` / ``used_units`` /
@@ -248,12 +261,18 @@ def normalize_balance(root: dict) -> dict:
     - ``plans[]`` 里 ``status == active`` 的条目 = 套餐档位（带到期时间）；
     - 余额条目用 ``plan_id`` 与套餐档位配对；配不上的归入「其他额度」。
 
-    另输出 ``quota_parsed``：**``balances`` 键是否真实存在**（list，可为空）。
-    这是「结构合法的额度响应」与「上游字段漂移/解析降级」的唯一可区分点：
-    账号真的没有额度时上游正常回 ``balances: []``（或全 0 的桶），而字段漂移时
-    该键整个缺失、被兜底成空列表——两者算出的 total/remaining 都是 0，但语义
-    完全不同。反代侧据此判断「确凿 0 额度」能否成立（见
-    ``credit_parse.parse_zcode`` 与 ``pool._has_quota_evidence``）。
+    **时间过滤**（上游 index.mjs:189-225 startPlan / 599-688 giftOf，以
+    ``server_time`` 为基准；场次制活动下不过滤会把已结束/未开始场次的桶都
+    计入 total/remaining，快照虚高，反代据此漏判零额度）：
+
+    - plan ``ends_at <= now`` 或 ``status == expired`` → 整组剔除（该组
+      balances 一并不计；上游 giftOf:609 把 end<=now 的 active 直接标 expired）；
+    - 桶 ``expires_at <= now`` → 跳过（桶过了自己的期，giftOf:654）；
+    - plan ``starts_at > now``（未开始的场次；上游 notStarted:578-581 除
+      expired 外都算未开始）→ 桶不计入 total/remaining，plan 单列 ``pending``。
+
+    ``now`` 缺省时优先取 root 的 ``server_time``（服务端时钟，本地漂移时才是
+    真相，startPlan:193 同口径），无则用本机时间。``quota_parsed`` 语义不变。
     """
     balances = root.get("balances")
     plans = root.get("plans")
@@ -261,18 +280,62 @@ def normalize_balance(root: dict) -> dict:
     balances = balances if isinstance(balances, list) else []
     plans = plans if isinstance(plans, list) else []
 
-    slots: list[dict] = []
-    slot_by_pid: dict[str, dict] = {}
+    # 时间基准：优先上游 server_time，兜底本机时间（显式传参供测试与调用方钉定）
+    if now is None:
+        now = parse_ts(root.get("server_time")) or time.time()
+
+    def _plan_id(raw: dict) -> str:
+        return str(raw.get("plan_id") or raw.get("planId") or "").strip()
+
+    def _user_plan_id(raw: dict) -> str:
+        return str(raw.get("user_plan_id") or raw.get("userPlanId") or "").strip()
+
+    def _same(x: dict, p: dict) -> bool:
+        # 上游 same()（index.mjs:194/612）：优先 user_plan_id 配对，缺了才看 plan_id
+        ux, px = _user_plan_id(x), _user_plan_id(p)
+        if ux and px:
+            return ux == px
+        return _plan_id(x) == _plan_id(p)
+
+    # 场次状态分类：over（已结束，整组剔除）/ pending（未开始）/ live（在场）
+    plan_states: list[tuple[dict, str]] = []
     for raw in plans:
         if not isinstance(raw, dict):
             continue
+        st = str(raw.get("status") or "").strip().lower()
+        end = parse_ts(raw.get("ends_at"))
+        start = parse_ts(raw.get("starts_at"))
+        if st == "expired" or (end is not None and end <= now):
+            state = "over"
+        elif start is not None and start > now:
+            state = "pending"
+        else:
+            state = "live"
+        plan_states.append((raw, state))
+
+    # 未开始的场次单独列出（按开场时间升序；giftOf:627-629），桶先不计——
+    # 反代零额度判定只看在场场次，等待开场由签到复读（scheduler）跟进。
+    pending = sorted(
+        ({"name": str(raw.get("name") or _plan_id(raw) or "套餐").strip(),
+          "starts_at": parse_ts(raw.get("starts_at"))}
+         for raw, state in plan_states if state == "pending"),
+        key=lambda p: p["starts_at"] or 0.0)
+
+    slots: list[dict] = []
+    slot_by_pid: dict[str, dict] = {}
+    for raw, state in plan_states:
+        if state != "live":
+            continue
+        # 与旧口径一致：档位只收 active/空 status（未知状态不建档位，其桶仍按
+        # 原样计入 loose，不在本次过滤范围内）
         if str(raw.get("status") or "").lower() not in ("active", ""):
             continue
-        pid = str(raw.get("plan_id") or raw.get("planId") or "").strip()
+        pid = _plan_id(raw)
+        ends = parse_ts(raw.get("ends_at"))
         slot = {
             "name": str(raw.get("name") or pid or "套餐").strip(),
             "plan_id": pid,
-            "expires_at": extract_expire(raw),
+            "expires_at": ends or extract_expire(raw),
             "total": 0.0, "used": 0.0, "remaining": 0.0,
             "segments": [],
         }
@@ -285,6 +348,14 @@ def normalize_balance(root: dict) -> dict:
     for raw in balances:
         if not isinstance(raw, dict):
             continue
+        expires = extract_expire(raw)
+        if expires is not None and expires <= now:
+            continue    # 桶已过期（自己的期已过）：跳过，不计数不展示
+        # 桶归属的场次已结束/未开始：整组不计入（上游 giftOf:615-623/651-654）
+        owner = next((state for plan, state in plan_states if _same(raw, plan)),
+                     None)
+        if owner is not None and owner != "live":
+            continue
         item_total = to_number(raw.get("total_units")) or 0.0
         item_used = to_number(raw.get("used_units")) or 0.0
         item_remaining = to_number(raw.get("remaining_units"))
@@ -295,7 +366,6 @@ def normalize_balance(root: dict) -> dict:
         name = (raw.get("show_name") or raw.get("name") or raw.get("model")
                 or raw.get("entitlement_id") or raw.get("plan_id") or "额度")
         unit = str(raw.get("unit_type") or raw.get("meter") or "quota")
-        expires = extract_expire(raw)
         segment = {
             "remaining": item_remaining, "total": item_total, "used": item_used,
             "expires_at": expires, "source": str(name), "kind": unit,
@@ -328,6 +398,8 @@ def normalize_balance(root: dict) -> dict:
         "plan_slots": slots,
         "plan_expire": plan_expire,
         "quota_parsed": quota_parsed,
+        # 未开始的场次（starts_at 在未来）：不计额度，供展示/排障参考
+        "pending": pending,
         # 总量保留**原始浮点精度**（不 round）：反代侧要按「剩余 token ≤ 阈值」
         # 判定确凿耗尽，四舍五入会把 0.00005 这类微小余额抹成 0 造成误冻结。
         # 展示层（credit_parse.parse_zcode）自己会 _r2，这里不替它决定精度。

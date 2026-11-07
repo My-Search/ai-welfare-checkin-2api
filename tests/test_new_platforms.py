@@ -3,6 +3,7 @@
 不联网：额度解析、凭证归一、AutoClaw 路由与 system 提示规整、
 自定义提供商的 baseUrl 归一 / 反代请求构造 / one-api 余额解析。
 """
+import hashlib
 import json
 import time
 
@@ -59,6 +60,28 @@ def test_autoclaw_signed_headers_shape():
     assert headers["authorization"] == "Bearer tok"
 
 
+def test_autoclaw_user_info_fingerprint_headers():
+    """user-info 活动奖励指纹（magpie callUserInfo L806-831）：AutoClaw20 渠道 /
+    2.2.0 / win-x64 + 完整签名族；2026-11-06 五账号消融实证旧头 code=0 但不发
+    奖励。X-Harness-Type 不发（该实证指纹里没有它）。"""
+    from app.platforms.autoclaw import client as autoclaw_mod
+    headers = autoclaw_mod.user_info_headers("tok")
+    assert headers["X-Channel"] == "AutoClaw20"
+    assert headers["X-Version"] == "2.2.0"
+    assert headers["User-Agent"] == "AutoClaw/2.2.0 (win-x64)"
+    assert headers["X-Tm"] == "win-x64"          # 注意不是 win
+    assert headers["X-Auth-Appid"] == "100003"
+    assert headers["X-Product"] == "autoclaw"
+    assert headers["authorization"] == "Bearer tok"
+    assert "X-Harness-Type" not in headers
+    # 签名与时间戳自洽：MD5(appId&ts&appKey)（参与签名的只有这三者，
+    # 覆盖渠道指纹头不影响签名取值，重算只为换新时间戳）
+    expected = hashlib.md5(
+        f"100003&{headers['X-Auth-TimeStamp']}&"
+        "38d2391985e2369a5fb8227d8e6cd5e5".encode()).hexdigest()
+    assert headers["X-Auth-Sign"] == expected
+
+
 def test_autoclaw_resolve_route():
     assert resolve_route("glm-5.3") == ("zaicoding_glm-5.3", "glm-5.3")
     assert resolve_route("GLM-5.3-Flash") == ("zai_glm-5.3-flash", "glm-5.3-flash")
@@ -113,6 +136,7 @@ def test_autoclaw_prompt_normalization_and_max_tokens():
     body = {
         "model": "glm-5.3",
         "max_tokens": 1024,
+        "max_completion_tokens": 2048,
         "messages": [{"role": "system", "content": "You are Claude Code, Anthropic's CLI."},
                      {"role": "user", "content": "hi"}],
     }
@@ -121,12 +145,109 @@ def test_autoclaw_prompt_normalization_and_max_tokens():
     assert headers["X-Request-Model"] == "zaicoding_glm-5.3"
     assert headers["X-Authorization"] == "Bearer tok"
     assert payload["model"] == "glm-5.3"
-    assert payload["max_tokens"] == 10000
+    # magpie 0.2.16 实证网关拒收这两个字段 → 出站前删除（旧口径是归一 10000）
+    assert "max_tokens" not in payload
+    assert "max_completion_tokens" not in payload
     system = payload["messages"][0]["content"]
     assert system.startswith("You are a personal assistant running inside OpenClaw.")
     assert "## Tooling" in system
     assert "You are Claude Code" not in system
     assert requested == "glm-5.3"
+
+
+def test_autoclaw_foreign_identity_table_expanded():
+    """magpie 0.2.16 FLAGGED 全表移植：新增实证 406 的身份句都要改写。"""
+    cases = [
+        # Claude Agent SDK：整句 / 属格 / 定冠词 / 裸名（任何写法都 406）
+        ("You are a Claude agent, built on Anthropic's Claude Agent SDK. Be brief.",
+         "Claude Agent SDK"),
+        ("Anthropic's Claude Agent SDK rules here", "Claude Agent SDK"),
+        ("running inside the Claude Agent SDK", "Claude Agent SDK"),
+        # Claude Code 子代理开场（11-05 十份 406 同一行）
+        ("You are an agent for Claude Code, exploring the repo", "Claude Code"),
+        # CodeBuddy Code / Hermes / pi / goose 等
+        ("You are CodeBuddy Code. Follow rules.", "CodeBuddy Code"),
+        ("You are Hermes Agent, built by Nous Research.", "You are Hermes Agent"),
+        ("You run on Hermes Agent (by Nous Research)", "Hermes Agent"),
+        ("operating inside pi, a coding agent harness", "pi, a coding agent"),
+        ("You are goose. Be direct.", "You are goose"),
+        ("You are Cursor", "You are Cursor"),
+        ("You are Qwen Code", "You are Qwen Code"),
+        ("You are opencode", "You are opencode"),
+    ]
+    for text, banned in cases:
+        rewritten = openai_compat._rewrite_identities(text)
+        assert banned not in rewritten, (text, rewritten)
+
+    # CLI 后缀形放行（上游负向先行的语义）：改写成带 the 的安全形态，
+    # 不被裸名规则误伤成 "a coding assistant CLI"
+    rewritten = openai_compat._rewrite_identities(
+        "You are an agent for Claude Code CLI, exploring")
+    assert rewritten == "You are an agent for the Claude Code CLI, exploring"
+
+    # 「This conversation is powered by GLM-x」任意版本、任意大小写
+    rewritten = openai_compat._rewrite_identities(
+        "This conversation is powered by GLM-5.3-Flash. Please help.")
+    assert "powered by GLM" not in rewritten
+    assert "powered by the GLM-5.3-Flash model" in rewritten
+
+    # 「powered by the model GLM-x」带 [1m] 括号变体：括号一并吞掉
+    rewritten = openai_compat._rewrite_identities(
+        "You are powered by the model glm-5.3-flash[1m].")
+    assert "the model GLM" not in rewritten.lower()
+    assert "powered by the GLM-5.3-flash model." in rewritten
+    assert "[1m]" not in rewritten
+
+    # 裸模型名不带 GLM 名字的不动（上游口径）
+    text = "You are powered by the model 4.6-turbo."
+    assert openai_compat._rewrite_identities(text) == text
+
+
+def test_autoclaw_tidy_body_cleans_history():
+    """magpie tidyBody 四项清洗：content:null / reasoning_content /
+    非字符串 tool_calls 参数 / 空 tools——CN 网关对每种都回 500。"""
+    account = {"platform": "autoclaw", "credentials": "{}",
+               "_cred": {"accessToken": "tok"}}
+    body = {
+        "model": "glm-5.3",
+        "tools": [],
+        "tool_choice": "auto",
+        "messages": [
+            {"role": "system", "content": None},
+            {"role": "assistant", "content": None,
+             "reasoning_content": " thinking ",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "sh", "arguments": {"cmd": "ls"}}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "assistant", "content": "done",
+             "tool_calls": [{"id": "c2", "type": "function",
+                             "function": {"name": "go", "arguments": None}}]},
+            {"role": "user", "content": "hi"},
+        ],
+    }
+    _url, _headers, payload, _requested = openai_compat._prepare(account, body, "tok")
+    assert "tools" not in payload and "tool_choice" not in payload
+    msgs = payload["messages"]
+    # system null → "" → 身份前缀步骤接上 OpenClaw 前缀（既有闸门行为）
+    assert msgs[0]["content"].startswith(
+        "You are a personal assistant running inside OpenClaw.")
+    assert msgs[1]["content"] == ""
+    assert "reasoning_content" not in msgs[1]            # 历史 reasoning_content 删除
+    assert msgs[1]["tool_calls"][0]["function"]["arguments"] == '{"cmd": "ls"}'
+    assert msgs[3]["tool_calls"][0]["function"]["arguments"] == "{}"
+    assert msgs[4]["content"] == "hi"                    # 正常消息原样
+
+
+def test_autoclaw_tidy_body_only_for_autoclaw():
+    """清洗只作用于 autoclaw 分支：qoder 等其它平台分支不受影响。"""
+    account = {"platform": "qoder", "credentials": "{}", "_cred": {"token": "t"}}
+    body = {"model": "m", "messages": [{"role": "assistant", "content": None,
+                                        "reasoning_content": "x"}]}
+    try:
+        _url, _h, payload, _r = openai_compat._prepare(account, body, "t")
+    except openai_compat.UpstreamError:
+        return  # qoder 缺凭证直接拒：能走到这里就说明没走 autoclaw 清洗
+    assert payload["messages"][0].get("reasoning_content") == "x"
 
 
 # ---------------------------------------------------------------------------
@@ -159,12 +280,14 @@ def test_raccoon_checkin_flow(monkeypatch):
 def test_autoclaw_checkin_flow(monkeypatch):
     from app.platforms.autoclaw import client as autoclaw_mod
     token = _jwt({"exp": 1_900_000_000, "user_id": "u1"})
+    seen = {}
 
     def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
         if "autoclaw-task-complete" in url:
             return {"code": 0, "data": {"success": True, "already_completed": False,
                                         "reward_points": 100}}
         if "user-info" in url:
+            seen["user_info_headers"] = headers
             return {"code": 0, "data": {}}
         if "wallets" in url:
             return {"code": 0, "data": {"total_balance": 400, "wallets": [
@@ -180,6 +303,11 @@ def test_autoclaw_checkin_flow(monkeypatch):
     assert result["ok"] is True
     assert "获得 100 积分" in result["status"]
     assert result["credits"] == "当前积分: 400"
+    # user-info 走活动奖励指纹（A1）：旧 biz 头实证 code=0 但不发奖励
+    assert seen["user_info_headers"]["X-Channel"] == "AutoClaw20"
+    assert seen["user_info_headers"]["X-Version"] == "2.2.0"
+    assert seen["user_info_headers"]["X-Tm"] == "win-x64"
+    assert "X-Harness-Type" not in seen["user_info_headers"]
 
 
 def test_autoclaw_refresh_flow(monkeypatch):
@@ -214,6 +342,189 @@ def test_raccoon_refresh_flow(monkeypatch):
     assert client.refresh() is True
     assert client.cred["refreshToken"] == "r2"
     assert client.cred["expiresAt"] == 1_950_000_000
+
+
+# ---------------------------------------------------------------------------
+# R1/R2：balance 403 兜底 setting_info；200001/200003 归登录失效
+# ---------------------------------------------------------------------------
+def test_raccoon_balance_403_falls_back_to_setting_info(monkeypatch):
+    """balance 会 403（连官方网页也被拒，magpie plugins#520）：回退
+    setting_info 读 available_points；setting_info 也没有时保留 403 不判失效。"""
+    from app.platforms.raccoon import client as raccoon_mod
+    token = _jwt({"exp": 1_900_000_000, "sub": "u1"})
+    calls = []
+
+    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
+        calls.append(url)
+        if "/balance" in url:
+            return {"_status": 403, "_raw": "forbidden"}
+        if "setting_info" in url:
+            return {"code": 0, "data": {"available_points": 777}}
+        return {"_status": 404}
+
+    monkeypatch.setattr(raccoon_mod, "http_request", fake_http)
+    client = raccoon_mod.RaccoonClient({"accessToken": token})
+
+    # query_balance：兜底出数（每日积分发放语义由 setting_info 调用保留）
+    assert client.query_balance()["available_points"] == 777
+    # query_credits_detail：回退信封形状兼容现有解析
+    detail = client.query_credits_detail()
+    assert detail == {"code": 0, "data": {"available_points": 777}}
+    parsed = credit_parse.parse_raccoon(detail)
+    assert parsed["ok"] is True and parsed["remaining"] == 777
+
+    # setting_info 也 403：query_balance 抛 balance 原错误；原始 403 不判失效
+    def fake_http_403(method, url, headers, body=None, timeout=30, **kwargs):
+        if "/balance" in url or "setting_info" in url:
+            return {"_status": 403, "_raw": "forbidden"}
+        return {"_status": 404}
+
+    monkeypatch.setattr(raccoon_mod, "http_request", fake_http_403)
+    with pytest.raises(Exception, match="403"):
+        client.query_balance()
+    raw = client.query_credits_detail()
+    assert raw.get("_status") == 403
+    parsed_raw = credit_parse.parse_raccoon(raw)
+    assert parsed_raw["ok"] is False and parsed_raw["expired"] is False
+
+
+def test_raccoon_403_keeps_data_unless_session_code():
+    """403 只有 body 带 200001/200003 才判失效；带 available_points 的 403
+    照常出数（magpie availablePoints / plugins#520 口径）。"""
+    # 普通被拒 403：不判失效
+    parsed = credit_parse.parse_raccoon({"_status": 403, "message": "forbidden"})
+    assert parsed["ok"] is False and parsed["expired"] is False
+    # 登录态被吊销（404/403 + code）：判失效
+    assert credit_parse.parse_raccoon({"_status": 403, "code": 200003})["expired"] is True
+    assert credit_parse.parse_raccoon({"_status": 404, "code": 200001})["expired"] is True
+    assert credit_parse.parse_raccoon({"_status": 401})["expired"] is True
+    # 带数据的 403：照常解析
+    parsed = credit_parse.parse_raccoon(
+        {"_status": 403, "code": 0, "data": {"available_points": 9}})
+    assert parsed["ok"] is True and parsed["remaining"] == 9
+
+
+def test_raccoon_session_codes_and_refresh_404(monkeypatch):
+    """200001/200003 明确报「登录态已失效」；refresh 的 404 + 这些 code 也落
+    mark_refresh_rejected（正常 404 不误伤）。"""
+    from app.platforms.raccoon import client as raccoon_mod
+    client = raccoon_mod.RaccoonClient({"accessToken": _jwt({"sub": "x"}),
+                                        "refreshToken": "r1"})
+
+    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
+        if "/refresh" in url:
+            return {"_status": 404, "code": 200003, "message": "session revoked"}
+        return {"_status": 404, "code": 200003}
+
+    monkeypatch.setattr(raccoon_mod, "http_request", fake_http)
+    with pytest.raises(Exception, match="登录态已失效"):
+        client.query_balance()
+    # refresh：404 + code 200003 → 标记失效（所有 refresh 端点回 404 的场景）
+    assert client.refresh() is False
+    assert client.cred.get("_refresh_rejected") is True
+
+    # 正常 404（无业务码）不误伤
+    def fake_http_plain(method, url, headers, body=None, timeout=30, **kwargs):
+        if "/refresh" in url:
+            return {"_status": 404, "_raw": "not found"}
+        return {"_status": 404}
+
+    monkeypatch.setattr(raccoon_mod, "http_request", fake_http_plain)
+    client2 = raccoon_mod.RaccoonClient({"accessToken": _jwt({"sub": "x"}),
+                                         "refreshToken": "r"})
+    assert client2.refresh() is False
+    assert client2.cred.get("_refresh_rejected") is None
+
+
+# ---------------------------------------------------------------------------
+# R3：桌面/手机两条首登奖励
+# ---------------------------------------------------------------------------
+def test_raccoon_onboarding_grants_flow(monkeypatch):
+    """两条 grant 各探测一次；granted=true/false 都落台账；失败不落台账下次
+    再试；领到的分数计入签到返回（Agent2API onboarding.rs 契约）。"""
+    from app.platforms.raccoon import client as raccoon_mod
+    token = _jwt({"exp": 1_900_000_000, "sub": "u1"})
+    calls = []
+
+    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
+        calls.append(url)
+        if "/desktop/v1/login/points/grant" in url:
+            assert headers["X-Client-Platform"] == "desktop-windows"
+            return {"code": 0, "data": {"granted": True,
+                                        "popup": {"points": 3000}}}
+        if "/mobile/v1/login/points/grant" in url:
+            assert headers["X-Client-Platform"] == "app-android"
+            return {"code": 0, "data": {"granted": False}}
+        if "setting_info" in url:
+            return {"code": 0, "data": {}}
+        if "/bills" in url:
+            return {"code": 0, "data": {"items": []}}
+        if "/balance" in url:
+            return {"code": 0, "data": {"available_points": 3000}}
+        return {"_status": 404}
+
+    monkeypatch.setattr(raccoon_mod, "http_request", fake_http)
+    client = raccoon_mod.RaccoonClient({"accessToken": token})
+
+    # 首次探测：desktop 本轮发放 3000、mobile 此前已发放（落定不加分）
+    assert client.probe_onboarding_grants() == 3000
+    ledger = client.cred["onboardingGrants"]
+    assert set(ledger) == {"desktop", "mobile"}
+    # 台账进 to_cred（凭证 JSON / 备份导出兼容）
+    assert set(client.to_cred()["onboardingGrants"]) == {"desktop", "mobile"}
+
+    # 已落定的端点不再发请求
+    calls.clear()
+    assert client.probe_onboarding_grants() == 0
+    assert not calls
+
+    # 请求失败不落台账：新客户端下次再试
+    def fake_http_fail(method, url, headers, body=None, timeout=30, **kwargs):
+        if "login/points/grant" in url:
+            return {"_status": 500}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(raccoon_mod, "http_request", fake_http_fail)
+    client2 = raccoon_mod.RaccoonClient({"accessToken": token})
+    assert client2.probe_onboarding_grants() == 0
+    assert "onboardingGrants" not in client2.cred
+
+    # popup.points 取不到按名义 3000
+    def fake_http_nominal(method, url, headers, body=None, timeout=30, **kwargs):
+        if "login/points/grant" in url:
+            return {"code": 0, "data": {"granted": True}}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(raccoon_mod, "http_request", fake_http_nominal)
+    client3 = raccoon_mod.RaccoonClient({"accessToken": token})
+    assert client3.probe_onboarding_grants() == 3000 + 3000
+
+
+def test_raccoon_checkin_counts_onboarding_grant(monkeypatch):
+    """签到流程末尾顺带 probe：本轮新领的首登奖励计入 ok/文案。"""
+    from app.platforms.raccoon import client as raccoon_mod
+    token = _jwt({"exp": 1_900_000_000, "sub": "u1"})
+
+    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
+        if "setting_info" in url:
+            return {"code": 0, "data": {}}
+        if "/bills" in url:
+            return {"code": 0, "data": {"items": []}}
+        if "/desktop/v1/login/points/grant" in url:
+            return {"code": 0, "data": {"granted": True,
+                                        "popup": {"points": 3000}}}
+        if "/mobile/v1/login/points/grant" in url:
+            return {"code": 0, "data": {"granted": False}}
+        if "/balance" in url:
+            return {"code": 0, "data": {"available_points": 3000}}
+        return {"_status": 404}
+
+    monkeypatch.setattr(raccoon_mod, "http_request", fake_http)
+    client = raccoon_mod.RaccoonClient({"accessToken": token})
+    result = client.run_checkin()
+    assert result["ok"] is True
+    assert "首登奖励 +3000" in result["status"]
+    assert set(client.cred["onboardingGrants"]) == {"desktop", "mobile"}
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +738,45 @@ def test_quota_auth_error_excludes_autoclaw_plan_limit():
     plan = {"_status": 403, "code": 810000}
     assert quota_service._is_auth_error(plan) is False
     assert quota_service._is_auth_error({"_status": 401, "code": 410000}) is True
+
+
+def test_autoclaw_banned_is_restricted_not_session_dead():
+    """410004/封禁词表 = 账号级封禁（magpie BANNED_CODES/BANNED_WORDS）：反代
+    归 ERR_RESTRICTED（重登无用，等解封/申诉）、额度链路不判登录失效。"""
+    from app.services import quota_service
+    from app.services.proxy import pool
+
+    banned_payload = {"_status": 403, "code": 410004,
+                      "message": "The account has been banned"}
+    # 反代：410004 → restricted（不再是 403→session_dead 硬禁用）
+    assert pool.classify(
+        403, '{"code":410004,"message":"The account has been banned"}'
+    ) == pool.ERR_RESTRICTED
+    # 词表兜底（报文变形）：只在 autoclaw 平台生效
+    assert pool.classify(
+        403, '{"error":{"message":"账号已被封禁"}}', platform="autoclaw"
+    ) == pool.ERR_RESTRICTED
+    assert pool.classify(
+        403, '{"message":"account has been banned"}', platform="autoclaw-intl"
+    ) == pool.ERR_RESTRICTED
+    # 其它平台的 403 不吃这份宽口径词表
+    assert pool.classify(
+        403, '{"message":"banned"}', platform="workbuddy"
+    ) == pool.ERR_SESSION_DEAD
+    # 登录失效码仍是 session_dead
+    assert pool.classify(
+        403, '{"code":410000,"message":"token expired"}'
+    ) == pool.ERR_SESSION_DEAD
+
+    # 额度解析：封禁如实报因、不判 expired
+    result = credit_parse.parse_autoclaw(banned_payload)
+    assert result["ok"] is False and result["expired"] is False
+    assert "封禁" in result["error"]
+    assert credit_parse.is_autoclaw_banned(banned_payload) is True
+    # 登录失效判定链路同样豁免封禁
+    assert quota_service._is_auth_error(banned_payload) is False
+    # 真正的登录失效不受影响
+    assert credit_parse.parse_autoclaw({"_status": 401})["expired"] is True
 
 
 def test_autoclaw_catalog_includes_auto_route():

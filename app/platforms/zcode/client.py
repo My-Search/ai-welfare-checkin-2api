@@ -139,7 +139,12 @@ class ZCodeClient(BaseClient):
             return {"ok": False, "status": f"检查异常: {e}", "credits": ""}
 
         if not plans:
-            return {"ok": True, "status": "当前无可领活动套餐", "credits": ""}
+            # 上游 inactive 带 until 半小时后重问（index.mjs:978 recheck()，
+            # RECHECK_MS = 30 分钟）：ZCode 按自己节奏往 feed 投放（周末套餐
+            # 19:00 才开场），当天三档 cron 过后投放的套餐等不到下一档。
+            # ``recheck`` 标记由 scheduler 的当日复读机制消费。
+            return {"ok": True, "status": "当前无可领活动套餐", "credits": "",
+                    "recheck": True}
 
         names = "、".join(p["name"] or p["plan_id"] for p in plans)
         if not config.ZCODE_AUTO_CLAIM:
@@ -154,24 +159,43 @@ class ZCodeClient(BaseClient):
                     "credits": ""}
 
         claimed, failed, granted = [], [], 0.0
+        claim_codes: list[int] = []     # 失败条目的上游业务码（复读判定用）
         for plan in plans:
             name = plan["name"] or plan["plan_id"]
             try:
                 result = self._claim_with_region_fallback(plan["plan_id"], profile)
             except captcha.CaptchaError as e:
                 failed.append(f"{name}（验证码: {e}）")
+                claim_codes.append(-1)
                 break   # 求解环节失败：后续套餐同样过不了，本轮止步
             except billing.ZCodeBillingError as e:
                 if e.code == 1003:      # 已领取过：幂等，跳过不算失败
                     continue
                 if e.code == 1005:      # 场次名额抢空：记下窗口，其余套餐或仍可领
                     failed.append(billing.quota_exhausted_text(name, e))
+                    claim_codes.append(e.code)
                     continue
+                if e.code in (429, 3002):
+                    # 上游限流：**立即终止本轮**，不再逐个套餐尝试。上游同款止损：
+                    # claimOne 把 429/3002 记为带 Retry-After 的 failed、claimDaily
+                    # 随即整轮止步（index.mjs:823/964-995）；README 326-336 的
+                    # #503 实证：30 分钟盲目重试 4 天吃满 180 次 429。限流是
+                    # 出口/账号级的，继续领下一个只会加深判定。已领到的照常汇报。
+                    status = "上游限流，本轮跳过，稍后自动重试"
+                    if claimed:
+                        status = f"已领取 {'、'.join(claimed)}；{status}"
+                    return {"ok": False, "status": status,
+                            "credits": f"{granted:g}" if granted else ""}
                 if e.expired:
                     self.cred["_refresh_rejected"] = True
                     self._persist()
                     return {"ok": False, "status": "登录已失效，请重新授权", "credits": ""}
-                failed.append(f"{name}（{e.message}）")
+                # 1004 用友好文案（「不符合领取条件」），版本门槛提示才有可读的
+                # 搭配语境；其余码维持原始 message 不动
+                text = (billing.claim_error_from(e)["message"]
+                        if e.code == 1004 else e.message)
+                failed.append(f"{name}（{text}）")
+                claim_codes.append(e.code)
                 if e.code == 3007:      # 换区重试后仍被拒：清池，本轮止步
                     # 部分 banner 套餐的阿里云验证码由 ZCode 桌面端渲染器签发，
                     # 外部求解器两区都过不了（magpie 11-03 七账号实证）。
@@ -189,8 +213,21 @@ class ZCodeClient(BaseClient):
                     "status": f"领取 {len(claimed)} 个活动套餐：{'、'.join(claimed)}{extra}",
                     "credits": credits}
         if failed:
-            return {"ok": False, "status": f"发现 {len(plans)} 个套餐但领取失败："
-                                           f"{'、'.join(failed)}", "credits": ""}
+            status = f"发现 {len(plans)} 个套餐但领取失败：{'、'.join(failed)}"
+            res = {"ok": False, "status": status, "credits": ""}
+            # 「不是现在」类终态（1004 不符合资格 / 1005 名额抢空）→ 当日 30 分钟
+            # 复读（上游 RECHECK_MS，index.mjs:916-933；README 291-325：ZCode 按
+            # 自己节奏投放，11-04 实证 banner 比登录晚 28 分钟才出现）。标记由
+            # scheduler 的当日复读机制消费；混入其它失败码不算纯终态，不排复读
+            # （下一档 cron 自然兜底）。scheduler.note_zcode_recheck 读 ``recheck``。
+            if claim_codes and all(c in (1004, 1005) for c in claim_codes):
+                res["recheck"] = True
+                if all(c == 1004 for c in claim_codes):
+                    # README 318-325：六个账号全员 1004 时先核对 APP_VERSION——
+                    # 3.16.3 头全员被拒、换 3.17.2 即可领。
+                    res["status"] += (f"（若全员 1004 多为版本门槛，"
+                                      f"当前钉 {constants.CLIENT_APP_VERSION}）")
+            return res
         # 全部 1003（已领取）：幂等成功
         return {"ok": True, "status": "可领套餐均已领取过", "credits": ""}
 
@@ -232,8 +269,21 @@ class ZCodeClient(BaseClient):
             return f"查询失败: {e}"
         if result.get("_status") in (401, 403):
             return "登录已失效"
-        data = billing.normalize_balance(billing.unwrap(result))
+        data = self._balance_data(result)
         return f"剩余 {data['remaining']:g}"
+
+    @staticmethod
+    def _balance_data(result: dict) -> dict:
+        """query_credits_detail 结果 → 归一化额度结构。
+
+        Plan/API Key 通道的返回已是 ``fetch_balance`` 的归一化输出（带
+        ``items``/``plan_slots``），直接用——再 normalize 一遍会把 ``items``
+        当不成 ``balances``，总额清零；只有原始响应体才需要再解析（双形态
+        判据与 ``credit_parse.parse_zcode`` 一致）。
+        """
+        if "items" in result and "plan_slots" in result:
+            return result
+        return billing.normalize_balance(billing.unwrap(result))
 
     # 额度查询 -------------------------------------------------------------
     def query_credits_detail(self) -> dict:
@@ -275,7 +325,7 @@ class ZCodeClient(BaseClient):
         names: list[str] = []
         try:
             detail = self.query_credits_detail()
-            data = billing.normalize_balance(billing.unwrap(detail))
+            data = self._balance_data(detail)
             for item in data.get("items") or []:
                 name = str(item.get("source") or "").strip()
                 if name and name not in names:

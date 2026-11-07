@@ -22,8 +22,9 @@ Plan 通道的硬性要求（缺一即被上游拒，对齐 zcode2api/agent.py�
 2. 最后一条非 system 消息追加 ``cache_control: ephemeral``；
 3. JWT 的 ``user_id`` 注入 ``metadata.user_id``；
 4. 阿里云无痕验证参数头 ``X-Aliyun-Captcha-Verify-Param``；
-5. 追踪头只发 ``x-request-id`` / ``x-zcode-session-type`` / ``x-zcode-trace-id``
-   （多发 ``x-query-id``/``x-session-id`` 会触发 3012）；
+5. 追踪头含 ``x-request-id`` / ``x-zcode-session-type`` / ``x-zcode-trace-id``；
+   ``x-session-id`` 为 3.14.3 口径禁发（实证多发触发 3012）；3.16+ 官方每
+   请求都带（会话稳定裸 UUID），3.17.2 着装包已同步，勿回退；
 6. 全量身份头（``X-Device-Mid`` 等）跟账号设备档案走。
 
 **验证码由前端提供**：无痕验证需要真实浏览器跑阿里云 SDK，本服务不内置
@@ -286,12 +287,12 @@ def openai_to_anthropic(payload: dict):
 # ── 官方身份 system 块 + Start Plan「着装」（body 深度审查要求）──────────────
 # zcode.z.ai 对 Start Plan 只放行「与 ZCode 客户端自己发的请求同构」的 body：
 # 三段缓存 system 块（第 3 块末尾拼 agent 自己的 system 文本，第 4 块被拒）、
-# 对话首个 turn 前置 <system-reminder> 日期、metadata.user_id 为设备号 JSON。
-# 深度审查只对被风控标记的账号启用（2026-10-24 实证：未标记账号缺这些也放行，
-# 标记账号一律 405/3012）。文本取自参考项目
-# D:\data\users\zhuangjie\Downloads\xfs\zcode（prompt.mjs，3.14.3 原文，实测
-# 当前可用）。
-_SYSTEM_JSON: str | None = None  # 旧快照保留作诊断，不再用于请求
+# 对话首个 turn 前置 <system-reminder> 当日日期一行、metadata.user_id 为设备
+# 号 + 会话 UUID 的 JSON。深度审查只对被风控标记的账号启用（2026-10-24 实证：
+# 未标记账号缺这些也放行，标记账号一律 405/3012）。文本为上游 3.17.2 官方
+# prompt（zai-org/ZCode@a9fe401，经 magpie 插件 packages/zcode/prompt.mjs
+# 逐字节照抄，字段级 SHA-256 前 16 位校验见 tests/test_zcode_dressing.py）。
+_SYSTEM_JSON: str | None = None  # zcode_prompt.json 原文缓存（避免每请求读盘）
 
 
 def _prompt() -> dict:
@@ -323,63 +324,67 @@ def _os_version_line(profile_platform: str, profile_arch: str,
     return f"{profile_platform} {os_version or ''} {profile_arch}".strip()
 
 
-def _environment_block(provider: str, model: str,
-                       profile) -> str:
-    """第 3 块里的 # Environment 段（真实形态的目录/平台/OS 行 + powered-by）。"""
+def _environment_block(profile) -> str:
+    """第 3 块里的 # Environment 段（3.17.2 口径）。
+
+    bullet 为 ``" - "``（前导一个空格），末尾追加 untrustedNote 行；
+    powered-by 不再内嵌本段（3.17.2 起是独立动态段，见 dress_plan_body）。
+    """
     e = _prompt().get("environment") or {}
     lines = [e.get("heading", "# Environment"),
-             e.get("invokedLine", "You have been invoked in the following environment:")]
+             e.get("invokedLine",
+                   "You have been invoked in the following environment: ")]
     # 工作目录：服务端没有真实会话目录；固定一个真实形态的路径即可
     # （网关无从核对路径，参考实现对每个 agent 会话也只透传其工作目录）。
-    lines.append(f"- {e.get('cwdLabel', 'Primary working directory')}: D:\\code\\workspace")
-    lines.append(f"- {e.get('gitLabel', 'Is a git repository')}: yes")
+    lines.append(f" - {e.get('cwdLabel', 'Primary working directory')}: D:\\code\\workspace")
+    lines.append(f" - {e.get('gitLabel', 'Is a git repository')}: yes")
     plat = profile.platform if profile else "win32"
     arch = profile.arch if profile else "x64"
     os_ver = (profile.os_version if profile else None) or "10.0.26200"
-    lines.append(f"- {e.get('platformLabel', 'Platform')}: {plat}")
-    lines.append(f"- {e.get('osVersionLabel', 'OS Version')}: "
+    lines.append(f" - {e.get('platformLabel', 'Platform')}: {plat}")
+    lines.append(f" - {e.get('osVersionLabel', 'OS Version')}: "
                  f"{_os_version_line(plat, arch, os_ver)}")
-    if model:
-        lines.append((e.get("poweredByLine",
-                            "- You are powered by the model named {provider}/{model}.")
-                      .replace("{provider}", provider).replace("{model}", model)))
+    note = e.get("untrustedNote")
+    if note:
+        lines.append(f" - {note}")
     return "\n".join(lines)
 
 
 def _context_prefix_turn() -> dict:
-    """对话首个 turn：``<system-reminder>`` 包裹的当日日期（ZCode 同款）。"""
+    """对话首个 turn：``<system-reminder>`` 紧贴当日日期**一行**（3.17.2 同款，
+    标签内不再有 intro/标题/outro 大段）。"""
     from datetime import date
     c = _prompt().get("context") or {}
-    body = "\n".join([
-        c.get("intro", "As you answer the user's questions, you can use the following context:"),
-        (c.get("currentDateHeading", "# currentDate") + "\n"
-         + c.get("currentDateLine", "Today's date is {date}.").replace(
-             "{date}", date.today().isoformat())),
-        "",
-        c.get("outro", "      IMPORTANT: this context may or may not be relevant "
-                       "to your tasks. You should not respond to this context unless "
-                       "it is highly relevant to your task."),
-    ])
+    line = c.get("currentDateLine", "Today's date is {date}.").replace(
+        "{date}", date.today().isoformat())
     return {"role": "user",
             "content": [{"type": "text",
-                         "text": "<system-reminder>" + body + "</system-reminder>"}]}
+                         "text": "<system-reminder>" + line + "</system-reminder>"}]}
 
 
 def _cached_block(text: str) -> dict:
     return {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}
 
 
-def dress_plan_body(body: dict, device_mid: str, site: str = "zai") -> dict:
+def dress_plan_body(body: dict, device_mid: str, site: str = "zai",
+                    session_key: str = "") -> dict:
     """把 Messages 请求体着装成 **ZCode Start Plan 的同构形态**（原地返回副本）。
 
-    - 三段缓存 system 块：CLI 前缀 / 稳定段（身份+Harness、桌面上下文）/
-      ``\\n\\n``+动态段（沟通段、#Environment、上下文管理段、**agent 自带
-      system 文本**——第 4 个块会被 405/3012 拒绝，故必须并入第 3 块）；
-    - 对话首个 turn 前置 ``<system-reminder>`` 当日日期 turn；
+    对齐上游 3.17.2 着装口径（magpie 插件 ``dress()``，zai-org/ZCode@a9fe401）：
+
+    - 三段缓存 system 块：CLI 前缀 / 稳定段两段 / ``\\n\\n``+动态段——动态段
+      顺序为 dynamicBehavior →（仅当请求 tools 里存在名为 "Skill" 的工具时）
+      sessionGuidance → #Environment → poweredBy（**独立段**，``"You are
+      powered by the model named {provider}/{model}."``，无 ``"- "`` 前缀） →
+      contextManagement → **agent 自带 system 文本**（第 4 个块会被 405/3012
+      拒绝，故必须并入第 3 块）；
+    - 对话首个 turn 前置 ``<system-reminder>`` 当日日期一行 turn；
     - 除去最后一个非 system 消息的最后一个 block 外，剥掉全部 cache_control
       （工具定义上一律不带）；
     - ``metadata.user_id`` 为 ``{"device_id": 设备号, "account_uuid": "",
-      "session_id": ""}`` 的 **JSON 字符串**（不是 JWT 的 user_id！）
+      "session_id": <会话 UUID>}`` 的 **JSON 字符串**（不是 JWT 的 user_id！），
+      session_id 与请求头 ``x-session-id`` 同源（``identity.session_uuid``，
+      会话键派生、会话内稳定）。
     """
     out = json.loads(json.dumps(body, ensure_ascii=False))
     p = _prompt()
@@ -399,12 +404,22 @@ def dress_plan_body(body: dict, device_mid: str, site: str = "zai") -> dict:
 
     model = str(out.get("model") or "")
     provider = "bigmodel-api" if site == "bigmodel" else "zai-api"
-    dynamic = [p.get("beforeEnvironment", ""),
-               _environment_block(provider, model, None),
-               p.get("afterEnvironment", ""), *own]
+    # 动态段顺序照上游 dress()：sessionGuidance 只在请求带 Skill 工具时出现
+    # （官方只在用户可调 skill 时注入 slash 指引）。
+    dynamic = [p.get("dynamicBehavior", "")]
+    if any(isinstance(t, dict) and t.get("name") == "Skill"
+           for t in (out.get("tools") or [])):
+        dynamic.append(p.get("sessionGuidance", ""))
+    dynamic.append(_environment_block(None))
+    if model:
+        dynamic.append(p.get("poweredBy", "You are powered by the model named "
+                             "{provider}/{model}.").replace("{provider}", provider)
+                       .replace("{model}", model))
+    dynamic.append(p.get("contextManagement", ""))
+    dynamic.extend(own)
     stable = p.get("stableSections") or []
     out["system"] = [
-        _cached_block(p.get("cliPrefix", "You are ZCode, an interactive coding agent")),
+        _cached_block(p.get("cliPrefix", "You are ZCode, an interactive agent")),
         _cached_block("\n\n".join(stable)),
         _cached_block("\n\n" + "\n\n".join(x for x in dynamic if x)),
     ]
@@ -433,9 +448,14 @@ def dress_plan_body(body: dict, device_mid: str, site: str = "zai") -> dict:
             if isinstance(t, dict):
                 t.pop("cache_control", None)
 
+    from .protocol import identity as zc_identity
     meta = out.get("metadata") if isinstance(out.get("metadata"), dict) else {}
+    # user_id 形状照上游 userIdOf（JSON.stringify 无空格，故 separators 紧凑）；
+    # session_id 与 x-session-id 头同源派生，会话内稳定。
     out["metadata"] = {**meta, "user_id": json.dumps(
-        {"device_id": device_mid, "account_uuid": "", "session_id": ""})}
+        {"device_id": device_mid, "account_uuid": "",
+         "session_id": zc_identity.session_uuid(session_key, device_mid)},
+        separators=(",", ":"))}
     return out
 
 
@@ -502,15 +522,17 @@ def apply_user_id(body: dict, user_id: str) -> None:
 
 
 def prepare_plan_body(body: dict, user_id: str = "", device_mid: str = "",
-                      site: str = "zai") -> dict:
+                      site: str = "zai", session_key: str = "") -> dict:
     """Plan 通道请求体变换：按 Start Plan 同构形态着装（dress_plan_body）。
 
     ``user_id`` 参数保留旧签名兼容（旧实现注入 JWT user_id——**已被证伪**：
-    网关要的是设备号 JSON，见 dress_plan_body）。
+    网关要的是设备号 JSON，见 dress_plan_body）。``session_key`` 为调用方
+    会话键（service 层 ``account["_session_key"]``，客户端请求头里的会话标识），
+    派生 metadata.user_id 的 session_id 与请求头 x-session-id。
     """
     out = json.loads(json.dumps(body, ensure_ascii=False))
     try:
-        out = dress_plan_body(out, device_mid or user_id, site)
+        out = dress_plan_body(out, device_mid or user_id, site, session_key)
     except Exception as e:
         # 变换永不放大请求失败，但不能静默吞掉——着装失效会被上游风控
         # 405/3012 拒绝，必须留痕便于发现（插件化路径 bug 曾静默数日）。
@@ -568,19 +590,22 @@ def _headers(account: dict, token: str, verify_param: str,
     """构造上游请求头。
 
     Plan 通道用 Start Plan 专用头集（``identity.plan_source_headers``：无
-    X-Device-Mid、production/cli、UA 带 ai-sdk 后缀、query-source）——2026-10-24
-    实证：网关对 Start Plan 做 body 深度审查，头集必须与官方 CLI 同构；验证码
-    只在 claim（billing）需要，着装正确的 messages 不需要。
-    Key 通道最小头集不变。
+    X-Device-Mid、production/cli、UA 带 ai-sdk 后缀、query-source、
+    x-session-id 会话稳定）——2026-10-24 实证：网关对 Start Plan 做 body 深度
+    审查，头集必须与官方 CLI 同构；验证码只在 claim（billing）需要，着装正确
+    的 messages 不需要。Key 通道最小头集不变（x-session-id 同步会话稳定化）。
     """
     from .protocol import constants as zc, identity
     from .protocol.fingerprint import profile_for
 
     cred = account.get("_cred") or {}
     profile = profile_for(str(cred.get("uid") or account.get("uid") or account["id"]))
+    # 会话键由 service 层在选号后挂到 account（客户端请求头里的会话标识）；
+    # 无则各派生函数按设备号退化为稳定值。
+    session_key = str(account.get("_session_key") or "")
     if use_plan:
         return {
-            **identity.plan_source_headers(profile),
+            **identity.plan_source_headers(profile, session_key=session_key),
             "Authorization": f"Bearer {token}",
         }
     return {
@@ -588,7 +613,8 @@ def _headers(account: dict, token: str, verify_param: str,
         "anthropic-version": zc.ANTHROPIC_VERSION,
         "x-api-key": token,
         **identity.identity_headers(profile),
-        **identity.api_key_trace_headers(),
+        **identity.api_key_trace_headers(session_key=session_key,
+                                         device=profile.device_mid),
     }
 
 
@@ -632,7 +658,8 @@ def _build(account: dict, body: dict, force_apikey: bool = False) -> tuple[str, 
             str(cred.get("uid") or account.get("uid") or account["id"]))
         site = str(cred.get("provider") or "zai")
         payload = prepare_plan_body(anthropic_body, device_mid=profile.device_mid,
-                                    site=site)
+                                    site=site,
+                                    session_key=str(account.get("_session_key") or ""))
         url = _plan_url()
     else:
         cred = account.get("_cred") or {}

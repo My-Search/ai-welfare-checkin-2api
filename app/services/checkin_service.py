@@ -95,6 +95,16 @@ def checkin_account(account: dict) -> dict:
         except Exception as e:
             res = {"ok": False, "status": f"执行异常: {e}", "credits": ""}
 
+        # ZCode「无可领/1004/1005」当日复读：本函数是所有签到路径（定时/手动/
+        # 复读自身）的唯一漏斗，在这里把原始结果交给复读计划维护（标记与判定
+        # 见 scheduler.note_zcode_recheck；延迟导入避免与 scheduler 循环依赖）。
+        if account.get("platform") == "zcode":
+            try:
+                from . import scheduler as _scheduler
+                _scheduler.note_zcode_recheck(account, res)
+            except Exception:
+                pass
+
         ok = bool(res.get("ok"))
         status = str(res.get("status", "未知"))
         credits = str(res.get("credits") or "")

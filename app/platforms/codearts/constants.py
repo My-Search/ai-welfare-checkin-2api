@@ -27,6 +27,7 @@ import hmac
 import json
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from urllib.parse import quote, urlsplit, parse_qsl
@@ -261,6 +262,133 @@ DEAD_REFRESH_RE = re.compile(
 
 def is_dead_refresh_token(text: str) -> bool:
     return bool(DEAD_REFRESH_RE.search(str(text or "")))
+
+
+# ── 福利（免费额度）模型 ────────────────────────────────────────────────────
+#: 已知免费模型的兜底清单（magpie ``BENEFIT_MODEL_FALLBACK``，index.mjs
+#: L262-267）。**带日期的 id 才是注册的免费模型**（实测：带 benefit 头
+#: ``deepseek-v4-flash-0731`` 走免费池 200，裸 ``deepseek-v4-flash`` 是另一个
+#: 付费模型，带这个头反而被 ``InferHub.4005.200`` 拒），照发不动。
+BENEFIT_MODEL_FALLBACK = (
+    "glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-v4-flash-0731",
+    "deepseek-v4-pro-0813",
+)
+#: benefit 头被拒的判据（magpie signedFetch L1862）：``InferHub.4004.200`` =
+#: 该账号当天没有这条免费权益（no benefit），``4005`` = 该模型不吃这个头；
+#: 也收 ``benefit not found`` 文本兜底。
+BENEFIT_ERROR_RE = re.compile(r"InferHub\.400[45]\.200|benefit not found",
+                              re.IGNORECASE)
+#: 领取被拒后的重试窗口（magpie ``CLAIM_RETRY_MS``）：当天一次，失败一小时后再试
+CLAIM_RETRY_SECONDS = 60 * 60
+
+# 账号级福利状态（进程内，与 loomy constants._SUPPORTS_IMAGES 同款纪律）：
+# 「哪些模型吃免费池」是**每个账号自己的答案**（账号间不共享，magpie
+# index.mjs L268-273），兜底清单只在账号的 gateway/config 还没读到时顶用。
+# 可重入锁：remember_*/note_* 内部会再调 _benefit_entry 取条目。
+_BENEFIT_LOCK = threading.RLock()
+_CLAIM_LOCK = threading.Lock()
+#: 种子（账号恒定身份）→ {"benefit": set|None, "regular": set|None,
+#: "no_benefit": set, "claim": {"day","ok","at"}|None}
+#: benefit/regular 为 None = 该账号的对应清单还没读到过（判据回落兜底表）。
+_BENEFIT_STATE: dict[str, dict] = {}
+
+
+def benefit_seed(cred: dict) -> str:
+    """账号福利状态的种子：跨刷新恒定的身份优先（session_id 一注册就定死，
+    AK/SK 每小时轮换），缺失时逐级回落。"""
+    for key in ("session_id", "user_id", "domain_id", "uid", "access_key_id"):
+        value = str((cred or {}).get(key) or "").strip()
+        if value:
+            return value
+    return "codearts"
+
+
+def _benefit_entry(seed: str) -> dict:
+    with _BENEFIT_LOCK:
+        entry = _BENEFIT_STATE.get(seed)
+        if entry is None:
+            entry = {"benefit": None, "regular": None,
+                     "no_benefit": set(), "claim": None}
+            _BENEFIT_STATE[seed] = entry
+        return entry
+
+
+def remember_benefit_models(seed: str, ids) -> None:
+    """gateway/config 读取成功后回填该账号的免费模型集合（含空表——
+    没有免费活动的账号就以空表为准，magpie fetchRemoteModels L2387-2390）。"""
+    entry = _benefit_entry(seed)
+    with _BENEFIT_LOCK:
+        entry["benefit"] = {str(i) for i in (ids or [])}
+
+
+def remember_regular_models(seed: str, ids) -> None:
+    """builtin/agent 清单读取成功后回填该账号的普通（builtin）模型集合。"""
+    entry = _benefit_entry(seed)
+    with _BENEFIT_LOCK:
+        entry["regular"] = {str(i) for i in (ids or [])}
+
+
+def is_benefit_model(seed: str, model_id: str) -> bool:
+    """该模型在该账号上是否吃免费池（magpie isBenefitModel，index.mjs
+    L999-1003 同口径：账号集合优先，兜底静态表，扣掉 no_benefit）。"""
+    entry = _benefit_entry(seed)
+    mid = str(model_id or "").strip()
+    with _BENEFIT_LOCK:
+        known = entry["benefit"]
+        free = mid in known if known is not None else mid in BENEFIT_MODEL_FALLBACK
+        return free and mid not in entry["no_benefit"]
+
+
+def is_regular_model(seed: str, model_id: str) -> bool:
+    """该模型能否不带 benefit 头调用（magpie isRegularModel L1006-1008：
+    builtin 集合没读到前按「可以」处理）。"""
+    entry = _benefit_entry(seed)
+    with _BENEFIT_LOCK:
+        regular = entry["regular"]
+        return regular is None or str(model_id or "").strip() in regular
+
+
+def note_benefit_refused(seed: str, model_id: str) -> None:
+    """benefit 头被拒且已按 builtin 重发过：当天别再对这个模型带头。"""
+    with _BENEFIT_LOCK:
+        _benefit_entry(seed)["no_benefit"].add(str(model_id or "").strip())
+
+
+def claim_record(seed: str) -> dict | None:
+    """该账号当日领取结论：``{"day","ok","at"}`` 或 None。"""
+    return _benefit_entry(seed)["claim"]
+
+
+def claim_due(seed: str) -> bool:
+    """是否需要（重新）领取：当天没领过、或上次失败已超一小时
+    （magpie ensureBenefitClaimed L2239-2242 同口径）。"""
+    rec = claim_record(seed)
+    if rec and rec.get("day") == beijing_day() and (
+            rec.get("ok") or time.time() - float(rec.get("at") or 0) < CLAIM_RETRY_SECONDS):
+        return False
+    return True
+
+
+def note_claim(seed: str, ok: bool) -> None:
+    """记录领取结论；成功则当日作废全部 no_benefit（新的一天重新问，
+    magpie L2246-2247）。"""
+    entry = _benefit_entry(seed)
+    with _BENEFIT_LOCK:
+        entry["claim"] = {"day": beijing_day(), "ok": bool(ok), "at": time.time()}
+        if ok:
+            entry["no_benefit"].clear()
+
+
+def claim_lock() -> threading.Lock:
+    """领取去重锁：并发触发时只发一次领取请求。"""
+    return _CLAIM_LOCK
+
+
+#: 图片发给纯文本模型（magpie isNotMultimodal，index.mjs L1323-1330）：
+#: 请求内容的问题，任何重试/换号都无解 → 400 才是正确语义（502 会让上层
+#: 反复换号重试整池）。
+NOT_MULTIMODAL_RE = re.compile(r"InferHub\.001001020\.406|not multimodal",
+                               re.IGNORECASE)
 
 
 # ── 业务规整工具 ────────────────────────────────────────────────────────────

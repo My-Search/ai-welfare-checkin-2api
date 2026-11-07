@@ -22,6 +22,9 @@
 - ``11128`` 渠道/角色校验：只认 system / user / assistant / tool，OpenAI 新版的
   ``developer`` 角色要降级成 ``system``。
   → :func:`normalize_roles`
+- 字段名翻译（非报错驱动，magpie systemOn/asReasoning 实测依据）：上游只认
+  ``max_tokens``、丢弃 ``reasoning_content``（只认 assistant 的 ``reasoning``）。
+  → :func:`translate_upstream_names`
 
 设计约束（与项目既有风格一致）：
 - **纯函数**，不发网络、不读配置、不打日志，可离线单测（见 ``.verify/verify_workbuddy_tool_repair.py``）；
@@ -538,6 +541,100 @@ def cleanup_orphan_tool_calls(messages):
                 continue
         out.append(msg)
     return (out if changed else messages), changed
+
+
+# ---------------------------------------------------------------------------
+# 请求体翻译：上游只认的字段名（W3，magpie systemOn/asReasoning）
+# ---------------------------------------------------------------------------
+def _reasoning_text_of(msg):
+    """从 ``reasoning_content`` / ``reasoning_details`` 里取思考文本（可能为空）。"""
+    rc = msg.get("reasoning_content")
+    if isinstance(rc, str) and rc:
+        return rc
+    details = msg.get("reasoning_details")
+    if isinstance(details, list):
+        parts = []
+        for d in details:
+            if not isinstance(d, dict):
+                continue
+            text = d.get("text")
+            if not isinstance(text, str):
+                text = d.get("summary")
+            if isinstance(text, str) and text:
+                parts.append(text)
+        if parts:
+            return "".join(parts)
+    return ""
+
+
+def fold_history_reasoning(messages):
+    """把历史 assistant 的 ``reasoning_content`` / ``reasoning_details`` 折进
+    ``reasoning``，返回 ``(列表, 是否有改动)``。
+
+    实测（magpie README 2026-10-27，www.workbuddy.ai）：WorkBuddy **丢弃**
+    ``reasoning_content``——一个放进 reasoning_content 的暗号在 kimi-k2.6 /
+    kimi-k3 / glm-5.3 / deepseek-v4.1-flash / minimax-m3 上全部传不到；同样的
+    内容放进 ``reasoning`` 字段 kimi-k2.6 与 minimax-m3 能收到。客户端（含我方
+    collect_chat 自己产出的非流式回复）回传历史时用的正是 reasoning_content，
+    不翻译则多轮思考链全丢。OpenRouter 风格的 ``reasoning_details`` 同法取文本。
+
+    语义对齐上游 asReasoning（L920-931）：已有非空 ``reasoning`` 的不覆盖；两个
+    来源字段一律删除。
+    """
+    if not isinstance(messages, list):
+        return messages, False
+    changed = False
+    out = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant" \
+                or ("reasoning_content" not in msg and "reasoning_details" not in msg):
+            out.append(msg)
+            continue
+        item = dict(msg)
+        text = _reasoning_text_of(item)
+        prev = item.get("reasoning")
+        if text and not (isinstance(prev, str) and prev):
+            item["reasoning"] = text
+        item.pop("reasoning_content", None)
+        item.pop("reasoning_details", None)
+        out.append(item)
+        changed = True
+    return (out if changed else messages), changed
+
+
+def rename_max_completion_tokens(body):
+    """顶层 ``max_completion_tokens`` → ``max_tokens``，就地修改，返回是否有改动。
+
+    上游 chat 端点只认 ``max_tokens``（systemOn L949-952：OpenAI 兼容客户端常发
+    新名字，原样透传会被当未设处理）。``max_tokens`` 已存在时只删新名字（旧值
+    优先，与上游一致）。
+    """
+    if not isinstance(body, dict) or "max_completion_tokens" not in body:
+        return False
+    if body.get("max_tokens") is None:
+        body["max_tokens"] = body["max_completion_tokens"]
+    body.pop("max_completion_tokens", None)
+    return True
+
+
+def translate_upstream_names(body):
+    """对整份请求体做「上游字段名」翻译，返回改动项集合（空集合 = 无改动）。
+
+    两条翻译（见上）：``max_completion_tokens`` 换名、历史 reasoning 折进
+    ``reasoning``。必须在 ``repair_messages``（reasoning_content 合并）之后跑。
+    """
+    if not isinstance(body, dict):
+        return set()
+    changed = set()
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        fixed, did = fold_history_reasoning(messages)
+        if did:
+            body["messages"] = fixed
+            changed.add("reasoning")
+    if rename_max_completion_tokens(body):
+        changed.add("max_tokens")
+    return changed
 
 
 # ---------------------------------------------------------------------------

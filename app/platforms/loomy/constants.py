@@ -22,6 +22,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import uuid
 from urllib.parse import quote
 
@@ -246,8 +247,64 @@ def fold_reasoning(body: dict) -> bool:
 
 
 def prefers_tag_format(model: str) -> bool:
-    """deepseek 系不认 OpenAI image_url 分段，只认 ``<image_base64>`` 标记。"""
-    return "deepseek" in str(model or "").lower()
+    """该模型是否要把图片转成 ``<image_base64>`` 标记。
+
+    判据是**上游目录 /api/v1/models 自己声明的 vision 位**，不是模型名
+    （2026-10-17 Agent2API 修正的同款口径，magpie loomy 0.1.4 亦然）：
+    `DeepSeek-V4.1-Flash` 声明 vision，保持标准 image_url（图片按视觉 token
+    计费、与 base64 长度无关）；按名字一把抓会把它误转成几十万字符的
+    base64 文本塞进 prompt（「切到 Loomy 上下文翻倍」）。
+    目录里有这条记录 → 按声明的图片输入位取反；查不到（本进程还没拉过
+    目录 / 模型已下线）→ 回落旧的模型名字面量判据，冷启动不静默改变
+    转发形态。
+    """
+    wire = str(model or "").strip().lower()
+    if not wire:
+        return False
+    supported = _SUPPORTS_IMAGES.get(wire)
+    if supported is not None:
+        return not supported
+    return _legacy_prefers_tag_format(wire)
+
+
+#: 上游目录 id（小写）→ 是否声明图片输入；client.fetch_models 刷新（进程内，
+#: 目录是平台全局的，与账号无关）
+_SUPPORTS_IMAGES: dict[str, bool] = {}
+
+
+def remember_catalog_supports_images(rows) -> None:
+    """client.fetch_models 拉到目录后回填能力表。"""
+    table: dict[str, bool] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("id") or "").strip()
+        if not mid:
+            continue
+        caps = row.get("capabilities")
+        caps = caps if isinstance(caps, dict) else {}
+        mods = caps.get("input_modalities")
+        mods = [str(m).strip().lower() for m in mods] if isinstance(mods, list) else []
+        # vision 位与 input_modalities 双读，防一端缺失时静默丢能力
+        table[mid.lower()] = bool(caps.get("vision")) or ("image" in mods)
+    if table:
+        _SUPPORTS_IMAGES.clear()
+        _SUPPORTS_IMAGES.update(table)
+
+
+def _legacy_prefers_tag_format(model: str) -> bool:
+    """旧判据（模型名里含 deepseek）：目录查不到这个模型时兜底。
+
+    magpie loomy 0.1.4 的字面判据还带一条**排除项**（index.mjs L245-249
+    prefersTagFormat）：``/v4[.-]1(?![0-9])/`` 命中则不转——``DeepSeek-V4.1-Flash``
+    收标准 image_url 分段，目录没拉到时也不能按名字误转成 base64 标记
+    （转了会被当纯文本塞进 prompt）；负向先行保证 v4.10 这类后续编号
+    不被误排除。
+    """
+    wire = str(model or "").lower()
+    if "deepseek" not in wire:
+        return False
+    return not re.search(r"v4[.-]1(?![0-9])", wire)
 
 
 def _image_tag(part: dict) -> str | None:

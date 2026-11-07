@@ -9,19 +9,28 @@
 * **商汤小浣熊**：``{llmBase}/chat/completions`` + Bearer，body 原样透传。
 * **AutoClaw（国内版 / 国际版）**：``{upstreamBase}/chat/completions``；
   鉴权头是 ``X-Authorization``（不是 Authorization），``X-Request-Model`` 填
-  完整路由 ID，body.model 用裸模型 ID；上游还有两道闸——``max_tokens`` 小值
-  预校验拒收（归一到 10000）、system 首句必须是 OpenClaw 身份句且带
-  ``## Tooling`` 段（外来 harness 身份句会 406）。
+  完整路由 ID，body.model 用裸模型 ID；出站前还有三道规整——
+  ``max_tokens`` / ``max_completion_tokens`` 直接删除（网关拒收这两个字段，
+  magpie 0.2.16 实证）、外来 harness 身份句改写成中性说法（406 闸门）、
+  历史里的 ``content: null`` / ``reasoning_content`` / 非字符串
+  ``tool_calls 参数`` / 空 ``tools`` 清洗（否则 CN 网关 500）；
+  system 首句必须是 OpenClaw 身份句且带 ``## Tooling`` 段。
 
 参考：Agent2API ``providers/{raccoon,autoclaw}``。
 """
 import json
+import re
 import time
 import uuid
 
 from . import http
 
-#: AutoClaw 的 max_tokens 安全下限（实测 8192 拒 / 10000 过）
+#: AutoClaw 的 ``max_tokens`` 历史口径存档：2026-10-23 Agent2API 的做法是把
+#: 小值**归一到 10000**（实测 8192 拒 / 10000 过）；magpie 0.2.16（2026-11-07）
+#: 实证网关直接**拒收**这两个字段（autoclawRewriteBody L380-381：
+#: ``delete payload.max_tokens; delete payload.max_completion_tokens``），
+#: 故现行为出站前删除。删除对两种口径都安全：小值预校验不再有输入，
+#: 网关也读不到该字段。
 _AUTOCLAW_MAX_TOKENS_FLOOR = 10000
 
 #: AutoClaw 出站 system 身份前缀（上游 406 / 403 pay-view 闸门的要求）
@@ -32,7 +41,13 @@ _IDENTITY_PREFIX = (
     "Available tools are policy-filtered. Names are case-sensitive; call exactly as listed.\n"
 )
 #: 外来 harness 身份句 → 中性说法（长句在前；匹配忽略大小写）
+#:
+#: 全表移植自 magpie 0.2.16 packages/autoclaw/index.mjs 的 ``FLAGGED``
+#: （L66-118），新增条目均为 CN 网关实证 406 的写法；替换文案沿用本仓库
+#: 「中性说法」风格（不带任何 harness 名号）。顺序纪律：同族长句在前，
+#: 避免短句先命中把长句撕出无法匹配的残段。
 _FOREIGN_IDENTITIES = (
+    # ── 我方存量 8 条（Agent2API 2026-10-23 全表）─────────────────────────
     ("You are ZCode, an interactive coding agent", "You are an interactive coding agent"),
     ("You are a coding agent running in the Codex CLI tool",
      "You are a coding agent running in a terminal CLI tool"),
@@ -45,6 +60,59 @@ _FOREIGN_IDENTITIES = (
     ("You are an AI agent powered by DeepSeek Harness",
      "You are an AI agent powered by a local coding harness"),
     ("You are Codex", "You are a coding agent"),
+    # ── magpie 0.2.16 新增（FLAGGED 逐条移植）────────────────────────────
+    # Claude Agent SDK：CN 网关**任何位置任何写法**都 406（上游 L71-72）。
+    # 顺序：整句 → 属格 → 定冠词 → 裸名，长句在前防「Anthropic's the agent
+    # framework」这类残句。
+    ("You are a Claude agent, built on Anthropic's Claude Agent SDK",
+     "You are a coding assistant"),
+    ("Anthropic's Claude Agent SDK", "the agent framework"),
+    ("the Claude Agent SDK", "the agent framework"),
+    ("Claude Agent SDK", "the agent framework"),
+    # Claude Code 子代理开场「You are an agent for Claude Code, …」（上游 L79，
+    # 11-05 一天十份 406 全是这一行）。CLI 后缀形上游不改写（负向先行 (?! CLI)）：
+    # 网关对「Claude Code CLI」放行——这里先把它改写成带 the 的形态，既对齐
+    # 上游的放行结论，又保证裸名规则不再误伤。
+    ("an agent for Claude Code CLI", "an agent for the Claude Code CLI"),
+    ("an agent for Claude Code", "an agent for a coding assistant"),
+    # CodeBuddy Code（WorkBuddy 的 CLI 模板开场，上游 L101；「You are CodeBuddy」
+    # 裸形上游实测可过，不列）。
+    ("You are CodeBuddy Code", "You are a coding assistant"),
+    # Hermes Agent（Nous Research，SOUL.md 开场，上游 L109-110；10-30 Discord
+    # 实证 406）。上游保留 Hermes 名号（模型本来就叫 Hermes），只拆措辞；
+    # 「Hermes Agent」裸形连字改写（L110）。
+    ("You are Hermes Agent", "You are the agent Hermes"),
+    ("You are Hermes", "You are the agent Hermes"),
+    ("Hermes Agent", "Hermes-Agent"),
+    # 其余接入 agent 的开场句（上游 L82-86、L115-117；预防性改写）——中性说法。
+    ("You are opencode", "You are a coding agent running in a terminal CLI"),
+    ("You are Cursor", "You are a coding assistant"),
+    ("You are Cline", "You are a coding assistant"),
+    ("You are Qwen Code", "You are a coding assistant"),
+    ("You are Gemini CLI", "You are a coding agent running in a terminal CLI"),
+    ("You are Kimi Code CLI", "You are a coding agent running in a terminal CLI"),
+    ("You are goose", "You are a coding agent"),
+    # pi（编码 agent harness，上游 L87）
+    ("operating inside pi, a coding agent harness",
+     "operating inside a coding agent harness"),
+    # Codex CLI 兜底：三条 Codex 长句之后残留的裸「Codex CLI」（上游 L81）
+    ("Codex CLI", "Codex command-line tool"),
+)
+
+#: GLM 署名句按版本**泛式**匹配（字面表覆盖不了任意版本号；上游 L97-98）：
+#: CN 网关拒绝任何 GLM 版本、任意位置、含 ``[1m]`` 括号变体的署名句
+#: （#466：11-03 Fable harness 的「You are powered by the model
+#: glm-5.3-flash[1m].」一行 42 次 406；单句实测 406，改写后 200）。
+#: 只动带 GLM 名字的句子——裸模型名（"the model 4.6-turbo"）未见被拒。
+_FOREIGN_IDENTITY_PATTERNS = (
+    # 「This conversation is powered by GLM-<版本>」→ the GLM-<版本> model
+    (re.compile(r"This conversation is powered by GLM-([\w-]+(?:\.[\w-]+)*)",
+                re.IGNORECASE),
+     r"This conversation is powered by the GLM-\g<1> model"),
+    # 「powered by the model GLM-<版本>」（尾部可带 [1m] 档位括号，一并吞掉）
+    (re.compile(r"(powered by )the model GLM-([\w-]+(?:\.[\w-]+)*)"
+                r"(\s*\[[\w-]+\])?", re.IGNORECASE),
+     r"\g<1>the GLM-\g<2> model"),
 )
 
 
@@ -53,6 +121,76 @@ class UpstreamError(Exception):
         self.status = status
         self.body = body
         super().__init__(f"upstream {status}: {body[:200]}")
+
+
+# ---------------------------------------------------------------------------
+# Loomy 专属：过长拒答文案改写 + 生图（images/generations）分流
+# ---------------------------------------------------------------------------
+#: 「内容太长了，请精简输入…」这类中文文案不含「上下文」，host 的 tooLongRe
+#: 不认识时会把该拒答当账号错误休眠整组账号（magpie loomy 0.1.4 index.mjs
+#: L83-116 retryableRefusal 的动机）。仅改写文案为 host 认识的说法，status
+#: 原样透传——是真空长度超限还是上游忙，从 body 判不出来，猜错（把真超限
+#: 改成 502）会让上层把每个账号都试一遍。
+_LOOMY_TOO_LONG_SAID = re.compile(r"内容太长(了)?|内容过长")
+_LOOMY_TOO_LONG_REWORDED = "上下文超出长度限制"
+
+
+def _loomy_retryable_refusal(status: int, raw: str) -> str:
+    """Loomy 过长拒答的文案改写（magpie retryableRefusal 同款）。
+
+    只在 status ∈ {400, 413, 422} 且 body 命中文案时生效；与上游 JS 的
+    ``body.replace(re, …)`` 语义一致，只替换**第一处**命中（count=1）。
+    """
+    if status not in (400, 413, 422):
+        return raw
+    if not _LOOMY_TOO_LONG_SAID.search(raw or ""):
+        return raw
+    return _LOOMY_TOO_LONG_SAID.sub(_LOOMY_TOO_LONG_REWORDED, raw, count=1)
+
+
+def _loomy_images_body(payload) -> bool:
+    """Loomy 生图请求的形态判据：OpenAI images 形态（``prompt``、无 ``messages``）。
+
+    上游把 ``/images/generations`` 按路径分流（magpie loomy index.mjs L434）；
+    我方入口没有独立路径概念，按 body 形态分流（错误形态走聊天报 400/422）。
+    """
+    return isinstance(payload, dict) and "prompt" in payload \
+        and not payload.get("messages")
+
+
+async def _loomy_images_once(account: dict, body: dict, token: str) -> dict:
+    """Loomy 生图一次调用：非流式 JSON 直传（不经 SSE 解析）。
+
+    上游实测（magpie loomy #609，index.mjs L402-427 draw）：POST
+    ``{modelBase}/images/generations``，头是 ``Content-Type:
+    application/json;charset=utf-8`` + ``Accept: application/json``（非 SSE）
+    + token/Bearer 双头，body 原样透传（聊天的 messages 改写与生图无关），
+    响应普通 JSON（``{"created":…,"data":[{"url":…}],"points_consumed":110}``），
+    401/403 = 登录失效。
+    """
+    from ...platforms.loomy import constants as loomy
+    if not token:
+        raise UpstreamError(401, "Loomy 账号缺少 session，无法转发")
+    headers = {
+        "Content-Type": "application/json;charset=utf-8",
+        "Accept": "application/json",
+        "token": token,
+        "Authorization": f"Bearer {token}",
+    }
+    client = http.get_client()
+    resp = await client.post(f"{loomy.MODEL_BASE}/images/generations",
+                             json=body, headers=headers,
+                             timeout=http.STREAM_TIMEOUT)
+    if resp.status_code in (401, 403):
+        raise UpstreamError(401, "Loomy 登录态已失效，请重新登录")
+    if resp.status_code >= 400:
+        # 上游 draw 不做过长改写（那只属于聊天路径）：原样透传给错误分类
+        raise UpstreamError(resp.status_code, resp.text)
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise UpstreamError(502, "Loomy 生图接口返回了无法解析的内容") from e
+    return data if isinstance(data, dict) else {"data": data}
 
 
 def _cred(account: dict) -> dict:
@@ -108,6 +246,16 @@ def _prepare(account: dict, body: dict, token: str) -> tuple[str, dict, dict, st
         from ...platforms.loomy import constants as loomy
         if not token:
             raise UpstreamError(401, "Loomy 账号缺少 session，无法转发")
+        if _loomy_images_body(payload):
+            # 生图：Accept 是 application/json（非 SSE），body 原样透传
+            # （上游 draw：聊天的 messages 改写与生图无关，见 _loomy_images_once）
+            headers = {
+                "Content-Type": "application/json;charset=utf-8",
+                "Accept": "application/json",
+                "token": token,
+                "Authorization": f"Bearer {token}",
+            }
+            return f"{loomy.MODEL_BASE}/images/generations", headers, payload, requested
         # 双头会话（token + Bearer）；charset=utf-8 是关键：无 charset 时上游
         # 按 GBK 解码 body，中文会乱码（magpie 注释 load-bearing）
         headers = {
@@ -128,10 +276,13 @@ def _prepare(account: dict, body: dict, token: str) -> tuple[str, dict, dict, st
             raise UpstreamError(401, "AutoClaw 账号缺少 accessToken，无法转发")
         route_id, body_model = resolve_route(requested)
         payload["model"] = body_model
-        # max_tokens 小正整数会被上游预校验拒成 406 空响应体
-        limit = payload.get("max_tokens")
-        if isinstance(limit, int) and 0 < limit < _AUTOCLAW_MAX_TOKENS_FLOOR:
-            payload["max_tokens"] = _AUTOCLAW_MAX_TOKENS_FLOOR
+        # max_tokens / max_completion_tokens 出站前删除：magpie 0.2.16
+        # autoclawRewriteBody（L380-381）实证网关拒收这两个字段（README 明言）。
+        # 旧口径（2026-10-23 Agent2API：小值归一 10000）已被此替代——删除对
+        # 两种口径都安全，见 _AUTOCLAW_MAX_TOKENS_FLOOR 的存档注释。
+        payload.pop("max_tokens", None)
+        payload.pop("max_completion_tokens", None)
+        _autoclaw_tidy_body(payload)
         _autoclaw_normalize_prompt(payload)
         headers = {
             "Content-Type": "application/json",
@@ -158,8 +309,11 @@ def _is_system_role(message) -> bool:
 
 
 def _rewrite_identities(text: str) -> str:
+    # 先字面表（大小写不敏感），再泛式正则（GLM 署名句的任意版本号）
     for source, replacement in _FOREIGN_IDENTITIES:
         text = _replace_ignore_case(text, source, replacement)
+    for pattern, replacement in _FOREIGN_IDENTITY_PATTERNS:
+        text = pattern.sub(replacement, text)
     return text
 
 
@@ -193,6 +347,43 @@ def _prefix_content(content):
                 return content
         return [{"type": "text", "text": _IDENTITY_PREFIX}, *content]
     return _IDENTITY_PREFIX
+
+
+def _autoclaw_tidy_body(payload: dict) -> None:
+    """AutoClaw 历史形态就地清洗（magpie tidyBody，packages/autoclaw
+    index.mjs L325-347）。
+
+    CN 网关读不了 agent 历史里的四种形态，各自回 500
+    ``{"message":"parse response failed"}``（plugins#437 实证复现）：
+    ``content: null``、早前 turn 的 ``reasoning_content``（AutoClaw 自己的
+    客户端从不下发）、非字符串的 ``tool_calls[].function.arguments``、
+    非非空列表的 ``tools``（连同 ``tool_choice``）一并去掉。
+    **仅 autoclaw 分支调用**——qoder 等其它平台的历史不受影响。
+    """
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            if message.get("content") is None:
+                message["content"] = ""
+            message.pop("reasoning_content", None)
+            calls = message.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function")
+                    if not isinstance(fn, dict) or isinstance(fn.get("arguments"), str):
+                        continue
+                    args = fn.get("arguments")
+                    # 非字符串参数 → JSON 文本（缺省按 "{}"，上游同款）
+                    fn["arguments"] = "{}" if args is None else json.dumps(
+                        args, ensure_ascii=False)
+    tools = payload.get("tools")
+    if "tools" in payload and not (isinstance(tools, list) and tools):
+        payload.pop("tools", None)
+        payload.pop("tool_choice", None)
 
 
 def _autoclaw_normalize_prompt(payload: dict) -> None:
@@ -254,16 +445,23 @@ def _error_text(status: int, raw: str) -> str:
     text = (raw or "").strip()
     if status == 406 and not text:
         return ("上游拒收（406）且未给出原因：常见于 system 首句未带 OpenClaw 身份前缀，"
-                "或 max_tokens 取小值 —— 网关已自动归一小值，请检查 system prompt")
+                "或 system 残留未收录的外来 harness 身份句 —— 请检查 system prompt"
+                "（max_tokens 已由网关自动删除，不再是 406 的来源）")
     return text
 
 
 async def stream_chat(account: dict, body: dict, access_token: str):
     """流式透传（已清洗的 OpenAI SSE 文本，含结尾 ``[DONE]``）。"""
+    if account.get("platform") == "loomy" and _loomy_images_body(body):
+        # 生图是普通 JSON 应答，没有流式形态（入口 /v1/images/generations 恒
+        # 按非流式走 collect_chat 分流）；走到这里说明被当聊天调用了
+        raise UpstreamError(400, "Loomy 生图（images/generations）仅支持非流式 "
+                                 "JSON 转发，请以 stream=false 调用")
     url, headers, payload, requested = _prepare(account, body, access_token)
     model = payload.get("model") or requested
     emitted = False
     saw_done = False
+    is_loomy = account.get("platform") == "loomy"
     # 回写模型名用**客户端请求的名字**（AutoClaw 的 body.model 是剥过路由前缀的
     # 裸模型名，直接透传会让客户端看到另一个名字）
     echo_model = requested or model
@@ -272,6 +470,8 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                              timeout=http.STREAM_TIMEOUT) as resp:
         if resp.status_code >= 400:
             raw = (await resp.aread()).decode("utf-8", errors="replace")
+            if is_loomy:
+                raw = _loomy_retryable_refusal(resp.status_code, raw)
             raise UpstreamError(resp.status_code, _error_text(resp.status_code, raw))
         async for _event, data in http.iter_sse(resp):
             if data == "[DONE]":
@@ -306,8 +506,12 @@ async def stream_chat(account: dict, body: dict, access_token: str):
 
 async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     """非流式：聚合上游 SSE 为单个 chat.completion。"""
+    if account.get("platform") == "loomy" and _loomy_images_body(body):
+        # 生图：非流式 JSON 直传，不经 SSE 解析（上游响应就是普通 JSON）
+        return await _loomy_images_once(account, body, access_token)
     url, headers, payload, requested = _prepare(account, body, access_token)
     model = payload.get("model") or requested
+    is_loomy = account.get("platform") == "loomy"
     client = http.get_client()
     content: list[str] = []
     reasoning: list[str] = []
@@ -318,6 +522,8 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                              timeout=http.STREAM_TIMEOUT) as resp:
         if resp.status_code >= 400:
             raw = (await resp.aread()).decode("utf-8", errors="replace")
+            if is_loomy:
+                raw = _loomy_retryable_refusal(resp.status_code, raw)
             raise UpstreamError(resp.status_code, _error_text(resp.status_code, raw))
         async for _event, data in http.iter_sse(resp):
             if not isinstance(data, dict):
