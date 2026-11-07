@@ -1887,3 +1887,20 @@ img.platform-icon { display: block; object-fit: cover; }
 .plugin-row:last-child { border-bottom: none; }
 .plugin-name { display: inline-flex; align-items: center; gap: 8px; flex: 1; }
 .plugin-row .tag { margin-left: 4px; }
+
+
+/* ---------- 模型用量统计（/usage-view） ---------- */
+.usage-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.usage-trend { display: flex; flex-direction: column; gap: 8px; }
+.usage-trend-row { display: flex; align-items: center; gap: 10px; }
+.usage-trend-day { flex: 0 0 96px; color: var(--muted, #8a93a6); font-size: 13px; }
+.usage-trend-bar { flex: 1; display: flex; height: 14px; border-radius: 4px; overflow: hidden; background: rgba(128,128,128,.12); }
+.usage-trend-seg { height: 100%; min-width: 0; }
+.usage-trend-seg.prompt { background: rgba(59,110,246,.55); }
+.usage-trend-seg.completion { background: rgba(59,110,246,.95); }
+.usage-trend-val { flex: 0 0 auto; color: var(--muted, #8a93a6); font-size: 12px; white-space: nowrap; }
+.usage-account { padding: 10px 0; border-bottom: 1px solid var(--border, rgba(128,128,128,.15)); }
+.usage-account:last-child { border-bottom: none; }
+.usage-account-head { display: flex; align-items: baseline; gap: 10px; font-weight: 600; margin-bottom: 6px; }
+.usage-account-head .model-meta { font-weight: 400; }
+@media (max-width: 720px) { .usage-overview { grid-template-columns: 1fr; } }

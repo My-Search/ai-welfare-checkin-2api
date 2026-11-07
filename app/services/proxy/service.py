@@ -1257,5 +1257,16 @@ def _log(user_id, key_id, key_name, account, model, status, stream, outcome,
             _short(outcome.get("error", ""), 200),
             route_source, member_model,
         )
+        # 模型用量统计：账号级日聚合（仅成功请求计入 token；失败请求没有
+        # usage，只会在 proxy_logs 里留失败记录，不进统计表）
+        if status == "ok" and account:
+            db.bump_usage_daily(
+                user_id, account.get("platform") or "",
+                account.get("id") or "",
+                account.get("name") or "",
+                member_model or model,
+                int(usage.get("prompt_tokens") or 0),
+                int(usage.get("completion_tokens") or 0),
+            )
     except Exception:
         pass

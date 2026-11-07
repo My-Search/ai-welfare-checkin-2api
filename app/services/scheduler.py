@@ -789,7 +789,8 @@ def scheduler_loop() -> None:
                     print(f"[scheduler] 冷却到期复核 {delivered} 个账号", flush=True)
             except Exception as e:
                 print(f"[scheduler] 冷却到期复核异常: {e}", flush=True)
-            # 每半小时清理一次过期会话、OAuth 流程与过期日志（按各用户保留期）
+            # 每半小时清理一次过期会话、OAuth 流程、过期日志（按各用户保留期）
+            # 与模型用量统计（固定 7 天，issue #2 口径）
             if time.time() - last_purge >= 1800:
                 last_purge = time.time()
                 db.purge_expired_sessions()
@@ -797,6 +798,13 @@ def scheduler_loop() -> None:
                 removed = purge_expired_logs()
                 if removed:
                     print(f"[scheduler] 已清理过期日志 {removed} 条", flush=True)
+                try:
+                    stale = db.purge_expired_usage()
+                    if stale:
+                        print(f"[scheduler] 已清理过期用量统计 {stale} 行",
+                              flush=True)
+                except Exception as e:
+                    print(f"[scheduler] 用量统计清理异常: {e}", flush=True)
         except Exception as e:
             print(f"[scheduler] 调度异常: {e}", flush=True)
         time.sleep(20)

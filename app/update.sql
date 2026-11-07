@@ -406,3 +406,29 @@ CREATE TABLE IF NOT EXISTS custom_providers (
 );
 
 CREATE INDEX IF NOT EXISTS idx_custom_providers_user ON custom_providers(user_id);
+
+-- ========================================
+-- VERSION:v1.2.0
+-- 模型用量统计：按「用户 + 平台 + 账号 + 模型 + 本地日期」聚合反代调用的
+-- token 用量（bump_usage_daily 在每次反代日志落库后同步累加）。数据默认
+-- 保留 7 天（purge_expired_usage 随日志清理同线程执行），避免存储无限增长。
+-- 本地日期用 date(created_at,'localtime') 口径，与调度器时区（TZ）一致。
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS usage_daily (
+    id                TEXT PRIMARY KEY,
+    user_id           TEXT NOT NULL,
+    platform          TEXT NOT NULL,
+    account_id        TEXT NOT NULL,
+    account_name      TEXT NOT NULL DEFAULT '',
+    model             TEXT NOT NULL,
+    day               TEXT NOT NULL,
+    requests          INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    updated_at        REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_daily_user_day ON usage_daily(user_id, day);
+CREATE INDEX IF NOT EXISTS idx_usage_daily_user_plat_account
+    ON usage_daily(user_id, platform, account_id);

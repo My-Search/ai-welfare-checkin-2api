@@ -1,0 +1,43 @@
+{% extends "dashboard.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}模型用量 - AI福利自动签到系统{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>模型用量</h2>
+  <div class="page-actions">
+    <select id="usage-filter-platform" class="input input-inline" onchange="Usage.load()"></select>
+    <select id="usage-filter-account" class="input input-inline" onchange="Usage.load()"></select>
+    <button class="btn btn-ghost" onclick="Usage.load()">{{ icon('refresh') }} 刷新</button>
+  </div>
+</div>
+<p class="muted" style="margin-top:-6px">
+  统计口径：反代成功调用按「平台 → 账号 → 模型」日聚合；入口模型调用按实际命中的成员模型计。
+  数据默认保留 <strong>7 天</strong>，过期自动清理。
+</p>
+
+<!-- 总览 + 7 天趋势 -->
+<div class="usage-overview">
+  <div class="quota-stat stat-total">
+    <div class="quota-stat-label">{{ icon('pulse') }} 请求次数</div>
+    <div class="quota-stat-value" id="usage-total-requests">—</div>
+  </div>
+  <div class="quota-stat stat-total">
+    <div class="quota-stat-label">{{ icon('coins') }} 输入 tokens</div>
+    <div class="quota-stat-value" id="usage-total-prompt">—</div>
+  </div>
+  <div class="quota-stat stat-total">
+    <div class="quota-stat-label">{{ icon('zap') }} 输出 tokens</div>
+    <div class="quota-stat-value" id="usage-total-completion">—</div>
+  </div>
+</div>
+
+<div class="card settings-card">
+  <h3>{{ icon('gauge') }} 近 7 天趋势</h3>
+  <div id="usage-trend" class="usage-trend"><div class="muted">加载中…</div></div>
+</div>
+
+<!-- 账号分组明细 -->
+<div id="usage-groups"></div>
+{% endblock %}
+
+{% block scripts %}{{ super() }}<script src="/static/usage.js?v={{ static_ver('usage.js') }}" defer></script>{% endblock %}

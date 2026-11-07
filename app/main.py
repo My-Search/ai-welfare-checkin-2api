@@ -12,7 +12,7 @@ from .core.security import hash_password
 from . import platforms as platform_registry
 from .routers import (accounts_router, apikey_router, auth_router, backup_router,
                       checkin_router, entry_router, platforms_router, proxy_router,
-                      providers_router, quota_router, tree_router)
+                      providers_router, quota_router, tree_router, usage_router)
 from .routers.trae_callback_server import ensure_callback_server
 from .services import quota_service
 from .services.scheduler import start_scheduler
@@ -39,6 +39,7 @@ app.include_router(quota_router.router)
 app.include_router(backup_router.router)
 app.include_router(apikey_router.router)
 app.include_router(entry_router.router)
+app.include_router(usage_router.router)
 app.include_router(proxy_router.router)
 app.include_router(proxy_router.root_router)
 
@@ -90,6 +91,11 @@ async def dashboard(request: Request, user=Depends(auth.require_user)):
 @app.get("/logs-view")
 async def logs_view(request: Request, user=Depends(auth.require_user)):
     return templates.TemplateResponse(request, "logs.html", {"user": user})
+
+
+@app.get("/usage-view")
+async def usage_view(request: Request, user=Depends(auth.require_user)):
+    return templates.TemplateResponse(request, "usage.html", {"user": user})
 
 
 @app.get("/proxy-view")
