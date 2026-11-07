@@ -291,13 +291,17 @@
 {% endblock %}
 {% block scripts %}<script>window.STATIC_VER = {
   workbuddy: "{{ static_ver('logos/workbuddy.svg') }}",
+  "workbuddy-intl": "{{ static_ver('logos/workbuddy-intl.svg') }}",
   trae: "{{ static_ver('logos/trae.svg') }}",
   qoder: "{{ static_ver('logos/qoder.svg') }}",
   "qoder-light": "{{ static_ver('logos/qoder-light.svg') }}",
   zcode: "{{ static_ver('logos/zcode.svg') }}",
   raccoon: "{{ static_ver('logos/raccoon.png') }}",
   autoclaw: "{{ static_ver('logos/autoclaw.png') }}",
-  "opencode-zen": "{{ static_ver('logos/opencode.svg') }}",
+  "autoclaw-intl": "{{ static_ver('logos/autoclaw.png') }}",
+  loomy: "{{ static_ver('logos/loomy.png') }}",
+  codearts: "{{ static_ver('logos/codearts.png') }}",
+  zen: "{{ static_ver('logos/opencode.svg') }}",
 };
 /* ZCode token→积分 折算比：唯一真相源在后端 config，注入前端避免两侧漂移 */
 window.ZCODE_TOKENS_PER_CREDIT = {{ zcode_tokens_per_credit() }};</script>

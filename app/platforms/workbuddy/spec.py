@@ -13,6 +13,7 @@ SPEC = PlatformSpec(
     backup_provider="codebuddy-cn",
     backup_aliases=("codebuddy", "codebuddy_cn", "workbuddy"),
     glyph="stat-workbuddy",
+    logo="workbuddy.svg",            # 官方圆角方形 app 图标（与国际版圆形 logo 区分）
     add_order=10,
     token_field="accessToken",
     credential_display="none",
