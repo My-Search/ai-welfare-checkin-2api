@@ -9,7 +9,9 @@ SPEC = PlatformSpec(
     backup_provider="codearts",
     logo="codearts.png",             # Agent2API 同款官方图标
     add_order=95,
-    token_field="accessToken",
+    # 主凭证键是 AK/SK/STS 三元组（没有 accessToken 家族）：保存/导入校验、
+    # 掩码展示都按它走；客户端 primary_token 已覆盖为同一键
+    token_field="access_key_id",
     credential_display="mask_token",
     client_class="app.platforms.codearts.client:CodeArtsClient",
     proxy_module="app.platforms.codearts.proxy",
@@ -56,7 +58,7 @@ SPEC = PlatformSpec(
             "<code>refresh_token</code>/<code>dpop_private_jwk</code>）。"
             "<br>支持逐行 <code>键=值</code> 或整段 JSON。",
         placeholder='{"access_key_id": "...", "secret_access_key": "...", ...}',
-        token_field="accessToken",
+        token_field="access_key_id",
     ),
     quota=QuotaSpec(evidence="parsed"),
 )

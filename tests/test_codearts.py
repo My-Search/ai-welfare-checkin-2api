@@ -995,3 +995,11 @@ def test_submit_callback_routes_like_browser_path():
     tcs.submit_codearts_callback("flow-state", {"secret": "S9"})
     assert tcs.peek_codearts_secret("flow-state") == "S9"
     tcs.drop_codearts_secret("flow-state")
+
+
+def test_token_field_is_access_key_id():
+    """保存/导入校验与掩码展示都按主凭证键走：CodeArts 是 AK/SK/STS，没有
+    accessToken 家族——声明错会让「添加账号」报「凭证缺少accessToken」。"""
+    from app.platforms import codearts as pkg
+    assert pkg.SPEC.token_field == "access_key_id"
+    assert pkg.SPEC.paste.token_field == "access_key_id"

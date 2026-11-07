@@ -396,7 +396,8 @@ class _Importer:
             self.report.skip(source_name or name, provider, "账号已存在（UID 重复）")
             return False
         token_field = ("apiKey" if providers.is_custom(platform)
-                       else {"qoder": "deviceToken"}.get(platform, "accessToken"))
+                       else {"qoder": "deviceToken",
+                             "codearts": "access_key_id"}.get(platform, "accessToken"))
         if not credentials.get(token_field):
             self.report.skip(source_name or name, provider,
                              f"缺少 {token_field}，无法签到")
