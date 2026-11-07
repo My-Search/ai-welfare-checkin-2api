@@ -1046,3 +1046,18 @@ def test_parse_codearts_benefit_without_result_is_absent_not_crash():
         "result": {"daily_token_limit": 1000000, "daily_tokens_used": 200000}}))
     assert any(seg["package_code"] == "benefit_tokens"
                and seg["remaining"] == 800000 for seg in ok["segments"])
+
+
+def test_build_request_no_duplicate_content_type():
+    """签名后禁止再赋 Content-Type：httpx 头不区分大小写，小写签名键 + 大写
+    重赋键会合并成 "application/json, application/json"，与签名值不一致，
+    上游 APIG.0301 验签失败（实测踩坑）。"""
+    account = {"credentials": json.dumps({
+        "access_key_id": "AK", "secret_access_key": "SK",
+        "security_token": "TOK", "session_id": "s"})}
+    body = {"model": "glm-5.3-flash",
+            "messages": [{"role": "user", "content": "hi"}]}
+    _, headers, _, _ = codearts_proxy._build_request(account, body)
+    names = [str(k).lower() for k in headers]
+    assert names.count("content-type") == 1
+    assert headers["content-type"] == "application/json"

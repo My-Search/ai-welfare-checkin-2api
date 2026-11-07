@@ -302,7 +302,10 @@ def _build_request(account: dict, body: dict) -> tuple[bytes, dict, str, dict | 
                             str(cred.get("security_token") or ""),
                             "POST", CHAT_URL, body_bytes, extra_headers=extra)
     headers.update(chat_headers(account))
-    headers["Content-Type"] = "application/json"
+    # ⚠️ 不要再赋 ``Content-Type``：sign_huawei 已以小写键 ``content-type`` 同值
+    # 签名，这里若加大写键，httpx 的不区分大小写头模型会把两个键合并成
+    # ``application/json, application/json``——与签名值不一致，上游直接
+    # APIG.0301 验签失败（实测踩坑）。Accept 不参与签名，可以后补。
     headers["Accept"] = "text/event-stream"
     return body_bytes, headers, requested, prepared.get("tool_names")
 
