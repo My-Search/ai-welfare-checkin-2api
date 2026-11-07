@@ -1003,3 +1003,12 @@ def test_token_field_is_access_key_id():
     from app.platforms import codearts as pkg
     assert pkg.SPEC.token_field == "access_key_id"
     assert pkg.SPEC.paste.token_field == "access_key_id"
+
+
+def test_uid_of_credentials_runs_without_name_error():
+    """uid 去重钩子在保存账号时被调用：曾漏导入 creds_of 直接 NameError。"""
+    from app.platforms.codearts.spec import uid_of_credentials
+    raw = {"domain_id": "d-1", "user_id": "u-1", "access_key_id": "AK"}
+    assert uid_of_credentials(raw) == "d-1"
+    assert uid_of_credentials(json.dumps(raw)) == "d-1"   # JSON 字符串形态
+    assert uid_of_credentials({"access_key_id": "AK2"}) == "AK2"

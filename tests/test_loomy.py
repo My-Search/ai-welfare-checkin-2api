@@ -568,3 +568,11 @@ def test_loomy_chat_error_rewrites_too_long(monkeypatch):
         asyncio.run(openai_compat.collect_chat(
             raccoon, {"model": "m", "messages": []}, "t"))
     assert "内容太长" in ei.value.body              # 原样保留
+
+
+def test_uid_of_credentials_runs_without_name_error():
+    """uid 去重钩子在保存账号时被调用：曾漏导入 creds_of 直接 NameError。"""
+    from app.platforms.loomy.spec import uid_of_credentials
+    assert uid_of_credentials({"uid": "u-9", "phoneTail": "8000"}) == "u-9"
+    assert uid_of_credentials(json.dumps({"phoneTail": "8000"})) == "8000"
+    assert uid_of_credentials({}) == ""

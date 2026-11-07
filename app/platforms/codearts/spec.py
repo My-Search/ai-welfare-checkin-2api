@@ -79,6 +79,7 @@ def account_view(a: dict) -> dict:
 
 def uid_of_credentials(credentials) -> str:
     """OAuth 去重键：IAM 域 id（principal_urn / account_id / user_id）。"""
+    from ..base import creds_of
     cred = creds_of(credentials)
     for key in ("uid", "domain_id", "user_id"):
         value = str(cred.get(key) or "").strip()

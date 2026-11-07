@@ -55,6 +55,7 @@ def account_view(a: dict) -> dict:
 
 def uid_of_credentials(credentials) -> str:
     """OAuth 去重键：登录链存的 uid（userid），缺失回退手机尾号。"""
+    from ..base import creds_of
     cred = creds_of(credentials)
     uid = str(cred.get("uid") or "").strip()
     if uid:
