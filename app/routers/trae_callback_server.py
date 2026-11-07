@@ -35,8 +35,13 @@ _stateless: list[dict] = []
 _raccoon_pending: dict[str, dict] = {}
 # AutoClaw 国际版：/auth/callback-google|zai?code=…&state=…
 _autoclaw_pending: dict[str, dict] = {}
-# CodeArts：/oauth/callback?code=…&state=…（华为云门户授权回调）
+# CodeArts：/oauth/callback（华为云门户授权回调，两段式）
+# _codearts_pending：带 ticket_id 配对的回调（键 = 门户回传的 ticket_id）
+# _codearts_stateless：门户没带配对信息的回调（实测常见，由活跃流程认领）
+# _codearts_secrets：已收到的门户 secret（peek 语义——ticket 通道换到凭据才清）
 _codearts_pending: dict[str, dict] = {}
+_codearts_stateless: list[dict] = []
+_codearts_secrets: dict[str, str] = {}
 
 
 def take_callback(state: str) -> dict | None:
@@ -58,9 +63,42 @@ def take_autoclaw_callback(state: str) -> dict | None:
 
 
 def take_codearts_callback(state: str) -> dict | None:
-    """取走 CodeArts（华为云门户）loopback 回调（一次性）。"""
+    """取走 CodeArts 带 ticket_id 配对的回调（一次性）。"""
     with _bridge_lock:
         return _codearts_pending.pop(state, None)
+
+
+def take_codearts_stateless() -> dict | None:
+    """取走最早一个无配对信息的 CodeArts 回调（一次性，code/secret 均可）。"""
+    with _bridge_lock:
+        if _codearts_stateless:
+            return _codearts_stateless.pop(0)
+        return None
+
+
+def peek_codearts_secret(state: str) -> str:
+    """读该轮已收到的门户 secret（**不取走**：ticket 通道换到凭据才清）。"""
+    with _bridge_lock:
+        return _codearts_secrets.get(state, "")
+
+
+def drop_codearts_secret(state: str) -> None:
+    """清掉该轮的 secret（换码成功 / 流程结束时）。"""
+    with _bridge_lock:
+        _codearts_secrets.pop(state, None)
+
+
+def submit_codearts_callback(state: str, query: dict) -> None:
+    """把手工粘贴的回调参数按流程挂进队列（粘贴路径复用轮询逻辑）。
+
+    粘贴时已知流程归属（state 即该轮 ticket_id）：code 进配对队列、secret 进
+    peek 表，与浏览器回调走完全相同的消费逻辑。
+    """
+    with _bridge_lock:
+        if query.get("secret") and not query.get("code"):
+            _codearts_secrets[state] = query["secret"]
+        else:
+            _codearts_pending[state] = query
 
 
 def take_stateless() -> dict | None:
@@ -78,6 +116,52 @@ def exchange_token(refresh_token: str, user_id: str = "") -> dict:
         {"Content-Type": "application/json"},
         {"ClientID": TRAE_CLIENT_ID, "RefreshToken": refresh_token,
          "ClientSecret": "-", "UserID": user_id or ""})
+
+
+def handle_codearts_callback(query: dict) -> tuple[str, str]:
+    """华为云门户回调 /oauth/callback 的存储与分流（两段式，Agent2API 实测口径）。
+
+    返回 ``(action, redirect)``：
+      - ``code``            第二段授权码已入队（带 ticket_id 进配对表；**可能
+                            不带任何配对信息**（hitzy-codearts2api 实测原话），
+                            进无配对队列由活跃流程认领）；
+      - ``secret_redirect`` 第一段 ``secret``+``redirect``：secret 已记下，浏览器
+                            必须原样 307 跳 ``redirect``（不跳永远等不到 code）；
+      - ``secret_rejected`` redirect 不是华为云站点——拒绝（免鉴权路由上的
+                            redirect 不校验就是开放重定向）；
+      - ``secret_plain``    只有 secret 没有 redirect（手工粘贴形态）→ ticket 通道；
+      - ``incomplete``      既无 code 也无 secret。
+    配对键取门户回传的 ``ticket_id``/``state``（我们自己的 state 从未发给门户）。
+    """
+    from ..platforms.codearts.constants import is_trusted_redirect
+    code = query.get("code") or ""
+    secret = query.get("secret") or ""
+    redirect = query.get("redirect") or ""
+    ticket = (query.get("ticket_id") or query.get("state") or "").strip()
+    if code:
+        with _bridge_lock:
+            if ticket:
+                _codearts_pending[ticket] = query
+            else:
+                _codearts_stateless.append(query)
+        print(f"[codearts-callback] 捕获授权码（ticket={ticket[:8] or '无'}）",
+              flush=True)
+        return "code", ""
+    if secret:
+        if redirect and not is_trusted_redirect(redirect):
+            return "secret_rejected", ""
+        with _bridge_lock:
+            if ticket:
+                _codearts_secrets[ticket] = secret
+            else:
+                _codearts_stateless.append(query)
+        print(f"[codearts-callback] 捕获门户 secret"
+              f"（ticket={ticket[:8] or '无'}，redirect={'有' if redirect else '无'}）",
+              flush=True)
+        if redirect:
+            return "secret_redirect", redirect
+        return "secret_plain", ""
+    return "incomplete", ""
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
@@ -103,23 +187,29 @@ class _CallbackHandler(BaseHTTPRequestHandler):
                 self._respond_ok("回调参数不完整，请从原页面重新发起登录", ok=False)
             return
 
-        # CodeArts：华为云门户授权回调 /oauth/callback?code=…&state=…
+        # CodeArts：华为云门户授权回调 /oauth/callback（两段式，处理与响应映射见
+        # handle_codearts_callback 注释）
         if (parsed.path or "").rstrip("/") == "/oauth/callback":
-            code = query.get("code") or ""
-            state = query.get("state", "")
-            if code and state:
-                with _bridge_lock:
-                    _codearts_pending[state] = query
-                print(f"[codearts-callback] 捕获回调（state={state[:8]}…）",
-                      flush=True)
-                # 门户自己的登录结果页（307 跳转，参数不可控）
+            action, redirect = handle_codearts_callback(query)
+            if action == "code":
+                self._respond_ok("CodeArts 授权成功：已捕获授权码，"
+                                 "请回到发起登录的页面（会自动完成）")
+            elif action == "secret_redirect":
+                # 第一段必须跳：这是门户登录链路的一环。目的地来自免鉴权路由的
+                # 查询参数，只认华为云站点（handle 里已判），否则等于开放重定向。
                 self.send_response(307)
-                self.send_header("Location",
-                                 "https://codearts.huaweicloud.com/portal/login"
-                                 "?login_succeed=1&uri_scheme=codearts-agent&locale=zh-cn")
+                self.send_header("Location", redirect)
                 self.end_headers()
+            elif action == "secret_rejected":
+                self._respond_ok("回调要求跳转的地址不是华为云站点，已拒绝", ok=False)
+            elif action == "secret_plain":
+                # 没有 redirect = 手工粘贴回来的（浏览器到不了本机）→ 走 ticket 通道
+                self._respond_ok("CodeArts：已收到门户 secret，正在通过 ticket 通道"
+                                 "换取凭证，请回到发起登录的页面等待。注意：该通道"
+                                 "拿不到 refresh token，账号约一小时后需重新登录。")
             else:
-                self._respond_ok("回调参数不完整，请从原页面重新发起登录", ok=False)
+                self._respond_ok("回调里没有授权码也没有 secret：请把浏览器地址栏里"
+                                 "那条回调地址完整粘贴回原页面", ok=False)
             return
 
         # 小浣熊：授权页 desktop_callback=loopback 会跳到这里

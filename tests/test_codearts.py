@@ -861,3 +861,137 @@ def test_http_not_multimodal_is_400_but_401_stays():
     assert err401.status == 401                              # 登录失效优先
 
 
+
+
+# ---------------------------------------------------------------------------
+# 网页登录：两段式回调 + ticket 兜底通道（Agent2API login/codearts.rs 实测口径）
+# ---------------------------------------------------------------------------
+from app.platforms.codearts import oauth as codearts_oauth
+from app.routers import trae_callback_server as tcs
+
+
+@pytest.fixture(autouse=True)
+def _clean_codearts_callback_state():
+    """回调服务的进程级队列：每条测试从干净状态开始。"""
+    tcs._codearts_pending.clear()
+    tcs._codearts_stateless.clear()
+    tcs._codearts_secrets.clear()
+    yield
+    tcs._codearts_pending.clear()
+    tcs._codearts_stateless.clear()
+    tcs._codearts_secrets.clear()
+
+
+def test_authorize_url_carries_ticket_and_callback():
+    url = C.build_authorize_url(18080, "chal-_1", "tick-1")
+    assert "ticket_id=tick-1" in url
+    assert "auth_callback_url=" in url
+    assert "client_id=codearts-agent" in url        # magpie 同款身份
+    assert "code_challenge_method=SHA-256" in url   # 门户只认这一种拼法
+    assert "state=" not in url                      # 我们自己的 state 门户不认，不发
+
+
+def test_new_flow_pairs_state_with_ticket_id():
+    flow = codearts_oauth.new_flow()
+    assert flow["ticket_id"]                        # 配对键显式返回
+    assert flow["ticket_id"] in flow["login_url"]   # 授权 URL 里带的就是配对键
+
+
+def test_parse_callback_accepts_code_and_secret_forms():
+    got = codearts_oauth.parse_callback(
+        "http://127.0.0.1:18080/oauth/callback?code=ABC&ticket_id=t1")
+    assert got["code"] == "ABC" and got["ticket_id"] == "t1"
+    got2 = codearts_oauth.parse_callback(
+        "http://127.0.0.1:18080/oauth/callback?secret=S1"
+        "&redirect=https%3A%2F%2Fportal.huaweicloud.com%2Fx")
+    assert got2["code"] == "" and got2["secret"] == "S1"
+    assert "huaweicloud.com" in got2["redirect"]
+    with pytest.raises(Exception):
+        codearts_oauth.parse_callback(
+            "http://127.0.0.1:18080/oauth/callback?foo=1")   # 两者皆无
+    with pytest.raises(Exception):
+        codearts_oauth.parse_callback(
+            "http://127.0.0.1:18080/oauth/callback?error=access_denied")
+
+
+def test_credential_from_ticket_maps_fields_and_flags_no_refresh():
+    payload = {
+        "credential": {"access": "AK", "secret": "SK",
+                       "securitytoken": "TOK", "expires_at": "2026-11-08T00:00:00Z"},
+        "domain_id": "d1", "user_id": "u1", "user_name": "n1",
+    }
+    cred = codearts_oauth.credential_from_ticket(payload)
+    assert cred["access_key_id"] == "AK"
+    assert cred["secret_access_key"] == "SK"
+    assert cred["security_token"] == "TOK"
+    assert cred["refreshToken"] == ""                # ticket 通道不给刷新令牌
+    assert cred["domain_id"] == "d1" and cred["user_id"] == "u1"
+    with pytest.raises(Exception):
+        codearts_oauth.credential_from_ticket({"credential": {}})  # 凭据不完整
+
+
+def test_exchange_ticket_404_is_not_ready(monkeypatch):
+    seen = {}
+
+    def fake_request(method, url, headers, timeout=30, **kw):
+        seen["url"] = url
+        seen["headers"] = headers
+        if seen.get("calls"):
+            return {"_status": 200,
+                    "credential": {"access": "AK", "secret": "SK",
+                                   "securitytoken": "TOK"},
+                    "domain_id": "d1"}
+        seen["calls"] = 1
+        return {"_status": 404, "error": "not found"}
+
+    monkeypatch.setattr(codearts_oauth, "http_request", fake_request)
+    with pytest.raises(codearts_oauth.TicketNotReady):
+        codearts_oauth.exchange_ticket("t1", "s1")    # 门户没就绪是常态
+    cred = codearts_oauth.credential_from_ticket(
+        codearts_oauth.exchange_ticket("t1", "s1"))   # 就绪后出凭据
+    assert cred["access_key_id"] == "AK"
+    assert "ticket_id=t1" in seen["url"] and "secret=s1" in seen["url"]
+    assert seen["headers"]["plugin-name"] == C.LOGIN_PLUGIN_NAME
+
+
+def test_callback_handler_code_pairing_and_stateless():
+    # 带 ticket_id：进配对表
+    action, _ = tcs.handle_codearts_callback({"code": "C1", "ticket_id": "t1"})
+    assert action == "code"
+    assert tcs.take_codearts_callback("t1") == {"code": "C1", "ticket_id": "t1"}
+    # 不带配对信息（实测常见）：进无配对队列
+    action, _ = tcs.handle_codearts_callback({"code": "C2"})
+    assert action == "code"
+    assert tcs._codearts_pending == {}
+    assert tcs.take_codearts_stateless() == {"code": "C2"}
+    assert tcs.take_codearts_stateless() is None
+
+
+def test_callback_handler_secret_two_phase():
+    # 第一段：secret + 门户 redirect → 307 原样跳 + secret 记下（peek 语义）
+    action, redirect = tcs.handle_codearts_callback(
+        {"secret": "S1", "redirect": "https://portal.huaweicloud.com/next?x=1",
+         "ticket_id": "t1"})
+    assert action == "secret_redirect" and "portal.huaweicloud.com" in redirect
+    assert tcs.peek_codearts_secret("t1") == "S1"
+    # 非华为云站点的 redirect 拒绝（免鉴权路由防开放重定向）
+    action, _ = tcs.handle_codearts_callback(
+        {"secret": "S2", "redirect": "https://huaweicloud.com.evil.tld/x",
+         "ticket_id": "t2"})
+    assert action == "secret_rejected"
+    assert tcs.peek_codearts_secret("t2") == ""      # 拒绝的不记 secret
+    # 无 redirect（手工粘贴形态）→ ticket 通道
+    action, _ = tcs.handle_codearts_callback({"secret": "S3"})
+    assert action == "secret_plain"
+    assert tcs.take_codearts_stateless() == {"secret": "S3"}
+    # 用完即清
+    tcs.drop_codearts_secret("t1")
+    assert tcs.peek_codearts_secret("t1") == ""
+
+
+def test_submit_callback_routes_like_browser_path():
+    tcs.submit_codearts_callback("flow-state", {"code": "C9"})
+    assert tcs.take_codearts_callback("flow-state") == {"code": "C9"}
+    tcs.submit_codearts_callback("flow-state", {"secret": "S9"})
+    assert tcs.peek_codearts_secret("flow-state") == "S9"
+    tcs.drop_codearts_secret("flow-state")

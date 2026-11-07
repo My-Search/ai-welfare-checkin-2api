@@ -1,13 +1,22 @@
 """CodeArts 登录：华为云 OAuth PKCE + DPoP + 一次性回调码交换。
 
-流程（对齐官方 IDE 与 magpie packages/codearts）：
+流程（对齐官方 IDE 与 magpie packages/codearts；回调行为以 Agent2API
+``login/codearts.rs`` 的实测注释为准）：
 
-1. ``start``：生成 PKCE 对 + DPoP 密钥对，拼授权页 URL
-   （``redirect_uri=http://127.0.0.1:<port>/oauth/callback``）；
+1. ``start``：生成 PKCE 对 + DPoP 密钥对 + ``ticket_id``，拼授权页 URL
+   （``port`` + ``auth_callback_url`` 双参；**ticket_id 是门户回传的配对键**，
+   我们自己的 state 门户不认也从不回传）；
 2. 用户在华为门户登录 → 浏览器跳 loopback 回调 → **18080 共享回调服务**
-   捕获 ``/oauth/callback?code=…``（网页部署收不到时用户粘贴链接兜底）；
+   接住**两段式**回调：
+   - 第一段 ``?secret=…&redirect=…``：原样 307 跳门户给的 redirect（不跳
+     永远等不到 code），secret 记下供 ticket 通道兜底；
+   - 第二段 ``?code=…``：真正的授权码，**可能不带任何配对信息**（无
+     ticket_id 时进无配对队列由活跃流程认领）；
+   网页部署收不到 loopback 时用户粘贴链接兜底（code/secret 链接都收）；
 3. ``exchange``：授权码 + code_verifier + DPoP 证明头 POST STS 换临时
-   AK/SK/security-token + **一次性** refresh_token；
+   AK/SK/security-token + **一次性** refresh_token；粘贴的是 secret 链接时走
+   ``/snap-manager/v1/login/ticket`` 通道（**不带 refresh_token**，账号约
+   一小时后需重新登录）；
 4. 凭证整包（含 verifier/DPoP 私钥/session id）JSON 存进账号
    ``credentials``，刷新复用同一 verifier 与 DPoP 密钥。
 
@@ -27,7 +36,7 @@ FLOW_TTL = 600
 
 
 def build_login_url(port: int, pkce: dict) -> dict:
-    """授权页 URL 与本流程的 PKCE/回调上下文（flow context 落库存这些）。"""
+    """授权页 URL 与本流程的 PKCE 上下文（无 ticket_id 的旧入口，兼容保留）。"""
     return {
         "login_url": C.build_authorize_url(port, pkce["code_challenge"],
                                            C.random_hex(32)),
@@ -35,8 +44,13 @@ def build_login_url(port: int, pkce: dict) -> dict:
     }
 
 
-def parse_callback(raw_url: str) -> str:
-    """从回调链接取授权码（精确路径 + 必须有 code，portal 报错即失败）。"""
+def parse_callback(raw_url: str) -> dict:
+    """解析粘贴回来的回调链接 → ``{code, secret, redirect, ticket_id}``。
+
+    门户真实形态（Agent2API login/codearts.rs 实测）：链接可能带 ``code``、
+    也可能只有第一段的 ``secret``（+ 可选 ``redirect``/``ticket_id``）——
+    登录页界面教用户复制的常是后者。两者都收，由调用方分通道处理。
+    """
     text = str(raw_url or "").strip()
     parsed = urllib.parse.urlparse(text)
     host = (parsed.hostname or "").lower()
@@ -48,10 +62,12 @@ def parse_callback(raw_url: str) -> str:
     if params.get("error"):
         said = (params.get("error_description") or params.get("error") or [""])[0]
         raise PlatformError(f"CodeArts 登录失败：{said or '门户拒绝了本次授权'}")
-    code = (params.get("code") or [""])[0].strip()
-    if not code:
-        raise PlatformError("登录回调里没有授权码")
-    return code
+    out = {key: (params.get(key) or [""])[0].strip()
+           for key in ("code", "secret", "redirect", "ticket_id")}
+    if not out["code"] and not out["secret"]:
+        raise PlatformError("登录回调里没有授权码也没有 secret（两段登录只在浏览器"
+                            "里走完一半？请把完整链接粘回来）")
+    return out
 
 
 def _dpop_headers(key_pair: dict) -> dict:
@@ -140,17 +156,23 @@ def refresh_credential(cred: dict) -> dict:
 # 登录流程编排（router 调用；flow 状态存 oauth_flows 表）
 # ---------------------------------------------------------------------------
 def new_flow() -> dict:
-    """新建一次登录：PKCE 对 + DPoP 密钥对 + 授权 URL（端口=共享回调 18080）。"""
+    """新建一次登录：PKCE 对 + DPoP 密钥对 + 授权 URL（端口=共享回调 18080）。
+
+    ``ticket_id`` 同时充当流程配对键（router 把它当 state 存库）：门户会把
+    ticket_id 原样带回回调（带不带看它心情），我们的 state 从不发给门户。
+    """
     from cryptography.hazmat.primitives.asymmetric import ec  # noqa: F401 确认依赖
     pkce = C.generate_pkce_pair()
     key_pair = C.generate_dpop_key_pair()
     port = TRADE_CALLBACK_PORT
+    ticket_id = C.random_hex(32)
     return {
         "login_url": C.build_authorize_url(port, pkce["code_challenge"],
-                                           C.random_hex(32)),
+                                           ticket_id),
         "code_verifier": pkce["code_verifier"],
         "dpop_private_jwk": key_pair["private_jwk"],
         "port": port,
+        "ticket_id": ticket_id,
     }
 
 
@@ -163,6 +185,59 @@ def exchange_flow(flow: dict, code: str) -> dict:
     return credential_from_token_response(token, flow["code_verifier"], key_pair)
 
 
+# ---------------------------------------------------------------------------
+# ticket 兜底通道（粘贴链接只有 secret 时；Agent2API oauth.rs poll_ticket 口径）
+# ---------------------------------------------------------------------------
+class TicketNotReady(Exception):
+    """门户侧还没就绪（404 是常态：用户可能还没点完登录），继续等即可。"""
+
+
+def exchange_ticket(ticket_id: str, secret: str) -> dict:
+    """``GET /snap-manager/v1/login/ticket``：secret 换临时凭据。
+
+    成功返回票面凭据 JSON；门户还没就绪（404）抛 :class:`TicketNotReady`。
+    注意这条通道**不带 refresh_token**，落账后约一小时需重新登录。
+    """
+    url = (f"{C.TICKET_URL}?ticket_id={urllib.parse.quote(ticket_id, safe='')}"
+           f"&secret={urllib.parse.quote(secret, safe='')}")
+    headers = {"Content-Type": "application/json;charset=UTF-8",
+               "Accept": "application/json",
+               "plugin-name": C.LOGIN_PLUGIN_NAME,
+               "plugin-version": C.LOGIN_PLUGIN_VERSION}
+    resp = http_request("GET", url, headers, timeout=30)
+    status = resp.get("_status")
+    if status == 404:
+        raise TicketNotReady()
+    if not (200 <= (status or 200) < 300):
+        raise PlatformError(f"CodeArts ticket 通道返回 {status}："
+                            f"{json.dumps(resp, ensure_ascii=False)[:200]}")
+    return resp
+
+
+def credential_from_ticket(payload: dict) -> dict:
+    """票面响应归一为入库凭证（形状与 STS 不同：``access/secret/securitytoken``
+    在 ``credential`` 里、身份在外层、**没有 refresh_token**）。"""
+    inner = payload.get("credential") if isinstance(payload.get("credential"), dict) else {}
+    read = lambda obj, key: str(obj.get(key) or "").strip()  # noqa: E731
+    creds = {
+        "access_key_id": read(inner, "access"),
+        "secret_access_key": read(inner, "secret"),
+        "security_token": read(inner, "securitytoken"),
+        "expiresAt": C.parse_sts_expiry(read(inner, "expires_at")),
+        "expires_at_iso": read(inner, "expires_at"),
+        "refreshToken": "",              # ticket 通道不给：到期重新登录
+        "code_verifier": "",
+        "dpop_private_jwk": None,
+        "session_id": C.random_hex(16),
+    }
+    for key in ("domain_id", "user_id", "user_name"):
+        if read(payload, key):
+            creds[key] = read(payload, key)
+    if not creds["access_key_id"] or not creds["security_token"]:
+        raise PlatformError("CodeArts ticket 响应里的临时凭据不完整")
+    return creds
+
+
 def state_of_flow(flow: dict) -> str:
     return str(flow.get("state") or "")
 
@@ -171,4 +246,5 @@ __all__ = [
     "build_login_url", "new_flow", "exchange_flow", "exchange_authorization_code",
     "exchange_refresh_token", "refresh_credential", "parse_callback",
     "credential_from_token_response", "request_token",
+    "exchange_ticket", "credential_from_ticket", "TicketNotReady",
 ]

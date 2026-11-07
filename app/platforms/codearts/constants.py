@@ -30,6 +30,7 @@ import secrets
 import threading
 import time
 from datetime import datetime, timezone
+import urllib.parse
 from urllib.parse import quote, urlsplit, parse_qsl
 
 # ── 端点（与 magpie/agent2api 同名常量，缺省一致）────────────────────────────
@@ -98,13 +99,42 @@ def portal_login_result_url(ok: bool) -> str:
             f"&uri_scheme={CLIENT_ID}&locale={OAUTH_LOCALE}")
 
 
+#: ticket 兜底通道：粘贴回来的链接可能带门户下发的 ``secret`` 而非 ``code``
+#: （登录页界面教用户复制的那个），用它换临时凭据。响应形状与 STS 不同
+#: （``{credential:{access,secret,securitytoken,...}}`` + 外层身份），且**不带
+#: refresh token** —— 经它落账的账号约一小时后需重新登录（Agent2API
+#: login/codearts.rs 实测口径）。
+TICKET_URL = f"{SNAP_HOST}/snap-manager/v1/login/ticket"
+
+
+def is_trusted_redirect(url: str) -> bool:
+    """门户第一段回调给的 ``redirect`` 目的地只认华为云自己的站点。
+
+    判定用解析后的 host（``huaweicloud.com.evil.tld`` 骗不过后缀判定之外的
+    朴素写法）；不校验就把本服务做成开放重定向。端口不参与判定。
+    """
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    if parsed.scheme not in ("https", "http"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == "huaweicloud.com" or host.endswith(".huaweicloud.com")
+
+
 def build_authorize_url(port: int, code_challenge: str, ticket_id: str) -> str:
-    """授权页 URL（参数对齐真实 IDE；ticket_id 照发不回读）。"""
+    """授权页 URL（参数对齐真实 IDE）。
+
+    ``ticket_id`` 是门户回传时的**配对键**（门户把它原样带回调询串，Agent2API
+    即以它当 state 用）；``auth_callback_url`` 官方 IDE 额外携带（只给 port
+    门户也会自己拼回调地址，两个都带与其对齐）。**不要**额外发 ``state``
+    参数 —— 门户不认它，回调里也永远不会出现我们自己造的 state。
+    """
+    callback_url = f"http://127.0.0.1:{port}{REDIRECT_PATH}"
     return (f"{PORTAL_AUTHORIZE_BASE}?theme={OAUTH_THEME}&locale={OAUTH_LOCALE}"
             f"&uri_scheme={CLIENT_ID}&client_id={CLIENT_ID}&port={port}"
             f"&code_challenge={quote(code_challenge, safe='')}"
             f"&code_challenge_method=SHA-256"
             f"&ticket_id={quote(ticket_id, safe='')}"
+            f"&auth_callback_url={quote(callback_url, safe='')}"
             f"&plugin-name={LOGIN_PLUGIN_NAME}&plugin-version={LOGIN_PLUGIN_VERSION}")
 
 
