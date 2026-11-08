@@ -1679,10 +1679,12 @@ function validateCallbackUrl(platform, raw) {
   try { u = new URL(String(raw || "").trim()); } catch (e) {
     return "不是合法链接，请复制浏览器地址栏里的完整回调链接";
   }
+  // 多种合法形态取并集：自定义协议（schemes 前缀）或 http(s) 回调（hosts+paths）。
+  // 无 schemes 的平台 schemeOk 恒为 false，行为与旧的「hosts+paths」规则一致。
   const schemeOk = (cp.schemes || []).some((s) => String(raw || "").startsWith(s));
   const hostOk = !(cp.hosts || []).length || cp.hosts.includes(u.hostname);
   const pathOk = !(cp.paths || []).length || cp.paths.includes(u.pathname);
-  if (!((cp.schemes || []).length ? schemeOk : hostOk && pathOk)) {
+  if (!(schemeOk || hostOk && pathOk)) {
     return "不是该平台的回调链接，请复制浏览器地址栏里的完整回调链接";
   }
   return "";
