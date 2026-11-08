@@ -19,6 +19,9 @@ WORKDIR /app
 ARG APT_MIRROR=""
 
 # Acquire::Retries：apt 拉包遇瞬时网络失败自动重试，避免一次抖动就构建失败
+# apt-get clean + 清 lists：装 chromium 前先腾掉首装缓存（~150MB），避免磁盘紧的
+# 服务器在 247MB 下载 + 978MB 解包这一步爆掉；结尾再清一次，旧写法只删 lists，
+# ~250MB 的 .deb 会留在 /var/cache/apt/archives 白白进镜像
 RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries \
     && if [ -n "$APT_MIRROR" ]; then \
            for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
@@ -28,9 +31,10 @@ RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
         tzdata ca-certificates curl gnupg \
     && ln -sf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
+    && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs chromium \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
