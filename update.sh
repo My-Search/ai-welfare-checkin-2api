@@ -50,27 +50,44 @@ fi
 
 echo "使用命令：${COMPOSE_CMD}"
 
-# 构建前先停服：旧容器运行时其镜像被引用，prune 删不掉，磁盘紧的服务器上
-# 构建必因空间不足失败（chromium 镜像 1.5GB+，腾出来才有构建空间）。
-# 代价：若构建失败服务会保持停止；旧顺序「先构建后停服」在磁盘不足时同样构建不出来。
+# 先构建后停服：旧容器继续服务，中断只有停旧起新的几秒。
+# 代价：构建期间新旧两份镜像并存，磁盘紧的服务器上可能因旧镜像
+# 被运行中容器引用删不掉而空间不足构建失败（chromium 镜像 1.5GB+），
+# 此时自动降级为「先停服腾空间再构建」；降级后若仍失败，旧镜像已删、
+# 服务保持停止——与旧顺序「先停服再构建」的失败后果一致。
 echo ""
-echo "6. 停止旧容器..."
-${COMPOSE_CMD} down
+echo "6. 构建新镜像（旧容器继续运行）..."
+if ${COMPOSE_CMD} build --no-cache; then
+  echo ""
+  echo "7. 构建成功，停旧起新（up -d 检测到镜像变更自动重建，中断数秒）..."
+  ${COMPOSE_CMD} up -d
+
+  echo ""
+  echo "8. 清理 Docker 无用资源（旧镜像已无容器引用，可删）..."
+  docker system prune -af 2>/dev/null || echo "  (清理完成或 Docker 暂不可用)"
+else
+  echo ""
+  echo "!! 构建失败，大概率磁盘不足（旧镜像被运行中的容器引用删不掉）"
+  echo "!! 降级：先停服腾出旧镜像空间，再构建（中断变长但能构建出来）"
+  echo ""
+  echo "7. 停止旧容器..."
+  ${COMPOSE_CMD} down
+
+  echo ""
+  echo "8. 清理 Docker 无用资源（旧镜像此时才真正可删，释放 ~1.5GB+）..."
+  docker system prune -af 2>/dev/null || echo "  (清理完成或 Docker 暂不可用)"
+
+  echo ""
+  echo "9. 重新构建镜像..."
+  ${COMPOSE_CMD} build --no-cache
+
+  echo ""
+  echo "10. 启动新容器..."
+  ${COMPOSE_CMD} up -d
+fi
 
 echo ""
-echo "7. 清理 Docker 无用资源（旧镜像此时才真正可删，释放 ~1.5GB+）..."
-docker system prune -af 2>/dev/null || echo "  (清理完成或 Docker 暂不可用)"
-
-echo ""
-echo "8. 重新构建镜像..."
-${COMPOSE_CMD} build --no-cache
-
-echo ""
-echo "9. 启动新容器..."
-${COMPOSE_CMD} up -d
-
-echo ""
-echo "10. 查看容器状态..."
+echo "11. 查看容器状态..."
 ${COMPOSE_CMD} ps
 
 echo ""
