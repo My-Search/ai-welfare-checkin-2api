@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 
 from ... import db
+from . import client as workbuddy_client
 from .. import oauth_common as _oc
 from ..base import http_request
 from ..workbuddy_intl import client as workbuddy_intl
@@ -22,8 +23,14 @@ _assert_platform_match = _oc._assert_platform_match
 _new_flow_id = _oc._new_flow_id
 FLOW_TTL = _oc.FLOW_TTL
 
-WORKBUDDY_AUTH_BASE = "https://copilot.tencent.com"
-WORKBUDDY_UA = "CLI/2.63.2 CodeBuddy/2.63.2"
+# 授权端点与 meter / refresh 同属 /v2/plugin/auth 族，上游按 UA 校验客户端
+# 身份：不以 WorkBuddy/<版本> 开头回 error 10085（client.py W6）。旧
+# CLI/2.63.2 CodeBuddy/2.63.2 是 auto-checkin 时代的 CodeBuddy CLI 形态，
+# 已统一改用桌面身分 WorkBuddy/5.9.3——与 refresh（client.UA）、国际版
+# OAuth（workbuddy_intl.auth_headers 的 BILLING_UA）三方一致；直接引用
+# client 常量做单一来源，防止下次版本升级再漂移。
+WORKBUDDY_AUTH_BASE = workbuddy_client.AUTH_BASE
+WORKBUDDY_UA = workbuddy_client.UA
 WORKBUDDY_INTL_AUTH_BASE = workbuddy_intl.AUTH_BASE
 
 
