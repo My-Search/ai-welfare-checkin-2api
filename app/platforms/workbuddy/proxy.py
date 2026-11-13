@@ -79,6 +79,15 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
     headers.update(session_headers(conv))
     return CHAT_URL, headers
 
+
+def _endpoint_conv(account: dict) -> str:
+    """与 ``_endpoint`` 同源的会话 id（growth 事件用；空串 = 不注入）。"""
+    cred = dict(account.get("_cred") or {})
+    uid = str(cred.get("uid") or cred.get("userId") or "")
+    from ..workbuddy_intl.client import conversation_id_for
+    return conversation_id_for(uid or account.get("id") or "cn",
+                               account.get("_session_key") or "")
+
 NEUTRAL_PROMPT = "You are a helpful AI assistant that helps with software engineering tasks."
 # 国际版上游要求首条必须是 system 时补的提示（对齐参考实现的 DEFAULT_SYSTEM_PROMPT）
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
@@ -107,6 +116,94 @@ def _flatten(content) -> str:
         return "\n".join(b.get("text", "") for b in content
                          if isinstance(b, dict) and isinstance(b.get("text"), str))
     return ""
+
+
+#: WorkBuddy 客户端随聊天体自带的增长事件（magpie GROWTH_SEND，0.2.31）：
+#: 官方 5.6.2 CLI（reportChatRequestSendTelemetry）在 growth 开关打开时把它
+#: 放进 chat 体（extra_vars.growthEvent JSON 字符串 + initiator "user"）而不
+#: 走 /v2/report——**聊天自带唯一的每聊活动标记**。无证据表明服务端读它计
+#: 每日积分，属保守复刻客户端遥测（plugins#691 的 5.9.4 抓包实证）。
+GROWTH_SEND = "chat_request_send"
+
+
+def _answered_before(msgs: list, i: int) -> bool:
+    """msgs[i] 是否是「回答前一条」的消息（工具结果等），而非用户自己的话。
+
+    上游 answeredBefore 语义的收敛版：带 tool_result 块的用户消息、紧跟
+    tool/assistant 轮的用户消息都算回答（Claude Code 会把提醒文本塞在工具
+    结果旁边，按它开新轮会每步一轮）。
+    """
+    def _has_block(m, kind) -> bool:
+        c = m.get("content")
+        return isinstance(c, list) and any(
+            isinstance(b, dict) and b.get("type") == kind for b in c)
+    if _has_block(msgs[i], "tool_result"):
+        return True
+    j = i - 1
+    while j >= 0 and isinstance(msgs[j], dict) and msgs[j].get("role") == "system":
+        j -= 1
+    prev = msgs[j] if j >= 0 else None
+    if isinstance(prev, dict) and prev.get("role") in ("tool", "assistant"):
+        return True
+    return False
+
+
+def _growth_input_length(msgs: list) -> int:
+    """最后一条用户自己的消息的文本长度（上游 inputLengthOf；无则 0）。"""
+    for i in range(len(msgs) - 1, -1, -1):
+        m = msgs[i]
+        if not isinstance(m, dict) or m.get("role") != "user" \
+                or _answered_before(msgs, i):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            return len(c)
+        if isinstance(c, list):
+            return sum(len(p.get("text") or "") for p in c
+                       if isinstance(p, dict) and p.get("type") == "text"
+                       and isinstance(p.get("text"), str))
+        return 0
+    return 0
+
+
+def with_growth(payload: dict, conv: str) -> None:
+    """给聊天体注入 extra_vars.growthEvent + initiator（上游 withGrowth）。
+
+    只在会话 id 非空时注入（官方没有会话 id 什么都不加）；调用方已有的
+    growthEvent 事件保留，同会话 id 的事件不重复；换会话重发时旧会话 id 的
+    事件由调用方传入 ``was`` 剔除（本实现每次现算 payload，无跨请求状态，
+    ``was`` 场景不存在）。
+    """
+    if not conv or not isinstance(payload, dict) \
+            or not isinstance(payload.get("messages"), list):
+        return
+    vars_ = payload.get("extra_vars")
+    vars_ = vars_ if isinstance(vars_, dict) and not isinstance(vars_, list) else {}
+    events = []
+    raw = vars_.get("growthEvent")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            events = parsed if isinstance(parsed, list) else [parsed]
+        except ValueError:
+            events = []
+    events = [e for e in events
+              if not (isinstance(e, dict) and e.get("eventCode") == GROWTH_SEND
+                      and e.get("id") == conv)]
+    model = payload.get("model") if isinstance(payload.get("model"), str) else ""
+    events.append({
+        "eventCode": GROWTH_SEND,
+        "id": conv,
+        "extra": {
+            "inputLength": _growth_input_length(payload["messages"]),
+            "requestModelId": model,
+            "requestModelName": model,   # 站点模型表按 id 查名；本实现无静态表，用 id
+            "mode": "craft",             # 对应请求头 X-Agent-Intent
+            "command": "",
+        },
+    })
+    payload["extra_vars"] = {**vars_, "growthEvent": json.dumps(events, ensure_ascii=False),
+                             "initiator": vars_.get("initiator") or "user"}
 
 
 def prepare_body(body: dict, platform: str = "workbuddy") -> dict:
@@ -254,6 +351,11 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     """
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
+    # 增长事件（0.2.31 withGrowth）：仅 WorkBuddy AI 站点（ai=true，国内
+    # copilot.tencent.com 是 ai=false 不发）且能取到会话 id 时注入。
+    if url == INTL_CHAT_URL:
+        with_growth(payload, _endpoint_conv(account))
+
     encoded = _encode_payload(payload, headers)
 
     emitted = False  # 是否已输出过有效内容（决定错误能否换号重试）
@@ -368,12 +470,16 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     """
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
+    if url == INTL_CHAT_URL:
+        with_growth(payload, _endpoint_conv(account))
     encoded = _encode_payload(payload, headers)
 
     client = http.get_client()
     content: list[str] = []
     reasoning: list[str] = []
     tool_calls: dict[int, dict] = {}
+    tool_open: dict[int, int] = {}   # 上游 index → 槽位（见 _merge_tool_call）
+    tool_slots = [0]
     finish_reason = "stop"
     usage = None
     model = payload.get("model") or ""
@@ -415,7 +521,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                         reasoning.append(delta["reasoning_content"])
                     for tc in delta.get("tool_calls") or []:
                         if isinstance(tc, dict):
-                            _merge_tool_call(tool_calls, tc)
+                            _merge_tool_call(tool_calls, tc, tool_open, tool_slots)
                     if choice.get("finish_reason"):
                         finish_reason = choice["finish_reason"]
             break
@@ -437,11 +543,34 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     return result
 
 
-def _merge_tool_call(store: dict, delta: dict) -> None:
+def _merge_tool_call(store: dict, delta: dict, open_idx: dict[int, int],
+                     slot_count: list[int]) -> None:
+    """流式 tool_call 片段聚合（同 index 新 id = 新调用，plugins#930 语义）。
+
+    上游同 ``index`` 带新 id 的片段是另一个调用；槽位与 index 分离，
+    ``store`` key 编码 ``index * 10000 + 槽内序``，排序输出时新调用跟在
+    同 index 前一个后面。
+    """
     idx = int(delta.get("index") or 0)
-    cur = store.setdefault(idx, {"index": idx, "id": delta.get("id", ""),
-                                 "type": delta.get("type", "function"),
-                                 "function": {"name": "", "arguments": ""}})
+    slot = open_idx.get(idx)
+    if slot is not None:
+        cur = store.get(slot)
+        did = delta.get("id")
+        if cur is not None and isinstance(did, str) and did \
+                and isinstance(cur.get("id"), str) and cur["id"] \
+                and did != cur["id"]:
+            slot = None
+    if slot is None:
+        seq = slot_count[0]
+        slot_count[0] += 1
+        slot = idx * 10000 + seq
+        open_idx[idx] = slot
+        cur = {"index": idx, "id": delta.get("id", ""),
+               "type": delta.get("type") or "function",
+               "function": {"name": "", "arguments": ""}}
+        store[slot] = cur
+    else:
+        cur = store[slot]
     if delta.get("id"):
         cur["id"] = delta["id"]
     if delta.get("type"):

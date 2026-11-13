@@ -844,3 +844,60 @@ def test_trae_chat_functions_and_wrong_function_retry(monkeypatch):
             account, {"model": "glm-5.2", "messages": [{"role": "user", "content": "hi"}]},
             "at", meta))
     assert calls == ["chat_v3"]
+
+
+def test_qoder_max_tokens_clamped_by_cap():
+    """0.2.63 outputCap：lmodel 上限 131072——请求要得更高钳到上限，更低照发。"""
+    from app.platforms.qoder import proxy as q
+    out = {"parameters": {"max_tokens": 500000}}
+    q._clamp_max_tokens(out, None, "lmodel")
+    assert out["parameters"]["max_tokens"] == 131072
+    out2 = {"parameters": {"max_tokens": 8000}}
+    q._clamp_max_tokens(out2, None, "lmodel")
+    assert out2["parameters"]["max_tokens"] == 8000
+    # 未知上限的模型不钳
+    out3 = {"parameters": {"max_tokens": 999999}}
+    q._clamp_max_tokens(out3, None, "unknown-model")
+    assert out3["parameters"]["max_tokens"] == 999999
+
+
+def test_qoder_reclamp_from_error():
+    """0.2.63 reclamp：错误文案带 Range 区间 → 记住上限并钳本次请求体。"""
+    from app.platforms.qoder import proxy as q
+    body = {"parameters": {"max_tokens": 500000}}
+    assert q._reclamp_from_error(
+        body,
+        'Error in upstream response: Range of max_tokens should be [1, 131072]',
+        "deepseek-v4")
+    assert body["parameters"]["max_tokens"] == 131072
+    assert q._LEARNED_CAPS["deepseek-v4"] == 131072
+    # 下一次请求直接按习得上限钳（outputCap 优先级：习得 > 条目 > 兜底）
+    out = {"parameters": {"max_tokens": 500000}}
+    q._clamp_max_tokens(out, None, "deepseek-v4")
+    assert out["parameters"]["max_tokens"] == 131072
+    # 无区间文案不钳
+    body2 = {"parameters": {"max_tokens": 500000}}
+    assert not q._reclamp_from_error(body2, "some other error", "m1")
+    assert body2["parameters"]["max_tokens"] == 500000
+    q._LEARNED_CAPS.pop("deepseek-v4", None)
+
+
+def test_trae_max_effort_maps_to_extra_high():
+    """0.2.33 topsAtXhigh（请求侧）：max 档 → extra_high（Trae CN 顶格档的
+    对外别名——极高是 DeepSeek-V4.1-Flash/GLM-5.3/Kimi-K3 这类模型的顶格），
+    其余档位映射保持原语义。"""
+    from app.platforms.trae import proxy_solo as ts
+    body = {"model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "max"}
+    out = ts.prepare_body(body)
+    assert out["reasoning_effort"] == "extra_high"
+    # 显式档位照旧
+    body2 = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+             "reasoning_effort": "low"}
+    out2 = ts.prepare_body(body2)
+    assert out2["reasoning_effort"] == "light"
+    # 未知名仍剥掉（宁缺勿拒）
+    body3 = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+             "reasoning_effort": "bogus"}
+    out3 = ts.prepare_body(body3)
+    assert "reasoning_effort" not in out3

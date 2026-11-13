@@ -71,11 +71,30 @@ class UpstreamError(Exception):
 # ---------------------------------------------------------------------------
 # 请求构造
 # ---------------------------------------------------------------------------
+def _normalize_stop(body: dict) -> None:
+    """stop 参数归一（magpie 0.3.15 normalizeStop，magpie#6342）：
+
+    网关只吃**单个字符串**——数组会 500；空字符串也不收。数组取首个非空
+    串（客户端传多个时只发第一个，与「数组整包拒绝」相比是可用性最优）；
+    没有非空串（空数组 / 全空串 / 空串 / 非字符串）整个删掉。
+    """
+    if "stop" not in body:
+        return
+    v = body.get("stop")
+    if isinstance(v, list):
+        v = next((x for x in v if isinstance(x, str) and x != ""), None)
+    if isinstance(v, str) and v != "":
+        body["stop"] = v
+    else:
+        body.pop("stop", None)
+
+
 def prepare_chat_body(body: dict) -> dict:
     """聊天体规整：``{"body": 出站体, "fold": 调用方是否要非流式,
     "tool_names": 工具名还原表或 None}``。"""
     out = dict(body or {})
     out["model"] = C.upstream_model_id(str(out.get("model") or ""))
+    _normalize_stop(out)
 
     # 工具名裁剪在前、tool_choice 折叠在后（agent2api 同序）：指名对象形态
     # 会被整个折掉，裁剪给它留不留短名都无所谓
@@ -485,6 +504,8 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
         content: list[str] = []
         reasoning: list[str] = []
         tool_calls: dict[int, dict] = {}
+        tool_open: dict[int, int] = {}   # 上游 index → 槽位（见 _merge_tool_call）
+        tool_slots = [0]
         finish_reason = "stop"
         usage = None
         got_content = False
@@ -525,7 +546,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                             got_content = True
                         for call in delta.get("tool_calls") or []:
                             if isinstance(call, dict):
-                                _merge_tool_call(tool_calls, call)
+                                _merge_tool_call(tool_calls, call, tool_open, tool_slots)
                                 got_content = True
                         if choice.get("finish_reason"):
                             finish_reason = choice["finish_reason"]
@@ -591,14 +612,34 @@ def _claim_for_account(account: dict) -> bool:
         return False
 
 
-def _merge_tool_call(store: dict, delta: dict) -> None:
+def _merge_tool_call(store: dict, delta: dict, open_idx: dict[int, int],
+                     slot_count: list[int]) -> None:
+    """流式 tool_call 片段聚合（同 index 新 id = 新调用，plugins#930 语义）。
+
+    上游同 ``index`` 带新 id 的片段是另一个调用；槽位与 index 分离，
+    ``store`` key 编码 ``index * 10000 + 槽内序``，排序输出时新调用跟在
+    同 index 前一个后面。
+    """
     idx = int(delta.get("index") or 0)
-    cur = store.get(idx)
-    if cur is None:
+    slot = open_idx.get(idx)
+    if slot is not None:
+        cur = store.get(slot)
+        did = delta.get("id")
+        if cur is not None and isinstance(did, str) and did \
+                and isinstance(cur.get("id"), str) and cur["id"] \
+                and did != cur["id"]:
+            slot = None
+    if slot is None:
+        seq = slot_count[0]
+        slot_count[0] += 1
+        slot = idx * 10000 + seq
+        open_idx[idx] = slot
         cur = {"index": idx, "id": delta.get("id", ""),
                "type": delta.get("type") or "function",
                "function": {"name": "", "arguments": ""}}
-        store[idx] = cur
+        store[slot] = cur
+    else:
+        cur = store[slot]
     if delta.get("id"):
         cur["id"] = delta["id"]
     if delta.get("type"):

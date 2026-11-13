@@ -157,6 +157,17 @@ class ZCodeClient(BaseClient):
                     "status": f"发现 {len(plans)} 个可领套餐：{names}"
                               f"（未启用自动过码，请到账号页一键领取）",
                     "credits": ""}
+        # 上游 0.1.55（magpie claimNeedsCaptcha）：ZCode 对 claim 开了安全校验
+        # 时（client/configs 的 captcha.enabled），只有官方 App 能隐式过验；
+        # 外部求解器两区都过不了（11-03/11-07 多账号实证：每天问、天天 3007）。
+        # 主动跳过领取，报文案指引到 App/账号页领取，不空耗验证码与 3007。
+        guarded = billing.claim_guard_state()
+        if guarded:
+            return {"ok": True,
+                    "status": f"发现 {len(plans)} 个可领套餐：{names}"
+                              f"（ZCode 已开启领取安全校验，仅官方客户端可通过——"
+                              f"请到 ZCode App 内领取）",
+                    "credits": ""}
 
         claimed, failed, granted = [], [], 0.0
         claim_codes: list[int] = []     # 失败条目的上游业务码（复读判定用）

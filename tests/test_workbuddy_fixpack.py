@@ -655,3 +655,67 @@ def test_w7_intl_refresh_rejected_marked_on_http_401(monkeypatch):
     client = intl.WorkBuddyIntlClient(_wb_cred())
     assert client.refresh() is False
     assert client.cred.get("_refresh_rejected") is True
+
+
+def test_growth_event_injection():
+    """0.2.31 withGrowth：AI 站点聊天体注入 extra_vars.growthEvent + initiator。"""
+    from app.platforms.workbuddy.proxy import with_growth, GROWTH_SEND
+    payload = {"model": "deepseek-v4.1-flash",
+               "messages": [{"role": "user", "content": "帮我写个脚本"}]}
+    with_growth(payload, "conv-1234")
+    vars_ = payload["extra_vars"]
+    assert vars_["initiator"] == "user"
+    events = json.loads(vars_["growthEvent"])
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["eventCode"] == GROWTH_SEND
+    assert ev["id"] == "conv-1234"
+    assert ev["extra"]["inputLength"] == len("帮我写个脚本")
+    assert ev["extra"]["requestModelId"] == "deepseek-v4.1-flash"
+    assert ev["extra"]["mode"] == "craft"
+    # 重复注入不重复加（同会话 id 已有事件）
+    with_growth(payload, "conv-1234")
+    assert len(json.loads(payload["extra_vars"]["growthEvent"])) == 1
+    # 保留调用方已有事件
+    payload2 = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "extra_vars": {"growthEvent": json.dumps(
+                    [{"eventCode": "other_event", "id": "x"}]),
+                    "initiator": "sdk"}}
+    with_growth(payload2, "conv-9")
+    events2 = json.loads(payload2["extra_vars"]["growthEvent"])
+    assert len(events2) == 2 and events2[0]["eventCode"] == "other_event"
+    assert payload2["extra_vars"]["initiator"] == "sdk"   # 已有不覆盖
+    # 无会话 id 不注入
+    payload3 = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    with_growth(payload3, "")
+    assert "extra_vars" not in payload3
+
+
+def test_growth_input_length_skips_tool_results():
+    """inputLengthOf：跳过工具结果轮，取最后一条用户自己的消息。"""
+    from app.platforms.workbuddy.proxy import _growth_input_length
+    msgs = [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": [{"type": "tool_result", "content": "res"}]},
+        {"role": "user", "content": "real words"},
+    ]
+    assert _growth_input_length(msgs) == len("real words")
+    # 全是工具结果的会话为 0
+    assert _growth_input_length([
+        {"role": "user", "content": [{"type": "tool_result", "content": "r"}]}]) == 0
+
+
+def test_codearts_stop_normalization():
+    """0.3.15 normalizeStop：数组取首个非空字符串；无有效值整个不发。"""
+    from app.platforms.codearts.proxy import prepare_chat_body
+    out = prepare_chat_body({"model": "m", "messages": [], "stop": ["a", "b"]})
+    assert out["body"]["stop"] == "a"
+    out2 = prepare_chat_body({"model": "m", "messages": [], "stop": ["", ""]})
+    assert "stop" not in out2["body"]
+    out3 = prepare_chat_body({"model": "m", "messages": [], "stop": ""})
+    assert "stop" not in out3["body"]
+    out4 = prepare_chat_body({"model": "m", "messages": [], "stop": "keep"})
+    assert out4["body"]["stop"] == "keep"
+    out5 = prepare_chat_body({"model": "m", "messages": []})
+    assert "stop" not in out5["body"]

@@ -578,6 +578,10 @@ def prepare_body(body: dict, agent_model: str = "") -> dict:
         window = _window_for(entry, messages, tools, int(budget))
         if window > 0:
             params["context_length"] = window
+    # 出站钳制（0.2.63 outputCap）：max_tokens 不得高于模型上限——lmodel 等对
+    # 超限值一律 400「Range of max_tokens should be [1, 131072]」，每次被拒
+    # 都白冷却一个账号。请求要得更低照发；清单/习得上限未知时不钳。
+    _clamp_max_tokens(out, entry, model)
 
     out["messages"] = messages
     if isinstance(tools, list) and tools:
@@ -711,6 +715,12 @@ async def stream_chat(account: dict, body: dict, access_token: str,
             if resp.status_code >= 400:
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
                 st, msg = translate_http_failure(resp.status_code, raw)
+                # max_tokens 超模型上限（400 带 Range 文案，0.2.63 reclamp）：
+                # 记住该模型上限、钳小请求体，同 payload 原样重发一次。这是
+                # 请求侧问题（与账号无关），不冷却、不换号。
+                if st == 400 and not relogged \
+                        and _reclamp_from_error(payload, msg, model):
+                    continue
                 # 无业务码的 401（登录失效）：先续期一次原样重发，重发仍 401
                 # 才上抛（translate_http_failure 只把无业务码的 401/403 归 401）
                 if st == 401 and not relogged and _relogin(account):
@@ -875,6 +885,66 @@ def _queue_state(inner) -> tuple[bool, float]:
     return False, 0.0
 
 
+#: 模型清单不载 output 上限时的兜底（上游 0.2.63 OUTPUT_CAPS）：Qoder CN 的
+#: QoDuck（lmodel）对超限 max_tokens 回 400
+#: ``Error in upstream response: Range of max_tokens should be [1, 131072]``，
+#: 与账号无关（plugins#822）——客户端要 DeepSeek 的 384K 输出会每次被拒、
+#: 每次都白冷却一个账号。
+_OUTPUT_CAPS = {"lmodel": 131072}
+#: 被拒时从错误文案学到的上限（上游 LEARNED_CAPS，按模型 key 记忆）。
+_LEARNED_CAPS: dict[str, int] = {}
+_MAX_TOKENS_RANGE = re.compile(
+    r"\brange of max_tokens should be \[\s*(\d+)\s*,\s*(\d+)\s*\]", re.IGNORECASE)
+
+
+def _output_cap(entry: dict | None, model_key: str) -> int:
+    """该模型接受的最大 max_tokens，0 = 未知（上游 outputCap 语义）。
+
+    优先级：被拒文案学到的（Qoder 自己的话）> 清单条目的
+    max_output_tokens/maxOutputTokens > 静态兜底表。
+    """
+    def _n(v) -> int:
+        return v if isinstance(v, int) and v > 0 else 0
+    config = entry.get("config") if isinstance(entry, dict) else None
+    config = config if isinstance(config, dict) else {}
+    return (_n(_LEARNED_CAPS.get(model_key))
+            or _n(config.get("max_output_tokens"))
+            or _n(config.get("maxOutputTokens"))
+            or _n((entry or {}).get("max_output_tokens"))
+            or _n(_OUTPUT_CAPS.get(model_key)))
+
+
+def _clamp_max_tokens(body: dict, entry: dict | None, model_key: str) -> None:
+    """parameters.max_tokens 钳到模型上限（上游 qoderBody 语义：请求要得更低
+    就照发，要得更高钳到上限；未知上限不动）。"""
+    params = body.get("parameters")
+    if not isinstance(params, dict):
+        return
+    asked = params.get("max_tokens")
+    if not isinstance(asked, int) or asked <= 0:
+        return
+    cap = _output_cap(entry, model_key)
+    if cap > 0 and asked > cap:
+        params["max_tokens"] = cap
+
+
+def _reclamp_from_error(body: dict, msg: str, model_key: str) -> bool:
+    """错误文案携带 max_tokens 合法区间时：记住该模型上限并把本次请求体
+    钳过去（上游 reclamp 语义，调用方同 payload 原样重发一次）。"""
+    m = _MAX_TOKENS_RANGE.search(msg or "")
+    if not m:
+        return False
+    cap = int(m.group(2))
+    params = body.get("parameters") if isinstance(body.get("parameters"), dict) else None
+    if params is None or not (isinstance(params.get("max_tokens"), int)
+                              and params["max_tokens"] > cap):
+        return False
+    if model_key:
+        _LEARNED_CAPS[model_key] = cap
+    params["max_tokens"] = cap
+    return True
+
+
 def translate_http_failure(status: int, text: str) -> tuple[int, str]:
     """HTTP 层失败 -> (归一状态, 文案)，语义对齐 magpie failure()。
 
@@ -1009,6 +1079,8 @@ async def collect_chat(account: dict, body: dict, access_token: str,
 
     content, reasoning = [], []
     tool_calls: dict[int, dict] = {}
+    tool_open: dict[int, int] = {}   # 上游 index → 槽位（见 _merge_tool_call）
+    tool_slots = [0]
     finish_reason = "stop"
     usage = None
 
@@ -1067,7 +1139,7 @@ async def collect_chat(account: dict, body: dict, access_token: str,
                             reasoning.append(delta["reasoning_content"])
                         for tc in delta.get("tool_calls") or []:
                             if isinstance(tc, dict):
-                                _merge_tool_call(tool_calls, tc)
+                                _merge_tool_call(tool_calls, tc, tool_open, tool_slots)
                         if choice.get("finish_reason"):
                             finish_reason = choice["finish_reason"]
             if retry_after is None:
@@ -1095,14 +1167,35 @@ async def collect_chat(account: dict, body: dict, access_token: str,
     return result
 
 
-def _merge_tool_call(store: dict, delta: dict) -> None:
+def _merge_tool_call(store: dict, delta: dict, open_idx: dict[int, int],
+                     slot_count: list[int]) -> None:
+    """流式 tool_call 片段聚合（同 index 新 id = 新调用，plugins#930 语义）。
+
+    Qoder Ultimate 在同一 ``tool_calls[].index`` 上连发两个各带 id 的原生
+    调用；旧逻辑按 index 聚合会把第二个的 arguments 拼进第一个，产出
+    ``{"a"}{"b"}`` 坏 JSON。槽位与上游 index 分离，``store`` key 编码
+    ``index * 10000 + 槽内序``，排序输出时新调用跟在同 index 前一个后面。
+    """
     idx = int(delta.get("index") or 0)
-    cur = store.get(idx)
-    if cur is None:
+    slot = open_idx.get(idx)
+    if slot is not None:
+        cur = store.get(slot)
+        did = delta.get("id")
+        if cur is not None and isinstance(did, str) and did \
+                and isinstance(cur.get("id"), str) and cur["id"] \
+                and did != cur["id"]:
+            slot = None
+    if slot is None:
+        seq = slot_count[0]
+        slot_count[0] += 1
+        slot = idx * 10000 + seq
+        open_idx[idx] = slot
         cur = {"index": idx, "id": delta.get("id", ""),
                "type": delta.get("type") or "function",
                "function": {"name": "", "arguments": ""}}
-        store[idx] = cur
+        store[slot] = cur
+    else:
+        cur = store[slot]
     if delta.get("id"):
         cur["id"] = delta["id"]
     if delta.get("type"):

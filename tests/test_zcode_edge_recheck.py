@@ -219,6 +219,10 @@ def _claim_env(monkeypatch, plans, claim_impl):
     monkeypatch.setattr(zcaptcha, "get_param_with_region",
                         lambda wait=True: ("par", "cn"))
     monkeypatch.setattr(zcaptcha, "available", lambda: True)
+    # 新增的领取安全校验闸（claimNeedsCaptcha 移植）在无网络环境会回落内置
+    # 默认（enabled=True）而短路 claim；这些用例测的是 claim 分支本身，固定
+    # 为「无校验」。
+    monkeypatch.setattr(billing, "claim_guard_state", lambda timeout=8: False)
     return attempts
 
 

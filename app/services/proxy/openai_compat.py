@@ -113,13 +113,34 @@ _FOREIGN_IDENTITY_PATTERNS = (
     (re.compile(r"(powered by )the model GLM-([\w-]+(?:\.[\w-]+)*)"
                 r"(\s*\[[\w-]+\])?", re.IGNORECASE),
      r"\g<1>the GLM-\g<2> model"),
+    # #924：小写「powered by the glm-5.3-flash model」（版本在 model 前）也被
+    # 拒；上面两条改写产出的「powered by the GLM-5.3-flash model」是 11-03
+    # 实测放行的形态——所以任意大小写的「powered by the glm-<x> model」句
+    # 统一改写成它。只动这一句：路径/模型 id 里的 glm-5.3 原样保留。
+    (re.compile(r"(powered by )the GLM-([\w-]+(?:\.[\w-]+)*)"
+                r"(\s*\[[\w-]+\])?(\s+model\b)", re.IGNORECASE),
+     r"\g<1>the GLM-\g<2>\g<4>"),
+    # ── magpie 0.2.19 / 0.2.20 新增 ──────────────────────────────────
+    # Grok CLI（Grok Build）开场「You are Grok released by xAI. …」（模型认识
+    # 时是「You are Grok 4.7 released by xAI. …」；#875：11-08 CN 网关四连
+    # 406，两种形态都出自其 system_prompt.txt，grok 1.0.67 自治变体同款）。
+    # 只动「released by xAI」句——「You are Grok-Mini」这类模型名不是身份句。
+    (re.compile(r"You are Grok((?: \d[\w.-]*)?) released by xAI", re.IGNORECASE),
+     r"You are the Grok\g<1> assistant released by xAI"),
+    # DeepSeek Harness（dsh）裸名全文掩码（1bdc4d4）：首句改写后正文里残留的
+    # 「DeepSeek Harness」仍 406（实测首句单独改写 406、全文掩码 200×5）。
+    # 泛式在字面表之后跑，正好接住首句改写后剩余的出现处。
+    (re.compile(r"\bDeepSeek\s+Harness\b", re.IGNORECASE), "DeepSeek"),
 )
 
 
 class UpstreamError(Exception):
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, auth_kept: bool = False):
         self.status = status
         self.body = body
+        # auth_kept=True：凭证没坏（额度耗尽/请求体过大等账号侧拒绝）——
+        # 池调度按额度/客户端类处理，不得按 401 登录失效清号。
+        self.auth_kept = auth_kept
         super().__init__(f"upstream {status}: {body[:200]}")
 
 
@@ -133,6 +154,97 @@ class UpstreamError(Exception):
 #: 改成 502）会让上层把每个账号都试一遍。
 _LOOMY_TOO_LONG_SAID = re.compile(r"内容太长(了)?|内容过长")
 _LOOMY_TOO_LONG_REWORDED = "上下文超出长度限制"
+
+
+# ---------------------------------------------------------------------------
+# AutoClaw：额度 403 与大请求体 413（magpie 0.2.17/0.2.20 口径）
+# ---------------------------------------------------------------------------
+#: 额度类业务码（810000 免费额度用完；上游 QUOTA_CODES）。403 承载它时是
+#: 「账号的量用完了」，不是登录失效——重新授权拿到的是同一个账号与同一个
+#: 拒绝（magpie quotaRefusal：429 + signIn kept）。
+_AUTOCLAW_QUOTA_CODES = {"810000"}
+#: 额度类文案（上游 QUOTA_WORDS）：403 无码或码不在表时按措辞兜底。
+_AUTOCLAW_QUOTA_WORDS = re.compile(
+    r"额度|余额不足|用完|用尽|quota|insufficient[_ ]?(balance|credit)|exhausted",
+    re.IGNORECASE)
+
+#: 已成功应答的最大请求体字节数（providerId → bytes；上游 largestServed）。
+#: 网关对超限请求**会话仍有效**地回 401/403——比历史最大成功应答还大的 body
+#: 被拒且登录探活仍持有时判 413（请求体过大），不判登出（0.2.20 实证）。
+_largest_served: dict[str, int] = {}
+
+
+def _autoclaw_body_bytes(payload) -> int:
+    """请求体的字节长度（json 序列化一次的 UTF-8 长度；与出站同源）。"""
+    if payload is None:
+        return 0
+    try:
+        return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _note_autoclaw_served(platform: str, payload) -> None:
+    """成功应答后记下「该平台见过的最大请求体」（上游 noteServed 语义）。"""
+    size = _autoclaw_body_bytes(payload)
+    if size > _largest_served.get(platform, 0):
+        _largest_served[platform] = size
+
+
+def _autoclaw_quota_refusal(status: int, raw: str) -> bool:
+    """403 且业务码/文案命中额度类 → 账号额度耗尽（凭证仍有效）。"""
+    if status != 403:
+        return False
+    try:
+        said = json.loads(raw)
+    except (ValueError, TypeError):
+        said = None
+    code = None
+    if isinstance(said, dict):
+        node = said.get("error") if isinstance(said.get("error"), dict) else said
+        code = node.get("code") if isinstance(node, dict) else None
+        message = str(node.get("message") or node.get("msg") or ""
+                      if isinstance(node, dict) else raw)
+    else:
+        message = raw
+    if str(code) in _AUTOCLAW_QUOTA_CODES:
+        return True
+    return bool(message) and bool(_AUTOCLAW_QUOTA_WORDS.search(message))
+
+
+def _autoclaw_size_refusal(platform: str, status: int, payload) -> bool:
+    """401/403 且 body 比历史最大成功应答还大 → 伪装成鉴权失败的容量拒绝。"""
+    if status not in (401, 403):
+        return False
+    most = _largest_served.get(platform, 0)
+    if most <= 0:
+        return False
+    return _autoclaw_body_bytes(payload) > most
+
+
+def _raise_autoclaw_classified(account: dict, status: int, raw: str,
+                               payload) -> None:
+    """AutoClaw 出站错误的语义归类（magpie quotaRefusal / sizeRefusal）。
+
+    命中额度 403 → 429（auth_kept：额度耗尽，凭证仍有效）；命中大请求体
+    401/403 → 413（auth_kept：容量拒绝，不是登出）。未命中时不动，交由
+    原有状态码直传与 pool.classify 的业务码分支兜底。
+    """
+    platform = str(account.get("platform") or "")
+    if platform not in ("autoclaw", "autoclaw-intl"):
+        return
+    if _autoclaw_quota_refusal(status, raw):
+        raise UpstreamError(429, json.dumps(
+            {"error": {"message": f"AutoClaw: 额度已用完（{status} 响应命中额度类"
+                                  "业务码/文案，换模型或等额度刷新）",
+                       "type": "rate_limit_error", "code": 810000}},
+            ensure_ascii=False), auth_kept=True)
+    if _autoclaw_size_refusal(platform, status, payload):
+        raise UpstreamError(413, json.dumps(
+            {"error": {"message": "AutoClaw: 请求体超过该网关已成功应答的最大"
+                                  "长度（伪装成鉴权失败的容量拒绝），登录态仍有效",
+                       "type": "request_too_large"}},
+            ensure_ascii=False), auth_kept=True)
 
 
 def _loomy_retryable_refusal(status: int, raw: str) -> str:
@@ -472,7 +584,9 @@ async def stream_chat(account: dict, body: dict, access_token: str):
             raw = (await resp.aread()).decode("utf-8", errors="replace")
             if is_loomy:
                 raw = _loomy_retryable_refusal(resp.status_code, raw)
+            _raise_autoclaw_classified(account, resp.status_code, raw, payload)
             raise UpstreamError(resp.status_code, _error_text(resp.status_code, raw))
+        _note_autoclaw_served(account.get("platform") or "", payload)
         async for _event, data in http.iter_sse(resp):
             if data == "[DONE]":
                 saw_done = True
@@ -516,6 +630,8 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     content: list[str] = []
     reasoning: list[str] = []
     tool_calls: dict[int, dict] = {}
+    tool_open: dict[int, int] = {}   # 上游 index → 正在写入的槽位（见 _merge_tool_call）
+    tool_slots = [0]                 # 已用槽位数（可变整数，跨闭包累加）
     finish_reason = "stop"
     usage = None
     async with client.stream("POST", url, json=payload, headers=headers,
@@ -524,7 +640,9 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
             raw = (await resp.aread()).decode("utf-8", errors="replace")
             if is_loomy:
                 raw = _loomy_retryable_refusal(resp.status_code, raw)
+            _raise_autoclaw_classified(account, resp.status_code, raw, payload)
             raise UpstreamError(resp.status_code, _error_text(resp.status_code, raw))
+        _note_autoclaw_served(account.get("platform") or "", payload)
         async for _event, data in http.iter_sse(resp):
             if not isinstance(data, dict):
                 continue
@@ -542,7 +660,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                     reasoning.append(delta["reasoning_content"])
                 for call in delta.get("tool_calls") or []:
                     if isinstance(call, dict):
-                        _merge_tool_call(tool_calls, call)
+                        _merge_tool_call(tool_calls, call, tool_open, tool_slots)
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
 
@@ -550,6 +668,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     if reasoning:
         message["reasoning_content"] = "".join(reasoning)
     if tool_calls:
+        # 按 (原始 index, 槽位序) 排序：同 index 的第二个调用跟在第一个后面
         message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
     result = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
@@ -563,20 +682,47 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     return result
 
 
-def _merge_tool_call(store: dict, delta: dict) -> None:
+def _merge_tool_call(store: dict, delta: dict, open_idx: dict[int, int],
+                     slot_count: list[int]) -> None:
+    """把一条流式 tool_call 片段聚合进 ``store``（key = 槽位）。
+
+    上游多数用 ``index`` 区分并行的多个调用，但同 ``index`` 上出现**新 id** 是
+    另一个调用而不是前一调用的续片（plugins#930：Qoder Ultimate 在 index 0
+    连发两个调用，旧逻辑把第二个的 arguments 拼进第一个，产出
+    ``{"a"}{"b"}`` 坏 JSON）。因此聚合槽位与上游 index 分离：
+
+    - ``open_idx``：上游 index → 正在写入的槽位；
+    - 片段带非空 id 且与打开中调用的 id 不同 → 开新槽位；
+    - 无 id 或同 id → 续写原槽位；
+    - ``store`` 的 key 是槽位号，编码为 ``index * 10000 + 槽内序``——
+      排序输出时同 index 的新调用自然跟在后面，跨 index 仍按 index 升序。
+    """
     idx = int(delta.get("index") or 0)
-    current = store.setdefault(idx, {
-        "index": idx,
-        "id": delta.get("id", ""),
-        "type": delta.get("type", "function"),
-        "function": {"name": "", "arguments": ""},
-    })
+    slot = open_idx.get(idx)
+    if slot is not None:
+        cur = store.get(slot)
+        did = delta.get("id")
+        if cur is not None and isinstance(did, str) and did \
+                and isinstance(cur.get("id"), str) and cur["id"] \
+                and did != cur["id"]:
+            slot = None  # 新 id：另起调用
+    if slot is None:
+        seq = slot_count[0]
+        slot_count[0] += 1
+        slot = idx * 10000 + seq
+        open_idx[idx] = slot
+        cur = {"index": idx, "id": delta.get("id", ""),
+               "type": delta.get("type") or "function",
+               "function": {"name": "", "arguments": ""}}
+        store[slot] = cur
+    else:
+        cur = store[slot]
     if delta.get("id"):
-        current["id"] = delta["id"]
+        cur["id"] = delta["id"]
     if delta.get("type"):
-        current["type"] = delta["type"]
+        cur["type"] = delta["type"]
     fn = delta.get("function") or {}
     if fn.get("name"):
-        current["function"]["name"] = fn["name"]
+        cur["function"]["name"] = fn["name"]
     if fn.get("arguments"):
-        current["function"]["arguments"] += fn["arguments"]
+        cur["function"]["arguments"] += fn["arguments"]

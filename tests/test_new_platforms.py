@@ -1127,3 +1127,73 @@ def test_platform_installed_baseline_migration(monkeypatch, tmp_path):
     db._local = type(db._local)()
     db.init_db()
     assert installed.ensure_baseline() == []
+
+
+def test_autoclaw_quota_403_classified_as_429():
+    """0.2.17：403 + 额度码/文案 = 账号额度耗尽（429 + auth_kept），不判登出。"""
+    from app.services.proxy.openai_compat import _autoclaw_quota_refusal
+    body = json.dumps({"error": {"code": 810000, "message": "额度已用完"}})
+    assert _autoclaw_quota_refusal(403, body)
+    assert _autoclaw_quota_refusal(403, json.dumps(
+        {"code": 810000, "message": "insufficient credit"}))
+    assert _autoclaw_quota_refusal(403, "额度不足，请明天再来")
+    assert not _autoclaw_quota_refusal(403, json.dumps(
+        {"code": 410004, "message": "The account has been banned"}))
+    assert not _autoclaw_quota_refusal(401, "额度已用完")   # 401 不归额度
+
+
+def test_autoclaw_size_refusal_413():
+    """0.2.20：body 比历史最大成功应答还大的 401/403 = 413 容量拒绝。"""
+    from app.services.proxy.openai_compat import (_largest_served,
+                                                  _autoclaw_size_refusal)
+    _largest_served["autoclaw"] = 1000
+    try:
+        assert _autoclaw_size_refusal("autoclaw", 401, {"messages": ["x" * 2000]})
+        assert not _autoclaw_size_refusal("autoclaw", 401, {"messages": ["x"]})
+        assert not _autoclaw_size_refusal("autoclaw", 500, {"messages": ["x" * 2000]})
+        assert not _autoclaw_size_refusal("autoclaw-cn", 401, {"messages": ["x" * 2000]})
+    finally:
+        _largest_served.pop("autoclaw", None)
+
+
+def test_autoclaw_identity_grok_and_dsh_mask():
+    """0.2.19 Grok 身份句 + 1bdc4d4 DSH 裸名全文掩码 + #924 GLM 小写句。"""
+    from app.services.proxy.openai_compat import _rewrite_identities
+    out = _rewrite_identities("You are Grok released by xAI. You are an interactive CLI tool.")
+    assert out == "You are the Grok assistant released by xAI. You are an interactive CLI tool."
+    out2 = _rewrite_identities("You are Grok 4.7 released by xAI.")
+    assert "You are the Grok 4.7 assistant released by xAI" in out2
+    # 模型名不是身份句，不动
+    assert "You are Grok-Mini is fast" == _rewrite_identities("You are Grok-Mini is fast")
+    # DSH：首句（字面表）+ 正文裸名（泛式全文掩码）
+    dsh = _rewrite_identities(
+        "You are an AI agent powered by DeepSeek Harness. Read /root/DeepSeek Harness/config.")
+    assert "DeepSeek Harness" not in dsh
+    assert "a local coding harness" in dsh
+    assert "/root/DeepSeek/config" in dsh
+    # GLM 小写句归一（#924）
+    glm = _rewrite_identities("You are a coding agent powered by the glm-5.3-flash model.")
+    assert "powered by the GLM-5.3-flash model" in glm
+
+
+def test_raise_autoclaw_classified_paths():
+    """_raise_autoclaw_classified：额度 403→429/auth_kept；大 body 401→413/auth_kept。"""
+    from app.services.proxy.openai_compat import (_raise_autoclaw_classified,
+                                                  _largest_served, UpstreamError)
+    acct = {"platform": "autoclaw"}
+    with pytest.raises(UpstreamError) as ei:
+        _raise_autoclaw_classified(acct, 403,
+                                   json.dumps({"code": 810000, "message": "额度用完"}),
+                                   {})
+    assert ei.value.status == 429 and ei.value.auth_kept
+    _largest_served["autoclaw"] = 10
+    try:
+        with pytest.raises(UpstreamError) as ei2:
+            _raise_autoclaw_classified(acct, 401, "unauthorized",
+                                       {"messages": ["x" * 500]})
+        assert ei2.value.status == 413 and ei2.value.auth_kept
+    finally:
+        _largest_served.pop("autoclaw", None)
+    # 非 autoclaw 平台不介入
+    _raise_autoclaw_classified({"platform": "loomy"}, 403,
+                               json.dumps({"code": 810000}), {})

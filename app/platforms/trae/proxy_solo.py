@@ -522,12 +522,16 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
     # reasoning_effort 档位映射：Trae 只认 light/high/extra_high，收到模型没有
     # 的档位名会拒绝（magpie 实证）。OpenAI 常见档位归一：low→light、
     # medium/high→high、xhigh/extra_high→extra_high；未知名直接剥掉（宁缺勿拒）。
+    # 「max」档（0.2.33 topsAtXhigh）：Trae CN 的 极高 是 DeepSeek-V4.1-Flash、
+    # GLM-5.3、Kimi-K3 这类**没有自带 max 条目**模型的顶格——请求携带 max 且
+    # 该模型顶格就是 extra_high 时发 extra_high（路由组里这些模型不再丢 max
+    # 档）；模型自带 max 条目的不受影响（max 就是 max）。
     effort = obj.get("reasoning_effort")
     if isinstance(effort, str) and effort.strip():
         low = effort.strip().lower()
         mapped = {"light": "light", "low": "light", "medium": "high",
                   "high": "high", "xhigh": "extra_high",
-                  "extra_high": "extra_high"}.get(low)
+                  "extra_high": "extra_high", "max": "extra_high"}.get(low)
         if mapped:
             obj["reasoning_effort"] = mapped
         else:
@@ -1198,6 +1202,8 @@ async def _collect_once(account: dict, payload: dict, access_token: str) -> dict
 
     content, reasoning = [], []
     tool_calls: dict[int, dict] = {}
+    tool_open: dict[int, int] = {}   # 上游 index → 槽位（见 _merge_tool_call）
+    tool_slots = [0]
     finish_reason = "stop"
     usage = None
 
@@ -1216,7 +1222,7 @@ async def _collect_once(account: dict, payload: dict, access_token: str) -> dict
                 if data.get("reasoning_content"):
                     reasoning.append(data["reasoning_content"])
                 for call in _solose_tool_calls(data.get("tool_calls")) or []:
-                    _merge_tool_call(tool_calls, call)
+                    _merge_tool_call(tool_calls, call, tool_open, tool_slots)
             elif event == "token_usage":
                 usage = data
             elif event == "done":
@@ -1241,14 +1247,34 @@ async def _collect_once(account: dict, payload: dict, access_token: str) -> dict
     return result
 
 
-def _merge_tool_call(store: dict, delta: dict) -> None:
+def _merge_tool_call(store: dict, delta: dict, open_idx: dict[int, int],
+                     slot_count: list[int]) -> None:
+    """流式 tool_call 片段聚合（同 index 新 id = 新调用，plugins#930 语义）。
+
+    上游同 ``index`` 带新 id 的片段是另一个调用；槽位与 index 分离，
+    ``store`` key 编码 ``index * 10000 + 槽内序``，排序输出时新调用跟在
+    同 index 前一个后面。
+    """
     idx = int(delta.get("index") or 0)
-    cur = store.get(idx)
-    if cur is None:
+    slot = open_idx.get(idx)
+    if slot is not None:
+        cur = store.get(slot)
+        did = delta.get("id")
+        if cur is not None and isinstance(did, str) and did \
+                and isinstance(cur.get("id"), str) and cur["id"] \
+                and did != cur["id"]:
+            slot = None
+    if slot is None:
+        seq = slot_count[0]
+        slot_count[0] += 1
+        slot = idx * 10000 + seq
+        open_idx[idx] = slot
         cur = {"index": idx, "id": delta.get("id", ""),
                "type": delta.get("type") or "function",
                "function": {"name": "", "arguments": ""}}
-        store[idx] = cur
+        store[slot] = cur
+    else:
+        cur = store[slot]
     if delta.get("id"):
         cur["id"] = delta["id"]
     if delta.get("type"):

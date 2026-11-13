@@ -586,14 +586,15 @@ def _business_error(status: int, text: str) -> bool:
 
 
 def _headers(account: dict, token: str, verify_param: str,
-             verify_region: str, use_plan: bool) -> dict:
+             verify_region: str, use_plan: bool, messages=None) -> dict:
     """构造上游请求头。
 
     Plan 通道用 Start Plan 专用头集（``identity.plan_source_headers``：无
-    X-Device-Mid、production/cli、UA 带 ai-sdk 后缀、query-source、
-    x-session-id 会话稳定）——2026-10-24 实证：网关对 Start Plan 做 body 深度
-    审查，头集必须与官方 CLI 同构；验证码只在 claim（billing）需要，着装正确
-    的 messages 不需要。Key 通道最小头集不变（x-session-id 同步会话稳定化）。
+    X-Device-Mid、production/electron、UA 带 ai-sdk 后缀、query-source、
+    x-session-id 会话稳定、x-query-id 每轮稳定）——2026-10-24 实证：网关对
+    Start Plan 做 body 深度审查，头集必须与官方客户端同构；验证码只在 claim
+    （billing）需要，着装正确的 messages 不需要。Key 通道最小头集不变
+    （x-query-id / x-session-id 同步轮次/会话稳定化）。
     """
     from .protocol import constants as zc, identity
     from .protocol.fingerprint import profile_for
@@ -605,7 +606,9 @@ def _headers(account: dict, token: str, verify_param: str,
     session_key = str(account.get("_session_key") or "")
     if use_plan:
         return {
-            **identity.plan_source_headers(profile, session_key=session_key),
+            **identity.plan_source_headers(profile, session_key=session_key,
+                                           messages=messages,
+                                           device=profile.device_mid),
             "Authorization": f"Bearer {token}",
         }
     return {
@@ -614,7 +617,8 @@ def _headers(account: dict, token: str, verify_param: str,
         "x-api-key": token,
         **identity.identity_headers(profile),
         **identity.api_key_trace_headers(session_key=session_key,
-                                         device=profile.device_mid),
+                                         device=profile.device_mid,
+                                         messages=messages),
     }
 
 
@@ -666,7 +670,11 @@ def _build(account: dict, body: dict, force_apikey: bool = False) -> tuple[str, 
         provider = str(cred.get("provider") or "zai")
         payload = json.loads(json.dumps(anthropic_body, ensure_ascii=False))
         url = _api_key_url(provider)
-    headers = _headers(account, token, "", "", use_plan)
+    # 出站头：Plan 通道把 Anthropic 消息传给身份层生成「每轮 x-query-id」
+    # （0.1.55 官方 queryOf 语义：同一问下所有请求共用，服务端按它归因轮次）；
+    # Key 通道 x-query-id 同步为轮次口径（原每请求随机会呈现「每请求一问」画像）。
+    headers = _headers(account, token, "", "", use_plan,
+                       messages=anthropic_body.get("messages"))
     return url, headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), use_plan
 
 

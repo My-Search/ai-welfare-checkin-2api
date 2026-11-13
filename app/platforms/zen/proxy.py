@@ -297,6 +297,8 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     content: list[str] = []
     reasoning: list[str] = []
     tool_calls: dict[int, dict] = {}
+    tool_open: dict[int, int] = {}   # 上游 index → 槽位（见 _merge_tool_call）
+    tool_slots = [0]
     finish_reason: str | None = None  # 上游未显式给时保持 None，聚合完再回退
     usage = None
     model = str(payload.get("model") or "")
@@ -324,7 +326,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                     reasoning.append(delta["reasoning_content"])
                 for tc in delta.get("tool_calls") or []:
                     if isinstance(tc, dict):
-                        _merge_tool_call(tool_calls, tc)
+                        _merge_tool_call(tool_calls, tc, tool_open, tool_slots)
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
 
@@ -365,11 +367,35 @@ def fetch_models() -> list[dict]:
     return [m for m in out if m["id"].endswith("-free")]
 
 
-def _merge_tool_call(store: dict, delta: dict) -> None:
+def _merge_tool_call(store: dict, delta: dict, open_idx: dict[int, int],
+                     slot_count: list[int]) -> None:
+    """流式 tool_call 片段聚合（同 index 新 id = 新调用，plugins#930 语义）。
+
+    上游同 ``index`` 带新 id 的片段是另一个调用，不是前一调用的续片——旧逻辑
+    按 index 聚合会把两个调用拼成 ``{"a"}{"b"}`` 坏 JSON。槽位与 index 分离，
+    ``store`` key 编码 ``index * 10000 + 槽内序``，排序输出时新调用自然跟在
+    同 index 的前一个后面。
+    """
     idx = int(delta.get("index") or 0)
-    cur = store.setdefault(idx, {"index": idx, "id": delta.get("id", ""),
-                                 "type": delta.get("type", "function"),
-                                 "function": {"name": "", "arguments": ""}})
+    slot = open_idx.get(idx)
+    if slot is not None:
+        cur = store.get(slot)
+        did = delta.get("id")
+        if cur is not None and isinstance(did, str) and did \
+                and isinstance(cur.get("id"), str) and cur["id"] \
+                and did != cur["id"]:
+            slot = None
+    if slot is None:
+        seq = slot_count[0]
+        slot_count[0] += 1
+        slot = idx * 10000 + seq
+        open_idx[idx] = slot
+        cur = {"index": idx, "id": delta.get("id", ""),
+               "type": delta.get("type") or "function",
+               "function": {"name": "", "arguments": ""}}
+        store[slot] = cur
+    else:
+        cur = store[slot]
     if delta.get("id"):
         cur["id"] = delta["id"]
     if delta.get("type"):

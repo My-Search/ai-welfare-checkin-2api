@@ -234,6 +234,9 @@ def test_checkin_run_reports_1005_with_window(monkeypatch):
     monkeypatch.setattr(billing, "claim_plan", fake_claim)
     monkeypatch.setattr(zcaptcha, "get_param_with_region", lambda wait=True: ("par", "cn"))
     monkeypatch.setattr(zcaptcha, "available", lambda: True)
+    # 领取安全校验闸固定为「无校验」（无网络环境回落默认会短路 claim，见
+    # test_zcode_edge_recheck._claim_env 同注）。
+    monkeypatch.setattr(billing, "claim_guard_state", lambda timeout=8: False)
 
     client = ZCodeClient({"zcodejwttoken": "jwt-x"})
     res = client.run_checkin()

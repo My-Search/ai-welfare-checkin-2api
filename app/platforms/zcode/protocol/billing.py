@@ -834,6 +834,24 @@ def captcha_config(timeout: float = 15) -> dict:
     return dict(value)
 
 
+def claim_guard_state(timeout: float = 8) -> bool:
+    """ZCode 是否对 claim 开着安全校验（client/configs → configs.captcha）。
+
+    上游 0.1.55 ``claimNeedsCaptcha`` 口径：``captcha`` 缺失 = 无校验（官方
+    读到 null 就不带验签头直发）；enabled 显式 false = 无校验；其余 = 有
+    校验。该端点拉取失败时 ``captcha_config`` 落到内置默认（enabled=True），
+    与「读到但看不懂」同为保守判有——错误地跳过领取只损失一次机会，而
+    误判无校验会天天空撞 3007（Discord 11-07 实证）。
+    """
+    try:
+        cfg = captcha_config(timeout=timeout)
+    except Exception:
+        return True
+    if not cfg:
+        return True
+    return cfg.get("enabled") is not False
+
+
 # ── 激活上报（活动套餐投放资格信号）────────────────────────────────────────
 def report_activation(user_id: str, profile: DeviceProfile, element: str,
                       timeout: float = 10) -> None:

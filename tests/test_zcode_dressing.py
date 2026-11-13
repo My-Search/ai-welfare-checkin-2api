@@ -240,3 +240,54 @@ def test_prepare_plan_body_passes_session_key_through():
     out = prepare_plan_body(_body(), device_mid=_DEVICE, session_key="s1")
     uid = json.loads(out["metadata"]["user_id"])
     assert uid["session_id"] == identity.session_uuid("s1", _DEVICE)
+
+
+def test_plan_x_title_electron():
+    """0.1.55：Plan 通道 X-Title 跟桌面端用 ``Z Code@electron``——3.17.2 的
+    zcode-protocol-entrypoint 传 sourceTitle "electron"，@cli 只是命令行专属。"""
+    h = identity.plan_source_headers(None)
+    assert h["X-Title"] == "Z Code@electron"
+
+
+def test_query_id_per_turn_stable():
+    """0.1.55 queryOf：x-query-id 按最后一条文本用户消息派生——同一「问」
+    （含其后的工具调用轮）恒同值，新一问换新；无文本轮不发。"""
+    turn1 = [{"role": "user", "content": "帮我看看这个文件"},
+             {"role": "assistant", "content": "好的"},
+             {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}]
+    turn2 = turn1 + [{"role": "user", "content": "再帮我改一下"}]
+    q1a = identity.query_id_of(turn1, session_key="s1", device=_DEVICE)
+    q1b = identity.query_id_of(turn1, session_key="s1", device=_DEVICE)
+    q2 = identity.query_id_of(turn2, session_key="s1", device=_DEVICE)
+    assert q1a == q1b               # 轮内稳定
+    assert q2 != q1a                # 新一问换新
+    assert identity.query_id_of([{"role": "user",
+                                  "content": [{"type": "tool_result",
+                                               "content": "only"}]}]) == ""
+    assert identity.query_id_of([]) == ""
+    assert identity.query_id_of(None) == ""
+    # Plan 通道头：带 messages 才带 x-query-id；不带则无（官方同款）
+    h = identity.plan_source_headers(None, session_key="s1",
+                                     messages=turn1, device=_DEVICE)
+    assert h["x-query-id"] == q1a
+    assert "x-query-id" not in identity.plan_source_headers(None, session_key="s1")
+    # 分段数组带 text 段也算文本轮
+    h2 = identity.plan_source_headers(
+        None, session_key="s1",
+        messages=[{"role": "user",
+                   "content": [{"type": "text", "text": "你好"}]}],
+        device=_DEVICE)
+    assert identity.session_uuid  # 占位引用
+    assert len(h2["x-query-id"]) == 36
+
+
+def test_api_key_trace_query_id_per_turn():
+    """API Key 通道 x-query-id 同步轮次口径：传消息→轮次稳定值；不传→不发
+    （原「每请求随机」是每请求一问的异常画像）。"""
+    msgs = [{"role": "user", "content": "hi"}]
+    a = identity.api_key_trace_headers(session_key="s1", device="d1",
+                                       messages=msgs)
+    b = identity.api_key_trace_headers(session_key="s1", device="d1",
+                                       messages=msgs)
+    assert a["x-query-id"] == b["x-query-id"]
+    assert "x-query-id" not in identity.api_key_trace_headers(session_key="s1")
