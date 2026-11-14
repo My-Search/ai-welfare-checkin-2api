@@ -1304,6 +1304,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .rt-lane.off { opacity: .62; }
 .rt-lane.dragging { opacity: .5; }
 .rt-lane.drop-into { outline: 1.5px dashed var(--primary); outline-offset: 2px; background: var(--drop-bg-2); }
+.rt-lane.drop-into .rt-lane-empty { border-color: var(--primary); color: var(--primary); background: var(--drop-bg); }
 
 /* 状态只用左侧色条 + 底色表达，避免整块上色显得吵 */
 .rt-lane::before,
@@ -1667,6 +1668,8 @@ img.platform-icon { display: block; object-fit: cover; }
 .member-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 6px 0 8px; font-size: 13px; font-weight: 500; }
 .member-head > span:not(.rt-add-hint) { display: inline-flex; align-items: center; gap: 5px; }
 .member-list { display: grid; gap: 6px; }
+.member-list.drop-into { outline: 2px dashed var(--primary); outline-offset: 2px; background: var(--drop-bg-2); border-radius: 9px; }
+.member-list.drop-into .rt-idle { border-color: var(--primary); color: var(--primary); background: var(--drop-bg); }
 /* 成员行：两段式——第一段「序号 / 平台 / 模型名」占满可用宽度，
    第二段「权重 / 启用 / 删除」贴右。窄屏时第二段整段换行，不会把
    权重输入框压成半截，也不会把模型名挤到自己一行。 */
@@ -1904,3 +1907,91 @@ img.platform-icon { display: block; object-fit: cover; }
 .usage-account-head { display: flex; align-items: baseline; gap: 10px; font-weight: 600; margin-bottom: 6px; }
 .usage-account-head .model-meta { font-weight: 400; }
 @media (max-width: 720px) { .usage-overview { grid-template-columns: 1fr; } }
+
+/* ==========================================================================
+   UI/UX 优化组件：设置页 Tabs、紧凑额度看板、账号树检索工具栏、在线测试台
+   ========================================================================== */
+
+/* ---------- 设置页：标签页导航与切换面板 ---------- */
+.settings-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.settings-tabs-bar::-webkit-scrollbar { display: none; }
+.settings-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 16px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all .15s ease;
+}
+.settings-tab-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+.settings-tab-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.settings-tab-btn.active {
+  background: var(--tint-blue-bg);
+  color: var(--primary);
+  border-color: var(--border-accent);
+  font-weight: 600;
+}
+.settings-tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: tab-fade-in .18s ease-out;
+}
+.settings-tab-pane[hidden] {
+  display: none !important;
+}
+@keyframes tab-fade-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ---------- API 测试台 (Playground) 样式 ---------- */
+.playground-result {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+}
+.playground-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.playground-output {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--code-block-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--code-block-fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  max-height: 240px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

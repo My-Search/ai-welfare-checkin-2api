@@ -3,6 +3,17 @@
 {% block title %}设置 - AI福利自动签到系统{% endblock %}
 {% block content %}
 <div class="page-head"><h2>设置</h2></div>
+
+<div class="settings-tabs-bar" role="tablist">
+  <button class="settings-tab-btn active" type="button" data-tab="personal" onclick="SettingsTabs.switch('personal')">{{ icon('clock') }} 个人偏好</button>
+  {% if user['is_admin'] %}
+  <button class="settings-tab-btn" type="button" data-tab="admin" onclick="SettingsTabs.switch('admin')">{{ icon('server') }} 系统全局 (管理)</button>
+  {% endif %}
+  <button class="settings-tab-btn" type="button" data-tab="backup" onclick="SettingsTabs.switch('backup')">{{ icon('database') }} 数据与备份</button>
+  <button class="settings-tab-btn" type="button" data-tab="about" onclick="SettingsTabs.switch('about')">{{ icon('shield') }} 关于系统</button>
+</div>
+
+<div class="settings-tab-pane active" id="tab-pane-personal">
 <div class="card settings-card">
   <h3>{{ icon('clock') }} 每日自动签到时间</h3>
   <p class="muted">
@@ -67,8 +78,10 @@
     <button class="btn btn-primary" onclick="Settings.saveRetention()">保存</button>
   </div>
 </div>
+</div><!-- end tab-pane-personal -->
 
 {% if user['is_admin'] %}
+<div class="settings-tab-pane" id="tab-pane-admin" hidden>
 <div class="card settings-card">
   <div class="users-head">
     <h3>{{ icon('users') }} 用户管理</h3>
@@ -143,8 +156,10 @@
     <span class="muted" id="cooldown-status"></span>
   </div>
 </div>
+</div><!-- end tab-pane-admin -->
 {% endif %}
 
+<div class="settings-tab-pane" id="tab-pane-backup" hidden>
 <div class="card settings-card">
   <h3>{{ icon('database') }} 数据导入 / 导出</h3>
   <p class="muted">
@@ -175,7 +190,9 @@
   </div>
   <div id="backup-result" class="backup-result" hidden></div>
 </div>
+</div><!-- end tab-pane-backup -->
 
+<div class="settings-tab-pane" id="tab-pane-about" hidden>
 <div class="card settings-card">
   <h3>{{ icon('shield') }} 关于</h3>
   <p class="muted">
@@ -184,6 +201,7 @@
     Token 过期前 24 小时自动刷新（ZCode 的业务 JWT 更短命，临期即用 OAuth 凭证自动重换）；refreshToken 失效时需重新授权添加。
   </p>
 </div>
+</div><!-- end tab-pane-about -->
 
 {% if user['is_admin'] %}
 <!-- 新建用户弹窗 -->

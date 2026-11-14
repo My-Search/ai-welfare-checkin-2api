@@ -915,6 +915,8 @@ const Entries = {
         const rect = memberRow.getBoundingClientRect();
         return { type: "member-row", el: memberRow, after: y > rect.top + rect.height / 2 };
       }
+      const memberList = el.closest(".member-list");
+      if (memberList) return { type: "member-list", el: memberList };
       const lane = el.closest(".rt-lane");
       if (lane) return { type: "lane", el: lane };
       const palette = el.closest(".model-palette");
@@ -930,6 +932,7 @@ const Entries = {
     if (!t) return;
     if (t.type === "member-row") t.el.classList.add(t.after ? "drop-after" : "drop-before");
     else if (t.type === "lane") t.el.classList.add("drop-into");
+    else if (t.type === "member-list") t.el.classList.add("drop-into");
   },
 
   /** 把一次触摸拖放翻译成与原生 drag 相同的操作。 */
@@ -957,6 +960,21 @@ const Entries = {
       if (drag.kind === "ref") { await this.addMembers(e.id, [drag.ref], { before: targetId, after: t.after }); return; }
       if (drag.kind === "member" && drag.memberId !== targetId) {
         await this.reorderMember(e, drag.memberId, targetId, t.after);
+      }
+    }
+    if (t.type === "member-list") {
+      const e = this.current();
+      if (!e) return;
+      if (drag.kind === "ref") { await this.addMembers(e.id, [drag.ref]); return; }
+      if (drag.kind === "member") {
+        // 拖到空白处 → 移到末尾
+        const ids = e.members.map((m) => m.id).filter((x) => x !== drag.memberId);
+        ids.push(drag.memberId);
+        try {
+          await api(`/api/entries/${e.id}/members/reorder`,
+                    { method: "POST", body: { ids } });
+          await this.load();
+        } catch (err) { toast(err.message, "err"); }
       }
     }
   },
@@ -1657,6 +1675,39 @@ const Entries = {
   bindMembers(e) {
     const list = document.getElementById("member-list");
     if (!list) return;
+
+    // ── 让 #member-list 自身可接收拖放（解决 0 成员时无法拖入的问题） ──
+    list.ondragover = (ev) => {
+      if (!ev.dataTransfer.types.includes("text/plain")) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "copy";
+      list.classList.add("drop-into");
+    };
+    list.ondragleave = (ev) => {
+      // 仅当真正离开 list 时才移除高亮（排除进入子元素的误触发）
+      if (ev.relatedTarget && list.contains(ev.relatedTarget)) return;
+      list.classList.remove("drop-into");
+    };
+    list.ondrop = async (ev) => {
+      ev.preventDefault();
+      list.classList.remove("drop-into");
+      // 如果落点在某个 [data-member] 行上，由行自己的 ondrop 处理
+      if (ev.target.closest("[data-member]")) return;
+      const ref = ev.dataTransfer.getData("text/plain");
+      if (ref && !ref.startsWith("entry:") && !ref.startsWith("member:")) {
+        await this.addMembers(e.id, [ref]);
+      } else if (ref.startsWith("member:") && this._dragMember) {
+        // 拖已有成员到空白区域 → 移到末尾
+        const ids = e.members.map((m) => m.id).filter((x) => x !== this._dragMember);
+        ids.push(this._dragMember);
+        try {
+          await api(`/api/entries/${e.id}/members/reorder`,
+                    { method: "POST", body: { ids } });
+          await this.load();
+        } catch (err) { toast(err.message, "err"); }
+      }
+    };
+
     list.querySelectorAll("[data-member]").forEach((row) => {
       const mid = row.dataset.member;
       row.ondragstart = (ev) => {
@@ -1684,6 +1735,8 @@ const Entries = {
       row.ondragleave = () => row.classList.remove("drop-before", "drop-after");
       row.ondrop = async (ev) => {
         ev.preventDefault();
+        ev.stopPropagation(); // 防止冒泡到 list.ondrop
+        list.classList.remove("drop-into");
         const after = row.classList.contains("drop-after");
         row.classList.remove("drop-before", "drop-after");
         const ref = ev.dataTransfer.getData("text/plain");

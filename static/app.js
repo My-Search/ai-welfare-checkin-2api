@@ -2894,6 +2894,36 @@ const Logs = {
 };
 
 /* ---------- 设置页 ---------- */
+const SettingsTabs = {
+  init() {
+    const bar = document.querySelector(".settings-tabs-bar");
+    if (!bar) return;
+    let saved = "personal";
+    try {
+      saved = localStorage.getItem("settings-tab") || (location.hash ? location.hash.replace("#", "") : "personal");
+    } catch (e) {}
+    this.switch(saved, false);
+  },
+  switch(tabId, save = true) {
+    let pane = document.getElementById(`tab-pane-${tabId}`);
+    if (!pane) {
+      tabId = "personal";
+      pane = document.getElementById("tab-pane-personal");
+    }
+    document.querySelectorAll(".settings-tab-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tabId);
+    });
+    document.querySelectorAll(".settings-tab-pane").forEach((p) => {
+      const match = p.id === `tab-pane-${tabId}`;
+      p.hidden = !match;
+      p.classList.toggle("active", match);
+    });
+    if (save) {
+      try { localStorage.setItem("settings-tab", tabId); } catch (e) {}
+    }
+  },
+};
+
 const Settings = {
   async load() {
     try {
@@ -3596,6 +3626,12 @@ const ProxyLogs = {
     if (!name || name === "-") return fallback;
     return { text: name, isName: true };
   },
+  filterKeyword: "",
+  filterModels(kw) {
+    this.filterKeyword = (kw || "").trim().toLowerCase();
+    const cat = (this.lastStatus && this.lastStatus.catalog) || null;
+    if (cat) this.renderCatalog(cat);
+  },
   /** 可用模型块：按平台分区渲染，支持复制单个模型名。 */
   renderCatalog(catalog) {
     const el = document.getElementById("model-catalog");
@@ -3604,7 +3640,21 @@ const ProxyLogs = {
       el.innerHTML = `<div class="muted">暂无模型信息。</div>`;
       return;
     }
-    el.innerHTML = catalog.map((g) => {
+    const kw = this.filterKeyword;
+    const filtered = kw
+      ? catalog.map((g) => ({
+          ...g,
+          models: (g.models || []).filter((m) =>
+            m.id.toLowerCase().includes(kw) || (m.name && m.name.toLowerCase().includes(kw))
+          ),
+        })).filter((g) => g.models.length > 0)
+      : catalog;
+
+    if (!filtered.length) {
+      el.innerHTML = `<div class="muted" style="padding:16px 0;">未找到匹配「${esc(kw)}」的模型。</div>`;
+      return;
+    }
+    el.innerHTML = filtered.map((g) => {
       const src = g.source;
       let badge, meta = "";
       if (src === "dynamic") {
@@ -3761,6 +3811,142 @@ _logPage: 1,
   },
 };
 
+/* ---------- API 在线测试台 (Playground) ---------- */
+const ProxyPlayground = {
+  open() {
+    const modal = document.getElementById("modal-playground");
+    if (!modal) return;
+    this.populateKeys();
+    this.populateModels();
+    document.getElementById("playground-result").hidden = true;
+    modal.hidden = false;
+  },
+  close() {
+    const modal = document.getElementById("modal-playground");
+    if (modal) modal.hidden = true;
+  },
+  populateKeys() {
+    const sel = document.getElementById("playground-key");
+    if (!sel) return;
+    const keys = (ApiKeys.list || []).filter((k) => k.enabled);
+    if (!keys.length) {
+      sel.innerHTML = `<option value="">(暂无可用 Key，请先创建并启用 Key)</option>`;
+      return;
+    }
+    sel.innerHTML = keys.map((k) =>
+      `<option value="${esc(k.key)}">${esc(k.name)} (${esc(k.key.slice(0, 10))}…)</option>`
+    ).join("");
+  },
+  populateModels() {
+    const sel = document.getElementById("playground-model");
+    if (!sel) return;
+    const cat = (ProxyLogs.lastStatus && ProxyLogs.lastStatus.catalog) || [];
+    const options = [];
+    cat.forEach((g) => {
+      (g.models || []).forEach((m) => {
+        options.push(`<option value="${esc(g.platform)}/${esc(m.id)}">${esc(g.label)} / ${esc(m.id)}${m.name && m.name !== m.id ? ' (' + esc(m.name) + ')' : ''}</option>`);
+      });
+    });
+    if (!options.length) {
+      sel.innerHTML = `<option value="workbuddy/glm-5.2">workbuddy/glm-5.2</option><option value="trae/DeepSeek-V4-Pro">trae/DeepSeek-V4-Pro</option>`;
+      return;
+    }
+    sel.innerHTML = options.join("");
+  },
+  async send() {
+    const key = document.getElementById("playground-key").value;
+    if (!key) { toast("请先选择或创建有效的 API Key", "err"); return; }
+    const model = document.getElementById("playground-model").value;
+    const prompt = document.getElementById("playground-prompt").value.trim();
+    if (!prompt) { toast("请输入测试提示词", "err"); return; }
+    const stream = document.getElementById("playground-stream").checked;
+
+    const resBox = document.getElementById("playground-result");
+    const badge = document.getElementById("playground-status-badge");
+    const meta = document.getElementById("playground-meta-info");
+    const out = document.getElementById("playground-output");
+    const sendBtn = document.getElementById("playground-send-btn");
+
+    resBox.hidden = false;
+    badge.className = "tag";
+    badge.textContent = "请求中…";
+    meta.textContent = "";
+    out.textContent = "";
+    sendBtn.disabled = true;
+
+    const t0 = performance.now();
+    try {
+      const resp = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: prompt }],
+          stream,
+        }),
+      });
+
+      const elapsed = Math.round(performance.now() - t0);
+      if (!resp.ok) {
+        const errText = await resp.text();
+        badge.className = "tag fail";
+        badge.textContent = `${resp.status} ${resp.statusText}`;
+        meta.textContent = `耗时 ${elapsed}ms`;
+        out.textContent = errText || "请求失败";
+        return;
+      }
+
+      badge.className = "tag ok";
+      badge.textContent = `${resp.status} OK`;
+      meta.textContent = `耗时 ${elapsed}ms`;
+
+      if (stream) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        let fullContent = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          for (const line of lines) {
+            const tr = line.trim();
+            if (!tr || tr.startsWith(":")) continue;
+            if (tr === "data: [DONE]") break;
+            if (tr.startsWith("data: ")) {
+              try {
+                const parsed = JSON.parse(tr.slice(6));
+                const delta = parsed.choices?.[0]?.delta?.content || "";
+                fullContent += delta;
+                out.textContent = fullContent;
+              } catch (e) {}
+            }
+          }
+        }
+        if (!fullContent) out.textContent = "(流式传输完成，未产生文本内容)";
+      } else {
+        const data = await resp.json();
+        const content = data.choices?.[0]?.message?.content || JSON.stringify(data, null, 2);
+        out.textContent = content;
+        if (data.usage) {
+          meta.textContent += ` · 输入: ${data.usage.prompt_tokens || 0} / 输出: ${data.usage.completion_tokens || 0} tokens`;
+        }
+      }
+    } catch (e) {
+      badge.className = "tag fail";
+      badge.textContent = "网络错误";
+      out.textContent = e.message;
+    } finally {
+      sendBtn.disabled = false;
+    }
+  },
+};
+
 /* ---------- WorkBuddy 国际版全局设置（仅管理员可见/可改） ----------
  * 值存在后端 meta 表，读取按请求实时生效——改完不用重启服务。
  * 候选模型用 datalist 提示（来自后端缓存，不打网络），并标出免费档：
@@ -3904,6 +4090,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); }
+  else if (path === "/settings-view") { SettingsTabs.init(); Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); }
   else if (path === "/plugins-view") { PlatformCenter.load(); }
+
+  // 全局快捷键 Ctrl+K / Cmd+K 快速定位搜索框
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      const s = document.getElementById("tree-search") || document.getElementById("model-search-input");
+      if (s) {
+        e.preventDefault();
+        s.focus();
+        s.select();
+      }
+    }
+  });
 });
