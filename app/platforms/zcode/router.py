@@ -203,7 +203,11 @@ async def claim_preview(account_id: str, user=Depends(require_user)):
         captcha = await run_in_threadpool(zcode_billing.captcha_config)
     except Exception:
         captcha = dict(zcode_constants.CAPTCHA_DEFAULTS)
+    # claim 门禁三态（上游 0.1.61）：None=配置读不到（本轮别试）、False=无校验
+    # （前端跳过过码直接领）、True=有校验（过码后领取，外部求解过不了仅 App 可领）
+    guard = await run_in_threadpool(zcode_billing.claim_guard_state)
     return {"plans": plans, "captcha": captcha,
+            "claim_guard": guard,
             "auto_captcha": zcode_captcha.available()}
 
 
@@ -232,8 +236,14 @@ async def claim(body: dict, user=Depends(require_user)):
     verify_region = str(body.get("region") or "").strip()
     if not account_id or not plan_id:
         raise HTTPException(400, "缺少 account_id 或 plan_id")
+    # 无校验期（claim 门禁 False，上游 0.1.61 configs.captcha 缺失口径）允许
+    # 不带验签头直领——前端据此跳过过码弹窗
+    skip_captcha = False
     if not verify_param:
-        raise HTTPException(400, "缺少验证码参数，请先完成人机验证")
+        skip_captcha = (await run_in_threadpool(
+            zcode_billing.claim_guard_state)) is False
+        if not skip_captcha:
+            raise HTTPException(400, "缺少验证码参数，请先完成人机验证")
 
     account = db.get_account(account_id, user["id"])
     if not account:
@@ -247,7 +257,7 @@ async def claim(body: dict, user=Depends(require_user)):
     try:
         result = await run_in_threadpool(
             zcode_billing.claim_plan, jwt, plan_id, verify_param, verify_region,
-            _profile(account))
+            _profile(account), skip_captcha)
     except zcode_billing.ZCodeBillingError as e:
         if e.expired:
             _mark_expired(account)

@@ -244,11 +244,14 @@ def fetch_balance(token: str, profile: DeviceProfile | None = None,
 
     凭证可用 JWT（Plan 通道）或 API Key（回退通道，``api_key`` 非空时优先）。
     """
+    # 版本头/UA/URL 参数三处同号（官方客户端同款一致性）
+    app_version = billing_app_version(profile)
     headers = (identity.api_key_headers(api_key, profile) if api_key
-               else identity.billing_headers(token, profile))
+               else identity.billing_headers(token, profile,
+                                             app_version=app_version))
     body = _request("GET", f"{constants.BILLING_BASE}{constants.BILLING_BALANCE_PATH}",
                     headers,
-                    params={"app_version": constants.CLIENT_APP_VERSION})
+                    params={"app_version": app_version})
     root = unwrap(body)
     return normalize_balance(root if isinstance(root, dict) else {})
 
@@ -545,6 +548,22 @@ def is_rate_limited() -> bool:
     return time.time() < _rate_limit_until[0]
 
 
+def billing_app_version(profile: DeviceProfile | None = None) -> str:
+    """billing 族（feed/preview/claim/balance/configs/activation）应发送的版本。
+
+    **官方 manifest 最新版优先**（``latest_client_version``，双通道、6 小时
+    缓存），不可达时回退钉定 ``CLIENT_APP_VERSION``。官方客户端升级后领取
+    门槛会跟着抬（1004 全员拒绝形态，11-04 六账号实证；2026-11-14 实测官方
+    最新 3.18.2 时钉死 3.17.2 领取被拒），bill 族必须跟版而非钉死。聊天着装
+    路径不跟版（3.17.2 校准，勿动）。
+    """
+    try:
+        latest = latest_client_version(profile)
+    except Exception:   # 防御：版本解析永远不阻断签到
+        latest = None
+    return latest or constants.CLIENT_APP_VERSION
+
+
 def _preview_once(token: str, profile: DeviceProfile | None,
                   app_version: str) -> list[dict]:
     body = _request(
@@ -701,7 +720,9 @@ def _touch_once(token: str, profile: DeviceProfile | None) -> list[dict] | None:
     headers = identity.billing_headers(
         token, profile,
         extra={"Accept": "application/json",
-               "X-Client-Language": language})
+               "X-Client-Language": language},
+        # feed 按客户端版本卡投放：跟官方最新版（官方客户端升级即跟随）
+        app_version=billing_app_version(profile))
     body = _request("GET", constants.ZCODE_ORIGIN + constants.MARKETING_TOUCH_PATH,
                     headers, params={"seq": seq})
     return touch_plans(body)
@@ -765,23 +786,28 @@ def parse_plan(raw) -> dict | None:
 
 
 def claim_plan(token: str, plan_id: str, verify_param: str,
-               verify_region: str = "", profile: DeviceProfile | None = None) -> dict:
+               verify_region: str = "", profile: DeviceProfile | None = None,
+               skip_captcha: bool = False) -> dict:
     """提交领取（**必须携带验证码参数**），返回生效窗口等结果。
 
     ``verify_param`` 为空时直接拒绝（上游缺该头即使验证码有效也回 3007）。
+    例外：``skip_captcha=True``（claim 门禁判定 ``configs.captcha`` 缺失 =
+    无校验，上游 0.1.61 ``claimNeedsCaptcha`` false 分支——官方读到 null 就
+    不带验签头直发）。
     """
     param = (verify_param or "").strip()
-    if not param:
+    if not param and not skip_captcha:
         raise ZCodeBillingError("缺少验证码参数，请先完成人机验证")
-    extra = {constants.CAPTCHA_HEADER: param}
-    if verify_region and verify_region.strip():
+    extra = {constants.CAPTCHA_HEADER: param} if param else {}
+    if param and verify_region and verify_region.strip():
         region = verify_region.strip()
         # 两个 region 头名都带：zcode2api / zcode-switch 实证主名，TraeSign
         # （2026-10-23）用备用名 ``Verify-Region`` 且实测可用——上游读哪个都对上
         extra[constants.CAPTCHA_REGION_HEADER] = region
         extra[constants.CAPTCHA_REGION_HEADER_ALT] = region
     body = _request("POST", f"{constants.BILLING_BASE}{constants.BILLING_CLAIM_PATH}",
-                    identity.billing_headers(token, profile, extra=extra),
+                    identity.billing_headers(token, profile, extra=extra,
+                                             app_version=billing_app_version(profile)),
                     json_body={"plan_id": plan_id})
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
     plan = data.get("plan") if isinstance(data.get("plan"), dict) else {}
@@ -809,47 +835,75 @@ _config_cache: dict = {"at": 0.0, "value": None}
 _CONFIG_TTL = 600
 
 
-def captcha_config(timeout: float = 15) -> dict:
-    """拉取验证码配置（``client/configs`` → ``data.configs.captcha``，免鉴权）。
+def client_configs(timeout: float = 15) -> dict | None:
+    """拉取客户端配置（``client/configs`` → ``data.configs``），原样返回。
 
-    失败回退内置默认值。结果缓存 10 分钟（该端点是公开静态配置）。
+    对齐上游 ``clientConfigs``（0.1.61 L1957-1973）：带 ``app_version`` 与
+    ``platform`` 参数（官方按平台发不同配置）；结果缓存 10 分钟。读取失败
+    **不缓存不兜底**，返回 None——「读不到」与「读到没有」是两回事，
+    claim 门禁（``claim_guard_state``）靠这个区分三态。
     """
     now = time.time()
-    if _config_cache["value"] and now - _config_cache["at"] < _CONFIG_TTL:
-        return dict(_config_cache["value"])
-    value = dict(constants.CAPTCHA_DEFAULTS)
+    if _config_cache["value"] is not None and now - _config_cache["at"] < _CONFIG_TTL:
+        return _config_cache["value"]
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
             res = client.get(constants.CLIENT_CONFIGS_URL,
-                             params={"app_version": constants.CLIENT_APP_VERSION})
-        if res.status_code < 400:
-            body = res.json()
-            node = ((body.get("data") or {}).get("configs") or {}).get("captcha")
-            if isinstance(node, dict) and node.get("sceneId"):
-                value.update({k: node[k] for k in node if k in
-                              ("enabled", "prefix", "region", "sceneId")})
+                             params={"app_version": billing_app_version(),
+                                     "platform": constants.CLIENT_PLATFORM})
+            if res.status_code >= 400:
+                return None
+            node = ((res.json().get("data") or {}).get("configs"))
+        if not isinstance(node, dict):
+            return None
     except (httpx.HTTPError, ValueError, AttributeError):
-        pass
-    _config_cache.update({"at": now, "value": value})
-    return dict(value)
+        return None
+    _config_cache.update({"at": now, "value": node})
+    return node
 
 
-def claim_guard_state(timeout: float = 8) -> bool:
-    """ZCode 是否对 claim 开着安全校验（client/configs → configs.captcha）。
+def captcha_config(timeout: float = 15) -> dict:
+    """拉取验证码配置（``client/configs`` → ``data.configs.captcha``，免鉴权）。
 
-    上游 0.1.55 ``claimNeedsCaptcha`` 口径：``captcha`` 缺失 = 无校验（官方
-    读到 null 就不带验签头直发）；enabled 显式 false = 无校验；其余 = 有
-    校验。该端点拉取失败时 ``captcha_config`` 落到内置默认（enabled=True），
-    与「读到但看不懂」同为保守判有——错误地跳过领取只损失一次机会，而
-    误判无校验会天天空撞 3007（Discord 11-07 实证）。
+    失败回退内置默认值（验证码求解器需要 scene/region 现货，读不到也得有
+    可用参数——这与 claim 门禁的保守语义不同，见 ``claim_guard_state``）。
+    缓存复用 ``client_configs`` 的 10 分钟 TTL。
+    """
+    value = dict(constants.CAPTCHA_DEFAULTS)
+    captcha = (client_configs(timeout=timeout) or {}).get("captcha")
+    if isinstance(captcha, dict) and captcha.get("sceneId"):
+        value.update({k: captcha[k] for k in captcha
+                      if k in ("enabled", "prefix", "region", "sceneId")})
+    return value
+
+
+def claim_guard_state(timeout: float = 8) -> bool | None:
+    """ZCode 是否对 claim 开着安全校验——**三态**（对齐上游 0.1.61
+    ``claimNeedsCaptcha`` L793-818 的判据与后果）。
+
+    - ``False``：``configs.captcha`` 缺失/null —— 无校验，领取**不带验签头**
+      直发（官方读到 null 就这么发）；
+    - ``None``：配置端点读不到 / captcha 形态看不懂 —— 未知，**不提交领取**
+      （官方把整轮标为「校验读不到」，下轮再问）；
+    - ``True``：``enabled !== false`` —— 有校验，只有官方 App 能隐式过验，
+      外部求解器两区都过不了（11-03/11-07 多账号实证：每天问、天天 3007）。
+
+    误判「无校验」会天天空撞 3007；误判「有校验」只损失领取机会——但上游
+    0.1.61 把「读不到」从保守判有改成显式报错（下轮重试）、「缺失」改成
+    直领，本实现按上游口径走。
     """
     try:
-        cfg = captcha_config(timeout=timeout)
+        configs = client_configs(timeout=timeout)
     except Exception:
-        return True
-    if not cfg:
-        return True
-    return cfg.get("enabled") is not False
+        return None
+    if configs is None:
+        return None
+    k = configs.get("captcha")
+    if k is None:
+        return False
+    if not isinstance(k, dict) or isinstance(k, list):
+        return None
+    return k.get("enabled") is not False
 
 
 # ── 激活上报（活动套餐投放资格信号）────────────────────────────────────────
@@ -872,7 +926,7 @@ def report_activation(user_id: str, profile: DeviceProfile, element: str,
         "event_extra_detail": {},
         "user_id": user_id,
         "screen_resolution": profile.screen,
-        "app_version": constants.CLIENT_APP_VERSION,
+        "app_version": billing_app_version(profile),
         "device_os_category": profile.os_category,
         "device_os_version": profile.os_version,
         "device_mid": profile.device_mid,

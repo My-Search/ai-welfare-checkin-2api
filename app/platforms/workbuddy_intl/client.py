@@ -42,6 +42,9 @@ WEB_ORIGIN = BASE
 # applicationName 不同——国内 WorkBuddy / 国际 workbuddy-ai）。
 # meter 族 UA 同步对齐 meterAsked（magpie L1919：UA=WorkBuddy/site.app=5.9.3）。
 BILLING_UA = "WorkBuddy/5.9.3"
+# 桌面客户端版本（与国内 build 同版本，仅 product.json 不同）。OAuth 授权页
+# 改写（workbuddy.oauth）引用此常量做单一来源。
+APP_VERSION = "5.9.3"
 # 网页端会话（console）用真实浏览器 UA：沙箱通道对 UA 敏感。
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0")
@@ -82,6 +85,11 @@ RESTRICTED_HINT = credit_parse.RESTRICTED_HINT
 
 # 上游授权轮询的「仍在等待」业务码
 LOGIN_PENDING = 11217
+# 登录账号晚于 token 到（magpie browserSignIn poll retry [12151]）
+LOGIN_ACCOUNT_PENDING = 12151
+# 授权端点的桌面客户端形态：workbuddy-ai = 国际桌面版（CLI 是旧 CodeBuddy
+# CLI 形态，已弃用——授权页按 CLI 画像走，换取的会话不是桌面会话）。
+DESKTOP_PLATFORM = "workbuddy-ai"
 
 
 # ---------------------------------------------------------------------------
@@ -404,8 +412,12 @@ class WorkBuddyIntlClient(BaseClient):
             "X-Auth-Refresh-Source": "plugin",
         })
         headers.pop("Authorization", None)
+        # 云托管企业账号的刷新发企业主机（magpie 0.2.32 renew → at(site, a)）；
+        # 官方 product.json 的 cloudHostedDomain 两 build 同表。
+        from ..workbuddy.client import endpoint_of
+        base = endpoint_of(AUTH_BASE, self.cred)
         try:
-            data = http_request("POST", f"{AUTH_BASE}{REFRESH_PATH}", headers, body={})
+            data = http_request("POST", f"{base}{REFRESH_PATH}", headers, body={})
         except PlatformError:
             return False
 
@@ -439,7 +451,11 @@ class WorkBuddyIntlClient(BaseClient):
         return self.query_credits()
 
     def query_credits(self) -> dict:
-        return http_request("POST", f"{BILLING_BASE}{RESOURCE_PATH}",
+        # 云托管企业账号的 meter 发企业主机（magpie 0.2.32 meterAsked →
+        # endpointOf）；普通账号 endpoint_of 原样回 BILLING_BASE。
+        from ..workbuddy.client import endpoint_of
+        base = endpoint_of(BILLING_BASE, self.cred)
+        return http_request("POST", f"{base}{RESOURCE_PATH}",
                             billing_headers(self.cred),
                             body=build_credit_resource_body())
 
@@ -452,9 +468,12 @@ class WorkBuddyIntlClient(BaseClient):
         """拉取账号真实可用模型。
 
         国际版窄端点的响应把模型挂在 ``data.agents[].models`` 下（国内版是
-        ``data.models``），两种形状都兼容。
+        ``data.models``），两种形状都兼容。云托管企业账号发企业域名（magpie
+        0.2.32 liveModels → at(site, a)）。
         """
-        resp = http_request("GET", f"{BASE}{MODELS_PATH}", chat_headers(self.cred))
+        from ..workbuddy.client import endpoint_of
+        resp = http_request("GET", f"{endpoint_of(BASE, self.cred)}{MODELS_PATH}",
+                            chat_headers(self.cred))
         code = resp.get("code")
         if code not in (0, None):
             raise PlatformError(f"模型接口业务错误 code={code}: "
@@ -656,16 +675,22 @@ class WorkBuddyIntlClient(BaseClient):
 # 授权流程辅助（oauth_router 用）
 # ---------------------------------------------------------------------------
 def auth_headers(extra: dict | None = None) -> dict:
-    """授权接口的头（尚无 token，走桌面身分）。"""
+    """授权接口的头（尚无 token，走桌面身分）。
+
+    对齐 magpie ``call``（0.2.34 L199-206）+ ``browserSignIn``（L1884-1889）：
+    授权端点只认 Content-Type/Accept/UA ``WorkBuddy/<版本>`` 加 X-No-* 家族
+    （告诉上游本次授权不带既有会话/账号上下文）；Origin/Referer/
+    X-CodeBuddy-Request 是网页端会话的链路头，设备授权端点不需要（旧形态
+    会把请求伪装成网页端发起，与 platform= 的桌面客户端形态自相矛盾）。
+    """
     headers = {
         "Content-Type": "application/json",
-        "Accept": "application/json, text/plain, */*",
-        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json",
         "User-Agent": BILLING_UA,
-        "Origin": WEB_ORIGIN,
-        "Referer": WEB_ORIGIN + "/",
-        "X-CodeBuddy-Request": "1",
-        "Accept-Language": "en-US",
+        "X-No-Authorization": "true",
+        "X-No-User-Id": "true",
+        "X-No-Enterprise-Id": "true",
+        "X-No-Department-Info": "true",
     }
     if extra:
         headers.update(extra)
@@ -695,8 +720,12 @@ def normalize_epoch(value) -> float:
     return 0.0
 
 
-def build_login_state(platform: str = "CLI") -> dict:
-    """发起设备授权：返回上游给的 ``{state, auth_url}``。"""
+def build_login_state(platform: str = DESKTOP_PLATFORM) -> dict:
+    """发起设备授权：返回上游给的 ``{state, auth_url}``。
+
+    ``platform=`` 用桌面客户端形态 ``workbuddy-ai``（CLI 是旧 CodeBuddy CLI
+    形态，已弃用）；授权页由调用方（workbuddy.oauth）改写版本号后发给用户。
+    """
     url = f"{AUTH_BASE}{AUTH_STATE_PATH}?platform={platform}"
     resp = http_request("POST", url, auth_headers(), body={}, timeout=30)
     data = resp.get("data") or {}
@@ -713,9 +742,15 @@ def poll_login_token(state: str) -> dict:
 
     返回 ``{"status": "pending"}`` / ``{"status": "done", "credentials": {...},
     "uid", "name"}`` / ``{"status": "error", "error": msg}``。
+
+    对齐 magpie browserSignIn callback（0.2.34）：token 就绪后按 state 取登录
+    账号（uid/昵称/企业归属），uid 不再只从 JWT 猜，企业账号据此补
+    enterpriseId。账号信息晚于 token 到（12151）时短轮询几次，仍不就绪按
+    JWT 兜底收尾，不让整个授权卡死在这步。
     """
     resp = http_request("GET", f"{AUTH_BASE}{AUTH_TOKEN_PATH}?state={state}",
-                        auth_headers(), timeout=30)
+                        {"User-Agent": BILLING_UA, "Accept": "application/json"},
+                        timeout=30)
     code = resp.get("code")
     if code == LOGIN_PENDING:
         return {"status": "pending"}
@@ -745,15 +780,62 @@ def poll_login_token(state: str) -> dict:
         "domain": str(data.get("domain") or DOMAIN),
         "realm": "intl",
     }
+
+    # 登录账号：Bearer + X-Domain + X-No-User-Id/X-No-Enterprise-Id（magpie
+    # L1908-1916）；12151 = 还没绑定到 state，短轮询几次后兜底。
+    who: dict = {}
+    for _ in range(3):
+        try:
+            acc = http_request(
+                "GET", f"{AUTH_BASE}{LOGIN_ACCOUNT_PATH}?state={state}",
+                {"User-Agent": BILLING_UA, "Accept": "application/json",
+                 "Authorization": f"Bearer {access}",
+                 "X-Domain": credentials["domain"],
+                 "X-No-User-Id": "true", "X-No-Enterprise-Id": "true"},
+                timeout=20)
+        except PlatformError:
+            break
+        if acc.get("code") == LOGIN_ACCOUNT_PENDING:
+            time.sleep(1.0)
+            continue
+        node = acc.get("data")
+        if isinstance(node, dict):
+            who = node
+        break
+    if who.get("uid"):
+        uid = str(who["uid"])
+        credentials["uid"] = uid
+
+    # 企业归属：/login/account 直接给了就用；非个人但缺 id 查账号列表按
+    # 「同 type 唯一 → lastLogin 唯一 → 唯一条目」挑（magpie enterpriseOf）。
+    enterprise = str(who.get("enterpriseId") or "").strip()
+    type_ = str(who.get("type") or "").strip().lower()
+    if not enterprise and who and type_ and type_ != "personal":
+        try:
+            lst = http_request(
+                "GET", f"{AUTH_BASE}/v2/plugin/accounts",
+                {"User-Agent": BILLING_UA, "Accept": "application/json",
+                 "Authorization": f"Bearer {access}",
+                 "X-Domain": credentials["domain"]}, timeout=20)
+            accounts = (lst.get("data") or {}).get("accounts")
+            if isinstance(accounts, list):
+                mine = [a for a in accounts if isinstance(a, dict)
+                        and str(a.get("uid") or "").strip() == uid
+                        and str(a.get("enterpriseId") or "").strip()]
+                same = [a for a in mine
+                        if str(a.get("type") or "").strip().lower() == type_]
+                last = [a for a in mine if a.get("lastLogin")]
+                pick = (same[0] if len(same) == 1
+                        else last[0] if len(last) == 1
+                        else mine[0] if len(mine) == 1 else None)
+                enterprise = str(pick.get("enterpriseId") or "").strip() if pick else ""
+        except PlatformError:
+            pass
+    if enterprise:
+        credentials["enterpriseId"] = enterprise
+
     # 昵称是 best-effort：取不到不影响授权
-    name = ""
-    try:
-        acc = http_request("GET", f"{AUTH_BASE}{LOGIN_ACCOUNT_PATH}?state={state}",
-                           auth_headers({"Authorization": f"Bearer {access}"}),
-                           timeout=20)
-        name = str((acc.get("data") or {}).get("nickname") or "")
-    except PlatformError:
-        pass
+    name = str(who.get("nickname") or who.get("name") or "").strip()
     if name:
         credentials["name"] = name
     return {"status": "done", "uid": uid, "name": name, "credentials": credentials}

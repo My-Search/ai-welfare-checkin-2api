@@ -51,7 +51,7 @@ def test_w1_cn_chat_identity_is_593_desktop_form():
     url, headers = wproxy._endpoint(
         {"platform": "workbuddy", "_cred": {"uid": "u1", "domain": "codebuddy.cn"}},
         "tok")
-    assert url == wproxy.CHAT_URL
+    assert url == wproxy.CN_SITE + '/v2/chat/completions'
     assert headers["User-Agent"] == "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"
     assert headers["X-IDE-Type"] == "WorkBuddy"
     assert headers["X-IDE-Name"] == "WorkBuddy"

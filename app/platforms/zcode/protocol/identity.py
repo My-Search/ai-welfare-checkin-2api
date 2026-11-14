@@ -72,7 +72,10 @@ def identity_headers(profile: DeviceProfile | None = None,
 
     ``profile`` 为 None 时使用全局伪装常量（darwin-arm64），仅供无账号路径
     （billing 自检 / 验证码配置拉取）使用。``app_version`` 覆盖
-    ``X-ZCode-App-Version``（preview 版本探测时与 URL 参数保持一致）。
+    ``X-ZCode-App-Version``（preview 版本探测时与 URL 参数保持一致），
+    **UA 同步跟随**——官方客户端 UA 与版本头永远同号，两者漂移会呈现
+    「改出来的客户端」画像。未传时维持钉定版本（聊天着装按 3.17.2 校准，
+    勿跟版）。
     """
     if profile is None:
         plat_arch = constants.CLIENT_PLATFORM.split("-")
@@ -91,7 +94,8 @@ def identity_headers(profile: DeviceProfile | None = None,
 
     headers: dict = {
         "HTTP-Referer": constants.HTTP_REFERER,
-        "User-Agent": constants.USER_AGENT,
+        "User-Agent": (f"ZCode/{app_version}" if app_version
+                       else constants.USER_AGENT),
         "X-ZCode-App-Version": app_version or constants.CLIENT_APP_VERSION,
         "X-Title": constants.BILLING_TITLE,
         "X-ZCode-Agent": constants.X_ZCODE_AGENT,

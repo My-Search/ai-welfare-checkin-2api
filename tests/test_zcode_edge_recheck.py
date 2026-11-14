@@ -35,6 +35,14 @@ def _reset_edge_state():
     zcode_spec._edge_until[0] = 0.0
 
 
+@pytest.fixture(autouse=True)
+def _pin_billing_app_version(monkeypatch):
+    """bill 族版本密封：manifest 跟版固定走钉定兜底，不打网络（本文件标注
+    「不联网」；跟版行为在 test_zcode_claim_guard.py 单独覆盖）。"""
+    monkeypatch.setattr(billing, "billing_app_version",
+                        lambda profile=None: billing.constants.CLIENT_APP_VERSION)
+
+
 def _hold(seconds: float) -> None:
     """直接置 hold 时间戳（模拟「已处于封锁期」）。"""
     zcode_spec._edge_until[0] = time.time() + seconds
@@ -211,7 +219,7 @@ def _claim_env(monkeypatch, plans, claim_impl):
                         lambda token, profile=None: plans)
     attempts: list[str] = []
 
-    def claim(token, plan_id, param, region, profile):
+    def claim(token, plan_id, param, region, profile, skip_captcha=False):
         attempts.append(plan_id)
         return claim_impl(token, plan_id, param, region, profile)
 
@@ -233,7 +241,7 @@ def test_checkin_stops_loop_on_429(monkeypatch):
     plans = [{"plan_id": "p1", "name": "活动A", "priority": 1, "grants": []},
              {"plan_id": "p2", "name": "活动B", "priority": 1, "grants": []}]
 
-    def claim(token, plan_id, param, region, profile):
+    def claim(token, plan_id, param, region, profile, skip_captcha=False):
         raise ZCodeBillingError("上游限流（HTTP 429）", code=429)
 
     attempts = _claim_env(monkeypatch, plans, claim)
@@ -252,7 +260,7 @@ def test_checkin_stops_loop_on_3002(monkeypatch):
     plans = [{"plan_id": "p1", "name": "活动A", "priority": 1, "grants": []},
              {"plan_id": "p2", "name": "活动B", "priority": 1, "grants": []}]
 
-    def claim(token, plan_id, param, region, profile):
+    def claim(token, plan_id, param, region, profile, skip_captcha=False):
         raise ZCodeBillingError("上游业务错误 code=3002 请求过于频繁", code=3002)
 
     attempts = _claim_env(monkeypatch, plans, claim)
@@ -271,7 +279,7 @@ def test_checkin_429_keeps_claimed_prefix(monkeypatch):
                           "period": "one_time"}]},
              {"plan_id": "p2", "name": "活动B", "priority": 1, "grants": []}]
 
-    def claim(token, plan_id, param, region, profile):
+    def claim(token, plan_id, param, region, profile, skip_captcha=False):
         if plan_id == "p1":
             return {"plan_id": "p1"}
         raise ZCodeBillingError("上游限流（HTTP 429）", code=429)
@@ -291,7 +299,7 @@ def test_checkin_other_failures_still_fan_out(monkeypatch):
     plans = [{"plan_id": "p1", "name": "活动A", "priority": 1, "grants": []},
              {"plan_id": "p2", "name": "活动B", "priority": 1, "grants": []}]
 
-    def claim(token, plan_id, param, region, profile):
+    def claim(token, plan_id, param, region, profile, skip_captcha=False):
         raise ZCodeBillingError("上游业务错误 code=1002", code=1002)
 
     attempts = _claim_env(monkeypatch, plans, claim)
@@ -334,7 +342,7 @@ def test_checkin_all_1004_marks_recheck_with_version_hint(monkeypatch):
 
     plans = [{"plan_id": "p1", "name": "活动A", "priority": 1, "grants": []}]
 
-    def claim(token, plan_id, param, region, profile):
+    def claim(token, plan_id, param, region, profile, skip_captcha=False):
         raise ZCodeBillingError("上游业务错误 code=1004 not eligible", code=1004)
 
     _claim_env(monkeypatch, plans, claim)
@@ -351,7 +359,7 @@ def test_checkin_all_1005_marks_recheck(monkeypatch):
 
     plans = [{"plan_id": "p1", "name": "活动A", "priority": 1, "grants": []}]
 
-    def claim(token, plan_id, param, region, profile):
+    def claim(token, plan_id, param, region, profile, skip_captcha=False):
         raise ZCodeBillingError("上游业务错误 code=1005", code=1005, next_at=1)
 
     _claim_env(monkeypatch, plans, claim)
@@ -367,7 +375,7 @@ def test_checkin_mixed_failures_not_marked(monkeypatch):
     plans = [{"plan_id": "p1", "name": "活动A", "priority": 1, "grants": []},
              {"plan_id": "p2", "name": "活动B", "priority": 1, "grants": []}]
 
-    def claim(token, plan_id, param, region, profile):
+    def claim(token, plan_id, param, region, profile, skip_captcha=False):
         code = 1004 if plan_id == "p1" else 500
         raise ZCodeBillingError(f"上游业务错误 code={code}", code=code)
 

@@ -90,6 +90,17 @@ def test_touch_plans_falls_back_when_no_plan_details():
     assert plans[0]["grants"] == []
 
 
+@pytest.fixture(autouse=True)
+def _pin_billing_version(monkeypatch):
+    """bill 族版本密封：manifest 跟版在单测里固定走钉定兜底，不打网络。
+
+    跟版行为本身（manifest 最新版优先 / 失败回退钉定）在
+    test_zcode_claim_guard.py 单独覆盖。
+    """
+    monkeypatch.setattr(billing, "latest_client_version",
+                        lambda profile=None: None)
+
+
 def test_discover_uses_feed_alone(monkeypatch):
     """feed 有 banner 时签到只发一发请求，preview 完全不碰（v3.17 独任源）。"""
     calls: list[tuple] = []

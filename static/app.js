@@ -2450,6 +2450,9 @@ const ZcodeClaim = {
       this.plans = res.plans || [];
       this.cfg = res.captcha || {};
       this.autoCaptcha = !!res.auto_captcha;
+      // claim 门禁三态（上游 0.1.61）：false = 上游无校验，前端跳过过码直领；
+      // true/null 维持过码流程（true 时上游只会回「仅官方 App 可领」）
+      this.noGuard = res.claim_guard === false;
       this.region = this.cfg.region || "";
       this.renderPlans();
     } catch (e) {
@@ -2515,6 +2518,11 @@ const ZcodeClaim = {
   async beginClaim(planId, btn) {
     this.pendingPlan = planId;
     btn.disabled = true;
+    // 无校验期（门禁 false）：不带验签头直接提交，无需过码
+    if (this.noGuard) {
+      await this.submitDirect(btn);
+      return;
+    }
     this.status("正在准备人机验证…");
     try {
       await this.loadSdk();
@@ -2576,6 +2584,26 @@ const ZcodeClaim = {
       s.onerror = () => reject(new Error("SDK 加载失败（检查网络/浏览器拦截）"));
       document.head.appendChild(s);
     });
+  },
+  async submitDirect(btn) {
+    this.status("正在提交领取…（当前无需人机验证）");
+    try {
+      const res = await api("/api/zcode/claim", {
+        method: "POST",
+        body: { account_id: this.accountId, plan_id: this.pendingPlan },
+      });
+      this.status("");
+      const when = res.ends_at ? `，有效期至 ${fmtDateTime(res.ends_at)}` : "";
+      this.hint(`领取成功${when}`, "ok");
+      toast("ZCode 套餐领取成功", "ok");
+      if (window.Tree) Tree.load();
+      if (window.Quota) Quota.load();
+    } catch (e) {
+      this.status("");
+      this.hint(`领取失败：${e.message}`, "failed");
+    } finally {
+      btn.disabled = false;
+    }
   },
   async submit(param) {
     if (!param || !param.trim()) return;

@@ -27,6 +27,18 @@ def _reset_caches():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _pin_billing_app_version(monkeypatch):
+    """bill 族版本密封：manifest 跟版固定走钉定兜底，不打网络。
+
+    ``latest_client_version`` 本身的行为另有专测（stub httpx 直测），故这里
+    只钉解析入口 ``billing_app_version``。跟版行为在
+    test_zcode_claim_guard.py 单独覆盖。
+    """
+    monkeypatch.setattr(billing, "billing_app_version",
+                        lambda profile=None: billing.constants.CLIENT_APP_VERSION)
+
+
 def test_request_429_is_distinct_code(monkeypatch):
     """429 必须是独立业务码（与凭证失效/HTTP 错误区分），文案面向用户。"""
     class _Res:
@@ -226,7 +238,7 @@ def test_checkin_run_reports_1005_with_window(monkeypatch):
     monkeypatch.setattr(billing, "discover_plans",
                         lambda token, profile=None: [plan])
 
-    def fake_claim(token, plan_id, param, region, profile):
+    def fake_claim(token, plan_id, param, region, profile, skip_captcha=False):
         assert plan_id == "p1"
         raise ZCodeBillingError("上游业务错误 code=1005", code=1005,
                                 next_at=1793667600 * 1000)

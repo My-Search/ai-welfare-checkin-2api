@@ -27,8 +27,10 @@ from ...services.proxy import http
 from . import tool_contract
 from .identity import APP_NAME_CN, chat_identity_headers
 
-CHAT_URL = "https://copilot.tencent.com/v2/chat/completions"
-INTL_CHAT_URL = "https://www.workbuddy.ai/v2/chat/completions"
+# 站点端点（测试与判定引用；实际请求主机经 endpoint_of 按账号域名解析——
+# 云托管企业账号发企业域名，见 _endpoint）
+CN_SITE = "https://copilot.tencent.com"
+INTL_SITE = "https://www.workbuddy.ai"
 
 # 国际版（CLI 身分）请求体的 Content-Encoding：body 由
 # ``workbuddy_intl.prepare_cli_body`` 预压缩（见 _encode_payload）。
@@ -48,13 +50,17 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
     紧凑 JSON + gzip），调用方据 ``headers.get("Content-Encoding")`` 判断是否已编码。
     """
     if account.get("platform") == "workbuddy-intl":
+        from ..workbuddy.client import endpoint_of
         from ..workbuddy_intl.client import chat_headers
         cred = dict(account.get("_cred") or {})
         cred["accessToken"] = access_token
         headers = chat_headers(cred, session_key=account.get("_session_key") or "")
         headers["Accept"] = "text/event-stream"
         headers["Content-Encoding"] = CLI_CONTENT_ENCODING
-        return INTL_CHAT_URL, headers
+        # 云托管企业账号的聊天发企业主机（magpie 0.2.32 sign → moved()）；
+        # 普通账号 endpoint_of 原样回站点端点。
+        base = endpoint_of("https://www.workbuddy.ai", cred)
+        return f"{base}/v2/chat/completions", headers
 
     # 国内版：共享身份头 + 账号/会话侧头（对齐 magpie sign()：官方客户端两个
     # build 都发这套，缺失只会让「使用端归因」为空并加重非官方画像）。
@@ -77,7 +83,11 @@ def _endpoint(account: dict, access_token: str) -> tuple[str, dict]:
     conv = conversation_id_for(uid or account.get("id") or "cn",
                                account.get("_session_key") or "")
     headers.update(session_headers(conv))
-    return CHAT_URL, headers
+    # 云托管企业账号的聊天发企业域名（magpie 0.2.32 sign → moved()：
+    # 此类 token 在站点端点无效，客户端把企业域名顶到站点端点的位置）
+    from ..workbuddy.client import endpoint_of
+    base = endpoint_of("https://copilot.tencent.com", cred)
+    return f"{base}/v2/chat/completions", headers
 
 
 def _endpoint_conv(account: dict) -> str:
@@ -352,8 +362,9 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
     # 增长事件（0.2.31 withGrowth）：仅 WorkBuddy AI 站点（ai=true，国内
-    # copilot.tencent.com 是 ai=false 不发）且能取到会话 id 时注入。
-    if url == INTL_CHAT_URL:
+    # copilot.tencent.com 是 ai=false 不发）且能取到会话 id 时注入。按平台
+    # 判定而非 URL 比对——云托管企业账号的 URL 是企业域名，站点归属不变。
+    if account.get("platform") == INTL_PLATFORM:
         with_growth(payload, _endpoint_conv(account))
 
     encoded = _encode_payload(payload, headers)
@@ -470,7 +481,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     """
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
-    if url == INTL_CHAT_URL:
+    if account.get("platform") == INTL_PLATFORM:
         with_growth(payload, _endpoint_conv(account))
     encoded = _encode_payload(payload, headers)
 

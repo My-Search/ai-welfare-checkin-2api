@@ -58,13 +58,16 @@ RELEASES_MANIFEST_URL = f"{ZCODE_ORIGIN}/api/v1/releases/electron/manifest"
 EVENT_REPORT_URL = f"{ZCODE_ORIGIN}/api/v1/event/report"
 ACTIVATION_ELEMENTS = ("app_launch", "app_daily_active")
 
-# ── 客户端版本（单一真相源；上游按版本门槛投放活动，升版先改这里）──────────
+# ── 客户端版本（bill 族动态跟官方 manifest；此值仅作兜底与聊天着装基准）──────
 # 2026-11-04 起 ZCode 桌面端 v3.17 把「可领套餐发现」从 billing/preview 换成
 # marketing/touch banner feed，且该 feed 与 claim 都按 X-ZCode-App-Version 卡
 # 投放：钉在 3.16.3 时 feed 恒空、claim 全员 1004（magpie packages/zcode
-# 0.1.50 的 11-04 六账号实证，换 3.17.2 后领取成功）。故全链路统一 3.17.2。
-# 官方最新桌面端版本仍由 billing.latest_client_version 双通道 manifest 跟随，
-# 仅用于 preview 兜底探测，不改变这里的钉定值。
+# 0.1.50 的 11-04 六账号实证，换 3.17.2 后领取成功）。
+# 2026-11-14 实证：官方桌面端已升 3.18.2，钉死 3.17.2 的 claim 被拒（用户
+# 报告「官方客户端升级后领不了」）——bill 族（feed/preview/claim/balance/
+# configs/activation）改由 ``billing.billing_app_version`` 动态跟随官方
+# manifest（双通道 6h 缓存），本值降级为 manifest 不可达时的兜底 + 聊天着装
+# 基准（聊天 3.17.2 校准过，勿跟版；magpie 0.1.61 聊天亦钉 3.17.2）。
 CLIENT_APP_VERSION = "3.17.2"
 # preview 兜底探测的高版本候选（仅影响 preview 的 app_version 参数与对应请求
 # 头；manifest 不可达时仍以 CLIENT_APP_VERSION 为准）。
@@ -124,6 +127,10 @@ RISK_CONTROL_MARKERS = ('"code":3012', '"code": 3012', "unusual activity")
 BIZ_AUTH_FAIL = (401, 1006)          # 凭证失效
 BIZ_QUOTA_EXHAUSTED = (1005,)
 BIZ_RATE_LIMITED = (3002, 3008, 3009, 3010)
+# 「并发位没轮到」的忙码（上游 BUSY_CODES，0.1.61 L2059：3008 user / 3009 model
+# 并发超限 + 3010）——不是额度用尽（1113/1005）也不是限流（1302/1303），官方
+# 客户端对它们隔 1s/2s 重问同字节请求后放弃（BUSY_WAITS，L2061-2067）
+BIZ_BUSY = (3008, 3009, 3010)
 BIZ_SECURITY_REJECT = (3007,)
 BIZ_PARAM = (3001, 3006, 3102)
 BIZ_SERVER = (2007,)

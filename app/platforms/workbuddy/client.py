@@ -18,7 +18,9 @@ CHECKIN_BASE = "https://www.codebuddy.cn"
 # L1919 / call L199：UA = "WorkBuddy/" + site.app；5.9.3 = 2026-10-28 更新源当前
 # 包）。上游按 UA 校验客户端身份：不以 WorkBuddy/<版本> 开头回 error 10085
 # （magpie 文件头注释 L8-10），旧 CLI/2.63.2 CodeBuddy/2.63.2 形态迟早会被卡。
-UA = "WorkBuddy/5.9.3"
+# APP_VERSION 单一来源：OAuth 授权页改写（oauth.py）也用它。
+APP_VERSION = "5.9.3"
+UA = f"WorkBuddy/{APP_VERSION}"
 
 # 签到协议状态机（W5，magpie checkinOf L2142-2201，0.2.24）：
 CHECKIN_CODE_DONE = 1001        # 今日已领取（活动状态 / 领取接口都会用它回答）
@@ -45,6 +47,38 @@ NON_CHAT_TAGS = {"text-to-image"}
 
 # 会话失效特征
 DEAD_MARKERS = ("Offline user session not found", "12153")
+
+# ── 云托管企业的请求主机（magpie 0.2.32 endpointOf L240-296）──────────────────
+# WorkBuddy 的云托管企业没有自己的端点，客户端把企业域名顶到站点端点的位置
+# （applyEnterpriseEndpoint）：此类账号登录时 token 的 domain 就是企业主机，
+# 所有请求（刷新/账号列表/meter/聊天/config）都要发往该主机——发站点端点会被
+# 拒（该 token 在站点端点无效）。域名形态来自官方 product.json 的
+# cloudHostedDomain。<企业>.sso.copilot.tencent.com / <企业>.copilot.qq.com /
+# <企业>.sso.codebuddy.cn。腾讯自家 iOA（tencent.sso.*）虽匹配形态但服务在
+# copilot.tencent.com（product.ioa.json，客户端先查 iOA），除外。
+CLOUD_HOSTED = (
+    re.compile(r"^[a-z0-9-]+\.sso\.copilot\.tencent\.com$"),
+    re.compile(r"^[a-z0-9-]+\.copilot\.qq\.com$"),
+    re.compile(r"^[a-z0-9-]+\.sso\.codebuddy\.cn$"),
+)
+IOA_DOMAINS = frozenset({
+    "tencent.sso.copilot.tencent.com",
+    "tencent.sso.codebuddy.cn",
+})
+
+
+def endpoint_of(default: str, cred: dict) -> str:
+    """该账号的请求主机：云托管企业用自己的企业域名，其余用站点默认端点。
+
+    ``cred.domain`` 为空 / iOA / API Key 来源账号一律回默认端点。域名不区分
+    大小写、首尾空白忽略（上游 endpointOf 同口径）。
+    """
+    domain = str((cred or {}).get("domain") or "").strip().lower()
+    if not domain or domain in IOA_DOMAINS:
+        return default
+    if any(p.match(domain) for p in CLOUD_HOSTED):
+        return f"https://{domain}"
+    return default
 
 # 模型倍率串：上游 ``credits`` 形如 "x0.79 credits" / "x0.79" / "x0.00"，
 # 数字部分即积分消耗倍率（x0.00 = 不扣积分）。前缀 x 与后缀 credits 都可能缺失，
@@ -179,8 +213,11 @@ class WorkBuddyClient(BaseClient):
             headers["X-Enterprise-Id"] = enterprise
             headers["X-Tenant-Id"] = enterprise
         body = {"refreshToken": self.cred.get("refreshToken")}
+        # 云托管企业账号的刷新发企业主机（magpie 0.2.32 renew → at(site, a)；
+        # 发站点端点会话无效）。普通账号 endpoint_of 原样回 AUTH_BASE。
+        base = endpoint_of(AUTH_BASE, self.cred)
         try:
-            data = http_request("POST", f"{AUTH_BASE}/v2/plugin/auth/token/refresh",
+            data = http_request("POST", f"{base}/v2/plugin/auth/token/refresh",
                                 headers, body)
         except PlatformError as e:
             return False
@@ -241,18 +278,26 @@ class WorkBuddyClient(BaseClient):
 
     def check_status(self) -> dict:
         return http_request(
-            "POST", f"{CHECKIN_BASE}/v2/billing/meter/checkin-activity-status",
+            "POST", f"{self._meter_base()}/v2/billing/meter/checkin-activity-status",
             self._auth_headers(), body={})
 
     def do_checkin(self) -> dict:
         return http_request(
-            "POST", f"{CHECKIN_BASE}/v2/billing/meter/daily-checkin",
+            "POST", f"{self._meter_base()}/v2/billing/meter/daily-checkin",
             self._auth_headers(), body={})
 
     def query_credits(self) -> dict:
         return http_request(
-            "POST", f"{CHECKIN_BASE}/v2/billing/meter/get-user-resource",
+            "POST", f"{self._meter_base()}/v2/billing/meter/get-user-resource",
             self._auth_headers(), body={})
+
+    def _meter_base(self) -> str:
+        """meter 族请求主机：云托管企业发企业域名，其余走实测默认前门。
+
+        CHECKIN_BASE（www.codebuddy.cn）是本项目实测更稳的站点端点（W6 注）；
+        magpie meterAsked 同样按账号走 endpointOf（0.2.32）。
+        """
+        return endpoint_of(CHECKIN_BASE, self.cred)
 
     # --- 模型清单（动态拉取） -----------------------------------------------
     def _models_headers(self) -> dict:
@@ -291,7 +336,8 @@ class WorkBuddyClient(BaseClient):
 
         参考：CodeRelay-tools ``codebuddy.go`` ``syncCodebuddyModelsFromBackend``。
         """
-        resp = http_request("GET", f"{AUTH_BASE}{MODELS_PATH}", self._models_headers())
+        resp = http_request("GET", f"{endpoint_of(AUTH_BASE, self.cred)}{MODELS_PATH}",
+                            self._models_headers())
         code = resp.get("code")
         if code not in (0, None):
             raise PlatformError(f"模型接口业务错误 code={code}: "
@@ -321,12 +367,13 @@ class WorkBuddyClient(BaseClient):
             headers["x-enterprise-id"] = enterprise_id
             headers["x-tenant-id"] = enterprise_id
             return http_request(
-                "POST", f"{CHECKIN_BASE}/v2/billing/meter/get-enterprise-user-usage",
+                "POST",
+                f"{self._meter_base()}/v2/billing/meter/get-enterprise-user-usage",
                 headers, body={})
 
         body = build_credit_resource_body()
         return http_request(
-            "POST", f"{CHECKIN_BASE}/v2/billing/meter/get-user-resource",
+            "POST", f"{self._meter_base()}/v2/billing/meter/get-user-resource",
             headers, body=body)
 
     # --- 主流程（W5 签到协议状态机，magpie checkinOf L2142-2201） ------------
@@ -362,7 +409,7 @@ class WorkBuddyClient(BaseClient):
         """
         try:
             resp = http_request(
-                "POST", f"{CHECKIN_BASE}/billing/meter/get-user-resource-summary",
+                "POST", f"{self._meter_base()}/billing/meter/get-user-resource-summary",
                 self._auth_headers(), body={})
         except PlatformError:
             return False

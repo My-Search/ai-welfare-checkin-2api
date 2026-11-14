@@ -152,29 +152,36 @@ class ZCodeClient(BaseClient):
                     "status": f"发现 {len(plans)} 个可领套餐：{names}"
                               f"（自动领取已关闭，请到账号页领取）",
                     "credits": ""}
-        if not captcha.available():
-            return {"ok": True,
-                    "status": f"发现 {len(plans)} 个可领套餐：{names}"
-                              f"（未启用自动过码，请到账号页一键领取）",
-                    "credits": ""}
-        # 上游 0.1.55（magpie claimNeedsCaptcha）：ZCode 对 claim 开了安全校验
-        # 时（client/configs 的 captcha.enabled），只有官方 App 能隐式过验；
-        # 外部求解器两区都过不了（11-03/11-07 多账号实证：每天问、天天 3007）。
-        # 主动跳过领取，报文案指引到 App/账号页领取，不空耗验证码与 3007。
+        # 上游 0.1.61（magpie claimNeedsCaptcha，三态）：ZCode 的领取安全校验
+        # 由 client/configs 的 configs.captcha 决定——
+        #   True：校验开着，只有官方 App 能隐式过验；外部求解器两区都过不了
+        #         （11-03/11-07 多账号实证：每天问、天天 3007）。主动跳过领取，
+        #         报文案指引到 App/账号页领取，不空耗验证码与 3007。
+        #   None：配置读不到/看不懂 —— 与上游同款「本轮不领取」，下轮 cron
+        #         自然重问（上游把整轮标为「校验读不到」failed）。
+        #   False：configs.captcha 缺失 = 无校验，官方读到 null 就不带验签头
+        #         直发（skip_captcha 路径，无需过码能力）。
         guarded = billing.claim_guard_state()
+        if guarded is None:
+            return {"ok": False,
+                    "status": f"发现 {len(plans)} 个可领套餐：{names}"
+                              f"（ZCode 领取校验配置读取失败，本轮不领取）",
+                    "credits": ""}
         if guarded:
             return {"ok": True,
                     "status": f"发现 {len(plans)} 个可领套餐：{names}"
                               f"（ZCode 已开启领取安全校验，仅官方客户端可通过——"
                               f"请到 ZCode App 内领取）",
                     "credits": ""}
+        skip_captcha = True   # 无校验直领：不带验签头，不依赖验证码求解器
 
         claimed, failed, granted = [], [], 0.0
         claim_codes: list[int] = []     # 失败条目的上游业务码（复读判定用）
         for plan in plans:
             name = plan["name"] or plan["plan_id"]
             try:
-                result = self._claim_with_region_fallback(plan["plan_id"], profile)
+                result = self._claim_with_region_fallback(
+                    plan["plan_id"], profile, skip_captcha=skip_captcha)
             except captcha.CaptchaError as e:
                 failed.append(f"{name}（验证码: {e}）")
                 claim_codes.append(-1)
@@ -243,8 +250,11 @@ class ZCodeClient(BaseClient):
         return {"ok": True, "status": "可领套餐均已领取过", "credits": ""}
 
     def _claim_with_region_fallback(self, plan_id: str,
-                                    profile) -> dict:
+                                    profile, skip_captcha: bool = False) -> dict:
         """领一个套餐；验证码被拒（3007）时**换备用校验区现解重试一次**。
+
+        ``skip_captcha=True``（claim 门禁判定无校验）不带验签头直发，也跳过
+        求解与换区逻辑——上游 0.1.61 官方读到 configs.captcha null 就这么发。
 
         背景（TraeSign 2026-10-23 实证）：上游 ``client/configs`` 下发的 region
         可能与后端实际校验区漂移（配置 cn、校验 sgp），用错区签发的参数会被
@@ -255,6 +265,9 @@ class ZCodeClient(BaseClient):
         求解失败抛 ``captcha.CaptchaError``；两区均 3007 抛最终
         ``billing.ZCodeBillingError``（由调用方清池止步）。
         """
+        if skip_captcha:
+            return billing.claim_plan(self.jwt, plan_id, "", "", profile,
+                                      skip_captcha=True)
         param, region = captcha.get_param_with_region()
         try:
             return billing.claim_plan(self.jwt, plan_id, param, region, profile)
