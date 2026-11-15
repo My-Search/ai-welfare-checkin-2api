@@ -17,6 +17,8 @@ async def list_providers(user=Depends(require_user)):
 
 @router.post("")
 async def create_provider(body: dict, user=Depends(require_user)):
+    from fastapi.concurrency import run_in_threadpool
+
     try:
         provider = providers.create_provider(
             user["id"],
@@ -25,9 +27,17 @@ async def create_provider(body: dict, user=Depends(require_user)):
             slug=str(body.get("slug") or ""),
             static_models=body.get("staticModels"),
         )
+        # 顺带批量添加初始账号（每行一个 API Key）：可选并发测活后落库。
+        # 测活是同步网络 IO，放线程池避免阻塞事件循环。
+        accounts = {"created": 0, "failed": []}
+        keys = providers.parse_initial_keys(body.get("initialKeys"))
+        if keys:
+            accounts = await run_in_threadpool(
+                providers.create_initial_accounts,
+                user["id"], provider, keys, bool(body.get("checkKeys", True)))
     except ValueError as e:
         raise HTTPException(400, str(e))
-    return {"provider": provider, "ok": True}
+    return {"provider": provider, "accounts": accounts, "ok": True}
 
 
 @router.patch("/{pid}")

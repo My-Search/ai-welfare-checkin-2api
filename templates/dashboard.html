@@ -69,6 +69,14 @@
       <label class="field-label">静态模型表（选填，每行一个；模型清单拉取失败时兜底）</label>
       <textarea id="provider-static-models" class="input" rows="4"
         placeholder="gpt-4o&#10;deepseek-v4-pro"></textarea>
+      <div id="provider-initial-keys-row">
+        <label class="field-label">初始 API Key（选填，每行一个；创建时一并添加为该提供商的账号）</label>
+        <textarea id="provider-initial-keys" class="input" rows="4"
+          placeholder="sk-xxxxxxxx&#10;sk-yyyyyyyy"></textarea>
+        <div class="muted" style="font-size:12px;margin:4px 0 0">
+          保存时会并发请求 {base}/models 测活，失败的 Key 自动跳过并在结果里提示
+        </div>
+      </div>
       <div class="add-actions">
         <button class="btn btn-primary" onclick="ProviderModal.save()">{{ icon('check') }} 保存</button>
         <button class="btn btn-ghost" onclick="ProviderModal.close()">取消</button>

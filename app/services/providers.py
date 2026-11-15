@@ -8,6 +8,10 @@
 路由前缀（slug）：``<slug>/<model>``，如 ``myrelay/gpt-x``；每用户唯一，
 自动生成可手改。提供商标签供 catalog/tree/quota/logs 展示。
 
+创建提供商时可**顺带批量添加初始账号**（``initialKeys``，每行一个 API Key）：
+先并发测活（``GET {base}/models``，失败 Key 跳过并回报），再逐 Key 落账号
+（``Key-01 ····abcd`` 命名，平台根分组，入库即后台刷额度）。
+
 图标（favicon）自动抓取：建提供商/改 baseUrl 时后台从上游站点抓
 ``{root}/favicon.ico``（失败再解析首页 ``<link rel=icon>`` 与
 ``apple-touch-icon.png``），按内容嗅探扩展名存到 ``DATA_DIR/icons/``，
@@ -216,6 +220,107 @@ def sync_accounts_base_url(user_id: str, pid: str, base_url: str) -> None:
             continue
         cred["baseUrl"] = base_url
         db.update_account(a["id"], user_id, credentials=cred)
+
+
+# ---------------------------------------------------------------------------
+# 创建提供商时顺带批量添加账号（每行一个 API Key）
+# ---------------------------------------------------------------------------
+#: 批量测活的并发数与单 Key 超时（秒）。测活走 ``GET {base}/models``，与单
+#: 账号添加前的 ``check-key`` 端点同一套判定；并发把 N 个 Key 的校验时长从
+#: N × 超时压到 ⌈N/并发⌉ × 超时。
+KEY_CHECK_CONCURRENCY = 10
+KEY_CHECK_TIMEOUT = 15
+#: 初始 Key 数量上限（防误粘贴超大文本把库撑爆；超出部分静默丢弃）
+MAX_INITIAL_KEYS = 100
+
+
+def parse_initial_keys(initial_keys) -> list[str]:
+    """把「每行一个 Key」的文本/列表解析成去重保序的 Key 列表。"""
+    if isinstance(initial_keys, str):
+        parts = initial_keys.splitlines()
+    elif isinstance(initial_keys, list):
+        parts = [str(k) for k in initial_keys]
+    else:
+        parts = []
+    out: list[str] = []
+    for part in parts:
+        key = part.strip()
+        if key and key not in out:
+            out.append(key)
+    return out[:MAX_INITIAL_KEYS]
+
+
+def _mask_key(key: str) -> str:
+    """Key 的掩码展示（失败回报用，不完整回显明文）。"""
+    key = str(key or "")
+    if len(key) <= 12:
+        return f"{key[:2]}···"
+    return f"{key[:6]}···{key[-4:]}"
+
+
+def check_keys_concurrent(base_url: str, keys: list[str]) -> dict[str, str]:
+    """并发测活多个 API Key，返回 ``{key: 错误}``（通过为空串）。
+
+    每个线程用 ``CustomProviderClient.fetch_models`` 实际请求一次
+    ``{base}/models``；Key 失效 / 无权限 / 网络不可达都算失败。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from ..clients.custom_provider import CustomProviderClient
+    from ..platforms.base import PlatformError
+
+    def _one(key: str) -> tuple[str, str]:
+        client = CustomProviderClient({"apiKey": key, "baseUrl": base_url})
+        try:
+            client.fetch_models(timeout=KEY_CHECK_TIMEOUT)
+        except PlatformError as e:
+            return key, str(e)
+        except Exception as e:
+            return key, f"{type(e).__name__}: {e}"
+        return key, ""
+
+    if len(keys) <= 1:
+        return dict(_one(key) for key in keys)
+    with ThreadPoolExecutor(max_workers=min(KEY_CHECK_CONCURRENCY, len(keys)),
+                            thread_name_prefix="key-check") as executor:
+        return dict(executor.map(_one, keys))
+
+
+def create_initial_accounts(user_id: str, provider: dict, keys: list[str],
+                            check: bool = True) -> dict:
+    """把初始 API Key 落成该提供商的账号（「创建提供商」弹窗顺带添加）。
+
+    - ``check=True``：先并发测活（``check_keys_concurrent``），失败的 Key
+      不入库、在结果里回报掩码与原因；
+    - 账号名 ``Key-01 ····abcd``（序号 + 尾段辨识），全部落平台根分组；
+    - 入库后逐账号后台刷一次额度（与手动添加账号同一行为）。
+
+    返回 ``{"created": n, "failed": [{"key", "error"}]}``。
+    """
+    if not keys:
+        return {"created": 0, "failed": []}
+    platform = platform_of(provider["id"])
+    failed: list[dict] = []
+    valid = list(keys)
+    if check:
+        errors = check_keys_concurrent(provider["baseUrl"], keys)
+        valid = []
+        for key in keys:
+            error = errors.get(key) or ""
+            if error:
+                failed.append({"key": _mask_key(key), "error": error})
+            else:
+                valid.append(key)
+    created = 0
+    for i, key in enumerate(valid, 1):
+        aid = db.create_account(user_id, platform,
+                                f"Key-{i:02d} ····{key[-4:]}", "",
+                                {"apiKey": key,
+                                 "baseUrl": provider["baseUrl"]},
+                                f"root:{platform}")
+        created += 1
+        from . import quota_service
+        quota_service.refresh_account_async(aid, user_id)
+    return {"created": created, "failed": failed}
 
 
 # ---------------------------------------------------------------------------

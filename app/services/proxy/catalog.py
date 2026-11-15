@@ -353,6 +353,32 @@ def _rate_of(model: dict) -> float | None:
     return None
 
 
+def _fetch_dynamic_many(user_id: str, platforms, force: bool = False) -> dict:
+    """按平台**并发**拉取动态模型，返回 ``{platform: models}``。
+
+    动态拉取是同步阻塞 HTTP（每平台最多 3 账号 × 20s 超时），平台一多，
+    串行预热的耗时按平台数线性放大——客户端 ``/v1/models`` 冷缓存与管理页
+    「刷新模型」都要走这一步，正是「获取上游模型很慢」的来源。这里按平台
+    粒度并行：每平台一条线程，线程内仍是原来的「串行选号重试 + 缓存/失败
+    记录」语义（``dynamic_models`` 自带锁，线程安全）；整体耗时从
+    O(平台数 × 单平台最慢) 压到 ≈ 单平台最慢耗时。单平台异常按空列表处理
+    （与 ``dynamic_models`` 失败路径同口径），不拖垮其余平台。
+    """
+    def _one(pf: str) -> list[dict]:
+        try:
+            return dynamic_models(user_id, pf, force=force)
+        except Exception:
+            return []
+
+    if len(platforms) <= 1:
+        return {pf: _one(pf) for pf in platforms}
+    from concurrent.futures import ThreadPoolExecutor
+    workers = min(8, len(platforms))
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="dyn-models") as executor:
+        return dict(zip(platforms, executor.map(_one, platforms)))
+
+
 def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
     """构造 OpenAI ``/v1/models`` 的 data 数组（带 platform 前缀）。
 
@@ -360,11 +386,10 @@ def openai_model_list(user_id: str, platform: str | None = None) -> list[dict]:
     上下文长度——默认即渠道模型最大上下文。
     """
     platforms = [platform] if platform else list(user_platforms(user_id))
+    dynamic = _fetch_dynamic_many(user_id, platforms)
     out = []
     for pf in platforms:
-        model_dicts = dynamic_models(user_id, pf)
-        if not model_dicts:
-            model_dicts = _static_models(pf, user_id)
+        model_dicts = dynamic.get(pf) or _static_models(pf, user_id)
         prefix = _model_prefix(user_id, pf)
         for m in model_dicts:
             entry = {
@@ -408,10 +433,10 @@ def catalog_snapshot(user_id: str) -> list[dict]:
 def refresh_all(user_id: str) -> dict:
     """强制刷新该用户各平台的动态模型（管理页「刷新模型」）。
 
-    拉取失败时回退静态表，避免前端显示成「0 个模型」。
+    平台间并发拉取（见 ``_fetch_dynamic_many``）；拉取失败时回退静态表，
+    避免前端显示成「0 个模型」。
     """
-    out = {}
-    for pf in user_platforms(user_id):
-        models = dynamic_models(user_id, pf, force=True) or _static_models(pf, user_id)
-        out[pf] = len(models)
-    return out
+    platforms = list(user_platforms(user_id))
+    dynamic = _fetch_dynamic_many(user_id, platforms, force=True)
+    return {pf: len(dynamic.get(pf) or []) or len(_static_models(pf, user_id))
+            for pf in platforms}

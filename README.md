@@ -36,9 +36,12 @@ ZCode（zcode.z.ai / z.ai 国际站）、
   - 自定义提供商：**无 OAuth**——粘贴 API Key 即添加（保存时自动请求 `{base}/models` 测活）
 - **自定义提供商**：「添加提供商」填**名称 + baseUrl**（OpenAI 兼容中转/one-api/new-api/自建网关），
   每个提供商在树上是一个**动态平台根**，下面挂任意分组的 API Key 账号（一个 Key = 一个账号）。
-  客户端用 `<路由前缀>/<模型>` 调用（前缀自动生成可改）；模型清单动态拉 `GET {base}/models`，
-  失败回退手填静态表；额度自动尝试 one-api 风格余额接口（`/dashboard/billing/subscription` +
-  `/usage`），不支持则显示 —；无签到/续期概念，调度自动跳过。可加入聚合路由作成员
+  **创建时可顺带批量添加初始账号**：每行粘贴一个 API Key，保存时并发请求 `{base}/models`
+  测活后一并落库（失败 Key 跳过并提示）。客户端用 `<路由前缀>/<模型>` 调用（前缀自动生成可改）；
+  模型清单动态拉 `GET {base}/models`（各平台**并发获取**），失败回退手填静态表；
+  额度自动尝试 one-api 风格余额接口（`/dashboard/billing/subscription` + `/usage`），
+  不支持则显示 —；无签到/续期概念，调度自动跳过。可加入聚合路由作成员；
+  提供商站点图标自动抓取，抓不到时树上回退通用 API 图标
 - **平台插件化**：每个支持的平台是 `app/platforms/<key>/` 一个包——`spec.py` 声明
   标签/路由别名/鉴权流（device-poll/url-poll/sms/paste）/凭证字段/静态模型表，
   代码钩子（client/oauth/反代适配/额度解析）同包放置；经唯一注册表加载，
@@ -108,8 +111,11 @@ ZCode（zcode.z.ai / z.ai 国际站）、
   请重新授权」，重新授权后自动恢复保活
 - **额度可视化**：账号树内联「剩余 + 到期分布条」，独立「额度」页汇总总积分/通用·Work 拆分/分片明细。
   WorkBuddy 与 Trae 的额度包按剩余量与到期紧迫度分色展示（越淡越紧迫），悬浮显示来源/金额/到期时间。
-- **OpenAI 兼容反代**：把已授权账号反代为标准 `/v1/chat/completions` + `/v1/models`，支持流式与非流式，
-  可直接接入 Cline / Cursor / Continue 等工具；sk- API Key 鉴权 + 多账号轮转/冷却。
+- **多格式兼容反代**：把已授权账号反代为标准 OpenAI API——`/v1/chat/completions` +
+  `/v1/models` 之外，还支持 **OpenAI Responses**（`/v1/responses`，Codex CLI 等）、
+  **Anthropic Messages**（`/v1/messages`）与**向量模型**（`/v1/embeddings`，自定义提供商
+  透传），入站格式 ⇄ chat/completions 双向转换，流式/非流式均支持，可直接接入
+  Cline / Cursor / Continue / Codex 等工具；sk- API Key 鉴权 + 多账号轮转/冷却。
   **每个 Key 只能调度创建者自己的账号**。详见下文。
 - **日志**：每次签到记录状态与积分，支持按平台筛选、清空；反代页另有调用日志
 - **主题模式**：**默认深色**，可切浅色。侧栏底部（登录页右上角）的太阳/月亮按钮一键切换，
@@ -384,6 +390,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/v1/chat/completions` | OpenAI Chat Completions（支持 `stream`） |
+| POST | `/v1/responses` | OpenAI Responses API（Codex CLI 等；⇄ chat 双向转换，支持 `stream`） |
+| POST | `/v1/messages` | Anthropic Messages API（`x-api-key` / Bearer 鉴权；⇄ chat 双向转换，支持 `stream`） |
+| POST | `/v1/embeddings` | OpenAI Embeddings（向量模型；**仅自定义提供商**支持，非流式透传） |
+| POST | `/v1/images/generations` | 生图入口（OpenAI images 形态） |
 | GET | `/v1/models` | 模型列表（`平台/模型` 格式） |
 | GET | `/v1/health` | 健康检查 |
 
@@ -512,6 +522,33 @@ curl http://localhost:8765/v1/chat/completions \
   -H "Authorization: Bearer sk-你的Key" \
   -H "Content-Type: application/json" \
   -d '{"model":"workbuddy/glm-5.2","messages":[{"role":"user","content":"你好"}],"stream":true}'
+```
+
+### 多格式入站（Responses / Messages / Embeddings）
+
+同一账号池与调度，四种客户端协议（对齐 my-ai-api 的 inbound 形态）：
+
+| 入站格式 | 端点 | 说明 |
+|---|---|---|
+| OpenAI Chat | `/v1/chat/completions` | 原生形态，上游直通 |
+| OpenAI Responses | `/v1/responses` | `instructions`/`input`/`function_call` 项 ⇄ chat 消息；`reasoning.effort` → `reasoning_effort`；流式按 `response.*` 事件序列回放（`output_item.added` → `output_text.delta` → `response.completed`）。`previous_response_id` 忽略（网关无状态，历史由客户端拼进 `input`） |
+| Anthropic Messages | `/v1/messages` | `system`/`tool_use`/`tool_result`/图片块 ⇄ chat；`thinking.budget_tokens` → `reasoning_effort`；流式按 `content_block_*` 事件回放，流中错误帧转 `event: error` |
+| OpenAI Embeddings | `/v1/embeddings` | **向量模型透传**（仅自定义提供商）：请求体原样转发 `{base}/embeddings`、只改写 `model`，响应原样返回并把 `model` 改回客户端请求名；复用账号轮转/冷却，非流式 |
+
+Responses / Messages 的转换是**双向**的：工具调用（tool_use ↔ function_call）、
+思考文本（reasoning_content ↔ thinking / reasoning item）、usage 计数都对齐；
+聚合路由（入口模型）在两种格式下同样可用，流中成员失败的续写对客户端不可见。
+
+```bash
+# Anthropic Messages（如 Claude 生态工具）
+curl http://localhost:8765/v1/messages \
+  -H "x-api-key: sk-你的Key" -H "Content-Type: application/json" \
+  -d '{"model":"myrelay/gpt-x","max_tokens":256,"messages":[{"role":"user","content":"你好"}]}'
+
+# 向量模型（自定义提供商下）
+curl http://localhost:8765/v1/embeddings \
+  -H "Authorization: Bearer sk-你的Key" -H "Content-Type: application/json" \
+  -d '{"model":"myrelay/text-embedding-x","input":"你好"}'
 ```
 
 ### 调度与容错

@@ -1241,6 +1241,114 @@ def _record_member_failure(user_id: str, entry_id: str, member_id: str,
                              timeout_ms=timeout_ms or None, error=error)
 
 
+async def embeddings(raw_body: dict, api_key: dict | None = None):
+    """反代 ``/v1/embeddings``（向量模型；仅自定义提供商支持）。
+
+    对齐参考实现（my-ai-api relay.Embeddings）的**透传**语义：复用账号轮转 /
+    冷却 / 熔断记号，但请求体原样转发——只把 ``model`` 改写成上游真实模型名，
+    POST ``{base}/embeddings``；响应原样返回、``model`` 改回客户端请求的名字。
+    Embeddings API 没有流式形态，恒为普通 JSON。固定平台（WorkBuddy 等）的
+    上游没有向量端点，明确报错而不是当成 404 混在轮转里。
+    """
+    if not config.PROXY_ENABLED:
+        raise ProxyError("反代功能未启用", status=403, code="proxy_disabled")
+    if not api_key or not api_key.get("user_id"):
+        raise ProxyError("需要有效的 API Key", status=401, code="invalid_api_key")
+    user_id = api_key["user_id"]
+    key_id = api_key["id"]
+    key_name = api_key["name"]
+
+    requested = str(raw_body.get("model") or "").strip()
+    if not requested:
+        raise ProxyError("请求未指定模型：请在 model 字段填写向量模型名"
+                         "（可带前缀，例如 myrelay/text-embedding-x）",
+                         status=400, code="invalid_request")
+    platform, model = catalog.resolve_model(requested, user_id)
+    if not model:
+        raise ProxyError("请求未指定模型：请在 model 字段填写向量模型名",
+                         status=400, code="invalid_request")
+    if not platform.startswith("custom:"):
+        raise ProxyError(
+            f"向量模型（/v1/embeddings）仅自定义提供商支持（{platform} 的上游没有"
+            "向量端点）；请在「自定义提供商」下使用", status=400, code="invalid_request")
+
+    from ...clients.custom_provider import account_api_key, chat_base_url
+    from .http import SHORT_TIMEOUT, get_client
+
+    body = dict(raw_body or {})
+    body["model"] = model
+    tried: set = set()
+    last: dict = {"ok": False, "platform": platform, "kind": "", "error": "",
+                  "account": None, "status": 502}
+    for _ in range(MAX_ATTEMPTS):
+        account = pool.pick(platform, "", user_id=user_id, exclude=tried)
+        if not account:
+            break
+        tried.add(account["id"])
+        last["account"] = account
+        token = account_api_key(account.get("credentials"))
+        if not token:
+            pool.note_error(account["id"], pool.ERR_SESSION_DEAD,
+                            platform=platform, user_id=user_id)
+            last.update(kind=pool.ERR_SESSION_DEAD, error="账号缺少 API Key",
+                        status=401)
+            continue
+        base = chat_base_url(str((account.get("_cred")
+                                  or _safe_cred(account)).get("baseUrl") or ""))
+        if not base:
+            pool.note_error(account["id"], pool.ERR_SESSION_DEAD,
+                            platform=platform, user_id=user_id)
+            last.update(kind=pool.ERR_SESSION_DEAD, error="账号缺少 baseUrl",
+                        status=401)
+            continue
+        pool.acquire(account["id"])
+        started = time.monotonic()
+        try:
+            resp = await get_client().post(
+                f"{base}/embeddings", json=body,
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {token}"},
+                timeout=SHORT_TIMEOUT)
+        except Exception as e:
+            pool.note_error(account["id"], pool.ERR_SERVER,
+                            platform=platform, user_id=user_id)
+            last.update(kind=pool.ERR_SERVER, error=f"{type(e).__name__}: {e}",
+                        status=502)
+            continue
+        finally:
+            pool.release(account["id"])
+        if resp.status_code == 200:
+            pool.note_success(account["id"])
+            try:
+                data = resp.json()
+            except ValueError as e:
+                pool.note_error(account["id"], pool.ERR_SERVER,
+                                platform=platform, user_id=user_id)
+                last.update(kind=pool.ERR_SERVER,
+                            error=f"上游响应无法解析：{e}", status=502)
+                continue
+            if isinstance(data, dict):
+                data["model"] = requested
+            _log(user_id, key_id, key_name, account, requested, "ok", False,
+                 {"result": data if isinstance(data, dict) else {"usage": {}}})
+            return {"result": data}
+        raw = resp.text
+        kind = pool.classify(resp.status_code, raw, platform=platform)
+        pool.note_error(account["id"], kind, platform=platform, user_id=user_id)
+        last.update(kind=kind, error=_short(raw), status=resp.status_code)
+
+    return _raise_all_failed(user_id, key_id, key_name, last, False, requested,
+                             "", "", flow_rec=None)
+
+
+def _safe_cred(account: dict) -> dict:
+    try:
+        cred = json.loads(account.get("credentials") or "{}")
+        return cred if isinstance(cred, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
 def _log(user_id, key_id, key_name, account, model, status, stream, outcome,
          route_source="", member_model=""):
     try:

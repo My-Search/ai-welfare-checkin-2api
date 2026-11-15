@@ -91,14 +91,14 @@ class CustomProviderClient(BaseClient):
     def base_url(self) -> str:
         return chat_base_url(str(self.cred.get("baseUrl") or ""))
 
-    def fetch_models(self) -> list[dict]:
+    def fetch_models(self, timeout: int = DEFAULT_TIMEOUT) -> list[dict]:
         base = self.base_url()
         token = self.primary_token()
         if not base or not token:
             raise PlatformError("账号缺少 baseUrl 或 API Key")
         payload = http_request(
             "GET", f"{base}/models",
-            {"Authorization": f"Bearer {token}"}, timeout=DEFAULT_TIMEOUT)
+            {"Authorization": f"Bearer {token}"}, timeout=timeout)
         if payload.get("_status") in (401, 403):
             raise PlatformError("API Key 已失效或无权限（HTTP 401/403）")
         models = _model_list_of(payload)
