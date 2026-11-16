@@ -35,15 +35,15 @@ SPEC = PlatformSpec(
         slow_prepare=True,
         captcha="slider",
         prestart={"captchaConfig": "/api/oauth/autoclaw-intl/captcha-config"},
-        vendor={"options": ["google", "zai"], "default": "google"},
+        # 登录方式固定 Zai（Google 下拉已移除）；hint 由前端按上游返回的
+        # callback_uri 动态拼，见 generic 流
         callback_paste={
             "endpoint": "/api/oauth/autoclaw-intl/callback",
-            "validate": {"hosts": ["127.0.0.1"],
-                         "paths": ["/auth/callback-google", "/auth/callback-zai"]},
+            "validate": {"hosts": ["127.0.0.1", "localhost"],
+                         "paths": ["/auth/callback-zai"]},
         },
-        # hint 由前端按所选 vendor 动态拼（含上游返回的 callback_uri），见 generic 流
-        reauth_hint="将打开 AutoClaw 国际版网页登录（Zai / Google），登录后把浏览器地址栏里的 "
-                    "<code>http://localhost…/auth/callback-…</code> 完整链接粘贴回来，完成后覆盖该账号。",
+        reauth_hint="将打开 AutoClaw 国际版网页登录（Z.ai），登录后把浏览器地址栏里的 "
+                    "<code>http://localhost…/auth/callback-zai</code> 完整链接粘贴回来，完成后覆盖该账号。",
     ),
     paste=PasteSpec(
         enabled=True,

@@ -104,9 +104,8 @@
         </div>
         <div class="add-vendor-row" id="add-vendor-row" hidden>
           <label class="field-label">AutoClaw 国际版登录方式</label>
-          <select id="add-autoclaw-vendor" class="input">
-            <option value="google" selected>Google</option>
-            <option value="zai">Zai（当前上游不稳定）</option>
+          <select id="add-autoclaw-vendor" class="input" hidden>
+            <option value="zai" selected>Z.ai</option>
           </select>
         </div>
         <!-- 无 OAuth 平台（自定义提供商 / 小浣熊 / AutoClaw）：粘贴凭证添加 -->
@@ -209,8 +208,7 @@
       <div class="oauth-hint" id="reauth-tip"></div>
       <div class="reauth-actions">
         <select id="reauth-autoclaw-vendor" class="input" hidden>
-          <option value="google" selected>Google</option>
-          <option value="zai">Zai（当前上游不稳定）</option>
+          <option value="zai" selected>Z.ai</option>
         </select>
         <button class="btn btn-primary" id="reauth-btn" onclick="ReauthModal.start()">{{ icon('key') }} 开始重新授权</button>
       </div>

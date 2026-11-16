@@ -1390,6 +1390,7 @@ const AutoClawCaptcha = {
               const waiter = this._waiter;
               this._waiter = null;
               if (waiter) {
+                this._lastParam = "";   // 交给 waiter 即消费掉，不留到下一次
                 this._status("验证通过，正在继续…");
                 waiter.resolve(value || "");
               }
@@ -1464,7 +1465,10 @@ const AutoClawCaptcha = {
           clearTimeout(timer);
           if (modal) modal.hidden = true;
           if (startBtn) startBtn.disabled = true;
-          fn(value);
+          // 一次验证后 SDK 内部状态已消耗：成功路径也复位，保证下次 solve 全新
+          const keepResult = value;
+          setTimeout(() => this.reset(), 0);
+          fn(keepResult);
         };
         this._waiter = {
           resolve: (value) => {
@@ -1479,6 +1483,8 @@ const AutoClawCaptcha = {
           }
         }, 120000);
         // 极端情况下 SDK 在 waiter 建立前就回调了（复用实例），直接用缓存值
+        // （_lastParam 只承载「刚拿到、还没交给 waiter」的瞬时报；交出去即清，
+        //  绝不留到下一次 solve——验证串是一次性的，复用必被上游拒绝）
         if (this._lastParam) {
           const cached = this._lastParam;
           this._lastParam = "";
@@ -1489,8 +1495,34 @@ const AutoClawCaptcha = {
     } catch (e) {
       if (modal) modal.hidden = true;
       if (startBtn) startBtn.disabled = true;
+      this.reset();   // 失败即复位，下次点击重新走完整滑块流程
       throw e;
     }
+  },
+
+  /** 复位验证码状态：弹层/按钮/等待者/残留参数全部清掉，并销毁 SDK 实例。
+   *  一次验证（无论成败）后验证串与 SDK 内部状态都已消耗，不复位的话下一次
+   *  点「授权添加」会表现为：旧参数秒回 → 换授权地址被上游风控拒绝 →
+   *  「没弹滑块、没开授权页、直接失败」。 */
+  reset() {
+    this._lastParam = "";
+    const waiter = this._waiter;
+    this._waiter = null;
+    if (waiter) waiter.reject(new Error("已取消验证"));
+    try { this._instance?.destroy?.(); } catch (e) { /* SDK 老版本无 destroy */ }
+    this._instance = null;
+    this._initPromise = null;
+    // 容器与触发按钮整体换新节点：SDK 会把内部状态/监听挂在元素上，
+    // 复用旧节点重新 init 可能卡在初始化（参考实现为此每次换新容器）
+    const holder = document.getElementById("aliyun-captcha-element");
+    if (holder) holder.replaceWith(holder.cloneNode(false));
+    const startBtn = document.getElementById("aliyun-captcha-start");
+    if (startBtn) {
+      const fresh = startBtn.cloneNode(false);
+      startBtn.replaceWith(fresh);
+      fresh.disabled = true;
+    }
+    this._status("正在加载验证码…");
   },
 
   /** 「开始验证」按钮：SDK 自己会在按钮上挂点击逻辑；这里只更新提示。 */
@@ -1506,6 +1538,7 @@ const AutoClawCaptcha = {
     const startBtn = document.getElementById("aliyun-captcha-start");
     if (startBtn) startBtn.disabled = true;
     if (waiter) waiter.reject(new Error("已取消验证"));
+    this.reset();
   },
 };
 
@@ -1544,8 +1577,12 @@ const AuthFlow = {
       throw new Error("该平台使用手机验证码登录，请回到添加弹窗操作");
     }
     let captchaParam = "";
+    let popup = null;
     if (auth.captcha === "slider") {
-      // 交互式滑块必须由用户在当前页面完成；参数交给后端换授权地址
+      // 交互式滑块必须由用户在当前页面完成；参数交给后端换授权地址。
+      // 授权页窗口等验证通过、拿到授权地址后才打开（用户要求：没过验证
+      // 不开任何页面）；若 window.open 被拦截，step2 的「打开授权页面」
+      // 链接兜底（点击属于用户手势，必然可开）。
       const cfg = await api(auth.prestart?.captchaConfig);
       if (!cfg || !cfg.enabled) {
         throw new Error("该平台当前未开放网页登录（上游验证码开关关闭）");
@@ -1553,6 +1590,8 @@ const AuthFlow = {
       this.ctx.onCaptchaNeeded?.();
       captchaParam = await AutoClawCaptcha.solve(cfg);
       this.ctx.onCaptchaDone?.();
+    } else {
+      popup = this.ctx.popup;
     }
     const res = await api(auth.start, {
       method: "POST",
@@ -1561,6 +1600,11 @@ const AuthFlow = {
               captcha_param: captchaParam },
     });
     const authUrl = res[auth.urlField || "auth_url"];
+    if (auth.captcha === "slider") {
+      // 滑块平台：验证已通过才到这里，现在才开授权页
+      popup = openPlaceholderWindow();
+      this.ctx.popup = popup;
+    }
     this.openAuth(authUrl);
     const hint = HINT_BUILDERS[ctx.platform]
       ? HINT_BUILDERS[ctx.platform](res)
@@ -1612,7 +1656,7 @@ const AuthFlow = {
 /* 个别平台的动态授权文案（含上游响应数据；静态文案走 manifest 的 auth.hint） */
 const HINT_BUILDERS = {
   "autoclaw-intl": (res) =>
-    `1. 已打开 ${res.vendor === "google" ? "Google" : "Zai"} 登录页（若被拦截，点击下方链接）。<br>`
+    `1. 已打开 Z.ai 登录页（若被拦截，点击下方链接）。<br>`
     + `2. 登录成功后浏览器会跳转到 <code>${esc(res.callback_uri)}?code=…&amp;state=…</code>。`
     + "<b>本机部署</b>时本窗口会自动检测并保存；<b>服务器部署</b>时该地址落在你本机、"
     + "页面打不开是正常的——把<b>浏览器地址栏里的完整链接</b>粘贴到下方输入框，"
@@ -1939,8 +1983,11 @@ const AddModal = {
       document.getElementById("add-manual-input").focus();
       return;
     }
-    // 点击时先同步开窗，避免异步返回后被弹窗拦截
-    const popup = openPlaceholderWindow();
+    // 点击时先同步开窗，避免异步返回后被弹窗拦截。
+    // 例外：需要交互滑块验证的平台（autoclaw-intl）——验证没通过前不该出现
+    // 授权页窗口，开窗改到验证通过后（AuthFlow.start 内）。
+    const needCaptcha = platformMeta(platform)?.auth?.captcha === "slider";
+    const popup = needCaptcha ? null : openPlaceholderWindow();
     this.popup = popup;
     // AutoClaw 国际版要过风控验证码，初始化较慢：先把进度展示出来，
     // 避免用户以为按钮没反应
@@ -1958,6 +2005,8 @@ const AddModal = {
         popup,
         onStarted: (info) => {
           this.flow.flow_id = info.flowId;
+          // 滑块平台的开窗发生在 AuthFlow.start 内：同步回来，关弹窗时一并关掉
+          this.popup = AuthFlow.ctx?.popup || this.popup;
           this.showStep2(info.hint, info.manual);
           document.getElementById("oauth-link").href = info.authUrl;
         },
@@ -1973,7 +2022,9 @@ const AddModal = {
         },
       });
     } catch (e) {
+      // 滑块平台的开窗在 AuthFlow.start 内（ctx.popup）；这里关本地占位窗
       if (popup && !popup.closed) popup.close();
+      if (!popup && this.popup && !this.popup.closed) this.popup.close();
       if (slow) this.failStatus(`发起登录失败：${e.message}`);
       else toast(e.message, "err");
     }
@@ -2248,7 +2299,10 @@ const ReauthModal = {
       return;
     }
     const slow = !!platformMeta(a.platform)?.auth?.slowPrepare;
-    const popup = openPlaceholderWindow();
+    // 滑块平台（autoclaw-intl）验证没通过前不开任何窗口：开窗由 AuthFlow.start
+    // 在拿到授权地址后做（ctx.popup 预置 null）
+    const needCaptcha = platformMeta(a.platform)?.auth?.captcha === "slider";
+    const popup = needCaptcha ? null : openPlaceholderWindow();
     this.popup = popup;
     if (slow) {
       const status = document.getElementById("reauth-status");
@@ -2268,6 +2322,8 @@ const ReauthModal = {
         popup,
         onStarted: (info) => {
           this.flowId = info.flowId;
+          // 滑块平台的开窗发生在 AuthFlow.start 内：同步回来，关弹窗时一并关掉
+          this.popup = AuthFlow.ctx?.popup || this.popup;
           const row = document.getElementById("reauth-link-row");
           row.hidden = false;
           document.getElementById("reauth-link").href = info.authUrl;
@@ -2311,6 +2367,7 @@ const ReauthModal = {
       });
     } catch (e) {
       if (popup && !popup.closed) popup.close();
+      if (!popup && this.popup && !this.popup.closed) this.popup.close();
       btn.disabled = false;
       this.fail(e.message);
     }

@@ -35,8 +35,8 @@ async def autoclaw_intl_start(body: dict | None = None, user=Depends(require_use
     body = body or {}
     account = _reauth_account(body.get("account_id"), user["id"])
     _assert_platform_match(account, "autoclaw-intl")
-    vendor = str(body.get("vendor") or "google").strip().lower()
-    if vendor not in ("zai", "google"):
+    vendor = str(body.get("vendor") or "zai").strip().lower()
+    if vendor not in ("zai", "google"):   # google 兼容旧前端，登录方式已固定 zai
         raise HTTPException(400, "vendor 只能是 zai 或 google")
 
     # AutoClaw 的验证码是交互式滑块，只能由用户在浏览器里完成；这里接收前端
@@ -86,7 +86,7 @@ async def autoclaw_intl_callback(body: dict, user=Depends(require_user)):
         db.finish_oauth_flow(flow["state"], "expired", "")
         return {"status": "expired"}
     context = _flow_context(flow)
-    vendor = context.get("vendor", "google")
+    vendor = context.get("vendor", "zai")
     claimed = _claim_or_result(flow, flow_id, user)
     if claimed is not None:
         return claimed
@@ -137,7 +137,7 @@ async def autoclaw_intl_poll(flow_id: str, user=Depends(require_user)):
     state = callback.get("state") or upstream_state
     try:
         credentials = await run_in_threadpool(
-            autoclaw_oauth.exchange_code, context.get("vendor", "google"),
+            autoclaw_oauth.exchange_code, context.get("vendor", "zai"),
             code, state, context.get("navigate_uri", ""),
             context.get("device_id", ""))
     except PlatformError as e:
