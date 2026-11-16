@@ -1712,10 +1712,13 @@ const Entries = {
     if (!list) return;
 
     // ── 让 #member-list 自身可接收拖放（解决 0 成员时无法拖入的问题） ──
+    // dropEffect 必须与拖源的 effectAllowed 一致：成员行 effectAllowed=move，
+    // 这里若固定 copy，Chromium 会判定「不可放置」——只发 dragleave，
+    // 永远不触发 drop，成员拖动排序整个失效（合成事件测不出来）。
     list.ondragover = (ev) => {
       if (!ev.dataTransfer.types.includes("text/plain")) return;
       ev.preventDefault();
-      ev.dataTransfer.dropEffect = "copy";
+      ev.dataTransfer.dropEffect = this._dragMember ? "move" : "copy";
       list.classList.add("drop-into");
     };
     list.ondragleave = (ev) => {
