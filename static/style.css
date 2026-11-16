@@ -1305,6 +1305,11 @@ img.platform-icon { display: block; object-fit: cover; }
 .rt-lane.dragging { opacity: .5; }
 .rt-lane.drop-into { outline: 1.5px dashed var(--primary); outline-offset: 2px; background: var(--drop-bg-2); }
 .rt-lane.drop-into .rt-lane-empty { border-color: var(--primary); color: var(--primary); background: var(--drop-bg); }
+/* 泳道排序的插入线：拖到目标泳道的左/上=插到它前面，右/下=插到它后面 */
+.rt-lane.drop-before { box-shadow: inset 3px 0 0 0 var(--primary); border-color: var(--primary); }
+.rt-lane.drop-after { box-shadow: inset -3px 0 0 0 var(--primary); border-color: var(--primary); }
+.rt-lanes:not(.side-by-side) .rt-lane.drop-before { box-shadow: inset 0 3px 0 0 var(--primary); }
+.rt-lanes:not(.side-by-side) .rt-lane.drop-after { box-shadow: inset 0 -3px 0 0 var(--primary); }
 
 /* 状态只用左侧色条 + 底色表达，避免整块上色显得吵 */
 .rt-lane::before,

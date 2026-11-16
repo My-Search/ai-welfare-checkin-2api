@@ -918,7 +918,10 @@ const Entries = {
       const memberList = el.closest(".member-list");
       if (memberList) return { type: "member-list", el: memberList };
       const lane = el.closest(".rt-lane");
-      if (lane) return { type: "lane", el: lane };
+      if (lane) {
+        const rect = lane.getBoundingClientRect();
+        return { type: "lane", el: lane, after: this.laneAfter(x, y, rect) };
+      }
       const palette = el.closest(".model-palette");
       if (palette) return { type: "palette", el: palette };
     }
@@ -931,7 +934,12 @@ const Entries = {
       el.classList.remove("drop-into", "drop-before", "drop-after"));
     if (!t) return;
     if (t.type === "member-row") t.el.classList.add(t.after ? "drop-after" : "drop-before");
-    else if (t.type === "lane") t.el.classList.add("drop-into");
+    else if (t.type === "lane") {
+      // 触屏拖泳道排序时用左右/上下插入线；拖模型清单进来仍用整块高亮
+      const entryDrag = this._touchDrag && this._touchDrag.kind === "entry";
+      t.el.classList.add(entryDrag
+        ? (t.after ? "drop-after" : "drop-before") : "drop-into");
+    }
     else if (t.type === "member-list") t.el.classList.add("drop-into");
   },
 
@@ -942,15 +950,7 @@ const Entries = {
     if (t.type === "lane") {
       const laneId = t.el.dataset.entry;
       if (drag.kind === "ref") { await this.addMembers(laneId, [drag.ref]); return; }
-      if (drag.kind === "entry" && drag.entryId !== laneId) {
-        const ids = this.entries.map((e) => e.id).filter((x) => x !== drag.entryId);
-        const at = ids.indexOf(laneId);
-        ids.splice(at < 0 ? ids.length : at, 0, drag.entryId);
-        try {
-          await api("/api/entries/reorder", { method: "POST", body: { ids } });
-          await this.load();
-        } catch (e) { toast(e.message, "err"); }
-      }
+      if (drag.kind === "entry") await this.reorderEntry(drag.entryId, laneId, t.after);
       return;
     }
     if (t.type === "member-row") {
@@ -979,6 +979,35 @@ const Entries = {
     }
   },
 
+  /** 泳道排序落点在目标泳道的哪一侧：横向并排看左右半区，窄屏堆叠看上下半区。
+      必须区分「插到之前 / 之后」——只按插到之前处理时，把第一个泳道往后拖
+      会插回原位，看起来就是完全无法排序。 */
+  laneAfter(x, y, rect) {
+    const lanes = [...document.querySelectorAll("#rt-lanes .rt-lane")];
+    const a = lanes[0];
+    const b = lanes[1];
+    const sideBySide = a && b
+      && Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) < 2;
+    // 插入线的方向（左右/上下）跟着布局走，CSS 按 side-by-side 切换
+    const wrap = document.getElementById("rt-lanes");
+    if (wrap) wrap.classList.toggle("side-by-side", sideBySide);
+    return sideBySide
+      ? x > rect.left + rect.width / 2
+      : y > rect.top + rect.height / 2;
+  },
+
+  async reorderEntry(fromId, toId, after) {
+    if (!fromId || fromId === toId) return;
+    const ids = this.entries.map((e) => e.id).filter((x) => x !== fromId);
+    let at = ids.indexOf(toId);
+    if (at < 0) at = ids.length - 1;
+    ids.splice(after ? at + 1 : at, 0, fromId);
+    try {
+      await api("/api/entries/reorder", { method: "POST", body: { ids } });
+      await this.load();
+    } catch (e) { toast(e.message, "err"); }
+  },
+
   bindLanes() {
     const wrap = document.getElementById("rt-lanes");
     if (!wrap) return;
@@ -999,28 +1028,34 @@ const Entries = {
         lane.classList.remove("dragging");
         this._dragEntry = "";
         this.stopDragScroll();
-        wrap.querySelectorAll(".drop-into").forEach((l) => l.classList.remove("drop-into"));
+        wrap.querySelectorAll(".drop-into,.drop-before,.drop-after")
+          .forEach((l) => l.classList.remove("drop-into", "drop-before", "drop-after"));
       };
       lane.ondragover = (ev) => {
         if (!ev.dataTransfer.types.includes("text/plain")) return;
         ev.preventDefault();
-        ev.dataTransfer.dropEffect = this._dragEntry ? "move" : "copy";
-        lane.classList.add("drop-into");
+        if (this._dragEntry) {
+          ev.dataTransfer.dropEffect = "move";
+          const after = this.laneAfter(ev.clientX, ev.clientY,
+                                       lane.getBoundingClientRect());
+          lane.classList.toggle("drop-before", !after);
+          lane.classList.toggle("drop-after", after);
+          lane.classList.remove("drop-into");
+        } else {
+          ev.dataTransfer.dropEffect = "copy";
+          lane.classList.add("drop-into");
+          lane.classList.remove("drop-before", "drop-after");
+        }
       };
-      lane.ondragleave = () => lane.classList.remove("drop-into");
+      lane.ondragleave = () =>
+        lane.classList.remove("drop-into", "drop-before", "drop-after");
       lane.ondrop = async (ev) => {
         ev.preventDefault();
-        lane.classList.remove("drop-into");
+        const after = lane.classList.contains("drop-after");
+        lane.classList.remove("drop-into", "drop-before", "drop-after");
         const ref = ev.dataTransfer.getData("text/plain");
         if (this._dragEntry) {
-          if (this._dragEntry === id) return;
-          const ids = this.entries.map((e) => e.id).filter((x) => x !== this._dragEntry);
-          const at = ids.indexOf(id);
-          ids.splice(at < 0 ? ids.length : at, 0, this._dragEntry);
-          try {
-            await api("/api/entries/reorder", { method: "POST", body: { ids } });
-            await this.load();
-          } catch (e) { toast(e.message, "err"); }
+          await this.reorderEntry(this._dragEntry, id, after);
           return;
         }
         if (ref && !ref.startsWith("entry:") && !ref.startsWith("member:")) {
