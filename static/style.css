@@ -1530,14 +1530,13 @@ img.platform-icon { display: block; object-fit: cover; }
   transition: border-color .2s, background .2s, color .2s;
 }
 .rt-lane-mem.off { opacity: .5; }
+/* 序号只标记配置顺序，恒为灰色小圆——不随状态点亮，
+   避免和右侧同样实心主题色的「进行中」计数徽章撞成一样。 */
 .rt-lane-mem-idx {
   font-size: 9.5px; color: var(--muted); width: 14px; height: 14px; border-radius: 50%;
   background: var(--surface-2); display: inline-flex; align-items: center; justify-content: center;
   flex-shrink: 0; font-variant-numeric: tabular-nums;
 }
-.rt-lane-mem[data-state="running"] .rt-lane-mem-idx { background: var(--primary-solid); color: var(--on-accent); }
-.rt-lane-mem[data-state="ok"] .rt-lane-mem-idx { background: var(--ok-solid); color: var(--on-accent); }
-.rt-lane-mem[data-state="failed"] .rt-lane-mem-idx { background: var(--err-solid); color: var(--on-accent); }
 .rt-lane-mem code {
   font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 11.5px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 15em;
