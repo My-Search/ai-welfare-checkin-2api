@@ -1661,7 +1661,17 @@ const HINT_BUILDERS = {
     + "<b>本机部署</b>时本窗口会自动检测并保存；<b>服务器部署</b>时该地址落在你本机、"
     + "页面打不开是正常的——把<b>浏览器地址栏里的完整链接</b>粘贴到下方输入框，"
     + "点「提交回调完成添加」（也可点「从剪贴板粘贴」）。",
+  // MiniMax Code（CN/国际）：设备码登录，本次确认码由 start 响应携带
+  "minimax": (res) => minimaxHint(res, "MiniMax Code"),
+  "minimax-global": (res) => minimaxHint(res, "MiniMax Code 国际版"),
 };
+
+function minimaxHint(res, label) {
+  const code = esc(res.user_code || "");
+  return `1. 已打开 ${label} 授权页（若被拦截，点击下方链接）。<br>`
+    + `2. 登录后确认页面显示的验证码是 <b><code style="font-size:1.3em">${code || "（上游未返回，见授权页）"}</code></b>。<br>`
+    + `3. 确认后本窗口会自动检测并保存凭证，无需粘贴任何链接。`;
+}
 
 /* ---------- 手动凭证（自定义提供商 / 小浣熊 / AutoClaw） ---------- */
 function manualTip(platform) {

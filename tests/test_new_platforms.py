@@ -996,9 +996,10 @@ def test_platform_registry_specs_valid(monkeypatch, tmp_path):
     assert problems == [], problems
     platforms = all_platforms()
     keys = [p.key for p in platforms]
-    # 内置平台新增时同步 +1（当前 9 个 + loomy + codearts = 11）
-    assert len(keys) == len(set(keys)) == 11
+    # 内置平台新增时同步 +1（当前 11 个 + minimax CN/国际 = 13）
+    assert len(keys) == len(set(keys)) == 13
     assert "opencode-zen" in keys and "loomy" in keys and "codearts" in keys
+    assert "minimax" in keys and "minimax-global" in keys
     # 每个非 virtual 平台的钩子都能真正解析
     for p in platforms:
         if p.spec.virtual:

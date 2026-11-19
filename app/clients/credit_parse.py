@@ -935,6 +935,120 @@ def parse_oneapi(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Doubao Work（豆包工作 doubao.com）
+# ---------------------------------------------------------------------------
+#: 三窗口来源（summary 顶层 key → 展示名），参考仓库 quota.mjs SECTIONS。
+#: window_limit_groups[].window_limits[] 每项带 used_amount/total_amount/
+#: used_percent/end_time/less_than_one_percent。
+_DOUBAO_SECTIONS = (
+    ("window_limit_section", "订阅额度"),
+    ("incentive_quota_section", "活动赠送"),
+    ("enterprise_window_limit_section", "企业额度"),
+)
+_DOUBAO_AUTH_CODES = (710012000, 710012001)   # user invalid / login invalid
+
+
+def _doubao_iso(ms) -> str | None:
+    """毫秒/秒时间戳 → ISO 文本；非正数返回 None。"""
+    n = _num(ms)
+    if not n or n <= 0:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(n if n > 1e12 else n * 1000))
+
+
+def parse_doubao(payload) -> dict:
+    """解析豆包工作额度（client 已组合 summary + overview + 签到状态）。
+
+    客户端把三路响应装进 ``{"_summary": ..., "_overview": ..., "_checkin": ...}``
+    后交过来：summary 是唯一计数源（窗口 amount/limit 真实积分计数），overview
+    只提供套餐名（缺失用 summary.current_subscription 兜底）；签到是**只读**
+    状态展示（Web 侧领取被 710010702 拒绝，绝不代领）。
+
+    另一类额度池还有余量时，耗尽的本池不判账号不可用（aside 语义：冻结判定
+    只看非 aside 段之和）。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新授权", expired=True)
+    for key in ("_summary", "_overview"):
+        node = payload.get(key)
+        if isinstance(node, dict) and node.get("_error"):
+            code = node.get("_code")
+            if code in _DOUBAO_AUTH_CODES:
+                return error_result("登录已失效，请重新授权", expired=True)
+            if node.get("_fatal"):
+                return error_result(str(node.get("_error")))
+    summary = payload.get("_summary")
+    if not isinstance(summary, dict):
+        return error_result("额度响应缺少 summary")
+
+    overview = payload.get("_overview") if isinstance(payload.get("_overview"), dict) else {}
+    subscription = overview.get("current_subscription") \
+        or summary.get("current_subscription") or {}
+    plan_name = ""
+    display = subscription.get("display") if isinstance(subscription.get("display"), dict) else {}
+    plan_name = str(display.get("short_name") or display.get("product_name")
+                    or "豆包工作")
+
+    segments = []
+    exhausted_alt = False
+    for key, label in _DOUBAO_SECTIONS:
+        section = summary.get(key)
+        if not isinstance(section, dict):
+            continue
+        if section.get("usage_exhausted") is False:
+            exhausted_alt = True
+        groups = section.get("window_limit_groups")
+        if not isinstance(groups, list):
+            continue
+        for gi, group in enumerate(groups):
+            if not isinstance(group, dict):
+                continue
+            limits = group.get("window_limits")
+            if not isinstance(limits, list):
+                continue
+            gname = str(group.get("feature_group_name") or label)
+            for wi, win in enumerate(limits):
+                if not isinstance(win, dict):
+                    continue
+                amount = _num(win.get("used_amount"))
+                limit = _num(win.get("total_amount"))
+                if amount is None and limit is None:
+                    # 服务端没给计数就如实缺省，不编 0
+                    continue
+                remain = max(0.0, (limit or 0.0) - (amount or 0.0))
+                suffix = f" · 窗口{win.get('window_type') or wi + 1}" if len(limits) > 1 else ""
+                segments.append({
+                    "remaining": _r2(remain),
+                    "total": _r2(max(0.0, limit or 0.0)),
+                    "expires_at": _doubao_iso(win.get("end_time")),
+                    "source": f"{gname}{suffix}",
+                    "kind": "incentive" if key == "incentive_quota_section" else "",
+                    "package_code": f"doubao_{key}_{gi}_{wi}",
+                    # 本池耗尽但其它池有余量 → 明细展示不参与冻结判定
+                    "aside": section.get("usage_exhausted") is True and exhausted_alt,
+                    "used_note": "不足 1%" if win.get("less_than_one_percent") is True else "",
+                })
+
+    if not segments:
+        return error_result("该账号无积分额度（服务端未下发可用窗口）")
+
+    core = [s for s in segments if not s.get("aside")]
+    remaining = _r2(sum(s["remaining"] for s in core) if core
+                    else sum(s["remaining"] for s in segments))
+    capacity = _r2(max(remaining, max((s["total"] for s in core), default=0.0)))
+    return _base_result(
+        remaining=remaining,
+        capacity=capacity,
+        used=_r2(max(0.0, capacity - remaining)),
+        segments=_sort_segments(segments),
+        quota_parsed=True,
+        plan=plan_name,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Loomy（讯飞 loomyad.xunfei.cn）
 # ---------------------------------------------------------------------------
 _LOOMY_AUTH_CODES = ("020002", "100002")   # 账号域 / 积分网关两套失效口径
@@ -1003,6 +1117,171 @@ def parse_loomy(payload) -> dict:
         segments=_sort_segments(segments),
         quota_parsed=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# MiniMax Code（mcode）
+# ---------------------------------------------------------------------------
+def parse_minimax(payload) -> dict:
+    """解析 MiniMax Code 额度（client 已组合会员 + 积分账本 + 计划窗口）。
+
+    载荷形状（:meth:`MiniMaxClient.query_credits_detail` 组装）::
+
+        {"_membership": {...}, "_batches": [...], "_windows": [...],
+         "_title": "TokenPlanMax-年度会员", "<段>_error": "..."}
+
+    三段各司其职：
+
+    - **积分账本**（``_batches``）：MiniMax 自己客户端「积分明细」的分批积分，
+      未过期的批次求和是「credits 还剩多少」——**主计数源**（签到积分也在这）；
+      读不完整（``_batches`` 缺失）时退到会员的 ``balance`` 字符串，再缺就报
+      「查不到」，绝不编 0；
+    - **M Plan 窗口**（``_windows``）：百分比/条数的窗口展示（5h/7d），仅
+      ``general`` 窗口计入账号可用性，模型组窗口一律 aside（该模型组用尽不
+      代表账号不可用，与豆包 aside 语义同源）；
+    - **会员**（``_membership``）：套餐名 / hasTokenPlan / 到期时间。
+
+    ``used`` 按主计数源计算：credits 窗口是「已用积分」，plan 窗口的
+    ``used`` 是百分比（只作展示，不并入积分余额）。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新授权", expired=True)
+
+    membership = payload.get("_membership") if isinstance(payload.get("_membership"), dict) else {}
+    if membership.get("unknown") is True:
+        membership = {}                      # 国际站没有会员接口：只看积分
+    segments: list[dict] = []
+
+    # —— 主计数源：积分账本（未过期批次）——
+    remaining = None
+    batches = payload.get("_batches")
+    if isinstance(batches, list) and batches:
+        total, left, soonest = 0.0, 0.0, None
+        broken = False
+        now = time.time() * 1000
+        for batch in batches:
+            if not isinstance(batch, dict):
+                continue
+            credit_type = _num(batch.get("credit_type"))
+            if credit_type not in (1, 2):
+                continue
+            # 金额是十进制字符串（实测带千分位 "1,200.5"；magpie amountOf 同样剥逗号）
+            granted = _num(str(batch.get("granted_amount") or "").replace(",", ""))
+            rest = _num(str(batch.get("remaining_amount") or "").replace(",", ""))
+            expire = _num(batch.get("expire_at_ms"))
+            if granted is None or rest is None or expire is None:
+                broken = True
+                break
+            if expire <= now:
+                continue
+            rest = max(0.0, rest)
+            total += granted
+            left += min(rest, granted)
+            if rest > 0 and (soonest is None or expire < soonest):
+                soonest = expire
+        if broken:
+            return error_result("积分明细响应字段不完整，无法可靠计数")
+        if total > 0:
+            remaining = max(0.0, total - max(0.0, total - left))
+            segments.append({
+                "remaining": _r2(left),
+                "total": _r2(total),
+                # expires_at 是 Unix 秒（_sort_segments 直接 float 排序）
+                "expires_at": _minimax_ts(soonest) if soonest else None,
+                "source": "Credits",
+                "kind": "credits",
+                "package_code": "credits",
+            })
+
+    # —— 余额兜底：会员应答里的 balance 字符串 ——
+    if remaining is None and membership.get("balance") is not None:
+        balance = _num(membership.get("balance"))
+        if balance is not None and balance >= 0:
+            remaining = balance
+            segments.append({
+                "remaining": _r2(balance), "total": _r2(balance),
+                "expires_at": None, "source": "余额", "kind": "",
+                "package_code": "balance",
+            })
+
+    # —— M Plan 窗口（展示层；general 计入可用性、模型组 aside）——
+    windows = payload.get("_windows")
+    if isinstance(windows, list):
+        for window in windows:
+            if not isinstance(window, dict):
+                continue
+            used_pct = _num(window.get("used"))
+            limit = _num(window.get("limit"))
+            amount = _num(window.get("amount"))
+            aside = bool(window.get("aside"))
+            if window.get("display") == "Unlimited":
+                segments.append({
+                    "remaining": None, "total": None,
+                    "expires_at": None,
+                    "source": f"M Plan · {window.get('name') or '不限量'}",
+                    "kind": "plan", "package_code": "plan_unlimited",
+                    "unlimited": True, "aside": True,
+                })
+                continue
+            if limit is None or amount is None:
+                # 纯百分比窗口（没有条数/积分计数）：展示用
+                if used_pct is not None:
+                    segments.append({
+                        "remaining": None, "total": None,
+                        "expires_at": _minimax_ts(window.get("expires_at")),
+                        "source": f"M Plan · {window.get('name') or '窗口'}",
+                        "kind": "plan", "package_code": "plan_window",
+                        "used_percent": _r2(used_pct),
+                        "aside": True,
+                    })
+                continue
+            left_value = max(0.0, limit - amount)
+            unit = str(window.get("unit") or "%")
+            segments.append({
+                "remaining": _r2(left_value), "total": _r2(limit),
+                "expires_at": _minimax_ts(window.get("expires_at")),
+                "source": f"M Plan · {window.get('name') or '窗口'}",
+                "kind": "plan", "package_code": f"plan_{unit}",
+                "aside": True if aside else (unit == "%" and limit == 100),
+            })
+
+    core = [s for s in segments if not s.get("aside") and not s.get("unlimited")]
+    if remaining is None and not core:
+        error = payload.get("_batches_error") or payload.get("_membership_error")
+        return error_result(str(error or "MiniMax 额度响应里没有可计数的数据"))
+
+    # remaining/capacity/used 只反映**主计数源**（积分账本/余额兜底）——积分与
+    # M Plan 窗口是两个独立维度（magpie：credits 是 aside beside an M Plan），
+    # 窗口的「% 总量」与积分不可通约，混进 capacity 会让 used 变成无意义加和。
+    # aside 段耗尽不影响账号可用性：冻结判定只看主计数源。
+    remaining_value = _r2(remaining if remaining is not None
+                          else sum(s["remaining"] or 0.0 for s in core))
+    capacity_value = _r2(max(
+        remaining_value,
+        max((s["total"] or 0.0 for s in core if s.get("package_code") == "credits"),
+            default=0.0),
+        max((s["total"] or 0.0 for s in core), default=0.0),
+    ))
+    expires = membership.get("expiresAt")
+    return _base_result(
+        remaining=remaining_value,
+        capacity=capacity_value,
+        used=_r2(max(0.0, capacity_value - remaining_value)),
+        segments=_sort_segments(segments),
+        membership_expire=_minimax_ts(expires),
+        plan_name=str(payload.get("_title") or membership.get("tier") or ""),
+        quota_parsed=bool(batches) or bool(core),
+    )
+
+
+def _minimax_ts(value) -> float | None:
+    """MiniMax 毫秒/秒时间戳 → Unix 秒（segments.expires_at 的项目口径）；非正数 None。"""
+    n = _num(value)
+    if not n or n <= 0:
+        return None
+    return _r2(n if n > 1e12 else n * 1000)
 
 
 # ---------------------------------------------------------------------------
@@ -1307,6 +1586,10 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_raccoon(payload)
     if platform == "loomy":
         return parse_loomy(payload)
+    if platform in ("minimax", "minimax-global"):
+        return parse_minimax(payload)
+    if platform == "doubao":
+        return parse_doubao(payload)
     if platform == "codearts":
         return parse_codearts(payload)
     if platform in ("autoclaw", "autoclaw-intl"):
