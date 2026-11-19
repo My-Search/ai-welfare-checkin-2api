@@ -677,6 +677,30 @@ def test_run_checkin_auth_refusal(monkeypatch):
     assert result["ok"] is False and "登录已失效" in result["status"]
 
 
+def test_send_encodes_post_body_as_bytes(monkeypatch):
+    """POST 签名请求：body 必须是 bytes（http_request 对 str 会二次 json.dumps）。
+
+    str 传过去实际发出 '"{}"'（JSON 字符串）而非 {} 对象，matrix 接口绑定失败
+    回 400 "bind body failed ... mismatched type"。
+    """
+    client = _client(monkeypatch)
+    captured = {}
+
+    def fake_http(method, url, headers, body=None, timeout=None,
+                  include_status=False):
+        captured["method"] = method
+        captured["body"] = body
+        return {"_status": 200, "ok": True}
+
+    monkeypatch.setattr("app.platforms.minimax.client.http_request", fake_http)
+    client._send("https://agent.minimax.io/matrix/api/v1/x", {}, "{}", 10)
+    assert captured["method"] == "POST"
+    assert captured["body"] == b"{}"
+    client._send("https://agent.minimax.io/matrix/api/v1/x", {}, None, 10)
+    assert captured["method"] == "GET"
+    assert captured["body"] is None
+
+
 def test_query_credits_detail_assembles_best_effort(monkeypatch):
     client = _client(monkeypatch)
     monkeypatch.setattr(client, "ensure_user_id", lambda: "42")
@@ -689,6 +713,76 @@ def test_query_credits_detail_assembles_best_effort(monkeypatch):
     assert payload["_membership"]["hasTokenPlan"] is True
     assert len(payload["_batches"]) == 3
     assert payload["_windows"]
+
+
+def test_parse_minimax_empty_ledger_marks_pending():
+    """账本读到但为空 → 报错但带 credit_ledger_pending（签到积分入账延迟）。"""
+    parsed = credit_parse.parse_minimax({"_membership": {}, "_batches": []})
+    assert parsed["ok"] is False
+    assert parsed.get("credit_ledger_pending") is True
+    # 读取失败（没有 _batches 键）不带标记：那不是入账延迟
+    failed = credit_parse.parse_minimax({"_membership": {}, "_batches_error": "x"})
+    assert failed["ok"] is False
+    assert "credit_ledger_pending" not in failed
+
+
+def test_query_credits_detail_retries_empty_ledger(monkeypatch):
+    """空账本 → 等 CREDIT_EMPTY_RETRY_DELAY 秒后补拉一次。"""
+    client = _client(monkeypatch)
+    monkeypatch.setattr(client, "ensure_user_id", lambda: "42")
+    monkeypatch.setattr(client, "fetch_membership", lambda uid: {})
+    calls = {"n": 0}
+
+    def fake_batches(uid):
+        calls["n"] += 1
+        return [] if calls["n"] == 1 else _credit_batches()
+
+    monkeypatch.setattr(client, "fetch_credit_batches", fake_batches)
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    payload = client.query_credits_detail()
+    assert calls["n"] == 2                              # 补拉了一次
+    assert len(payload["_batches"]) == 3
+
+    # retry_empty=False（定时巡检路径）不补拉
+    calls["n"] = 0
+    monkeypatch.setattr(client, "fetch_credit_batches", lambda uid: [])
+    payload = client.query_credits_detail(retry_empty=False)
+    assert payload["_batches"] == []
+
+
+def test_recheck_pending_quota_schedules_once(monkeypatch):
+    """签到后额度刷新若带 credit_ledger_pending → 20 秒后台补刷；不带不补刷。"""
+    from app.services import checkin_service
+    from app.platforms.base import PlatformError
+    refreshed = []
+
+    class FakeQuota:
+        @staticmethod
+        def refresh_account_quota(account):
+            refreshed.append(account["id"])
+            return {"ok": True}
+
+    monkeypatch.setattr(checkin_service.db, "get_account",
+                        lambda aid, uid: {"id": aid, "enabled": 1})
+    monkeypatch.setattr(checkin_service.time, "sleep", lambda s: None)
+    import app.services.quota_service as qs
+    monkeypatch.setattr(qs, "refresh_account_quota",
+                        FakeQuota.refresh_account_quota)
+
+    # 带标记 → 补刷
+    checkin_service._recheck_pending_quota("aid1", "uid1",
+                                           {"credit_ledger_pending": True})
+    for _ in range(50):
+        if refreshed:
+            break
+        time.sleep(0.02)
+    assert refreshed == ["aid1"]
+
+    # 不带标记 → 不补刷
+    refreshed.clear()
+    checkin_service._recheck_pending_quota("aid2", "uid1", {"ok": False})
+    time.sleep(0.15)
+    assert refreshed == []
 
 
 def test_query_credits_detail_isolates_errors(monkeypatch):

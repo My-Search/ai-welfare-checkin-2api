@@ -1250,7 +1250,13 @@ def parse_minimax(payload) -> dict:
     core = [s for s in segments if not s.get("aside") and not s.get("unlimited")]
     if remaining is None and not core:
         error = payload.get("_batches_error") or payload.get("_membership_error")
-        return error_result(str(error or "MiniMax 额度响应里没有可计数的数据"))
+        result = error_result(str(error or "MiniMax 额度响应里没有可计数的数据"))
+        # 账本「读到了但一条批次都没有」≠「读不到账本」：多半是刚签到、上游
+        # 积分入账有延迟（国际站实测 ~10-20 秒）。打上标记让调用方（签到后的
+        # 额度刷新）延迟补拉一次，而不是把空账本错误缓存住。
+        if error is None and batches is not None:
+            result["credit_ledger_pending"] = True
+        return result
 
     # remaining/capacity/used 只反映**主计数源**（积分账本/余额兜底）——积分与
     # M Plan 窗口是两个独立维度（magpie：credits 是 aside beside an M Plan），

@@ -152,9 +152,13 @@ class MiniMaxClient(BaseClient):
     def _send(self, url: str, headers: dict, body_json: str | None,
               timeout: int) -> dict:
         """发一次签名请求；CN 站「完全不可达」时补发到 agentFallback。"""
+        # body 必须编码成 bytes：http_request 对 str 会再 json.dumps 一次，
+        # POST 实际发出 '"{}"'（JSON 字符串）而非 {} 对象——matrix 接口
+        # 绑定失败回 400 "bind body failed ... mismatched type"。
+        body = None if body_json is None else body_json.encode("utf-8")
         try:
             return http_request("GET" if body_json is None else "POST", url,
-                                headers, body=body_json, timeout=timeout,
+                                headers, body=body, timeout=timeout,
                                 include_status=True)
         except PlatformError as e:
             fallback = self.site.get("agent_fallback") or ""
@@ -163,7 +167,7 @@ class MiniMaxClient(BaseClient):
             alt = C.with_origin(url, fallback)
             try:
                 return http_request("GET" if body_json is None else "POST", alt,
-                                    headers, body=body_json, timeout=timeout,
+                                    headers, body=body, timeout=timeout,
                                     include_status=True)
             except PlatformError as e2:
                 raise PlatformError(
@@ -378,11 +382,15 @@ class MiniMaxClient(BaseClient):
         return None
 
     # --- 额度（quota_service 入口）-------------------------------------------
-    def query_credits_detail(self) -> dict:
+    def query_credits_detail(self, retry_empty: bool = True) -> dict:
         """组合额度载荷（credit_parse.parse_minimax 的输入）。
 
         ``{"_identity", "_membership", "_batches", "_windows", "_title"}``——
         各段独立 best-effort：某段失败只让该段缺失，不让整张额度卡变错误。
+
+        ``retry_empty=True``（默认）：积分账本拉到「空列表」时等几秒再拉一次
+        ——刚签完到积分入账有延迟（国际站实测 ~10-20 秒），立即快照会把
+        空账本当「没有额度」。仅对账本空列表生效；真正的读取失败不重试。
         """
         user_id = self.ensure_user_id()
         payload: dict = {"_platform": self.platform}
@@ -400,6 +408,9 @@ class MiniMaxClient(BaseClient):
                 payload["_windows_error"] = str(e)
         try:
             batches = self.fetch_credit_batches(user_id)
+            if batches is not None and not batches and retry_empty:
+                time.sleep(C.CREDIT_EMPTY_RETRY_DELAY)
+                batches = self.fetch_credit_batches(user_id)
             if batches is not None:
                 payload["_batches"] = batches
         except PlatformError as e:

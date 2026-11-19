@@ -125,12 +125,46 @@ def checkin_account(account: dict) -> dict:
             result = quota_service.refresh_account_quota(latest)
             proxy_pool.unfreeze_on_refill(account["id"],
                                           account.get("platform") or "", result)
+            _recheck_pending_quota(account["id"], account["user_id"], result)
         except Exception:
             pass
         return {"ok": ok, "status": status, "credits": credits}
     finally:
         with _state_lock:
             _account_states[account["id"]] = {"checking": False, "ts": time.time()}
+
+
+#: 平台签到积分入账有延迟（MiniMax 国际站实测 ~10-20 秒）：签到后立即刷的
+#: 额度快照可能拿到「账本还没入账」。此时短暂等待后补刷一次，避免把
+#: 「没有积分」的错误快照缓存住。
+_QUOTA_PENDING_RECHECK_DELAY = 20
+_QUOTA_PENDING_FLAG = "credit_ledger_pending"
+
+
+def _recheck_pending_quota(account_id: str, user_id: str, result: dict) -> None:
+    """签到后的额度刷新若标记「积分待入账」，延迟补刷一次（后台线程）。
+
+    只认 credit_parse.parse_minimax 打的 ``credit_ledger_pending`` 标记
+    （账本读到了但一条批次都没有，多半是刚签到入账未到）；其它失败原因
+    （读取失败/登录失效）不补刷。补刷期间账号快照仍是「待入账」错误，
+    下一轮手动/自动刷新即可覆盖。
+    """
+    if not result.get(_QUOTA_PENDING_FLAG):
+        return
+
+    def _worker():
+        try:
+            time.sleep(_QUOTA_PENDING_RECHECK_DELAY)
+            latest = db.get_account(account_id, user_id)
+            if latest is None or not latest.get("enabled"):
+                return
+            from . import quota_service  # 延迟导入避免循环依赖
+            quota_service.refresh_account_quota(latest)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="quota-pending-recheck",
+                     daemon=True).start()
 
 
 def try_acquire() -> bool:

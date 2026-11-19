@@ -228,6 +228,9 @@ SIGNIN_CLAIM_PATH = "/minimax-cloud/api/v1/signin/claim"
 CREDIT_DETAILS_PATH = "/minimax-cloud/api/v1/credit/details"
 CREDIT_PAGE_SIZE = 20
 CREDIT_MAX_PAGES = 10
+#: 积分账本拉到「空列表」时的重读等待秒数：刚签到上游积分入账有延迟
+#: （国际站实测 ~10-20 秒，CN 站基本同步），立即快照会把空账本当「没有额度」。
+CREDIT_EMPTY_RETRY_DELAY = 8
 
 #: 签到面板日状态（magpie checkinOf）
 SIGNIN_CLAIMABLE = 2
