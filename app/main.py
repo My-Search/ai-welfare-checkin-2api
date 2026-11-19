@@ -12,7 +12,8 @@ from .core.security import hash_password
 from . import platforms as platform_registry
 from .routers import (accounts_router, apikey_router, auth_router, backup_router,
                       checkin_router, entry_router, platforms_router, proxy_router,
-                      providers_router, quota_router, tree_router, usage_router)
+                      providers_router, quota_router, sync_router, tree_router,
+                      usage_router)
 from .routers.trae_callback_server import ensure_callback_server
 from .services import quota_service
 from .services.scheduler import start_scheduler
@@ -37,6 +38,7 @@ for _p in platform_registry.all_platforms():
 app.include_router(checkin_router.router)
 app.include_router(quota_router.router)
 app.include_router(backup_router.router)
+app.include_router(sync_router.router)
 app.include_router(apikey_router.router)
 app.include_router(entry_router.router)
 app.include_router(usage_router.router)

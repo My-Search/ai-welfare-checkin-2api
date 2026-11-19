@@ -432,3 +432,45 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 CREATE INDEX IF NOT EXISTS idx_usage_daily_user_day ON usage_daily(user_id, day);
 CREATE INDEX IF NOT EXISTS idx_usage_daily_user_plat_account
     ON usage_daily(user_id, platform, account_id);
+
+-- ========================================
+-- VERSION:v1.3.0
+-- WebDAV 双向数据同步（本地 ↔ 远程各部署一套，账号增删互相同步）。
+--
+-- sync_settings：每用户一条同步配置。password / passphrase 经 core.at_rest
+--   （SECRET_KEY 派生 HKDF 密钥 + AES-256-GCM）加密后落盘，库里不出现明文
+--   口令；两者用途标签不同，互不可解。url / username 不是秘密，明文存。
+--   passphrase 是同步文件的**端到端加密口令**：WebDAV 链路上传的是密文，
+--   WebDAV 服务端与中间人都拿不到账号凭证。
+-- sync_state：每用户一份同步水位（上次同步时间、远端 ETag、上次成功同步时的
+--   记录快照 + 墓碑）。用 meta_json 存整份 JSON，避免为「每账号一行」
+--   再建一张表——同步是整体读写，逐行拆开只会让事务更长。
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS sync_settings (
+    user_id       TEXT PRIMARY KEY,
+    enabled       INTEGER NOT NULL DEFAULT 0,
+    url           TEXT NOT NULL DEFAULT '',
+    username      TEXT NOT NULL DEFAULT '',
+    password_enc  TEXT NOT NULL DEFAULT '',
+    passphrase_enc TEXT NOT NULL DEFAULT '',
+    directory     TEXT NOT NULL DEFAULT '',
+    filename      TEXT NOT NULL DEFAULT 'wc-checkin-sync.json',
+    auth_type     TEXT NOT NULL DEFAULT 'basic',
+    ca_bundle     TEXT NOT NULL DEFAULT '',
+    allow_plain_http INTEGER NOT NULL DEFAULT 0,
+    allow_insecure_tls INTEGER NOT NULL DEFAULT 0,
+    interval_minutes INTEGER NOT NULL DEFAULT 5,
+    last_run_at   REAL,
+    last_ok_at    REAL,
+    last_error    TEXT,
+    updated_at    REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    user_id    TEXT PRIMARY KEY,
+    etag       TEXT,
+    last_sync_at REAL,
+    meta_json  TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL DEFAULT 0
+);

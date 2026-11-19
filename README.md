@@ -787,6 +787,82 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
   https://localhost:8765/api/backup/import
 ```
 
+## WebDAV 双向同步（本地 ↔ 远程）
+
+入口：**设置 → 数据与备份 → WebDAV 数据同步**（所有登录用户可用，只同步本人数据）。
+
+适合「本地和远程各部署一套、希望账号增删自动保持一致」的场景。与导入/导出的区别是
+**双向、增量、自动**：后台每 5 分钟（可改，最小 1 分钟）检查一次，也可点「立即同步」。
+
+### 安全模型（三层，缺一不可）
+
+| 层 | 做什么 | 防的是什么 |
+|---|---|---|
+| 传输层 | 强制 `https`（仅本机回环可用 `http`）；`follow_redirects=False`；TLS 证书默认校验（自签可填 CA 文件） | 中间人截获 Basic 认证口令；302 降级到明文；伪造 WebDAV 服务器 |
+| 端到端 | 同步文件**上传前**用「同步口令」→ PBKDF2(600k) → `AES-256-GCM` 加密 | WebDAV 服务端本身、其备份/日志、链路中间人——都只能看到密文 |
+| 落盘 | WebDAV 密码与同步口令经 `SECRET_KEY` → HKDF → AES-GCM 加密后存库 | 库文件被单独复制走（备份、快照、误提交）时直接拿到钥匙 |
+
+因此**两台机器必须使用同一个同步口令**。口令不一致时会明确报「口令不匹配」并中止，
+不会覆盖任何一边的数据。口令不会被回显（接口只回 `has_passphrase` 布尔值）。
+
+### 同步范围与合并规则
+
+同步对象：**账号**（含凭证）、**分组树**、**自定义提供商**。不含签到日志、反代日志、
+用量统计、API Key、用户账号——这些是各部署本地的运行数据。
+
+两端各自生成的数据库 id 必然不同，所以用**自然键**对齐：
+
+- 账号 → `平台|uid`；无 uid 时（自定义提供商的 Key 账号）用 `平台|key:<密钥哈希>`
+- 分组 → `平台|<父路径>/<名称>`
+- 自定义提供商 → `slug`（路由前缀，每用户唯一）
+
+合并以「上次成功同步的快照」为共同祖先做**三方合并**：
+
+- 两端改的是**不同字段** → 都保住（字段级合并，不是整条覆盖）
+- 改同一字段 → 本地优先（确定性，下一轮收敛后不再抖动）
+- **凭证冲突 → 取 `expiresAt` 更晚的一方**。refreshToken 轮换是单向的，
+  用旧 token 覆盖新 token 会让账号永久失效，所以这里不能按时间戳简单取新
+- 删除 → **墓碑**（`deleted_at`）传播；「删除 vs 修改」冲突时**保留活记录**
+  （删数据不可逆，宁可复活也不静默丢掉刚做的修改）
+- 首次同步（远端无文件）→ 以本地为种子，**绝不删任何东西**
+- 墓碑保留 90 天后清理，避免同步文件无限增长
+
+### 大量删除保护
+
+若单轮待删记录 ≥5 条且占本地已知记录 ≥50%，同步会**中止**并返回明细，
+需在设置页确认后才放行一次。防的是「远端文件被别的程序覆盖成空文件」把本机账号全删掉。
+
+### API
+
+```bash
+# 保存配置（口令留空 = 保持原值；口令不会回显）
+curl -b cookies.txt -H 'Content-Type: application/json' -d '{
+  "url":"https://dav.example.com/remote.php/dav/files/me/",
+  "username":"me","password":"webdav-password",
+  "directory":"ai-checkin","filename":"wc-checkin-sync.json",
+  "passphrase":"shared-sync-passphrase","enabled":true,"interval_minutes":5
+}' https://localhost:8765/api/sync/settings
+
+# 测试连通性（可用未保存的表单值；不会写远端）
+curl -b cookies.txt -X POST -H 'Content-Type: application/json' -d '{}' \
+  https://localhost:8765/api/sync/test
+
+# 立即同步一次
+curl -b cookies.txt -X POST -H 'Content-Type: application/json' -d '{}' \
+  https://localhost:8765/api/sync/run
+
+# 大量删除保护触发后，确认放行一次
+curl -b cookies.txt -X POST -H 'Content-Type: application/json' \
+  -d '{"allow_deletes":true}' https://localhost:8765/api/sync/run
+
+# 状态（含 last_error / records / last_ok_at）
+curl -b cookies.txt https://localhost:8765/api/sync/status
+```
+
+> ⚠️ 两套部署必须登录**同名用户**（同步文件里记的是用户名，不是随机 user_id）。
+> 用户名不一致会中止并提示，避免把两个账号的数据混在一起。
+> 不同用户想共用一个 WebDAV 目录时，给每个用户配**不同的子目录或文件名**。
+
 ## 后续维护参考
 
 > ⚡ **主维护参考只有两个仓库**（上游改接口 / 加风控 / 换模型时，先看这两个）：

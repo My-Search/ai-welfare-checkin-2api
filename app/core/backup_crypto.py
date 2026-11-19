@@ -23,6 +23,9 @@ from cryptography.hazmat.primitives import hashes
 
 # 信封格式标识：导入侧据此判定「这是本系统加密备份，需要口令」
 ENVELOPE_FORMAT = "wc-checkin-encrypted-backup"
+# WebDAV 同步文件的信封标识。与备份用不同的 format：同步文件是「可合并的
+# 增量状态」，混进备份导入流程会得到无意义的合并结果，两边都不该误认对方。
+SYNC_FORMAT = "wc-checkin-sync"
 ENVELOPE_VERSION = 1
 
 # PBKDF2 迭代次数（OWASP 2023 对 PBKDF2-HMAC-SHA256 的建议下限为 600k）。
@@ -62,6 +65,20 @@ def encrypt_backup(payload: dict, password: str) -> dict:
 
     口令过短抛 ``ValueError``（调用方应转成 400 提示用户）。
     """
+    return _encrypt(payload, password, ENVELOPE_FORMAT)
+
+
+def encrypt_sync_state(payload: dict, password: str) -> dict:
+    """把 WebDAV 同步状态加密为信封（与备份同一套 AEAD 参数，不同 format）。
+
+    同步文件同样含全部账号凭证，且要经公网 WebDAV 服务器中转，因此**上传前
+    必须加密**：链路 TLS 只保护「客户端 ↔ WebDAV」，WebDAV 服务端本身、以及
+    它的备份/日志里仍是明文；端到端加密后这些地方只能看到密文。
+    """
+    return _encrypt(payload, password, SYNC_FORMAT)
+
+
+def _encrypt(payload: dict, password: str, fmt: str) -> dict:
     if not password or len(password) < MIN_PASSWORD_LEN:
         raise ValueError(f"加密口令至少 {MIN_PASSWORD_LEN} 位")
 
@@ -72,7 +89,7 @@ def encrypt_backup(payload: dict, password: str) -> dict:
 
     ciphertext = AESGCM(key).encrypt(nonce, plaintext, None)
     return {
-        "format": ENVELOPE_FORMAT,
+        "format": fmt,
         "version": ENVELOPE_VERSION,
         "cipher": "AES-256-GCM",
         "kdf": "PBKDF2-HMAC-SHA256",
@@ -88,18 +105,36 @@ def is_encrypted_backup(obj) -> bool:
     return isinstance(obj, dict) and obj.get("format") == ENVELOPE_FORMAT
 
 
+def is_encrypted_sync(obj) -> bool:
+    """是否为 WebDAV 同步信封（只认 format 标识）。"""
+    return isinstance(obj, dict) and obj.get("format") == SYNC_FORMAT
+
+
 def decrypt_backup(envelope: dict, password: str) -> dict:
     """解密信封，返回原始备份字典。
 
     口令错误 / 文件被篡改 → ``BackupCryptoError``。
     """
+    return _decrypt(envelope, password, "加密备份文件")
+
+
+def decrypt_sync_state(envelope: dict, password: str) -> dict:
+    """解密 WebDAV 同步信封（与 ``decrypt_backup`` 同一套校验）。
+
+    口令错误 / 内容被篡改 → ``BackupCryptoError``。GCM 的认证标签同时覆盖
+    salt/nonce/密文之外的一切，篡改远端文件无法得到「看似合法」的 JSON。
+    """
+    return _decrypt(envelope, password, "同步文件")
+
+
+def _decrypt(envelope: dict, password: str, what: str) -> dict:
     try:
         iterations = int(envelope.get("iterations") or PBKDF2_ITERATIONS)
         salt = _b64d(str(envelope["salt"]))
         nonce = _b64d(str(envelope["nonce"]))
         ciphertext = _b64d(str(envelope["ciphertext"]))
     except (KeyError, TypeError, ValueError) as e:
-        raise BackupCryptoError(f"加密备份文件结构不完整: {e}") from e
+        raise BackupCryptoError(f"{what}结构不完整: {e}") from e
 
     key = _derive_key(password, salt, iterations)
     try:

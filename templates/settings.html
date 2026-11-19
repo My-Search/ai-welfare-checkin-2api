@@ -161,6 +161,88 @@
 
 <div class="settings-tab-pane" id="tab-pane-backup" hidden>
 <div class="card settings-card">
+  <h3>{{ icon('refresh') }} WebDAV 数据同步</h3>
+  <p class="muted">
+    在两套部署（如本地 + 远程服务器）之间<strong>双向同步账号、分组与自定义提供商</strong>：
+    一处新增或删除，另一处也会同步过去。后台默认每 <strong>5 分钟</strong>自动检查一次，
+    也可随时点「立即同步」。<br>
+    <strong>安全</strong>：WebDAV 地址强制 <code>https</code>（仅本机回环可用 http）、
+    不跟随重定向（防止凭证被 302 带到明文地址）、校验 TLS 证书；
+    同步文件在<strong>上传前就用「同步口令」做 AES-256-GCM 端到端加密</strong>——
+    WebDAV 服务端与链路上的中间人只能看到密文，拿不到任何账号凭证。
+    WebDAV 密码与同步口令本身在本地库里也是加密存储的。<br>
+    ⚠️ 两台机器必须使用<strong>同一个同步口令</strong>，否则解密失败、同步中止（不会覆盖任何数据）。
+  </p>
+
+  <div class="settings-row">
+    <label class="checkbox-inline">
+      <input type="checkbox" id="sync-enabled"> 启用自动同步
+    </label>
+    <span class="muted" style="align-self:center;font-size:12.5px">关闭后后台不再自动同步，「立即同步」仍可手动执行</span>
+  </div>
+
+  <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
+    <label class="field-label" for="sync-url">WebDAV 地址（含目录，如 https://dav.example.com/remote.php/dav/files/me/）</label>
+    <input id="sync-url" class="input" autocomplete="off" placeholder="https://dav.example.com/dav/">
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      <input id="sync-username" class="input" autocomplete="off" placeholder="用户名" style="max-width:200px">
+      <input id="sync-password" class="input" type="password" autocomplete="new-password"
+             placeholder="密码（留空 = 保持不变）" style="max-width:220px">
+      <input id="sync-directory" class="input" autocomplete="off"
+             placeholder="子目录（可选，如 ai-checkin）" style="max-width:220px">
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <input id="sync-filename" class="input" autocomplete="off" placeholder="wc-checkin-sync.json" style="max-width:220px">
+      <select id="sync-auth-type" class="input" style="max-width:130px">
+        <option value="basic">Basic 认证</option>
+        <option value="digest">Digest 认证</option>
+      </select>
+      <label class="field-label" for="sync-interval" style="margin:0">间隔</label>
+      <input id="sync-interval" class="input" type="number" min="1" max="1440" step="1"
+             value="5" style="max-width:90px">
+      <span class="muted" style="font-size:12.5px">分钟</span>
+    </div>
+  </div>
+
+  <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
+    <label class="field-label" for="sync-passphrase">同步口令（两台机器必须相同，至少 8 位）</label>
+    <input id="sync-passphrase" class="input" type="password" autocomplete="new-password"
+           placeholder="用于加密同步文件（留空 = 保持不变）" style="max-width:320px">
+    <span class="muted" style="font-size:12.5px">
+      这是同步文件的<strong>端到端加密密钥</strong>，不会上传到 WebDAV。丢失或与另一台不一致时，
+      同步会报「口令不匹配」并中止——不会破坏任何一边的数据。
+    </span>
+  </div>
+
+  <details style="margin:10px 0">
+    <summary class="muted" style="cursor:pointer;font-size:13px">高级选项（自签证书 / 明文 http）</summary>
+    <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+      <div>
+        <label class="field-label" for="sync-ca-bundle">CA 证书路径（自签证书时填服务器证书/CA 文件，推荐）</label>
+        <input id="sync-ca-bundle" class="input" autocomplete="off"
+               placeholder="例如 /app/data/my-ca.pem（留空 = 用系统根证书）" style="max-width:420px">
+      </div>
+      <label class="checkbox-inline">
+        <input type="checkbox" id="sync-allow-insecure-tls">
+        跳过 TLS 证书校验 <span class="muted" style="font-size:12.5px">（⚠️ 不推荐：可被中间人冒充 WebDAV 服务器）</span>
+      </label>
+      <label class="checkbox-inline">
+        <input type="checkbox" id="sync-allow-plain-http">
+        允许远程明文 http <span class="muted" style="font-size:12.5px">（⚠️ 不推荐：WebDAV 口令会以明文过网）</span>
+      </label>
+    </div>
+  </details>
+
+  <div class="settings-row" style="flex-wrap:wrap;align-items:center">
+    <button class="btn btn-primary" id="sync-save" onclick="WebdavSync.save()">{{ icon('check-circle') }} 保存同步设置</button>
+    <button class="btn btn-ghost" id="sync-test" onclick="WebdavSync.test()">{{ icon('server') }} 测试连接</button>
+    <button class="btn btn-ghost" id="sync-run" onclick="WebdavSync.run()">{{ icon('refresh') }} 立即同步</button>
+    <button class="btn btn-ghost" id="sync-reset" onclick="WebdavSync.reset()">{{ icon('trash') }} 清除同步配置</button>
+  </div>
+  <div class="notice" id="sync-status" hidden></div>
+</div>
+
+<div class="card settings-card">
   <h3>{{ icon('database') }} 数据导入 / 导出</h3>
   <p class="muted">
     导出为 <strong>加密</strong> JSON 备份（格式兼容 <strong>9router</strong> 备份的

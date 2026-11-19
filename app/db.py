@@ -350,6 +350,9 @@ def delete_user(uid: str) -> None:
         conn.execute("DELETE FROM entry_member_stats WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM entry_model_members WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM entry_models WHERE user_id=?", (uid,))
+        # WebDAV 同步配置与水位（含加密后的远端口令，随用户一并清除）
+        conn.execute("DELETE FROM sync_settings WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM sync_state WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM users WHERE id=? AND is_admin=0", (uid,))
 
 
@@ -1283,3 +1286,88 @@ def claim_oauth_flow(state: str) -> bool:
 def purge_expired_flows() -> None:
     with db() as conn:
         conn.execute("DELETE FROM oauth_flows WHERE expires_at < ?", (now_ts() - 3600,))
+
+
+# ---------------------------------------------------------------------------
+# WebDAV 同步（设置 + 水位；按用户隔离）
+# ---------------------------------------------------------------------------
+# 设计说明：同步不靠给 accounts/groups_ 加 changed_at 列来追踪改动（写入路径
+# 有十几处，漏一处就是永久不同步），而是把「上次成功同步时每条记录的内容摘要」
+# 存进 sync_state.meta_json。当前内容算摘要与它比较 → 得出本地改动；远端文件
+# 与它比较 → 得出远端改动。这样任何写入路径（含直接改库、脚本导入）都天然被
+# 覆盖，也天然得到三方合并所需的共同祖先（base）。
+SYNC_SETTING_FIELDS = (
+    "enabled", "url", "username", "password_enc", "passphrase_enc", "directory",
+    "filename", "auth_type", "ca_bundle", "allow_plain_http",
+    "allow_insecure_tls", "interval_minutes", "last_run_at", "last_ok_at",
+    "last_error", "updated_at",
+)
+
+
+def get_sync_settings(user_id: str):
+    with db() as conn:
+        r = conn.execute("SELECT * FROM sync_settings WHERE user_id=?",
+                         (user_id,)).fetchone()
+        return dict(r) if r else None
+
+
+def list_sync_settings() -> list:
+    """全部用户的同步配置（后台同步线程遍历用）。"""
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM sync_settings WHERE enabled=1").fetchall()
+        return [dict(r) for r in rows]
+
+
+def save_sync_settings(user_id: str, **fields) -> None:
+    """写入同步配置（只接受白名单字段，缺省补默认值后 upsert）。"""
+    clean = {k: v for k, v in fields.items() if k in SYNC_SETTING_FIELDS}
+    clean["updated_at"] = now_ts()
+    existing = get_sync_settings(user_id)
+    if existing is None:
+        cols = ["user_id", *clean.keys()]
+        marks = ",".join("?" * len(cols))
+        with db() as conn:
+            conn.execute(
+                f"INSERT INTO sync_settings({', '.join(cols)}) VALUES({marks})",
+                [user_id, *clean.values()])
+        return
+    sets = ", ".join(f"{k}=?" for k in clean)
+    with db() as conn:
+        conn.execute(f"UPDATE sync_settings SET {sets} WHERE user_id=?",
+                     [*clean.values(), user_id])
+
+
+def get_sync_state(user_id: str) -> dict:
+    """同步水位：``{etag, last_sync_at, meta}``（无记录返回空骨架）。"""
+    with db() as conn:
+        r = conn.execute("SELECT * FROM sync_state WHERE user_id=?",
+                         (user_id,)).fetchone()
+    if not r:
+        return {"etag": None, "last_sync_at": None, "meta": {}}
+    try:
+        meta = json.loads(r["meta_json"] or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    return {"etag": r["etag"], "last_sync_at": r["last_sync_at"],
+            "meta": meta if isinstance(meta, dict) else {}}
+
+
+def save_sync_state(user_id: str, etag: str | None, meta: dict,
+                    last_sync_at: float | None = None) -> None:
+    payload = json.dumps(meta or {}, ensure_ascii=False)
+    ts = now_ts()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO sync_state(user_id, etag, last_sync_at, meta_json, updated_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
+            "etag=excluded.etag, last_sync_at=excluded.last_sync_at, "
+            "meta_json=excluded.meta_json, updated_at=excluded.updated_at",
+            (user_id, etag, last_sync_at if last_sync_at is not None else ts,
+             payload, ts))
+
+
+def delete_sync_data(user_id: str) -> None:
+    """删除同步配置与水位（远端文件不动：那是另一台机器共享的）。"""
+    with db() as conn:
+        conn.execute("DELETE FROM sync_settings WHERE user_id=?", (user_id,))
+        conn.execute("DELETE FROM sync_state WHERE user_id=?", (user_id,))

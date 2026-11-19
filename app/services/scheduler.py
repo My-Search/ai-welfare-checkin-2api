@@ -815,3 +815,71 @@ def start_scheduler() -> None:
     if config.TOKEN_KEEPALIVE_HOURS > 0:
         threading.Thread(target=keepalive_loop, daemon=True,
                          name="token-keepalive").start()
+    threading.Thread(target=webdav_sync_loop, daemon=True,
+                     name="webdav-sync").start()
+
+
+# ---------------------------------------------------------------------------
+# WebDAV 同步线程
+# ---------------------------------------------------------------------------
+# 每用户配置了各自的间隔（默认 5 分钟，最小 1 分钟）。线程统一按 60 秒 tick，
+# 到期的用户才真正发请求——间隔再细也不需要更密的 tick，而 60 秒的唤醒代价
+# 可以忽略（只读一次 sync_settings）。
+#
+# 与签到/保活的关系：同步写账号表，签到/保活也写账号表。同步落库走
+# ``db.update_account``（逐条短事务），与它们的凭证比较-再写（CAS）不会互相
+# 覆盖：CAS 用的是「凭证内容」而不是行版本号。真正需要互斥的是**同步自身**
+# （手动「立即同步」与后台线程同时跑会把同一份 base 用两遍），锁在
+# ``webdav_sync.user_lock`` 里按用户维度维护。
+def run_due_webdav_sync(now: float | None = None) -> int:
+    """对所有到期用户跑一轮同步，返回实际执行（并成功）的用户数。
+
+    「到期」= 启用同步 + 距 ``last_run_at`` 已超过该用户的 ``interval_minutes``。
+    失败不重排更短的重试间隔：``last_run_at`` 已由 run_sync/record_error 写入，
+    下一轮仍按用户配置的间隔重试——避免配置错误时把远端打爆。
+    """
+    from . import webdav_sync
+    ts = now if now is not None else time.time()
+    ran = 0
+    try:
+        rows = db.list_sync_settings()
+    except Exception as e:
+        print(f"[sync] 读取同步配置失败: {e}", flush=True)
+        return 0
+    for row in rows:
+        uid = row.get("user_id") or ""
+        if not uid:
+            continue
+        try:
+            interval = max(1, int(row.get("interval_minutes") or 5)) * 60
+        except (TypeError, ValueError):
+            interval = 300
+        last = float(row.get("last_run_at") or 0)
+        if last and ts - last < interval:
+            continue
+        try:
+            webdav_sync.run_sync_locked(uid)
+            ran += 1
+            print(f"[sync] ✓ 同步完成 user={uid[:8]}", flush=True)
+        except webdav_sync.SyncError as e:
+            if "已有同步任务在执行" not in str(e):
+                webdav_sync.record_error(uid, str(e))
+                print(f"[sync] ⚠ 同步失败 user={uid[:8]}: {e}", flush=True)
+        except Exception as e:
+            try:
+                webdav_sync.record_error(uid, str(e))
+            except Exception:
+                pass
+            print(f"[sync] ⚠ 同步异常 user={uid[:8]}: {e}", flush=True)
+    return ran
+
+
+def webdav_sync_loop() -> None:
+    """后台同步线程：每 60 秒检查一次哪些用户到期。"""
+    time.sleep(15)      # 启动稍等：让建库/迁移/额度刷新先跑完
+    while True:
+        try:
+            run_due_webdav_sync()
+        except Exception as e:
+            print(f"[sync] 同步线程异常: {e}", flush=True)
+        time.sleep(60)

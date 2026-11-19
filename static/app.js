@@ -4165,6 +4165,179 @@ const CooldownClear = {
   },
 };
 
+/* ---------- WebDAV 数据同步 ----------
+ * 后台每 N 分钟自动双向同步账号/分组/自定义提供商；这里负责配置与手动触发。
+ * 口令字段永远不回显（后端只回 has_password / has_passphrase），留空 = 保持不变。
+ * 同步文件经同步口令做端到端 AES-256-GCM 加密，WebDAV 只见密文。 */
+const WebdavSync = {
+  state: null,
+
+  async load() {
+    if (!document.getElementById("sync-url")) return;   // 非设置页
+    try {
+      this.state = await api("/api/sync/settings");
+      this.render(this.state);
+    } catch (e) { /* 未登录/网络抖动：静默 */ }
+  },
+
+  render(res) {
+    const set = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.value = val ?? "";
+    };
+    set("sync-url", res.url);
+    set("sync-username", res.username);
+    set("sync-directory", res.directory);
+    set("sync-filename", res.filename || "wc-checkin-sync.json");
+    set("sync-interval", res.interval_minutes || 5);
+    set("sync-ca-bundle", res.ca_bundle);
+    const check = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.checked = !!val;
+    };
+    check("sync-enabled", res.enabled);
+    check("sync-allow-insecure-tls", res.allow_insecure_tls);
+    check("sync-allow-plain-http", res.allow_plain_http);
+    const auth = document.getElementById("sync-auth-type");
+    if (auth) auth.value = res.auth_type || "basic";
+    // 口令输入框永远清空（不回显）；用 placeholder 提示「已设置」
+    const pwd = document.getElementById("sync-password");
+    if (pwd) pwd.placeholder = res.has_password
+      ? "密码已设置（留空 = 保持不变）" : "密码（留空 = 不使用认证）";
+    const pass = document.getElementById("sync-passphrase");
+    if (pass) pass.placeholder = res.has_passphrase
+      ? "同步口令已设置（留空 = 保持不变）" : "同步口令（至少 8 位，两台机器必须相同）";
+    this.renderStatus(res);
+  },
+
+  renderStatus(res, extra) {
+    const el = document.getElementById("sync-status");
+    if (!el) return;
+    const lines = [];
+    if (extra) lines.push(extra);
+    if (!res.configured) {
+      lines.push("尚未配置：填写地址、账号与同步口令后点「保存同步设置」。");
+    } else {
+      const parts = [];
+      parts.push(res.enabled ? "自动同步已启用" : "自动同步已关闭");
+      parts.push(`间隔 ${res.interval_minutes} 分钟`);
+      if (res.records) parts.push(`已跟踪 ${res.records} 条记录`);
+      if (res.last_ok_at) parts.push(`上次成功 ${fmtDateTime(res.last_ok_at)}`);
+      else if (res.last_run_at) parts.push(`上次运行 ${fmtDateTime(res.last_run_at)}`);
+      lines.push(parts.join(" · "));
+      if (res.last_error) lines.push(`⚠️ 上次错误：${res.last_error}`);
+      if (res.configured && !res.has_passphrase) {
+        lines.push("⚠️ 尚未设置同步口令——没有它无法加密同步文件。");
+      }
+    }
+    el.hidden = false;
+    el.className = "notice " + (res.last_error || (extra && extra.startsWith("⚠️"))
+      ? "notice-error" : "notice-info");
+    el.textContent = lines.join("\n");
+    el.style.whiteSpace = "pre-line";
+  },
+
+  payload() {
+    const val = (id) => {
+      const el = document.getElementById(id);
+      return el ? el.value.trim() : "";
+    };
+    const checked = (id) => {
+      const el = document.getElementById(id);
+      return !!(el && el.checked);
+    };
+    const body = {
+      url: val("sync-url"),
+      username: val("sync-username"),
+      directory: val("sync-directory"),
+      filename: val("sync-filename"),
+      auth_type: val("sync-auth-type") || "basic",
+      interval_minutes: parseInt(val("sync-interval"), 10) || 5,
+      ca_bundle: val("sync-ca-bundle"),
+      enabled: checked("sync-enabled"),
+      allow_plain_http: checked("sync-allow-plain-http"),
+      allow_insecure_tls: checked("sync-allow-insecure-tls"),
+    };
+    // 口令留空 = 保持原值，因此不放进请求体（后端只认非空值）
+    const pwd = val("sync-password");
+    if (pwd) body.password = pwd;
+    const pass = val("sync-passphrase");
+    if (pass) body.passphrase = pass;
+    return body;
+  },
+
+  async save() {
+    const btn = document.getElementById("sync-save");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/sync/settings", { method: "POST", body: this.payload() });
+      this.state = res;
+      this.render(res);
+      toast("同步设置已保存", "ok");
+    } catch (e) { toast(e.message, "err"); }
+    if (btn) btn.disabled = false;
+  },
+
+  async test() {
+    const btn = document.getElementById("sync-test");
+    // 必须先存原文案再覆盖，否则结束时会把「测试中…」当成原文案恢复回去
+    const old = btn ? btn.innerHTML : "";
+    if (btn) { btn.disabled = true; btn.innerHTML = `${svgIcon("refresh")} 测试中…`; }
+    try {
+      const res = await api("/api/sync/test", { method: "POST", body: this.payload() });
+      const bits = [`✓ 连接成功（${res.tls ? "TLS 加密链路" : "明文链路"}）`];
+      bits.push(res.file_exists ? "远端已有同步文件" : "远端尚无同步文件（首次同步将创建）");
+      if (res.passphrase_ok === false) bits.push("⚠️ " + (res.warning || "同步口令与远端文件不匹配"));
+      this.renderStatus(this.state || {}, bits.join(" · "));
+      toast("WebDAV 连接正常", "ok");
+    } catch (e) {
+      this.renderStatus(this.state || {}, "⚠️ " + e.message);
+      toast(e.message, "err");
+    }
+    if (btn) { btn.disabled = false; btn.innerHTML = old; }
+  },
+
+  async run(allowDeletes = false) {
+    const btn = document.getElementById("sync-run");
+    const old = btn ? btn.innerHTML : "";
+    if (btn) { btn.disabled = true; btn.innerHTML = `${svgIcon("refresh")} 同步中…`; }
+    try {
+      const res = await api("/api/sync/run", { method: "POST", body: { allow_deletes: allowDeletes } });
+      const s = res.stats || {};
+      const a = res.applied || {};
+      const parts = [];
+      if (a.accounts_created) parts.push(`新增 ${a.accounts_created} 个账号`);
+      if (a.accounts_updated) parts.push(`更新 ${a.accounts_updated} 个账号`);
+      if (a.accounts_deleted) parts.push(`删除 ${a.accounts_deleted} 个账号`);
+      if (a.groups_created) parts.push(`新增 ${a.groups_created} 个分组`);
+      if (a.providers_created) parts.push(`新增 ${a.providers_created} 个提供商`);
+      const msg = parts.length ? parts.join("，") : "两边数据已一致，无需改动";
+      this.renderStatus(this.state || {}, `✓ 同步完成：${msg}（共 ${res.records} 条记录）`);
+      toast("同步完成", "ok");
+      await this.load();
+      if (location.pathname === "/dashboard") Tree.load();
+    } catch (e) {
+      // 大量删除保护：409 + 明细 → 弹确认
+      if (/将删除/.test(e.message) && !allowDeletes) {
+        const ok = confirm(e.message + "\n\n确认要删除这些记录吗？此操作不可恢复。");
+        if (ok) { if (btn) { btn.disabled = false; btn.innerHTML = old; } return this.run(true); }
+      }
+      this.renderStatus(this.state || {}, "⚠️ " + e.message);
+      toast(e.message, "err");
+    }
+    if (btn) { btn.disabled = false; btn.innerHTML = old; }
+  },
+
+  async reset() {
+    if (!confirm("清除本机的 WebDAV 同步配置与同步水位？\n\n远端文件不会被删除（另一台机器可能还在使用）。")) return;
+    try {
+      await api("/api/sync/reset", { method: "POST", body: { confirm: true } });
+      toast("已清除同步配置", "ok");
+      await this.load();
+    } catch (e) { toast(e.message, "err"); }
+  },
+};
+
 /* ---------- 页面初始化 ---------- */
 const Dashboard = {
   /** 账号管理页：并行加载账号树与顶部额度总览，随后自动查询缺失的额度。 */
@@ -4183,7 +4356,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { SettingsTabs.init(); Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); }
+  else if (path === "/settings-view") { SettingsTabs.init(); Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); WebdavSync.load(); }
   else if (path === "/plugins-view") { PlatformCenter.load(); }
 
   // 全局快捷键 Ctrl+K / Cmd+K 快速定位搜索框
