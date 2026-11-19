@@ -41,8 +41,10 @@ class CodeArtsClient(BaseClient):
     display_name = "CodeArts（华为云码道）"
 
     #: STS 临时凭证默认 1 小时；刷新提前量由 expiresAt 决定，全局 24h 窗口
-    #: 会把 1h 寿命判成「签发即临期」——按平台收窄到 10 分钟（magpie 同款）。
-    refresh_margin = 10 * 60
+    #: 会把 1h 寿命判成「签发即临期」——按平台收窄（magpie 同款）。取 30 分钟：
+    #: 保活巡检间隔也是 10 分钟，10 分钟窗口与巡检周期临界竞态（可能恰好在
+    #: 两轮之间过期），30 分钟覆盖 3 轮巡检，续期对使用完全无感。
+    refresh_margin = 30 * 60
 
     def __init__(self, credentials: dict, on_credentials_change=None):
         super().__init__(credentials, on_credentials_change)
