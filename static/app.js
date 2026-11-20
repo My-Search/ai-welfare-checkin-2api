@@ -54,7 +54,8 @@ function applyPlatformMeta(list) {
   for (const p of fixed) {
     const t = p.auth?.type;
     if (t === "url-poll" && p.paste) OAUTH_PASTE_FALLBACK.push(p.key);
-    if (t === "sms") MANUAL_PLATFORMS.push(p.key);
+    // paste-only（百度搭子）：无 OAuth 入口，凭证框常驻（同 sms/custom）
+    if (t === "sms" || t === "paste-only") MANUAL_PLATFORMS.push(p.key);
   }
 }
 
