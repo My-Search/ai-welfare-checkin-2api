@@ -400,3 +400,104 @@ def test_paste_check_endpoint_declared():
     assert spec.paste is not None
     assert spec.paste.token_field == "cookie"
     assert spec.paste.check == "/api/oauth/dumate/check"
+
+
+# ---------------------------------------------------------------------------
+# 模型清单：上游 /models 优先，失败回退 22 项兜底
+# ---------------------------------------------------------------------------
+def test_fallback_models_covers_magpie_catalog():
+    """兜底清单要与 magpie 0.3.0 的 22 个聊天模型对齐（不是只有 2 个）。"""
+    ids = [m[0] for m in C.FALLBACK_MODELS]
+    assert len(ids) == 22
+    assert len(set(ids)) == 22
+    for must in ("model-text", "dm-auto-model/text.L0", "deepseek-v4-pro",
+                 "kimi-k3", "qwen3.8-max", "glm-53", "doubao-seed-2-0-pro"):
+        assert must in ids
+    # 元数据齐全：上下文 / 输出都是正数，否则前端上下文窗口会算错
+    for mid, name, context, output, _reasoning in C.FALLBACK_MODELS:
+        assert context > 0 and output > 0, mid
+        assert name
+
+
+def test_fetch_models_uses_upstream_models_endpoint(monkeypatch):
+    """有 token 时优先用上游 /models 的真实清单（端点存在，只是需鉴权）。"""
+    client = DuMateClient({"cookie": "BAIDUID=abc; bce-sessionid=s1",
+                           "gatewayToken": "gt-1"})
+    seen = {}
+
+    def fake(method, url, headers, body=None, timeout=None, include_status=False):
+        seen["url"] = url
+        seen["headers"] = headers
+        return {"_status": 200, "data": [
+            {"id": "upstream-a", "name": "Upstream A", "context": 111, "output": 22},
+            {"id": "model-text", "name": "Router"},
+            {"id": "", "name": "skip-me"},
+        ]}
+
+    monkeypatch.setattr("app.platforms.dumate.client.http_request", fake)
+    models = client.fetch_models()
+    assert seen["url"].endswith("/gateway/apis/v1/models")
+    assert seen["headers"]["Authorization"] == "Bearer gt-1"
+    assert [m["id"] for m in models] == ["upstream-a", "model-text"]
+    assert models[0]["context"] == 111
+
+
+def test_fetch_models_falls_back_when_upstream_fails(monkeypatch):
+    """上游 401 / 网络异常时回退兜底清单，不抛错（清单失败不影响可用性）。"""
+    client = DuMateClient({"cookie": "BAIDUID=abc; bce-sessionid=s1",
+                           "gatewayToken": "gt-1"})
+
+    def unauthorized(*a, **kw):
+        return {"_status": 401, "error_code": 336100,
+                "error_message": "Incorrect API Key"}
+
+    monkeypatch.setattr("app.platforms.dumate.client.http_request", unauthorized)
+    models = client.fetch_models()
+    assert len(models) == len(C.FALLBACK_MODELS)
+    assert models[0]["id"] == "model-text"
+
+    def boom(*a, **kw):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr("app.platforms.dumate.client.http_request", boom)
+    assert len(client.fetch_models()) == len(C.FALLBACK_MODELS)
+
+
+def test_fetch_models_without_token_skips_upstream(monkeypatch):
+    """没有 token 时不发请求（必然 401），直接给兜底清单。"""
+    client = DuMateClient({"cookie": "BAIDUID=abc; bce-sessionid=s1"})
+    called = {"n": 0}
+
+    def fake(*a, **kw):
+        called["n"] += 1
+        return {"_status": 200, "data": []}
+
+    monkeypatch.setattr("app.platforms.dumate.client.http_request", fake)
+    assert len(client.fetch_models()) == len(C.FALLBACK_MODELS)
+    assert called["n"] == 0
+
+
+def test_proxy_fetch_models_sync_reads_token_from_account(monkeypatch):
+    """proxy 的同步入口把 account 里的 cookie 与传入 token 一起交给客户端。"""
+    seen = {}
+
+    class FakeClient:
+        def __init__(self, credentials, on_credentials_change=None):
+            seen["credentials"] = credentials
+
+        def fetch_models(self):
+            return [{"id": "x", "name": "x", "context": 1, "output": 1}]
+
+    monkeypatch.setattr("app.platforms.dumate.client.DuMateClient", FakeClient)
+    out = dm_proxy.fetch_models_sync(
+        {"credentials": json.dumps({"cookie": "BAIDUID=abc"})}, "gt-9")
+    assert out == [{"id": "x", "name": "x", "context": 1, "output": 1}]
+    assert seen["credentials"]["gatewayToken"] == "gt-9"
+    assert seen["credentials"]["cookie"] == "BAIDUID=abc"
+
+
+def test_proxy_fetch_models_sync_tolerates_bad_credentials():
+    """account 的 credentials 不是合法 JSON 时只靠 token 也要能跑。"""
+    import app.platforms.dumate.proxy as proxy_mod
+    out = proxy_mod.fetch_models_sync({"credentials": "not-json"}, "")
+    assert out and out[0]["id"] == "model-text"

@@ -198,8 +198,17 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
 
 
 def fetch_models_sync(account: dict, token: str) -> list[dict]:
-    """模型清单（网关无 /models 端点，返回内置表）。"""
-    return [{"id": m["id"], "name": m["name"],
-             "context": m.get("context"), "output": m.get("output"),
-             "reasoning": bool(m.get("reasoning"))}
-            for m in C.FALLBACK_MODELS]
+    """模型清单：复用客户端逻辑（有 token 先拉上游 /models，失败回退内置表）。
+
+    只需要 token（网关 /models 是 Bearer 鉴权，Cookie 用不上）；account 里的
+    Cookie 解析失败也不影响——缺 Cookie 时 client 仍可用 token 拉清单。
+    """
+    from .client import DuMateClient
+    credentials: dict = {"gatewayToken": token}
+    try:
+        cred = json.loads((account or {}).get("credentials") or "{}")
+        if isinstance(cred, dict) and cred.get("cookie"):
+            credentials["cookie"] = cred["cookie"]
+    except (ValueError, TypeError):
+        pass
+    return DuMateClient(credentials).fetch_models()

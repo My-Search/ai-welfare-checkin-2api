@@ -71,12 +71,33 @@ PACK_ACTIVE = "active"
 #: 网关模型回写：上游响应始终回显 "model-text"（智能路由隐藏上游身份）
 DEFAULT_MODEL = "model-text"
 
-#: 兜底模型清单（网关没有 /models 端点）
+#: 兜底模型清单（网关没有公开 /models 元数据端点时的回退）。
+#: 口径 = magpie-dumate 0.3.0 的 models.default.json（22 个聊天模型）；
+#: 该清单源自桌面端 opencode.json 的快照，元数据与上游真实口径一致。
+#: ``model-text`` 是智能路由（上游响应恒回此名），必须保留。
 FALLBACK_MODELS = (
-    {"id": "model-text", "name": "DuMate Auto（智能路由）",
-     "context": 192000, "output": 128000, "reasoning": True},
-    {"id": "dm-auto-model/text.L0", "name": "DuMate Auto L0",
-     "context": 192000, "output": 128000, "reasoning": True},
+    ("model-text", "DuMate Auto（智能路由）", 1000000, 384000, False),
+    ("dm-auto-model/text.L0", "dm-auto-model/text.L0", 1000000, 384000, False),
+    ("dm-auto-model/text.L1", "dm-auto-model/text.L1", 1048576, 1048576, False),
+    ("dm-auto-model/text.L2", "dm-auto-model/text.L2", 983000, 128000, False),
+    ("dm-auto-model/mm.L0", "dm-auto-model/mm.L0", 1000000, 384000, False),
+    ("dm-auto-model/mm.L1", "dm-auto-model/mm.L1", 1000000, 384000, False),
+    ("dm-auto-model/mm.L2", "dm-auto-model/mm.L2", 1000000, 384000, False),
+    ("deepseek-v4-flash-0731", "deepseek-v4-flash-0731", 200000, 32000, False),
+    ("deepseek-v4-pro", "deepseek-v4-pro", 1000000, 384000, False),
+    ("deepseek-v41-flash", "deepseek-v41-flash", 1000000, 384000, True),
+    ("doubao-seed-2-0-pro", "doubao-seed-2-0-pro", 200000, 32000, False),
+    ("ernie-4.5-turbo-vl-32k", "ernie-4.5-turbo-vl-32k", 200000, 32000, False),
+    ("glm-53", "glm-53", 1000000, 128000, False),
+    ("glm-53-flash", "glm-53-flash", 1000000, 128000, False),
+    ("kimi-k3", "kimi-k3", 1048576, 1048576, False),
+    ("kimi-k31", "kimi-k31", 1048576, 1048576, False),
+    ("qwen2.5-vl-32b-instruct", "qwen2.5-vl-32b-instruct", 200000, 32000, False),
+    ("qwen3.5-27b", "qwen3.5-27b", 200000, 32000, False),
+    ("qwen3.5-35b-a3b", "qwen3.5-35b-a3b", 200000, 32000, False),
+    ("qwen3.5-397b-a17b", "qwen3.5-397b-a17b", 200000, 32000, False),
+    ("qwen3.8-max", "qwen3.8-max", 983000, 128000, False),
+    ("qwen38-flash", "qwen38-flash", 983000, 128000, False),
 )
 
 

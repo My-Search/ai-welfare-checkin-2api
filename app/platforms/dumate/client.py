@@ -315,10 +315,43 @@ class DuMateClient(BaseClient):
 
     # --- 模型清单 -----------------------------------------------------------
     def fetch_models(self) -> list[dict]:
-        """网关没有 /models 端点：返回内置清单（magpie 同款）。"""
-        return [{"id": m["id"], "name": m["name"],
-                 "context": m.get("context"), "output": m.get("output"),
-                 "reasoning": bool(m.get("reasoning"))}
+        """模型清单：优先上游 ``/models``，失败回退内置兜底清单。
+
+        网关的 ``/models`` 需鉴权（未带 token 返回 401「API Key 无效」，
+        而不存在路径返回 400「v2 API not support」——端点真实存在）。
+        OpenAI 兼容的 ``{data: [{id, ...}]}`` 是已知的两种成功形态之一，
+        上游若返回别的结构则放弃、走兜底（不因清单失败影响账号可用性）。
+        """
+        if self.token:
+            try:
+                resp = http_request("GET", f"{C.GATEWAY_BASE}/models",
+                                    {"Authorization": f"Bearer {self.token}",
+                                     "Accept": "application/json"},
+                                    timeout=15, include_status=True)
+                status = resp.get("_status")
+                # include_status=True 时 JSON 响应直接解析到顶层（非 _raw）：
+                # 成功响应体形如 {"data": [...]}，失败是 {"error_code": ...}。
+                data = resp.get("data")
+                if status and int(status) < 300 \
+                        and isinstance(data, list) and data:
+                    models = []
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        mid = str(item.get("id") or "").strip()
+                        if not mid:
+                            continue
+                        models.append({"id": mid,
+                                       "name": str(item.get("name") or mid),
+                                       "context": item.get("context"),
+                                       "output": item.get("output"),
+                                       "reasoning": bool(item.get("reasoning"))})
+                    if models:
+                        return models
+            except Exception:
+                pass  # 清单失败不致命：回退兜底
+        return [{"id": m[0], "name": m[1],
+                 "context": m[2], "output": m[3], "reasoning": m[4]}
                 for m in C.FALLBACK_MODELS]
 
     # --- 身份 ---------------------------------------------------------------
