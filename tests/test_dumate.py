@@ -64,7 +64,7 @@ def test_csrf_token_from_bce_user_info():
 # ---------------------------------------------------------------------------
 # 控制台请求（mock http_request）
 # ---------------------------------------------------------------------------
-def _client(monkeypatch, cookie="BAIDUID=abc; STOKEN=xyz; bce-user-info=tok"):
+def _client(monkeypatch, cookie="BAIDUID=abc; STOKEN=xyz; bce-sessionid=s1; bce-user-info=tok"):
     client = DuMateClient({"cookie": cookie})
     return client
 
@@ -331,3 +331,72 @@ def test_dumate_registered():
     assert spec.client_class == "app.platforms.dumate.client:DuMateClient"
     assert spec.credit_parser == "app.clients.credit_parse:parse_dumate"
     assert spec.proxy_module == "app.platforms.dumate.proxy"
+
+
+# ---------------------------------------------------------------------------
+# 必需会话 Cookie 前置校验（paste 前的可操作报错）
+# ---------------------------------------------------------------------------
+def test_missing_required_cookies_detects_absent_sessionid():
+    """缺 bce-sessionid（httpOnly，document.cookie 拿不到）要被识别出来。"""
+    assert C.missing_required_cookies(
+        C.parse_cookie_string("BAIDUID=abc; bce-user-info=tok")) == ["bce-sessionid"]
+    assert C.missing_required_cookies(
+        C.parse_cookie_string("BAIDUID=abc; bce-sessionid=s1")) == []
+    assert C.missing_required_cookies([]) == ["bce-sessionid"]
+
+
+def test_missing_required_cookies_is_case_insensitive():
+    """键名大小写不同也算存在（浏览器导出大小写不统一）。"""
+    assert C.missing_required_cookies(
+        C.parse_cookie_string("BCE-SESSIONID=s1")) == []
+
+
+def test_check_cookie_raises_actionable_error():
+    """缺键时报错要同时给出「缺哪个」与「怎么复制」两部分。"""
+    client = DuMateClient({"cookie": "BAIDUID=abc; bce-user-info=tok"})
+    with pytest.raises(PlatformError) as exc:
+        client.check_cookie()
+    message = str(exc.value)
+    assert "bce-sessionid" in message
+    assert "Network" in message
+    assert client.check_cookie.__self__ is client
+
+
+def test_check_cookie_passes_when_complete():
+    client = DuMateClient({"cookie": "BAIDUID=abc; bce-sessionid=s1"})
+    assert client.check_cookie() == {"ok": True}
+
+
+def test_fetch_gateway_token_rejects_before_request(monkeypatch):
+    """缺关键 Cookie 时不发请求（省一次上游往返），直接给可操作报错。"""
+    client = DuMateClient({"cookie": "BAIDUID=abc"})
+    called = {"n": 0}
+
+    def fake(*a, **kw):
+        called["n"] += 1
+        return {"code": 0, "result": {"token": "gt"}, "_status": 200}
+
+    monkeypatch.setattr("app.platforms.dumate.client.http_request", fake)
+    with pytest.raises(PlatformError) as exc:
+        client.fetch_gateway_token()
+    assert "bce-sessionid" in str(exc.value)
+    assert called["n"] == 0
+
+
+def test_checkin_reports_missing_cookie(monkeypatch):
+    """签到遇到缺键：状态里直接说明缺哪个键，而不是笼统「登录态已失效」。"""
+    client = DuMateClient({"cookie": "BAIDUID=abc"})
+    monkeypatch.setattr("app.platforms.dumate.client.http_request",
+                        lambda *a, **kw: {"code": 0, "result": {}, "_status": 200})
+    result = client.run_checkin()
+    assert result["ok"] is False
+    assert "bce-sessionid" in result["status"]
+
+
+def test_paste_check_endpoint_declared():
+    """manifest 要声明粘贴测活端点，前端才能保存前先探上游。"""
+    from app.platforms import _registry
+    spec = _registry._all()["dumate"].spec
+    assert spec.paste is not None
+    assert spec.paste.token_field == "cookie"
+    assert spec.paste.check == "/api/oauth/dumate/check"

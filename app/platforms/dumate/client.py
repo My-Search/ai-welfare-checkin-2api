@@ -150,8 +150,26 @@ class DuMateClient(BaseClient):
         return result if isinstance(result, dict) else {}
 
     # --- token 换取与续期 ----------------------------------------------------
+    def missing_cookies(self) -> list[str]:
+        """缺哪些必需会话 Cookie（空列表 = 齐全）。"""
+        return C.missing_required_cookies(self.cookies)
+
+    def check_cookie(self) -> dict:
+        """Cookie 前置校验：缺关键键时抛可操作报错，否则原样返回。
+
+        在换 token / 查询额度前统一调用：缺 ``bce-sessionid`` 这类 httpOnly
+        会话键时，上游对所有接口都回登录页，若不前置判定，用户只会看到
+        「登录态已失效」而不知道是**复制方式**错了。
+        """
+        missing = self.missing_cookies()
+        if missing:
+            raise PlatformError(
+                f"Cookie 缺少关键字段：{', '.join(missing)}。{C.MISSING_COOKIE_HINT}")
+        return {"ok": True}
+
     def fetch_gateway_token(self) -> dict:
         """用 Cookie 换 gateway token（``{token, expired_at}``）。"""
+        self.check_cookie()
         result = self._console_get(C.TOKEN_PATH)
         token = str(result.get("token") or "").strip()
         if not token:
@@ -249,6 +267,12 @@ class DuMateClient(BaseClient):
                   "uid": str(self.cred.get("uid") or "")}
         if not self.cookie:
             result.update(ok=False, status="凭证缺少 Cookie，请重新登录")
+            return result
+        missing = self.missing_cookies()
+        if missing:
+            result.update(ok=False,
+                          status=f"Cookie 缺少关键字段：{', '.join(missing)}。"
+                                 f"{C.MISSING_COOKIE_HINT}")
             return result
         try:
             before = self._console_get(C.LOGIN_BONUS_INFO_PATH)

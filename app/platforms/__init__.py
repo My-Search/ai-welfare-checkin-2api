@@ -197,6 +197,7 @@ def meta() -> list[dict]:
                 "tip": s.paste.tip,
                 "placeholder": s.paste.placeholder,
                 "tokenField": s.paste.token_field,
+                "check": s.paste.check,
             }
         out.append(item)
     return out

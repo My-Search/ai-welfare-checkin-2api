@@ -38,6 +38,12 @@ async def dumate_check(body: dict, user=Depends(require_user)):
     cookies = C.parse_cookie_string(cookie)
     if not cookies:
         raise HTTPException(400, "Cookie 格式无法解析（应形如 name=value; name2=value2）")
+    # 缺 httpOnly 会话键时上游对所有接口都回登录页：这里先给出可操作提示，
+    # 避免用户对着「登录态已失效」反复重试同一份复制方式错误的 Cookie。
+    missing = C.missing_required_cookies(cookies)
+    if missing:
+        raise HTTPException(
+            400, f"Cookie 缺少关键字段：{', '.join(missing)}。{C.MISSING_COOKIE_HINT}")
     client = DuMateClient({"cookie": cookie})
     try:
         token = await run_in_threadpool(client.fetch_gateway_token)

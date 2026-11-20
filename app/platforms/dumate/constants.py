@@ -52,6 +52,19 @@ TOKEN_REFRESH_MARGIN = 30 * 60
 #: 控制台 cookie 允许的域名（点后缀匹配）
 COOKIE_DOMAINS = ("console.bce.baidu.com", ".baidu.com", ".bce.baidu.com")
 
+#: 控制台 API 必须带的会话 Cookie（magpie 实测口径）。
+#: ``bce-sessionid`` 是 httpOnly，``document.cookie`` 永远拿不到——用户从
+#: Application 面板或 ``document.cookie`` 复制时必然缺它，表现为「整串看似
+#: 齐全，但每个接口都回登录页」。这里显式前置校验，把「登录失效」的模糊
+#: 报错换成「缺哪个键、该怎么复制」的可操作提示。
+REQUIRED_COOKIES = ("bce-sessionid",)
+
+#: 缺关键 Cookie 时的提示（前后端共用文案，避免两边不一致）
+MISSING_COOKIE_HINT = (
+    "请从 DevTools → Network 里复制请求头中的 Cookie 整行"
+    "（关键 Cookie 是 httpOnly，document.cookie 拿不到）"
+)
+
 #: 积分包状态：只有 active 的包参与「最近到期」计算
 PACK_ACTIVE = "active"
 
@@ -186,6 +199,18 @@ def csrf_token_of(cookies: list[dict], hostname: str) -> str:
         if item["name"].lower() == "bce-user-info":
             return item["value"]
     return ""
+
+
+def missing_required_cookies(cookies: list[dict]) -> list[str]:
+    """缺哪些必需会话 Cookie（空列表 = 通过）。
+
+    ``bce-sessionid`` 是 httpOnly：用户若从 ``document.cookie`` 或
+    Application 面板里手抄，拿到的串看着像样但缺它，上游每个接口都回登录页。
+    提前判定能给出可操作的提示，而不是让用户对着「登录态已失效」反复重试。
+    """
+    names = {str(item.get("name") or "").strip().lower()
+             for item in (cookies or []) if isinstance(item, dict)}
+    return [name for name in REQUIRED_COOKIES if name.lower() not in names]
 
 
 def console_host() -> str:

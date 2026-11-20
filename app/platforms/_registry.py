@@ -50,6 +50,10 @@ class PasteSpec:
     placeholder: str = ""
     #: 凭证字段约定：custom 平台 → apiKey；其余 → accessToken 家族
     token_field: str = "accessToken"
+    #: 粘贴后的**测活端点**（POST，body ``{"cookie": <粘贴原文>}``）；
+    #: 空 = 不测活。声明了它的平台在保存账号前会先探一次上游，
+    #: 把「Cookie 拼错 / 缺 httpOnly 会话键 / 已过期」挡在入库之前。
+    check: str = ""
 
 
 @dataclass

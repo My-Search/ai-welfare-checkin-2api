@@ -1709,6 +1709,10 @@ function parseManualCreds(platform, text) {
   }
   if (!Object.keys(out).length) {
     if (isCustomPlatform(platform)) return normalizeManualCreds(platform, { apiKey: raw });
+    // Cookie 型平台：整段原文就是 Cookie 串（无 `k=v` 结构也照原样交给后端，
+    // 由后端按平台口径解析）；其它平台裸文本按 accessToken 处理。
+    const field = platformMeta(platform)?.tokenField || "accessToken";
+    if (field === "cookie") return normalizeManualCreds(platform, { cookie: raw });
     return { accessToken: raw };
   }
   // Cookie 型平台（tokenField=cookie）：形如 "a=1; b=2" 的整行是**一条 Cookie**
@@ -1739,17 +1743,20 @@ function normalizeManualCreds(platform, src) {
     if (base) out.baseUrl = base;
     return out;
   }
-  const access = pick("accessToken", "access_token", "token", "access");
-  if (!access) throw new Error("缺少 accessToken");
   // 凭证字段名由平台 manifest 的 tokenField 决定（默认 accessToken）：
   // Cookie 型平台（百度搭子）落 cookie 字段，其余仍是 accessToken。
+  // 注意：主凭证校验必须按 tokenField 分派——Cookie 型平台没有 accessToken，
+  // 先查 accessToken 会让「粘贴整行 Cookie」必然报「缺少 accessToken」。
   const tokenField = platformMeta(platform)?.tokenField || "accessToken";
+  const access = pick("accessToken", "access_token", "token", "access");
   const out = {};
   if (tokenField === "cookie") {
     // 粘贴的是「name=value; name2=value2」整行 Cookie
     const cookie = pick("cookie", "Cookie", "cookies") || access;
+    if (!cookie) throw new Error("缺少 Cookie");
     out.cookie = cookie;
   } else {
+    if (!access) throw new Error("缺少 accessToken");
     out.accessToken = access;
     out.refreshToken = pick("refreshToken", "refresh_token");
   }
@@ -1761,6 +1768,33 @@ function normalizeManualCreds(platform, src) {
     if (isFinite(n)) out.expiresAt = n > 1e11 ? n / 1000 : n;
   }
   return out;
+}
+
+/** 粘贴凭证的保存前测活（manifest 的 paste.check 声明端点）。
+ *
+ * 平台声明了 ``paste.check``（POST，body 用平台主凭证字段名）时，先用粘贴
+ * 原文探一次上游：凭证拼错、缺 httpOnly 会话键、已过期都会在这里被拦住，
+ * 不会先入库再显示「登录已失效」。
+ *
+ * 返回：通过 → 测活端点回传的凭证（可能含上游签发的 token，优先用它）；
+ *       失败/未声明 → null 表示已提示用户、调用方应中止；未声明测活时
+ *       原样返回传入的 credentials。
+ */
+async function verifyPastedCreds(platform, text, credentials) {
+  const check = platformMeta(platform)?.paste?.check;
+  if (!check) return credentials;
+  const field = platformMeta(platform)?.paste?.tokenField || "accessToken";
+  const body = { [field]: credentials[field] || text };
+  try {
+    const res = await api(check, { method: "POST", body });
+    if (res && res.credentials && Object.keys(res.credentials).length) {
+      return res.credentials;
+    }
+    return credentials;
+  } catch (e) {
+    toast(`凭证校验失败：${e.message}`, "err");
+    return null;
+  }
 }
 
 /** 校验粘贴的是不是「回调链接」而不是授权页/登录页地址。返回错误文案，空串=通过。 */
@@ -2076,6 +2110,11 @@ const AddModal = {
       toast("没有解析到有效凭证", "err");
       return;
     }
+    // 平台声明了粘贴测活端点（paste.check）：先探一次上游再入库，
+    // 把「凭证拼错 / 缺关键字段 / 已过期」挡在保存之前。
+    const verified = await verifyPastedCreds(platform, text, credentials);
+    if (!verified) return;
+    credentials = verified;
     // 自定义提供商：入库前用 Key 实际请求一次 {base}/models，失败不出库
     if (isCustomPlatform(platform)) {
       const pid = platform.split(":")[1] || "";
@@ -2413,7 +2452,10 @@ const ReauthModal = {
     const btn = document.getElementById("reauth-cred-btn");
     if (btn) btn.disabled = true;
     try {
-      await this.apply(a.platform, "", credentials);
+      // 与「添加账号」同一条校验：声明了 paste.check 的平台先测活再覆盖凭证
+      const verified = await verifyPastedCreds(a.platform, text, credentials);
+      if (!verified) return;
+      await this.apply(a.platform, "", verified);
     } finally {
       if (btn) btn.disabled = false;
     }

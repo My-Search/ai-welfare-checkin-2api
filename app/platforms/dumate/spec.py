@@ -44,6 +44,7 @@ SPEC = PlatformSpec(
             "<code>document.cookie</code> 拿不到）。",
         placeholder="name=value; name2=value2",
         token_field="cookie",
+        check="/api/oauth/dumate/check",
     ),
 )
 
