@@ -1120,6 +1120,85 @@ def parse_loomy(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 百度搭子（DuMate）
+# ---------------------------------------------------------------------------
+def parse_dumate(payload) -> dict:
+    """解析百度搭子额度（``quota_overview`` + ``loginBonusInfo``）。
+
+    载荷形状（:meth:`DuMateClient.query_credits_detail` 组装）::
+
+        {"_overview": {...}, "_bonus": {...}}
+
+    - **积分总量**来自 ``quota_overview``：``totalPoints``（总额）/
+      ``usedPoints``（已用），剩余 = 总额 - 已用；两者都缺则**不编 0**，
+      返回「查不到」；
+    - **积分包**（``subscription`` + ``incremental``）只有 ``status == active``
+      的计入明细；``expireDate`` 是**秒级**时间戳（可空 = 永不过期）；
+    - **签到天数**来自 ``loginBonusInfo.totalTimes``，只作展示。
+    """
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    if payload.get("_status") in (401, 403):
+        return error_result("登录已失效，请重新登录", expired=True)
+    error = payload.get("_error")
+    if error:
+        message = str(error)
+        if "登录态已失效" in message:
+            return error_result("登录已失效，请重新登录", expired=True)
+        return error_result(message)
+
+    overview = payload.get("_overview")
+    if not isinstance(overview, dict) or not overview:
+        return error_result("额度响应缺少 quota_overview")
+
+    total = _num(overview.get("totalPoints"))
+    used = _num(overview.get("usedPoints"))
+    if total is None or used is None:
+        return error_result("百度搭子额度响应里没有可计数的数据")
+
+    remaining = _r2(max(0.0, total - used))
+    segments = []
+    packs = []
+    for key in ("subscription", "incremental"):
+        items = overview.get(key)
+        if isinstance(items, list):
+            packs.extend(items)
+    for pack in packs:
+        if not isinstance(pack, dict):
+            continue
+        if str(pack.get("status") or "") != "active":
+            continue
+        pack_total = _num(pack.get("totalPoints"))
+        pack_left = _num(pack.get("remainingPoints"))
+        if pack_left is None:
+            pack_left = pack_total
+        if pack_total is None and pack_left is None:
+            continue
+        expire = _num(pack.get("expireDate"))
+        segments.append({
+            "remaining": _r2(max(0.0, pack_left or 0.0)),
+            "total": _r2(max(0.0, pack_total or 0.0)),
+            # expireDate 是秒级时间戳；空 = 永不过期
+            "expires_at": expire if expire and expire > 0 else None,
+            "source": str(pack.get("name") or pack.get("type") or "积分包"),
+            "kind": "points",
+            "package_code": f"dumate_{str(pack.get('code') or pack.get('id') or len(segments))}",
+        })
+
+    bonus = payload.get("_bonus") if isinstance(payload.get("_bonus"), dict) else {}
+    days = _num(bonus.get("totalTimes"))
+    plan = f"已签到 {int(days)} 天" if days else ""
+    return _base_result(
+        remaining=remaining,
+        capacity=_r2(max(0.0, total)),
+        used=_r2(max(0.0, used)),
+        segments=_sort_segments(segments),
+        plan_name=plan,
+        quota_parsed=True,
+    )
+
+
+# ---------------------------------------------------------------------------
 # MiniMax Code（mcode）
 # ---------------------------------------------------------------------------
 def parse_minimax(payload) -> dict:
@@ -1592,6 +1671,8 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_raccoon(payload)
     if platform == "loomy":
         return parse_loomy(payload)
+    if platform == "dumate":
+        return parse_dumate(payload)
     if platform in ("minimax", "minimax-global"):
         return parse_minimax(payload)
     if platform == "doubao":

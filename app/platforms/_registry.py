@@ -197,7 +197,7 @@ def _load() -> dict[str, Platform]:
     global _builtin_keys
     from . import (
         autoclaw as _autoclaw, autoclaw_intl as _autoclaw_intl,
-        codearts as _codearts, loomy as _loomy,
+        codearts as _codearts, dumate as _dumate, loomy as _loomy,
         minimax as _minimax, qoder as _qoder,
         raccoon as _raccoon, trae as _trae,
         workbuddy as _wb, workbuddy_intl as _wbintl, zen as _zen,
@@ -206,7 +206,7 @@ def _load() -> dict[str, Platform]:
     out: dict[str, Platform] = {}
     for mod in (_wb, _wbintl, _trae, _qoder, _zcode, _raccoon,
                 _autoclaw, _autoclaw_intl, _loomy, _codearts,
-                _minimax, _zen):
+                _dumate, _minimax, _zen):
         spec = mod.SPEC
         out[spec.key] = Platform(spec)
         # 一包多平台的站点（如 minimax 的 CN/国际站）用 ``SPEC_<站点>`` 追加：

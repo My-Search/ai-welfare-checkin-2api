@@ -1710,6 +1710,13 @@ function parseManualCreds(platform, text) {
     if (isCustomPlatform(platform)) return normalizeManualCreds(platform, { apiKey: raw });
     return { accessToken: raw };
   }
+  // Cookie 型平台（tokenField=cookie）：形如 "a=1; b=2" 的整行是**一条 Cookie**
+  // （多个键），不是多个凭证字段——原样交给后端解析。
+  if ((platformMeta(platform)?.tokenField || "accessToken") === "cookie") {
+    const single = Object.keys(out).length === 1
+      && /^(cookie|Cookie|cookies)$/.test(Object.keys(out)[0]);
+    if (!single) return normalizeManualCreds(platform, { cookie: raw });
+  }
   return normalizeManualCreds(platform, out);
 }
 
@@ -1733,10 +1740,18 @@ function normalizeManualCreds(platform, src) {
   }
   const access = pick("accessToken", "access_token", "token", "access");
   if (!access) throw new Error("缺少 accessToken");
-  const out = {
-    accessToken: access,
-    refreshToken: pick("refreshToken", "refresh_token"),
-  };
+  // 凭证字段名由平台 manifest 的 tokenField 决定（默认 accessToken）：
+  // Cookie 型平台（百度搭子）落 cookie 字段，其余仍是 accessToken。
+  const tokenField = platformMeta(platform)?.tokenField || "accessToken";
+  const out = {};
+  if (tokenField === "cookie") {
+    // 粘贴的是「name=value; name2=value2」整行 Cookie
+    const cookie = pick("cookie", "Cookie", "cookies") || access;
+    out.cookie = cookie;
+  } else {
+    out.accessToken = access;
+    out.refreshToken = pick("refreshToken", "refresh_token");
+  }
   const device = pick("deviceId", "device_id");
   if (device) out.deviceId = device;
   const expires = pick("expiresAt", "expires_at");
