@@ -605,10 +605,11 @@ def _member_running(flow_rec: dict, user_id: str, idx: int, platform: str,
 
 
 def _gate_member(flow_rec: dict, user_id: str, idx: int, member: dict,
-                 dirty_platforms: set[str], restricted_platforms: set[str]) -> bool:
+                 dirty_platforms: set[str], restricted_platforms: set[str],
+                 overloaded_platforms: set[str]) -> bool:
     """成员开跑前的即时门禁，返回 True 表示**跳过该成员**（槽位已标注并广播）。
 
-    两类跳过都发生在请求进行中（请求开始前的熔断剔除由 ``order_members``
+    三类跳过都发生在请求进行中（请求开始前的剔除由 ``order_members``
     在排序时完成）：
 
     - **同平台风控**：本次请求里该平台已有成员被上游风控（ERR_RESTRICTED），
@@ -618,6 +619,10 @@ def _gate_member(flow_rec: dict, user_id: str, idx: int, member: dict,
       账号进入冷却），同平台后续成员不再空跑一次 ``pick``。只对本请求里
       **有成员失败过**的平台（``dirty_platforms``）重查可用性，避免每个成员
       都打一次库；外因（并发请求）造成的翻转交给 ``pick`` 返回空自然跳过。
+    - **并发满载即时跳过**：并发上限平台（spec ``max_concurrency``）的全部
+      账号被**其它请求**占满（计数是全局的，跨聚合路由/直连），同平台后续
+      成员（含其它模型）跳过——满载是暂态，等空位不如换平台；标 overloaded
+      而非 failed（前端区分「满载让位」与「真失败」）。
     """
     platform = member["platform"]
     slot = flow_rec["members"][idx]
@@ -634,6 +639,11 @@ def _gate_member(flow_rec: dict, user_id: str, idx: int, member: dict,
             slot["note"] = fresh.get("reason") or "平台熔断中"
             flow_bus.publish(user_id, flow_rec)
             return True
+    if platform in overloaded_platforms:
+        slot["state"] = routing.STATE_OVERLOADED
+        slot["note"] = pool.platform_full_reason(platform) or "平台并发已满"
+        flow_bus.publish(user_id, flow_rec)
+        return True
     return False
 
 
@@ -662,8 +672,12 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
             status=503, code="no_member")
     availability = pool.platform_availability_map(
         user_id, {m["platform"] for m in all_members})
+    # 并发满载平台快照：请求开始时就让满载成员排队/跳过（计数全局，
+    # 其它入口模型或直连的请求可能正占满这些账号的槽位）。
+    overloaded = pool.platforms_overloaded(
+        {m["platform"] for m in all_members}, user_id)
     ordered = routing.order_members(
-        entry, sticky_key, availability=availability)
+        entry, sticky_key, availability=availability, overloaded=overloaded)
     if not ordered:
         message = pool.platform_circuit_reason(
             user_id, {m["platform"] for m in all_members})
@@ -705,12 +719,18 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
             "member_id": m.get("id") or "",
             "weight": m.get("weight") or 1,
             "state": ("circuit_open" if m["platform"] in blocked_platforms
+                      else routing.STATE_OVERLOADED
+                      if (m["platform"] in overloaded
+                          and (m.get("id") or "") != first_member_id)
                       else "running"
                       if (m.get("id") or "") == first_member_id
                       else "waiting"),
             "tries": 0,
             "account": "",
-            "note": (availability.get(m["platform"]) or {}).get("reason") or "",
+            "note": (pool.platform_full_reason(m["platform"])
+                     if m["platform"] in overloaded
+                     and (m.get("id") or "") != first_member_id
+                     else (availability.get(m["platform"]) or {}).get("reason") or ""),
             "source": (routing.ROUTE_CIRCUIT_OPEN
                        if m["platform"] in blocked_platforms
                        else source_by_member.get(m.get("id") or "", "")),
@@ -730,7 +750,9 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
     last: dict | None = None
     last_source = ""
     # 请求内的即时门禁状态（见 _gate_member）：失败过的平台可能已翻转成熔断；
-    # 触发过风控的平台不再接收同一条请求，其它平台照常。
+    # 触发过风控的平台不再接收同一条请求，其它平台照常。并发满载平台集合
+    # （overloaded）来自请求开始时的快照——满载在请求进行中只会缓解（本请求
+    # 消耗别的平台），不会恶化，无需中途重查。
     dirty_platforms: set[str] = set()
     restricted_platforms: set[str] = set()
 
@@ -738,7 +760,7 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
         idx, model, prefer = _member_ctx(flow_rec, member, body)
         member_id = member.get("id") or ""
         if _gate_member(flow_rec, user_id, idx, member, dirty_platforms,
-                        restricted_platforms):
+                        restricted_platforms, overloaded):
             continue
         member_body = dict(body)
         member_body["model"] = model
@@ -804,7 +826,7 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
             platform = member["platform"]
             member_id = member.get("id") or ""
             if _gate_member(flow_rec, user_id, idx, member, dirty_platforms,
-                            restricted_platforms):
+                            restricted_platforms, overloaded):
                 continue
             member_body = dict(body)
             member_body["model"] = model
@@ -1064,12 +1086,12 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
             slot["tries"] = n + 1
             slot["account"] = account.get("name") or ""
             flow_bus.publish(user_id, flow_rec)
-        pool.acquire(account["id"], channel)
+        pool.acquire(account["id"], channel, platform)
         try:
             outcome = await _run_once(platform, account, body, stream, model_meta,
                                       user_id)
         finally:
-            pool.release(account["id"], channel)
+            pool.release(account["id"], channel, platform)
 
         if outcome.get("ok"):
             pool.note_success(account["id"], channel)
@@ -1160,7 +1182,7 @@ async def _test_member(member: dict, user_id: str) -> dict:
         channel = _channel_of(account)
         tried.add(_attempt_key(platform, account))
         last_account = account.get("name") or ""
-        pool.acquire(account["id"], channel)
+        pool.acquire(account["id"], channel, platform)
         try:
             outcome = await asyncio.wait_for(
                 _run_once(platform, account, body, False, model_meta, user_id),
@@ -1172,7 +1194,7 @@ async def _test_member(member: dict, user_id: str) -> dict:
                        "error": f"测试超时（{TEST_TIMEOUT_SECONDS:.0f}s）",
                        "status": 504}
         finally:
-            pool.release(account["id"], channel)
+            pool.release(account["id"], channel, platform)
         if outcome.get("ok"):
             pool.note_success(account["id"], channel)
             latency = outcome.get("ttfb_ms")
@@ -1301,7 +1323,7 @@ async def embeddings(raw_body: dict, api_key: dict | None = None):
             last.update(kind=pool.ERR_SESSION_DEAD, error="账号缺少 baseUrl",
                         status=401)
             continue
-        pool.acquire(account["id"])
+        pool.acquire(account["id"], pool.CH_SOLO, platform)
         started = time.monotonic()
         try:
             resp = await get_client().post(
@@ -1316,7 +1338,7 @@ async def embeddings(raw_body: dict, api_key: dict | None = None):
                         status=502)
             continue
         finally:
-            pool.release(account["id"])
+            pool.release(account["id"], pool.CH_SOLO, platform)
         if resp.status_code == 200:
             pool.note_success(account["id"])
             try:

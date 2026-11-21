@@ -68,6 +68,10 @@ ROUTE_STICKY = "sticky"
 ROUTE_STICKY_FALLBACK = "sticky_fallback"
 ROUTE_CIRCUIT_OPEN = "circuit_open"
 
+# flow 成员槽位的「并发满载」状态（前端 entries.js 有对应渲染；熔断/风控之外
+# 的第三种请求内跳过态——满载是暂态，等空位或换平台，不进冷却）
+STATE_OVERLOADED = "overloaded"
+
 # 入口模型列表的短 TTL 缓存：反代请求路径每个请求都会查一次，避免每次都打库；
 # 写操作（增删改/排序）立即失效，所以最长只会陈旧 3 秒。
 _CACHE_TTL = 3.0
@@ -162,7 +166,8 @@ def sticky_pick(members: list[dict], key: str) -> dict:
 def order_members(entry: dict, sticky_key: str = "",
                   stats: dict | None = None,
                   availability: dict[str, dict] | None = None,
-                  user_id: str = "") -> list[tuple[dict, str]]:
+                  user_id: str = "",
+                  overloaded: set[str] | None = None) -> list[tuple[dict, str]]:
     """返回成员的尝试顺序 ``[(member, route_source)]``。
 
     - ``ordered``：严格按 ``sort_order`` 从上到下（纯故障转移；权重不影响顺序）；
@@ -173,6 +178,11 @@ def order_members(entry: dict, sticky_key: str = "",
     平台熔断的成员在排序前整体剔除，避免同一平台的多个模型逐个空跑。未传时
     根据 ``user_id`` 读取一次；``user_id`` 也为空则不做平台过滤（纯排序）。
     ``stats`` 仅为兼容旧调用保留（路由决策不再读取成员统计）。
+
+    ``overloaded`` 为并发满载平台集合（``pool.platforms_overloaded``）：
+    满载成员**不剔除**但整体排到队尾（保持组内相对顺序）——账号槽位是暂态
+    资源，本请求在前面空跑一遍的机会成本只是几百毫秒，而把空载成员放后面
+    能让前面的成员先消耗额度；若全部成员都满载则保持原顺序（必须有人接）。
     """
     members = enabled_members(entry)
     if not members:
@@ -188,6 +198,12 @@ def order_members(entry: dict, sticky_key: str = "",
         ]
         if not members:
             return []
+    if overloaded:
+        busy = [m for m in members if m["platform"] in overloaded]
+        free = [m for m in members if m["platform"] not in overloaded]
+        # 只有存在空载成员时才重排：全员满载保持原顺序（硬尝试，等空位）
+        if free:
+            members = free + busy
     mode = routing_mode_of(entry)
     if mode == ROUTING_STICKY and sticky_key:
         hit = sticky_pick(members, sticky_key)

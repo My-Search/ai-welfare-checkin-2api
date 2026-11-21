@@ -95,8 +95,10 @@ def _account_view(a: dict) -> dict:
         from ..platforms.base import mask_secret
         view["token_masked"] = mask_secret(_cred_of(a).get("apiKey") or "")
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
-    # 带 platform：Trae 有 solo + work 两池，状态展示需按双通道判定「部分冷却」
+    # 带 platform：Trae 有 solo + work 两池，状态展示需按双通道判定「部分冷却」；
+    # 并发上限取自平台 spec（max_concurrency>0 时前端显示「并发满」徽章）
     view["proxy"] = proxy_pool.account_state(a["id"], platform=a["platform"])
+    view["proxy"]["max_concurrency"] = proxy_pool.max_concurrency_of(a["platform"])
     view.update(quota_service.account_quota_view(a))
     return view
 

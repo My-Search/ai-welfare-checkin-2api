@@ -48,6 +48,9 @@ SPEC = PlatformSpec(
     ),
     extra={"claimGift": True, "jwtRow": True, "quotaTokenSub": True},
     classify_extra="app.platforms.zcode.spec:classify_extra",
+    # Plan 通道每账号 3 并发位（上游 magpie DEFAULT_CONCURRENCY=3，3008/3009/3010
+    # 忙码即并发位没轮到）。按 3 预留调度，等忙码习得再动态收窄（未实现）。
+    max_concurrency=3,
 )
 
 
@@ -135,3 +138,56 @@ def classify_extra(status: int, body: str) -> str | None:
     mark_edge_blocked()
     from ...services.proxy import pool     # 延迟导入：避免注册表装载期拉起反代层
     return pool.ERR_SOFT_RATE
+
+
+# ── 忙码持续撞墙 → 平台级停打（busyHold，上游 magpie 同名机制）─────────────
+# 上游 index.mjs:2230-2277 实证链路：出口持续 ~18 req/min、在途 ~10 路打 3 路
+# 上限的账号，3008 持续出现后 3-7.5 分钟内边缘防火墙 405 封整个出口 IP（1-2h）。
+# 重问节奏（1s/2s）吸收掉 ~90% 的忙码，所以「重问打满仍忙」的剩余事件是饱和
+# 信号：1 分钟内累计 N 次 → 整平台停打 BUSY_HOLD 3 分钟（本地快速失败 429，
+# 不发网络请求），让出口冷却、防火墙不计数。命中过 busyHold 的请求不计入
+# （hold 自身的 429 与 hold 后的首批撞墙不能反复续期 hold）。hold 只管 Plan
+# 通道（zcode.z.ai）；API Key 通道（api.z.ai）是另一台主机，永不受 hold
+# （上游 README 48 "on api.z.ai, is never held"）。签到/额度读数也不受 hold
+# ——只有模型请求需要让路。
+BUSY_N = 5                # 1 分钟窗口内的持续撞墙次数阈值（上游 BUSY_N）
+BUSY_WINDOW = 60.0        # 滑动窗口秒数（上游 BUSY_WINDOW 60_000ms）
+BUSY_HOLD_SECONDS = 3 * 60
+
+_busy_lock = threading.Lock()
+_busy_hits: list[float] = []
+_busy_until = 0.0
+
+
+def busy_held() -> bool:
+    """当前是否处于忙码停打 hold 期（Plan 通道模型请求应本地快速失败）。"""
+    with _busy_lock:
+        return time.time() < _busy_until
+
+
+def note_busy_cap() -> None:
+    """记录一次「重问打满仍忙」的持续撞墙；窗口内够 N 次则武装平台级 hold。
+
+    只做计数与武装，不判定单次忙码（忙码识别在 proxy 的重问循环里）：
+    hold 生效期间的事件不计入（不能被自己的 429 续期），武装后清窗。
+    """
+    global _busy_until
+    now = time.time()
+    with _busy_lock:
+        if now < _busy_until:
+            return              # hold 生效中：本次撞墙不计（防自我续期）
+        _busy_hits.append(now)
+        while _busy_hits and now - _busy_hits[0] > BUSY_WINDOW:
+            _busy_hits.pop(0)
+        if len(_busy_hits) >= BUSY_N:
+            _busy_until = now + BUSY_HOLD_SECONDS
+            _busy_hits.clear()
+
+
+def busy_hold_message() -> str:
+    """hold 期快速失败的错误文案（带剩余恢复秒数，429 语义带 Retry-After 用）。"""
+    with _busy_lock:
+        remain = max(1, int(_busy_until - time.time()))
+    return (f"ZCode 并发撞墙过于频繁（{BUSY_N} 次/分钟仍忙），已暂停 Plan 通道请求 "
+            f"{BUSY_HOLD_SECONDS // 60} 分钟以保护出口（上游防火墙会封持续超载的地址），"
+            f"约 {remain} 秒后自动恢复；可先改用其它平台或 API Key 通道")

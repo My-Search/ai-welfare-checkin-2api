@@ -113,6 +113,11 @@ class PlatformSpec:
     static_models: tuple[str, ...] = ()
     context_fallback: int = 0        # 上下文窗口兜底值；0 = 用全局默认
     channels: tuple[str, ...] = ("solo",)
+    #: 单账号最大并发（同时在途的上游请求数）。0 = 不限（绝大多数平台：
+    #: 上游不按在途数限流）。由插件按上游协议声明（CodeArts 每账号 3 路会话、
+    #: ZCode Plan 通道 3 并发位）；反代选号据此跳过满载账号，平台全部满载时
+    #: 让位给其它平台（聚合路由）。调度侧消费方见 services/proxy/pool.py。
+    max_concurrency: int = 0
     # 模型清单拉取方式："client"=客户端方法；"sync:<dotted>"=同步函数；"none"
     models_fetch: str = "client"
     # 前端特例标志（额度卡/按钮门控）

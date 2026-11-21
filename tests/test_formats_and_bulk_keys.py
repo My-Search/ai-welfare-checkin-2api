@@ -463,8 +463,10 @@ def test_embeddings_passthrough(monkeypatch):
                         lambda platform, session_key="", user_id="", **kw:
                         {"id": "a1", "platform": "custom:p1", "name": "账号1",
                          "credentials": '{"apiKey": "sk-live", "baseUrl": "https://x/v1"}'})
-    monkeypatch.setattr(proxy_service.pool, "acquire", lambda aid, channel=None: None)
-    monkeypatch.setattr(proxy_service.pool, "release", lambda aid, channel=None: None)
+    monkeypatch.setattr(proxy_service.pool, "acquire",
+                        lambda aid, channel=None, platform="": None)
+    monkeypatch.setattr(proxy_service.pool, "release",
+                        lambda aid, channel=None, platform="": None)
     monkeypatch.setattr(proxy_service.pool, "note_success", lambda aid, channel=None: None)
     monkeypatch.setattr(proxy_service.pool, "note_error", lambda aid, kind, **kw: None)
     monkeypatch.setattr(proxy_http, "get_client", lambda: FakeClient())

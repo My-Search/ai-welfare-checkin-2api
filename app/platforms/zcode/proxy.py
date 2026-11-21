@@ -59,6 +59,51 @@ def _busy_response(status: int, text: str) -> bool:
     return zcode_constants.biz_code(data) in zcode_constants.BIZ_BUSY
 
 
+def _busy_sustained(account: dict, use_plan: bool) -> None:
+    """忙码重问打满仍被拒：持续撞墙的收尾动作（收窄账号 + 平台计数）。
+
+    - 账号级收窄（``pool.note_busy_narrow``）：在途 ≥2 才收窄（单发被拒不是
+      本机过载），把该账号的并发上限收到「在途数−1」，5 分钟后自动恢复；
+    - 平台级计数（``spec.note_busy_cap``）：1 分钟窗口内 ≥BUSY_N 次 → 整平台
+      Plan 通道停打 3 分钟（防边缘防火墙 405 封出口）。
+
+    仅 Plan 通道（Key 通道在另一台主机，没有这套并发门）。
+    """
+    if not use_plan:
+        return
+    try:
+        from ...services.proxy import pool
+        pool.note_busy_narrow(account["id"], account.get("_channel")
+                              or pool.CH_SOLO, "zcode")
+    except Exception:
+        pass
+    try:
+        from . import spec as _spec
+        _spec.note_busy_cap()
+    except Exception:
+        pass
+
+
+def _busy_held_guard(account: dict, use_plan: bool) -> tuple[int, str] | None:
+    """hold 门禁：忙码停打期内 Plan 通道本地快速失败，不发网络请求。
+
+    返回 (status, body) 表示已拦截（调用方按降级/抛错处理）；None = 放行。
+    API Key 通道（另一台主机）永不受 hold。
+    """
+    if not use_plan:
+        return None
+    try:
+        from . import spec as _spec
+    except Exception:
+        return None
+    if not _spec.busy_held():
+        return None
+    body = json.dumps({"type": "error", "error": {
+        "type": "rate_limit_error", "message": _spec.busy_hold_message()}},
+        ensure_ascii=False)
+    return 429, body
+
+
 def set_captcha(param: str, region: str = "") -> None:
     """前端完成人机验证后回填验证参数（服务端预解池为空时的兜底入口）。"""
     zcode_captcha.put_external(param)
@@ -877,6 +922,14 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     busy_waits = 0                                # 忙码重问次数（1s/2s，官方节奏）
     while True:
         url, headers, payload, use_plan = _build(account, body, force_apikey)
+        # 忙码停打 hold 门禁（见 _busy_held_guard）：hold 期 Plan 通道不发网络。
+        # 有 API Key 则直接降级重试（force_apikey 继续循环）；没有则抛 429。
+        held = _busy_held_guard(account, use_plan and not force_apikey)
+        if held:
+            if (not force_apikey and _has_api_key_fallback(account)):
+                force_apikey = True
+                continue
+            raise UpstreamError(held[0], held[1])
         converter = _StreamConverter(model)
         emitted = False
         saw_done = False
@@ -888,12 +941,15 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                 # 忙码（3008/3009/3010）：并发位没轮到，官方客户端隔 1s/2s 重问
                 # 同字节请求——只花往返不花 token，先重问再谈降级（use_plan 且
                 # 未降级时才重问；Key 通道在另一台主机，没有这套并发门）。
+                # 重问打满仍忙 = 持续撞墙：收窄账号 + 平台级计数（见
+                # _busy_sustained），然后落到降级/抛错。
                 if (use_plan and not force_apikey
-                        and busy_waits < len(BUSY_WAITS)
                         and _busy_response(resp.status_code, raw)):
-                    await asyncio.sleep(BUSY_WAITS[busy_waits])
-                    busy_waits += 1
-                    continue
+                    if busy_waits < len(BUSY_WAITS):
+                        await asyncio.sleep(BUSY_WAITS[busy_waits])
+                        busy_waits += 1
+                        continue
+                    _busy_sustained(account, use_plan)
                 if use_plan and _is_captcha_challenge(resp.status_code, raw, resp.headers):
                     account["_captcha_challenge"] = True
                 if (not force_apikey and _has_api_key_fallback(account)
@@ -912,11 +968,12 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                 if _business_error(200, raw):
                     # 忙码信封（HTTP 200 + 3008/3009/3010）同样先重问（见上）
                     if (use_plan and not force_apikey
-                            and busy_waits < len(BUSY_WAITS)
                             and _busy_response(200, raw)):
-                        await asyncio.sleep(BUSY_WAITS[busy_waits])
-                        busy_waits += 1
-                        continue
+                        if busy_waits < len(BUSY_WAITS):
+                            await asyncio.sleep(BUSY_WAITS[busy_waits])
+                            busy_waits += 1
+                            continue
+                        _busy_sustained(account, use_plan)
                     if use_plan and _is_captcha_challenge(200, raw, resp.headers):
                         account["_captcha_challenge"] = True
                     if (not force_apikey and _has_api_key_fallback(account)
@@ -968,19 +1025,28 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     busy_waits = 0                                # 忙码重问次数（1s/2s，官方节奏）
     while True:
         url, headers, payload, use_plan = _build(account, payload_body, force_apikey)
+        # 忙码停打 hold 门禁（见 stream_chat 同名注）：hold 期 Plan 通道不发网络。
+        held = _busy_held_guard(account, use_plan and not force_apikey)
+        if held:
+            if (not force_apikey and _has_api_key_fallback(account)):
+                force_apikey = True
+                continue
+            raise UpstreamError(held[0], held[1])
         client = http.get_client()
         resp = await client.post(url, headers=headers, content=payload,
                                  timeout=http.SHORT_TIMEOUT)
         if resp.status_code >= 400 or _business_error(resp.status_code, resp.text):
             raw = resp.text
             # 忙码（3008/3009/3010）：并发位没轮到，官方客户端隔 1s/2s 重问
-            # 同字节请求（见 stream_chat 注）；非流式同款。
+            # 同字节请求（见 stream_chat 注）；非流式同款。重问打满仍忙 =
+            # 持续撞墙：收窄账号 + 平台级计数。
             if (use_plan and not force_apikey
-                    and busy_waits < len(BUSY_WAITS)
                     and _busy_response(resp.status_code, raw)):
-                await asyncio.sleep(BUSY_WAITS[busy_waits])
-                busy_waits += 1
-                continue
+                if busy_waits < len(BUSY_WAITS):
+                    await asyncio.sleep(BUSY_WAITS[busy_waits])
+                    busy_waits += 1
+                    continue
+                _busy_sustained(account, use_plan)
             if use_plan and _is_captcha_challenge(resp.status_code, raw, resp.headers):
                 account["_captcha_challenge"] = True
             if (not force_apikey and _has_api_key_fallback(account)

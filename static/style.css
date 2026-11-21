@@ -1566,6 +1566,8 @@ img.platform-icon { display: block; object-fit: cover; }
 .rt-mem-tag.sticky { border-color: var(--border-accent); background: var(--tint-blue-bg-2); color: var(--primary); }
 .rt-mem-tag.fallback { border-color: var(--border-amber); background: var(--tint-amber-bg-2); color: var(--warn); }
 .rt-mem-tag.circuit { border-color: var(--border-red); background: var(--tint-red-bg); color: var(--err); }
+/* 并发满载让位：暂态、不是故障，用中性 warn 色而不是红的熔断色 */
+.rt-mem-tag.overload { border-color: var(--border-amber); background: var(--tint-amber-bg); color: var(--warn); }
 .rt-lane-empty {
   font-size: 12px; color: var(--text-4); border: 1px dashed var(--border);
   border-radius: 8px; padding: 4px 10px;

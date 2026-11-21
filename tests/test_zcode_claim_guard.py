@@ -338,6 +338,140 @@ async def _noop():
     return None
 
 
+# ── 忙码持续撞墙：账号收窄 + 平台停打（busyHold）────────────────────────────
+def _reset_busy_state():
+    from app.platforms.zcode import spec as zspec
+    with zspec._busy_lock:
+        zspec._busy_hits.clear()
+        zspec._busy_until = 0.0
+
+
+def test_note_busy_cap_arms_hold_after_n_hits(monkeypatch):
+    """窗口内 BUSY_N 次撞墙 → 平台 hold 3 分钟；hold 内事件不计（防自我续期）。"""
+    from app.platforms.zcode import spec as zspec
+    _reset_busy_state()
+    for _ in range(zspec.BUSY_N):
+        zspec.note_busy_cap()
+    assert zspec.busy_held()
+    # hold 生效期间继续撞不续期
+    for _ in range(zspec.BUSY_N * 2):
+        zspec.note_busy_cap()
+    with zspec._busy_lock:
+        remain = zspec._busy_until
+    zspec.note_busy_cap()
+    with zspec._busy_lock:
+        assert zspec._busy_until == remain
+    assert zspec.busy_hold_message()
+    _reset_busy_state()
+
+
+def test_note_busy_cap_window_slides(monkeypatch):
+    """超过窗口的旧撞墙滑出：不连续则永远不武装。"""
+    from app.platforms.zcode import spec as zspec
+    _reset_busy_state()
+    ticks = iter([0.0, 10.0, 20.0, 30.0, 100.0, 100.0, 100.0])   # 前四次间隔 10s，第五次已出窗
+    monkeypatch.setattr(zspec.time, "time", lambda: next(ticks))
+    for _ in range(5):
+        zspec.note_busy_cap()
+    assert not zspec.busy_held()
+    _reset_busy_state()
+
+
+def test_busy_held_guard_blocks_plan_only(monkeypatch):
+    """hold 门禁：Plan 通道拦截返回 429+文案；API Key 通道放行。"""
+    from app.platforms.zcode import proxy as zp
+    from app.platforms.zcode import spec as zspec
+    _reset_busy_state()
+    for _ in range(zspec.BUSY_N):
+        zspec.note_busy_cap()
+    assert zp._busy_held_guard({"id": "a1"}, True) is not None
+    assert zp._busy_held_guard({"id": "a1"}, False) is None   # Key 通道放行
+    assert zp._busy_held_guard({"id": "a1"}, True)[0] == 429
+    _reset_busy_state()
+
+
+def test_collect_chat_busy_gives_up_records_sustained(monkeypatch):
+    """忙码重问打满仍忙：触发收窄判定 + 平台计数（_busy_sustained 被调用）。"""
+    from app.platforms.zcode import proxy as zp
+    from app.platforms.zcode import spec as zspec
+    import app.services.proxy.pool as pool_mod
+    _reset_busy_state()
+    busy_text = '{"code":3008,"msg":"user concurrency limit exceeded"}'
+    fake = _FakeAsyncClient([
+        httpx.Response(429, text=busy_text),
+        httpx.Response(429, text=busy_text),
+        httpx.Response(429, text=busy_text),
+    ])
+    monkeypatch.setattr(zp.http, "get_client", lambda: fake)
+    monkeypatch.setattr(asyncio, "sleep", lambda s: _noop())
+    calls = {"narrow": 0, "cap": 0}
+
+    def fake_narrow(aid, channel, platform):
+        calls["narrow"] += 1
+        return False
+
+    monkeypatch.setattr(pool_mod, "note_busy_narrow", fake_narrow)
+    monkeypatch.setattr(zspec, "note_busy_cap", lambda: calls.__setitem__("cap", calls["cap"] + 1))
+    # proxy._busy_sustained 里 pool 是延迟导入的模块属性：直接 patch 模块
+    import app.services.proxy.pool as pool_real
+    monkeypatch.setattr(pool_real, "note_busy_narrow", fake_narrow)
+    account = {"id": "a1", "_cred": {"zcodejwttoken": "jwt", "uid": "u1"}}
+    body = {"model": "glm-5.3", "messages": [{"role": "user", "content": "hi"}]}
+    with pytest.raises(zp.UpstreamError):
+        asyncio.run(zp.collect_chat(account, body, "jwt"))
+    assert len(fake.posts) == len(zp.BUSY_WAITS) + 1
+    assert calls["narrow"] == 1
+    assert calls["cap"] == 1
+    _reset_busy_state()
+
+
+def test_stream_chat_busy_hold_local_fail_falls_back(monkeypatch):
+    """hold 期流式请求：Plan 通道本地快速失败，有 API Key 则自动降级成功。"""
+    from app.platforms.zcode import proxy as zp
+    from app.platforms.zcode import spec as zspec
+    _reset_busy_state()
+    for _ in range(zspec.BUSY_N):
+        zspec.note_busy_cap()
+
+    class _KeyClient:
+        async def post(self, url, headers=None, content=None, timeout=None):
+            # 只有 Key 通道被真实发出（hold 期 Plan 不发网络）
+            assert "api.z.ai" in url
+            return httpx.Response(200, json=_ANTHROPIC_OK)
+
+    monkeypatch.setattr(zp.http, "get_client", lambda: _KeyClient())
+    monkeypatch.setattr(asyncio, "sleep", lambda s: _noop())
+    account = {"id": "a1",
+               "_cred": {"zcodejwttoken": "jwt", "apiKey": "sk-x", "uid": "u1"}}
+    body = {"model": "glm-5.3", "messages": [{"role": "user", "content": "hi"}]}
+    out = asyncio.run(zp.collect_chat(account, body, "jwt"))
+    assert out["choices"][0]["message"]["content"] == "hi"
+    _reset_busy_state()
+
+
+def test_stream_chat_busy_hold_no_key_raises_429(monkeypatch):
+    """hold 期无 API Key：抛 429 UpstreamError，一次网络请求都不发。"""
+    from app.platforms.zcode import proxy as zp
+    from app.platforms.zcode import spec as zspec
+    _reset_busy_state()
+    for _ in range(zspec.BUSY_N):
+        zspec.note_busy_cap()
+
+    class _NoNet:
+        def post(self, *a, **kw):
+            raise AssertionError("hold 期不应发出网络请求")
+
+    monkeypatch.setattr(zp.http, "get_client", lambda: _NoNet())
+    monkeypatch.setattr(asyncio, "sleep", lambda s: _noop())
+    account = {"id": "a1", "_cred": {"zcodejwttoken": "jwt", "uid": "u1"}}
+    body = {"model": "glm-5.3", "messages": [{"role": "user", "content": "hi"}]}
+    with pytest.raises(zp.UpstreamError) as ei:
+        asyncio.run(zp.collect_chat(account, body, "jwt"))
+    assert ei.value.status == 429
+    assert "已暂停" in ei.value.body
+    _reset_busy_state()
+
+
 def test_busy_codes_classified_as_soft_rate():
     """忙码进池层仍是 ERR_SOFT_RATE（3008/3009/3010 全员在册）。"""
     from app.services.proxy import pool

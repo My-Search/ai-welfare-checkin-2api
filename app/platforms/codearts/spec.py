@@ -61,6 +61,9 @@ SPEC = PlatformSpec(
         token_field="access_key_id",
     ),
     quota=QuotaSpec(evidence="parsed"),
+    # 每账号 3 并发会话（constants.py 顶部注释 / magpie TM.00001041「并发会话数
+    # 已达上限(3个)」）：反代选号按在途数跳过满载账号，第 4 路不再撞上游 429。
+    max_concurrency=3,
 )
 
 

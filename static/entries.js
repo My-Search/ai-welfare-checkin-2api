@@ -207,7 +207,7 @@ const Entries = {
       if (!seen.has(key)) { seen.add(key); order.push(key); }
       if (!map.has(key)) {
         map.set(key, { platform, model, running: 0, ok: 0, failed: 0,
-                       sticky: 0, fallback: 0, probe: 0 });
+                       sticky: 0, fallback: 0, probe: 0, overloaded: 0 });
       }
       return map.get(key);
     };
@@ -222,6 +222,8 @@ const Entries = {
         if (m.state === "running") rec.running += 1;
         else if (m.state === "ok") rec.ok += 1;
         else if (m.state === "failed") rec.failed += 1;
+        // 并发满载让位（后端 overloaded 状态）：不是失败，是「暂给别人，等空位」
+        else if (m.state === "overloaded") rec.overloaded += 1;
         // 只有「此刻正在被这条请求使用」的成员才带首选/回退标注：
         // 后端给整条成员队列都预置了 source，直接用会把还没轮到的成员
         // 也画成「回退」，且首选者失败后仍然挂着「命中」。
@@ -537,6 +539,7 @@ const Entries = {
       // 命中 / 回退互斥：同一个成员在同一时刻只可能是其中一种身份。
       // （aggregate 已只统计 running 的成员，正常情况下也只会有一个计数）
       if (m.circuitOpen) tags.push(`<i class="rt-mem-tag circuit">熔断中</i>`);
+      else if (m.overloaded) tags.push(`<i class="rt-mem-tag overload">并发满</i>`);
       else if (m.sticky) tags.push(`<i class="rt-mem-tag sticky">首选</i>`);
       else if (m.fallback) tags.push(`<i class="rt-mem-tag fallback">回退</i>`);
       if (!m.enabled) tags.push(`<i class="rt-mem-tag off">停用</i>`);

@@ -166,6 +166,7 @@ def meta() -> list[dict]:
             "tokenField": s.token_field,
             "credentialDisplay": s.credential_display,
             "channels": list(s.channels),
+            "maxConcurrency": max(0, int(s.max_concurrency or 0)),
             "quota": {
                 "tokensPerCredit": s.quota.tokens_per_credit or None,
                 "unitHint": s.quota.unit_hint,

@@ -429,6 +429,13 @@ function proxyStateOf(a) {
              long: `冷却中：${px.reason || "未知原因"}${cool ? `（${cool}）` : ""}`
                    + `${left ? `，约 ${left} 后自动恢复` : ""}` };
   }
+  if (px.max_concurrency > 0 && px.in_flight >= px.max_concurrency) {
+    // 并发满载（spec 声明上限）：选号会跳过本账号溢到其它账号/平台，这里让
+    // 用户看到「忙」而不是「可用」，避免以为账号空闲却没被选中。
+    return { cls: "warn", short: "并发满",
+             long: `并发已满：进行中请求 ${px.in_flight}/${px.max_concurrency}，` +
+                   `新请求自动改用其它账号或平台，请求结束即恢复` };
+  }
   const busy = px.in_flight > 0 ? `，进行中请求 ${px.in_flight}` : "";
   return { cls: "ok", short: "可用", long: `反代可用${busy}` };
 }
