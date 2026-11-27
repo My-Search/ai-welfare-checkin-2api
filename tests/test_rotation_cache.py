@@ -185,7 +185,7 @@ def test_base_persist_failure_is_logged_not_raised():
     c = _DummyClient(_old_creds(), boom)
     c.account_id = "acc-2"
     assert c.ensure_token() is True       # 不抛
-    assert len(calls) == 1                # 确实尝试过落库
+    assert len(calls) == 3                # 短退避重试 3 次后认输
     assert c.cred["accessToken"] == "A1"
 
 

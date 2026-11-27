@@ -318,6 +318,16 @@ class BaseClient:
         """token 已过期且刷新被明确拒绝。"""
         return self.cred.get("_refresh_rejected") and self.expires_at <= time.time()
 
+    @property
+    def access_expired(self) -> bool:
+        """accessToken 是否已经过期。
+
+        到期时间未知（``expiresAt`` 为 0，如 ZCode 的 JWT 口径）返回 False：
+        未知不等于过期，不能拿它去判「账号失效」。
+        """
+        exp = self.expires_at
+        return exp > 0 and exp <= time.time()
+
     def ensure_token(self) -> bool:
         """确保 accessToken 可用：临期则刷新并持久化。
 
@@ -337,18 +347,31 @@ class BaseClient:
             self.reload_credentials()
             if not self.needs_refresh():
                 return True
-            key = self.rotation_key()
-            cached = recall_rotation(key)
-            if cached is not None:
-                self._adopt_rotation(cached)
-                self._persist_safely()
-                return True
-            if self.refresh():
-                remember_rotation(key, self.to_cred())
+            if self.refresh_with_cache():
                 self._persist_safely()
                 return True
             # 刷新失败：未过期仍可继续用旧 token，已过期且被拒绝则不可用
             return not self.token_dead()
+
+    def refresh_with_cache(self) -> bool:
+        """带继任者缓存的刷新（刷新锁外不要直接调用 ``refresh()``）。
+
+        ``refresh()`` 自身会花掉当前 refreshToken。上一次刷新成功但落库失败时，
+        库里/内存里还是那份被花掉的 token，直接再刷就是第二次消费 → 平台回
+        「refresh token 已被使用」→ 账号被登出。所有主动刷新入口（``ensure_token``、
+        保活巡检）都必须走这里：先查继任者缓存，命中就接班，不命中才真刷。
+
+        调用方负责持 ``refresh_lock`` 与落库（``_persist_safely``）。
+        """
+        key = self.rotation_key()
+        cached = recall_rotation(key)
+        if cached is not None:
+            self._adopt_rotation(cached)
+            return True
+        if self.refresh():
+            remember_rotation(key, self.to_cred())
+            return True
+        return False
 
     def rotation_key(self) -> str:
         """当前凭证（即将被花掉的那份）的继任者缓存键。"""
@@ -364,12 +387,22 @@ class BaseClient:
         self.cred["_refresh_rejected"] = False
 
     def _persist_safely(self) -> None:
-        """落库失败只记日志：凭据已在内存生效，缓存负责后续接力。"""
-        try:
-            self._persist()
-        except Exception as exc:  # noqa: BLE001 - 写盘失败不该炸掉在途请求
-            print(f"[token] 凭证落库失败（{type(exc).__name__}: {exc}），"
-                  "本次沿用内存凭证，后续由继任者缓存接力", flush=True)
+        """落库失败只记日志：凭据已在内存生效，缓存负责后续接力。
+
+        写盘偶发失败（库被短暂占用、杀软锁文件）先做两次短退避重试再认输：
+        落库晚成功一次，就能省掉一次「靠继任者缓存接力」的机会成本。
+        """
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                self._persist()
+                return
+            except Exception as exc:  # noqa: BLE001 - 写盘失败不该炸掉在途请求
+                last = exc
+                if attempt < 2:
+                    time.sleep(0.2 * (attempt + 1))
+        print(f"[token] 凭证落库失败（{type(last).__name__}: {last}），"
+              "本次沿用内存凭证，后续由继任者缓存接力", flush=True)
 
     def mark_refresh_rejected(self, val: bool = True) -> None:
         """只记在内存，**不落库**。

@@ -116,6 +116,12 @@ def _prepare_account(account: dict):
     client = make_client(account)
     if not client.ensure_token():
         raise ProxyError("账号登录已失效", status=401, code="account_expired")
+    if client.access_expired and not client.token_dead():
+        # 刷新没成功但也没被平台拒绝（网络/5xx/写盘异常）：token 已过期，这一发
+        # 必然 401。不能按登录失效硬禁用，否则一次网络抖动就把账号踢出调度；
+        # 交给池按暂时性错误短冷却，下一轮 ensure_token 会再试。
+        raise ProxyError("Token 续期暂未成功（网络或平台异常），稍后重试",
+                         status=503, code="token_stale")
     token = client.primary_token()
     if not token:
         raise ProxyError("账号缺少鉴权 token", status=401, code="account_expired")
@@ -154,10 +160,14 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
             # 上游超时长）：放线程池，避免阻塞事件循环影响其它所有请求。
             client, token = await run_in_threadpool(_prepare_account, account)
         except ProxyError as e:
-            pool.note_error(account["id"], pool.ERR_SESSION_DEAD, channel=channel,
+            # token_stale = 过期但刷新只是暂时失败，凭证本身没被判死：按服务端
+            # 错误短冷却换号重试，硬禁用要等平台明确拒绝（account_expired）。
+            stale = e.code == "token_stale"
+            kind = pool.ERR_SERVER if stale else pool.ERR_SESSION_DEAD
+            pool.note_error(account["id"], kind, channel=channel,
                             platform=platform, user_id=user_id)
-            return {"ok": False, "kind": pool.ERR_SESSION_DEAD, "error": e.message,
-                    "status": 401}
+            return {"ok": False, "kind": kind, "error": e.message,
+                    "status": e.status if stale else 401}
         # ZCode Edge WAF 封锁 hold（标记见 zcode.spec.classify_extra）：封锁期内
         # zcode.z.ai（Plan 通道）的请求**本地快速失败**，不发网络请求——每账号
         # 共享出口地址，继续敲只会让防火墙继续计数（上游 magpie edgeHeldAnswer

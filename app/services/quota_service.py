@@ -114,6 +114,11 @@ def _query_quota(account: dict) -> tuple[dict, bool]:
     client = make_client(account)
     if not client.ensure_token():
         return credit_parse.error_result("登录已失效，请重新授权", expired=True), True
+    if client.access_expired and not client.token_dead():
+        # 刷新只是暂时失败（网络/5xx/落库异常），token 已过期但不是「登录失效」：
+        # 报过期会把账号标成需重新授权，用户白跑一趟重新登录。
+        return credit_parse.error_result(
+            "Token 续期暂未成功（网络或平台异常），稍后自动重试"), False
     raw = client.query_credits_detail()
     if _is_auth_error(raw):
         return credit_parse.error_result("登录已失效，请重新授权", expired=True), True

@@ -695,7 +695,10 @@ def run_token_keepalive() -> tuple[int, int]:
                         heal = expired
                     else:
                         try:
-                            ok = client.refresh()
+                            # 必须走带继任者缓存的刷新：上一轮「刷新成功但落库失败」
+                            # 时库里还是被花掉的旧 refreshToken，直接 refresh() 会
+                            # 二次消费 → invalid_grant → 账号被误判失效。
+                            ok = client.refresh_with_cache()
                         except Exception as e:
                             print(f"[keepalive] ⚠ 「{account['name']}」刷新异常: {e}",
                                   flush=True)

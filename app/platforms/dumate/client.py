@@ -188,10 +188,18 @@ class DuMateClient(BaseClient):
         return {"gatewayToken": token, "expiresAt": expires_at}
 
     def refresh(self) -> bool:
-        """换新的 gateway token（Cookie 本身失效时才失败）。"""
+        """换新的 gateway token（Cookie 本身失效时才失败）。
+
+        只有 Cookie 真失效（返回登录页 / 缺关键键 / 明确「重新登录」）才置
+        ``_refresh_rejected``；网络抖动、5xx、非 JSON 脏响应留给下一轮重试——
+        把一次网络失败记成「登录失效」，用户会被迫白重新登录一次。
+        """
         try:
             nxt = self.fetch_gateway_token()
-        except PlatformError:
+        except PlatformError as e:
+            text = str(e)
+            if any(key in text for key in ("登录", "login", "Cookie 缺少")):
+                self.cred["_refresh_rejected"] = True
             return False
         # 只保留 Cookie（下次刷新还要用它）与业务字段，token 相关整体替换
         keep = {k: v for k, v in self.cred.items()
@@ -203,7 +211,11 @@ class DuMateClient(BaseClient):
         return True
 
     def ensure_token(self) -> bool:
-        """确保 gateway token 可用（临期则用 Cookie 换新并落库）。"""
+        """确保 gateway token 可用（临期则用 Cookie 换新并落库）。
+
+        与基类同口径：返回 False 只表示「刷新被拒 + token 已过期」。刷新暂时
+        失败但旧 token 还在有效期内，仍然放行（请求还能用掉最后的窗口）。
+        """
         if self.token and not self.needs_refresh():
             return True
         with refresh_lock(self.account_id or f"client:{id(self)}"):
@@ -211,9 +223,9 @@ class DuMateClient(BaseClient):
             if self.token and not self.needs_refresh():
                 return True
             if self.refresh():
-                self._persist()
+                self._persist_safely()
                 return True
-            return False
+            return not self.token_dead()
 
     def to_cred(self) -> dict:
         """落库形态：Cookie 保留 + gateway token + 到期时间。"""
