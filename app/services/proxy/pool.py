@@ -442,14 +442,14 @@ def _resolve_channel(account: dict, now: float, ignore_cooldown: bool = False,
 def _at_concurrency_limit(account: dict, channel: str) -> bool:
     """账号在该通道上的在途请求数是否已达生效上限（须持锁；0 = 不限）。
 
-    上限 = spec 声明值，被忙码收窄（``_narrow_limit_locked``）下调后取小者。
+    上限 = 生效值（账号级配置优先，否则插件 spec 声明），被忙码收窄
+    （``_narrow_limit_locked``）下调后取小者。
     判据与冷却消除的「有账号可用」口径同构：额度确凿为 0 的账号**不计入**
     满载集合（它们卡在额度冷却里，不是被并发占住，等等也不会腾出槽位）。
     """
-    platform = account.get("platform") or ""
     now = time.time()
     limit = _narrow_limit_locked(account["id"], channel,
-                                 _limit_of(platform), now)
+                                 _limit_of_account(account), now)
     if limit <= 0:
         return False
     if _quota_exhausted(account, channel):
@@ -473,18 +473,18 @@ def _account_ready_locked(account: dict, now: float) -> bool:
 
     这里只做只读判断，不使用 ``_entry`` 懒建状态：平台可用性检查会在每个
     聚合请求和管理页加载时调用，不能为了探测把“从未使用”写成一条状态记录。
-    并发维度与 ``pick`` 主链路同口径：满载（``max_concurrency`` 声明上限）
-    的通道不算「可被选中」——聚合路由据此把整平台满载的成员让给其它平台。
+
+    **并发满载不算不可用**：满载只是槽位被其它请求暂时占着，账号本身健康
+    （没冷却没失效没耗尽额度）。聚合路由的平台剔除只看「账号不可用」，
+    满载由 ``platforms_overloaded`` 单独表达（仅影响尝试顺序，不跳过成员）。
     """
     for channel in _channel_prefs(account):
         e = _store(channel).get(account["id"])
         if e is None:
-            if (not _quota_exhausted(account, channel)
-                    and not _at_concurrency_limit(account, channel)):
+            if not _quota_exhausted(account, channel):
                 return True
             continue
-        if (_healthy(e, now) and not _quota_exhausted(account, channel)
-                and not _at_concurrency_limit(account, channel)):
+        if _healthy(e, now) and not _quota_exhausted(account, channel):
             return True
     return False
 
@@ -532,21 +532,10 @@ def _platform_availability_locked(platform: str, accounts: list[dict],
         template = VIRTUAL_ACCOUNTS[platform]
         e = _entries.get(template["id"])
         ready = e is None or _healthy(e, now)
-        reason_full = ""
-        limit = _limit_of(platform)
-        if ready and limit > 0:
-            # 并发上限平台（虚拟账号也是平台级计数）：满载时整平台让位，
-            # 聚合路由把它当成「暂时熔断」跳到其它平台，请求结束自动恢复。
-            ready = _platform_in_use.get(platform, 0) < limit
-            if not ready:
-                reason_full = (f"平台并发已满（{limit} 路），等待其它请求结束"
-                               "或由其它平台承接")
-        reason = ""
-        if not ready:
-            reason = (reason_full
-                      or (FAIL_REASONS.get(e.get("kind") or "")
-                          if e is not None else "")
-                      or "上游通道冷却或不可用")
+        # 并发满载不算不可用（与真实账号同口径）：满载只是暂态，平台仍参与
+        # 聚合路由，由 platforms_overloaded 决定尝试顺序。
+        reason = "" if ready else (
+            FAIL_REASONS.get(e.get("kind") or "") or "上游通道冷却或不可用")
         return {
             "platform": platform,
             "state": PLATFORM_AVAILABLE if ready else PLATFORM_CIRCUIT_OPEN,
@@ -648,17 +637,18 @@ def platform_circuit_reason(user_id: str, platforms) -> str:
 # 平台级并发满载（max_concurrency 声明式上限的平台维度）
 # ---------------------------------------------------------------------------
 def _platform_full_locked(platform: str, accounts: list[dict]) -> bool:
-    """给定参与账号是否全部满载（须持锁；0 = 不限 → False）。
+    """给定参与账号是否全部满载（须持锁；任一账号不限并发 → False）。
 
-    口径与 ``_account_ready_locked`` 的并发维度一致：额度确凿为 0 的账号不计入
-    （它们卡在额度冷却里，等不来空位）；登录失效的账号跳过。无账号平台
-    （虚拟账号）按平台级在途数判定。
+    上限口径与 ``pick`` 一致：账号级配置优先（``_limit_of_account``），否则
+    spec 声明；额度确凿为 0 的账号不计入（它们卡在额度冷却里，等不来空位）；
+    登录失效的账号跳过。无账号平台（虚拟账号）按平台级在途数判定。
     """
-    if _limit_of(platform) <= 0:
-        return False
     if platform in VIRTUAL_ACCOUNTS:
-        return _platform_in_use.get(platform, 0) >= _limit_of(platform)
+        limit = _limit_of(platform)
+        return limit > 0 and _platform_in_use.get(platform, 0) >= limit
+    now = time.time()
     saw = False
+    checked = False
     for a in accounts:
         if a["platform"] != platform or not a["enabled"] \
                 or not a.get("proxy_enabled", 1):
@@ -670,10 +660,13 @@ def _platform_full_locked(platform: str, accounts: list[dict]) -> bool:
             if _quota_exhausted(a, channel):
                 continue        # 额度耗尽账号等不来空位，不计入
             limit = _narrow_limit_locked(a["id"], channel,
-                                         _limit_of(platform), time.time())
+                                         _limit_of_account(a), now)
+            if limit <= 0:
+                return False    # 该账号显式不限并发 → 平台不可能“全满载”
+            checked = True
             if _in_use.get((a["id"], channel), 0) < limit:
                 return False    # 有空位：未满载
-    return saw
+    return saw and checked
 
 
 def platforms_overloaded(platforms, user_id: str = "") -> set[str]:
@@ -755,9 +748,10 @@ def _virtual_pick(platform: str, user_id: str, exclude: set,
                   ignore_cooldown: bool) -> dict | None:
     """无账号平台的「选号」：返回虚拟账号模板（冷却态仍生效）。
 
-    ``max_concurrency`` 平台（zcode=3）按平台级在途数判满载：满载返回 None，
-    聚合路由据此把该平台让给其它平台（真实请求口径）；拉清单（ignore_cooldown）
-    不限并发。
+    并发满载**不返回 None**（与真实账号同口径）：满载只是暂态，返回 None 会把
+    平台判成不可用、让聚合路由的最后一个成员根本试不到。满载时带
+    ``_overloaded`` 标注，请求照常发出，上游真拒绝就按忙码正常记冷却/收窄。
+    拉清单（``ignore_cooldown``）不看冷却/并发。
     """
     tmpl = VIRTUAL_ACCOUNTS[platform]
     if tmpl["id"] in exclude:
@@ -771,12 +765,13 @@ def _virtual_pick(platform: str, user_id: str, exclude: set,
         elif not _healthy(e, now):
             return None
         limit = _limit_of(platform)
-        if (not ignore_cooldown and limit > 0
-                and _platform_in_use.get(platform, 0) >= limit):
-            return None
+        overloaded = (not ignore_cooldown and limit > 0
+                      and _platform_in_use.get(platform, 0) >= limit)
         e["last_used"] = now
     acc = dict(tmpl)
     acc["user_id"] = user_id
+    if overloaded:
+        acc["_overloaded"] = True
     return acc
 
 
@@ -885,7 +880,7 @@ def pick(platform: str, session_key: str = "", user_id: str = "",
                 # 普通请求：有通用积分的账号优先走 solo，work 仅作兜底
                 bonus = 30.0 if a["_channel"] == CH_SOLO else 0.0
             limit = _narrow_limit_locked(a["id"], a["_channel"],
-                                         _limit_of(platform), now)
+                                         _limit_of_account(a), now)
             headroom = max(0, limit
                            - _in_use.get((a["id"], a["_channel"]), 0)) \
                 if limit > 0 else 1
@@ -976,8 +971,69 @@ def _limit_of(platform: str) -> int:
 
 
 def max_concurrency_of(platform: str) -> int:
-    """公开版：平台单账号并发上限（前端展示/外部模块用；0 = 不限）。"""
+    """公开版：平台单账号并发上限（插件声明的默认值；0 = 不限）。
+
+    账号实际生效值见 ``account_concurrency_of(aid)``：账号级配置优先。
+    """
     return _limit_of(platform)
+
+
+def _limit_of_account(account: dict) -> int:
+    """该账号生效的单通道并发上限：账号级配置优先，否则用平台插件声明。
+
+    ``accounts.max_concurrency``：NULL / 字段缺失 = 跟随插件
+    （``spec.max_concurrency``，0 = 不限）；0 = 该账号显式不限；>0 = 硬上限。
+    """
+    value = account.get("max_concurrency")
+    if value is None:
+        return _limit_of(account.get("platform") or "")
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return _limit_of(account.get("platform") or "")
+
+
+def _limit_of_account_id(aid: str, platform: str = "") -> int:
+    """按账号 id 查生效并发上限（虚拟账号 / 查不到时回落插件默认）。"""
+    try:
+        row = db.get_account_by_id(aid)
+    except Exception:
+        row = None
+    if row is not None:
+        return _limit_of_account(row)
+    return _limit_of(platform)
+
+
+def account_concurrency_of(aid: str, platform: str = "") -> int:
+    """公开版：按账号 id 查实际生效的单通道并发上限（0 = 不限）。"""
+    return _limit_of_account_id(aid, platform)
+
+
+def max_concurrency_of_account(account: dict) -> int:
+    """公开版：账号 dict（含 ``max_concurrency`` 列）的实际生效并发上限。"""
+    return _limit_of_account(account)
+
+
+# 账号级并发上限的合法范围（前端输入与接口共用；0 = 不限）
+MAX_ACCOUNT_CONCURRENCY = 64
+
+
+def parse_account_concurrency(raw) -> int | None:
+    """解析账号级并发配置：None/空串 = 跟随插件默认，0 = 不限，1..MAX = 硬上限。
+
+    非法输入抛 ``ValueError``（文案给前端/接口直接用）。
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool) or isinstance(raw, float) and not raw.is_integer():
+        raise ValueError("并发上限必须是整数（留空 = 跟随平台默认，0 = 不限）")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("并发上限必须是整数（留空 = 跟随平台默认，0 = 不限）") from None
+    if value < 0 or value > MAX_ACCOUNT_CONCURRENCY:
+        raise ValueError(f"并发上限需在 0..{MAX_ACCOUNT_CONCURRENCY} 之间")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -1018,7 +1074,7 @@ def note_busy_narrow(aid: str, channel: str, platform: str) -> bool:
     既有收窄则按当下在途继续下调，并顺延 NARROW_FOR。返回是否确实收窄
     （供调用方记日志）。平台无并发上限时不做任何事。
     """
-    static_limit = _limit_of(platform)
+    static_limit = _limit_of_account_id(aid, platform)
     if static_limit <= 0:
         return False
     now = time.time()
@@ -1994,7 +2050,7 @@ def status(user_id: str) -> list[dict]:
             "enabled": bool(a["enabled"]),
             **st,
             "remaining": _remaining(a),
-            # 并发槽位展示：limit 为 spec 声明上限（0=不限），in_use 为全局在途
-            "max_concurrency": _limit_of(a.get("platform") or ""),
+            # 并发槽位展示：limit 为账号生效上限（账号级配置 > 插件默认，0=不限）
+            "max_concurrency": _limit_of_account(a),
         })
     return out

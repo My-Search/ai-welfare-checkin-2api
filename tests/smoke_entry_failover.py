@@ -231,26 +231,38 @@ async def main():
     check([c["platform"] for c in calls] == ["workbuddy", "trae"],
           f"风控：继续尝试其它平台成员（实际 {[c['platform'] for c in calls]}）")
 
-    # ---- 5b. 风控不放大到同平台：同平台第二成员被跳过，整单仍报风控 ----
+    # ---- 5b. 风控只冷却该账号：同平台其它可用账号照常继续 ----
     thaw(uid)
+    wb2 = db.create_account(uid, "workbuddy", "workbuddy-2", "2",
+                            {"accessToken": "t"}, None)
     eid_same = db.create_entry_model(uid, "agg-same", routing_mode="ordered")
     db.add_entry_member(eid_same, uid, "workbuddy", "glm-a")
-    db.add_entry_member(eid_same, uid, "workbuddy", "glm-b")
     routing.invalidate(uid)
-    install(non_stream=[
-        {"ok": False, "kind": pool.ERR_RESTRICTED, "error": "unusual activity",
-         "status": 403, "attempts": 1},
-        None,  # 同平台第二成员应被门禁跳过，不会用到
-    ])
+
+    restricted_ids: set[str] = set()
+
+    async def restricted_then_ok(platform, account, body, stream,
+                                 model_meta=None, user_id=""):
+        calls.append({"platform": platform, "model": body.get("model")})
+        if not restricted_ids:
+            restricted_ids.add(account["id"])
+            # 对齐真实 _run_once：风控只冷却这一个账号，平台其它账号不受影响
+            pool.note_error(account["id"], pool.ERR_RESTRICTED,
+                            channel=pool.CH_SOLO, platform=platform,
+                            user_id=user_id)
+            return {"ok": False, "kind": pool.ERR_RESTRICTED,
+                    "error": "unusual activity", "status": 403, "attempts": 1}
+        return {"ok": True, "result": {"usage": {"completion_tokens": 3}},
+                "ttfb_ms": 5.0}
+
+    service._run_once = restricted_then_ok
     calls.clear()
-    try:
-        await call(model="agg-same")
-        check(False, "风控同平台：应抛 ProxyError")
-    except service.ProxyError as e:
-        check(e.status == 429 and e.code == "account_restricted",
-              f"风控同平台：无其它平台时整单仍报风控 429（实际 {e.status} {e.code}）")
-    check([c["platform"] for c in calls] == ["workbuddy"],
-          f"风控同平台：第二个同平台成员被跳过（实际 {[c['platform'] for c in calls]}）")
+    out = await call(model="agg-same")
+    check(out.get("result") is not None,
+          "风控只冷却该账号：同平台其它账号接手成功")
+    check(len(calls) == 2 and all(c["platform"] == "workbuddy" for c in calls),
+          f"风控不放大到平台：同平台第二个账号被尝试（实际 {[c['platform'] for c in calls]}）")
+    db.delete_account(wb2, uid)  # 后续用例回到「单账号平台」，避免多号放大尝试次数
 
     # ---- 6. 全部成员失败：客户端收到错误事件 + [DONE]，不断流 ----
     thaw(uid)
@@ -298,9 +310,9 @@ async def main():
     check(states == ["failed", "circuit_open", "ok"],
           f"熔断翻转：flow 槽位标注 failed/circuit_open/ok（实际 {states}）")
 
-    # ---- 8. 无总尝试预算：两个 6 账号成员全败后，仍继续到后面可用成员 ----
+    # ---- 8. 无账号尝试上限：单成员试完该平台全部可用账号，仍继续后面成员 ----
     thaw(uid)
-    for i in range(2, 9):  # workbuddy-2..8：单成员能吃满 MAX_ATTEMPTS=6 次
+    for i in range(2, 9):  # workbuddy-1..8：8 个账号，旧上限 6 会漏试后两个
         db.create_account(uid, "workbuddy", f"workbuddy-{i}", "1",
                           {"accessToken": "t"}, None)
     eid4 = db.create_entry_model(uid, "agg4", routing_mode="ordered")
@@ -313,6 +325,10 @@ async def main():
                               model_meta=None, user_id=""):
         calls.append({"platform": platform, "model": body.get("model")})
         if platform == "workbuddy":
+            # 对齐真实 _run_once：额度不足让该账号进冷却，下一次选号自然换号
+            pool.note_error(account["id"], pool.ERR_PLAN_LIMIT,
+                            channel=pool.CH_SOLO, platform=platform,
+                            user_id=user_id)
             return {"ok": False, "kind": pool.ERR_PLAN_LIMIT,
                     "error": "额度不足", "status": 429}
         return {"ok": True, "result": {"usage": {"completion_tokens": 3}},
@@ -322,9 +338,10 @@ async def main():
     calls.clear()
     out = await call(model="agg4")
     check(out.get("result") is not None,
-          "无预算上限：前两个成员全败后仍继续第三个成员（旧预算 12 会中断）")
-    check(len(calls) == 13,
-          f"无预算上限：6+6+1 次真实尝试（实际 {len(calls)}）")
+          "无账号上限：第一个成员全败后仍继续后面的成员")
+    check([c["platform"] for c in calls] == ["workbuddy"] * 8 + ["trae"],
+          f"无账号上限：8 个账号全试 + 第二成员无号可试 + trae 成功"
+          f"（实际 {[c['platform'] for c in calls]}）")
 
     # ---- 9. _run_once 真实路径：零 chunk 流映射为失败（空响应契约）----
     # （原用例打补丁的 service.MODULES 已被插件化迁移移除：改为安装 zen 平台，

@@ -76,6 +76,11 @@ def _account_view(a: dict) -> dict:
         # 账号级「优先使用该账号」：该平台有勾选账号时，反代只在勾选账号里挑，
         # 全不可用才回落（见 proxy_pool._prefer_first）。0/1 转真布尔给前端。
         "use_first": bool(a.get("use_first")),
+        # 账号级并发上限：NULL=跟随平台插件默认，0=不限，>0=硬上限。
+        # effective 为调度实际采用值，default 是插件声明的默认值（前端做占位提示）。
+        "max_concurrency": a.get("max_concurrency"),
+        "max_concurrency_effective": proxy_pool.max_concurrency_of_account(a),
+        "max_concurrency_default": proxy_pool.max_concurrency_of(a["platform"]),
         "created_at": a["created_at"],
         "last_checkin_at": a["last_checkin_at"],
         "last_status": a["last_status"],
@@ -96,9 +101,11 @@ def _account_view(a: dict) -> dict:
         view["token_masked"] = mask_secret(_cred_of(a).get("apiKey") or "")
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
     # 带 platform：Trae 有 solo + work 两池，状态展示需按双通道判定「部分冷却」；
-    # 并发上限取自平台 spec（max_concurrency>0 时前端显示「并发满」徽章）
+    # 并发上限取账号级配置优先、插件默认兜底（>0 时前端显示「并发满」徽章）
     view["proxy"] = proxy_pool.account_state(a["id"], platform=a["platform"])
-    view["proxy"]["max_concurrency"] = proxy_pool.max_concurrency_of(a["platform"])
+    view["proxy"]["max_concurrency"] = proxy_pool.max_concurrency_of_account(a)
+    view["proxy"]["max_concurrency_default"] = proxy_pool.max_concurrency_of(
+        a["platform"])
     view.update(quota_service.account_quota_view(a))
     return view
 
@@ -249,6 +256,12 @@ async def update_account(aid: str, body: dict, user=Depends(require_user)):
         fields["proxy_enabled"] = 1 if body["proxy_enabled"] else 0
     if "use_first" in body:
         fields["use_first"] = 1 if body["use_first"] else 0
+    if "max_concurrency" in body:
+        try:
+            fields["max_concurrency"] = proxy_pool.parse_account_concurrency(
+                body["max_concurrency"])
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
     if "group_id" in body:
         gid = body["group_id"]
         if gid in (None, "") or str(gid).startswith("root:"):

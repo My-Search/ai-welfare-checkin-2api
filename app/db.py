@@ -535,16 +535,19 @@ def create_account(user_id: str, platform: str, name: str, uid: str,
                    credentials: dict, group_id: str | None,
                    aid: str | None = None,
                    created_at: float | None = None,
-                   enabled: int = 1) -> str:
+                   enabled: int = 1,
+                   max_concurrency: int | None = None) -> str:
+    """新增账号。``max_concurrency``：None=跟随平台插件默认，0=不限，>0=硬上限。"""
     aid = aid or new_id()
     with db() as conn:
         conn.execute(
             "INSERT INTO accounts(id, user_id, platform, group_id, name, uid, "
-            "credentials, created_at, enabled) VALUES(?,?,?,?,?,?,?,?,?)",
+            "credentials, created_at, enabled, max_concurrency) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (aid, user_id, platform, group_id, name, uid,
              json.dumps(credentials, ensure_ascii=False),
              created_at if created_at is not None else now_ts(),
-             enabled),
+             enabled, max_concurrency),
         )
     return aid
 

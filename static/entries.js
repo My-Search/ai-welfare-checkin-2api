@@ -222,7 +222,8 @@ const Entries = {
         if (m.state === "running") rec.running += 1;
         else if (m.state === "ok") rec.ok += 1;
         else if (m.state === "failed") rec.failed += 1;
-        // 并发满载让位（后端 overloaded 状态）：不是失败，是「暂给别人，等空位」
+        // 并发满载（后端 overloaded 状态）：不是失败，是「暂让别人先走，
+        // 轮到自己时仍会硬尝试」（顺序模式排到队尾，粘性模式保持会话顺序）
         else if (m.state === "overloaded") rec.overloaded += 1;
         // 只有「此刻正在被这条请求使用」的成员才带首选/回退标注：
         // 后端给整条成员队列都预置了 source，直接用会把还没轮到的成员

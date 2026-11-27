@@ -908,6 +908,13 @@ const Tree = {
     if (a.use_first) {
       metaRows.push(`<div class="account-meta-row" title="账号级「优先使用该账号」"><span class="account-meta-label">调度优先级</span><span class="account-meta-value">优先使用该账号（${a.proxy_enabled === false ? "但未参与反代，暂不生效" : "本平台优先用它，不可用时才轮到其它账号"}）</span></div>`);
     }
+    if (a.max_concurrency !== null && a.max_concurrency !== undefined) {
+      const eff = a.max_concurrency_effective;
+      const text = a.max_concurrency === 0
+        ? "不限并发（账号级配置）"
+        : `${a.max_concurrency} 路（账号级配置${eff !== a.max_concurrency ? `，忙码收窄中现为 ${eff || "不限"}` : ""}）`;
+      metaRows.push(`<div class="account-meta-row" title="账号级并发上限：优先于平台插件默认值"><span class="account-meta-label">并发上限</span><span class="account-meta-value">${text}</span></div>`);
+    }
     if (a.uid) {
       metaRows.push(`<div class="account-meta-row account-meta-uid" title="账号 UID"><span class="account-meta-label">UID</span><code>${esc(a.uid)}</code></div>`);
     }
@@ -2799,6 +2806,7 @@ const RenameModal = {
     document.getElementById("rename-title").textContent = isAccount ? "账号设置" : "分组设置";
     document.getElementById("rename-proxy-label").hidden = !isAccount;
     document.getElementById("rename-usefirst-label").hidden = !isAccount;
+    document.getElementById("rename-concurrency-label").hidden = !isAccount;
     // 取当前值
     let currentName = "";
     try {
@@ -2820,6 +2828,18 @@ const RenameModal = {
         !!(this.account && this.account.use_first);
       // 该开关不能脱离反代：不参与反代的账号不能勾（避免「勾了却没效果」的困惑）
       document.getElementById("rename-usefirst").disabled = !this.proxyEnabled;
+      // 账号级并发上限：留空 = 跟随平台插件默认；0 = 不限
+      const mc = document.getElementById("rename-concurrency");
+      const rawMc = this.account?.max_concurrency;
+      mc.value = (rawMc === null || rawMc === undefined) ? "" : String(rawMc);
+      const def = this.account?.max_concurrency_default;
+      mc.placeholder = def > 0 ? `留空 = 跟随平台默认（${def}）` : "留空 = 跟随平台默认（不限）";
+      const hint = document.getElementById("rename-concurrency-hint");
+      if (hint) {
+        hint.textContent = def > 0
+          ? `平台插件默认 ${def} 路；填 0 表示该账号不限并发。`
+          : "该平台插件未声明默认上限（默认不限）；填 0 或不填都表示不限。";
+      }
     }
 
     // 登录失效提示 + 重新授权入口（仅账号，且额度快照标记为失效时展示）
@@ -2895,9 +2915,20 @@ const RenameModal = {
     if (!name) { toast("名称不能为空", "err"); return; }
     try {
       if (this.type === "account") {
+        const rawMc = document.getElementById("rename-concurrency").value.trim();
+        let maxConcurrency = null;
+        if (rawMc !== "") {
+          const n = Number(rawMc);
+          if (!Number.isInteger(n) || n < 0 || n > 64) {
+            toast("并发上限需为 0..64 的整数（留空 = 跟随平台默认）", "err");
+            return;
+          }
+          maxConcurrency = n;
+        }
         await api(`/api/tree/account/${this.id}`, { method: "PATCH", body: {
           name, group_id: target,
           proxy_enabled: document.getElementById("rename-proxy").checked,
+          max_concurrency: maxConcurrency,
           // 不参与反代时标记无意义，一并关掉，避免「勾着但没效果」的状态残留
           use_first: document.getElementById("rename-proxy").checked
             && document.getElementById("rename-usefirst").checked } });

@@ -68,6 +68,14 @@ def _conflict_with_other_account(platform: str, uid: str, self_id: str,
     return None
 
 
+def _concurrency_value(raw):
+    """账号级并发上限入参校验：None/空=跟随平台默认，0=不限，1..64=硬上限。"""
+    try:
+        return pool.parse_account_concurrency(raw)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+
+
 @router.post("/accounts")
 async def create_account(body: dict, user=Depends(require_user)):
     uid = user["id"]
@@ -113,7 +121,9 @@ async def create_account(body: dict, user=Depends(require_user)):
         if g["platform"] != platform:
             raise HTTPException(400, "账号不能跨平台存放")
 
-    aid = db.create_account(uid, platform, name, acc_uid, credentials, group_id)
+    aid = db.create_account(
+        uid, platform, name, acc_uid, credentials, group_id,
+        max_concurrency=_concurrency_value(body.get("max_concurrency")))
 
     # 添加成功后立即触发一次首次签到（后台执行，失败不影响账号保存）；
     # 自定义提供商无签到概念：改为后台刷新一次额度（尝试 one-api 余额接口）。

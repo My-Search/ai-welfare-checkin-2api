@@ -6,11 +6,15 @@
   客户端填 ``平台/模型`` 时仍是**直连**，不经过入口模型。
 - **路由方式（routing_mode）**：
   - ``ordered``（顺序，默认）：严格按成员 ``sort_order`` 从上到下尝试，某个成员
-    失败才换下一个（纯故障转移，权重不影响顺序）；
-  - ``sticky``（粘性）：同一会话优先固定命中同一个成员（加权一致性哈希），
-    命中成员失败时**回退到其余成员**（日志标注 ``sticky_fallback``）。
+    失败才换下一个（纯故障转移，权重不影响顺序）；只把「并发满载」（健康但
+    暂时没槽位）的成员挪到队尾，轮到它们时照常尝试；
+  - ``sticky``（粘性）：整条尝试顺序都由会话上下文哈希算出（加权 HRW 全成员
+    降序），会话固定先命中同一个成员，回退链也随会话分散（日志标注
+    ``sticky / sticky_fallback``）；满载不重排。
   两种方式都保留「失败继续试下一个成员」的语义，只改变**先试谁**。
-- **回退（failover）**：某个成员的所有账号都失败才换下一个成员。
+- **回退（failover）**：某个成员的所有**当前可用**账号都失败才换下一个成员；
+  平台下所有账号都不可用（冷却 / 失效 / 风控 / 额度耗尽 / 全部停用）时，
+  该平台的成员在排序前整体跳过。
 - **统计**：仍会记录成员级成败 / 首字节 / 输出速度，仅供管理页展示；
   路由决策不再读取这些指标（性能类路由方式已下线）。
 
@@ -148,19 +152,28 @@ def _member_key(member: dict) -> str:
     return f"{member.get('platform')}/{member.get('model')}"
 
 
+def _sticky_score(member: dict, key: str) -> float:
+    """成员在粘性哈希里的得分：``-w / ln(u)``（u 为 key+成员 映射到 (0,1)）。"""
+    u = (_u64(f"{key}\x00{_member_key(member)}") + 1) / float(1 << 64)
+    return -_weight(member) / math.log(u)
+
+
 def sticky_pick(members: list[dict], key: str) -> dict:
     """加权一致性哈希（rendezvous / HRW）：成员增删只影响少量会话。
 
-    每个成员的得分 ``-w / ln(u)``（u 为 key+成员 的哈希映射到 (0,1)），取最大者。
-    成员权重越大越容易命中；权重相同即退化为普通 HRW。
+    每个成员的得分 ``-w / ln(u)``，取最大者。权重越大越容易命中；权重相同
+    即退化为普通 HRW。
     """
-    best, best_score = members[0], -math.inf
-    for m in members:
-        u = (_u64(f"{key}\x00{_member_key(m)}") + 1) / float(1 << 64)
-        score = -_weight(m) / math.log(u)
-        if score > best_score:
-            best, best_score = m, score
-    return best
+    return max(members, key=lambda m: _sticky_score(m, key))
+
+
+def sticky_order(members: list[dict], key: str) -> list[dict]:
+    """按粘性得分降序给出**完整**成员顺序（队头即 ``sticky_pick`` 的命中者）。
+
+    同一会话顺序稳定、不同会话互相区分；回退时不会让所有会话都砸向同一个
+    次选成员（只有队头固定、其余也随会话变化）。
+    """
+    return sorted(members, key=lambda m: _sticky_score(m, key), reverse=True)
 
 
 def order_members(entry: dict, sticky_key: str = "",
@@ -170,19 +183,23 @@ def order_members(entry: dict, sticky_key: str = "",
                   overloaded: set[str] | None = None) -> list[tuple[dict, str]]:
     """返回成员的尝试顺序 ``[(member, route_source)]``。
 
-    - ``ordered``：严格按 ``sort_order`` 从上到下（纯故障转移；权重不影响顺序）；
-    - ``sticky``：加权一致性哈希命中者排第一（route_source=sticky），其余成员
-      按 sort_order 跟随（标 sticky_fallback）。
+    - ``ordered``：严格按 ``sort_order`` 从上到下（纯故障转移；权重不影响顺序），
+      仅把「并发满载」的成员整体挪到队尾（健康但暂时没槽位，让有空位的先走）；
+    - ``sticky``：整条顺序都由会话哈希算出（加权 HRW 全成员降序），队头标
+      ``sticky``，其后标 ``sticky_fallback``。会话固定命中同一个队头，回退链
+      也随会话分散；满载不做让位（严格按算出的顺序走）。
 
     ``availability`` 为平台可用性快照（``pool.platform_availability_map``）。
-    平台熔断的成员在排序前整体剔除，避免同一平台的多个模型逐个空跑。未传时
-    根据 ``user_id`` 读取一次；``user_id`` 也为空则不做平台过滤（纯排序）。
+    **平台下所有账号都不可用**（冷却 / 登录失效 / 风控 / 额度确凿耗尽 / 全部
+    停用）的成员在排序前整体剔除，避免同一平台的多个模型逐个空跑；有任一个
+    可用账号的平台保留（``pick`` 只会在可用账号里轮转）。未传时根据
+    ``user_id`` 读取一次；``user_id`` 也为空则不做平台过滤（纯排序）。
     ``stats`` 仅为兼容旧调用保留（路由决策不再读取成员统计）。
 
     ``overloaded`` 为并发满载平台集合（``pool.platforms_overloaded``）：
-    满载成员**不剔除**但整体排到队尾（保持组内相对顺序）——账号槽位是暂态
-    资源，本请求在前面空跑一遍的机会成本只是几百毫秒，而把空载成员放后面
-    能让前面的成员先消耗额度；若全部成员都满载则保持原顺序（必须有人接）。
+    **满载不是不可用**，账号本身健康，只是槽位被其它请求占着。顺序模式下把
+    满载成员整体排到队尾（保持组内相对顺序），轮到它们时照常硬尝试；若全部
+    成员都满载则保持原顺序。粘性模式不重排——会话顺序优先。
     """
     members = enabled_members(entry)
     if not members:
@@ -198,18 +215,17 @@ def order_members(entry: dict, sticky_key: str = "",
         ]
         if not members:
             return []
+    mode = routing_mode_of(entry)
+    if mode == ROUTING_STICKY and sticky_key:
+        ranked = sticky_order(members, sticky_key)
+        return ([(ranked[0], ROUTE_STICKY)]
+                + [(m, ROUTE_STICKY_FALLBACK) for m in ranked[1:]])
     if overloaded:
         busy = [m for m in members if m["platform"] in overloaded]
         free = [m for m in members if m["platform"] not in overloaded]
-        # 只有存在空载成员时才重排：全员满载保持原顺序（硬尝试，等空位）
+        # 只有存在空载成员时才重排：全员满载保持原顺序（硬尝试）
         if free:
             members = free + busy
-    mode = routing_mode_of(entry)
-    if mode == ROUTING_STICKY and sticky_key:
-        hit = sticky_pick(members, sticky_key)
-        out = [(hit, ROUTE_STICKY)]
-        out += [(m, ROUTE_STICKY_FALLBACK) for m in members if m is not hit]
-        return out
     return [(m, "") for m in members]
 
 

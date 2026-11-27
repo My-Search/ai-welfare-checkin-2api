@@ -191,6 +191,12 @@
         <span class="checkbox-inline"><input type="checkbox" id="rename-usefirst"> 优先使用该账号</span>
         <span class="field-hint-inline">勾选后本平台优先只用该账号；它不可用（冷却 / 停用 / 额度用尽）时才轮到其它账号。多个账号勾选时按额度与闲置时间轮转。</span>
       </label>
+      <label class="field-label" id="rename-concurrency-label" hidden>
+        单账号并发上限
+        <input id="rename-concurrency" class="input" type="number" min="0" max="64" step="1"
+          placeholder="留空 = 跟随平台默认">
+        <span class="field-hint-inline" id="rename-concurrency-hint">限该账号同时在途的反代请求数（按通道分别计数）。0 = 不限；留空跟随平台插件默认。</span>
+      </label>
       <button class="btn btn-primary" style="margin-top:14px;width:100%" onclick="RenameModal.save()">保存</button>
     </div>
   </div>

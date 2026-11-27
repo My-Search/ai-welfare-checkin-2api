@@ -1,14 +1,17 @@
-"""平台账号并发限制（spec.max_concurrency）的调度回归。
+"""账号并发限制（插件 spec 默认 + 账号级覆盖）的调度回归。
 
 不联网：只用内存状态机 + 落库的账号/额度快照。
 
 覆盖：
 - spec 契约：PlatformSpec.max_concurrency 缺省 0（不限）、codearts/zcode 声明 3；
+- 账号级覆盖：accounts.max_concurrency 为空=跟随插件默认，0=不限，>0=硬上限；
 - pick 主链路：满载账号被跳过（溢到其它账号）、全部满载时回落选一个
   满载账号（软上限，带 _overloaded 标注）、额度耗尽账号不参与回落；
 - acquire/release 成对的全局计数（含虚拟账号的平台级计数）与异常归零；
-- 平台可用性快照：全满 → circuit_open（聚合路由让位其它平台）；
-- 聚合路由 order_members：满载成员排到队尾（有空位成员时）、全员满载保序；
+- 平台可用性快照：**满载不算不可用**（并发满载仍 available，只是并发满载集合
+  单列）；冷却/失效/额度耗尽才判 circuit_open；
+- 聚合路由 order_members：顺序模式把满载成员排到队尾、全员满载保序；粘性模式
+  不重排（严格按会话算出的顺序）；
 - Trae 双通道计数互不干扰（solo 满 work 仍可选）。
 """
 import json
@@ -150,27 +153,31 @@ def test_normal_pick_has_no_overloaded_flag(uid):
     assert "_overloaded" not in picked
 
 
-def test_availability_circuit_when_all_full(uid):
-    """平台全部满载 → 可用性快照 circuit_open（聚合路由让位其它平台）。"""
+def test_availability_stays_available_when_all_full(uid):
+    """平台全部满载 → 仍 available（满载只是暂态，不是不可用）。
+
+    聚合路由只会把它当作「并发满载」调后顺序，不会跳过成员。
+    """
     a1 = new_account(uid, "a1")
     fill(a1, n=3)
     snap = pool.platform_availability_map(uid, {"codearts"})
-    assert snap["codearts"]["state"] == pool.PLATFORM_CIRCUIT_OPEN
-    assert "并发已满" in (snap["codearts"]["reason"] or "")
-    # 释放一个槽位立即恢复
-    pool.release(a1, pool.CH_SOLO, "codearts")
-    snap = pool.platform_availability_map(uid, {"codearts"})
     assert snap["codearts"]["state"] == pool.PLATFORM_AVAILABLE
+    assert snap["codearts"]["reason"] == ""
+    # 满载另由 platforms_overloaded 表达
+    assert pool.platforms_overloaded({"codearts"}, uid) == {"codearts"}
+    pool.release(a1, pool.CH_SOLO, "codearts")
+    assert pool.platforms_overloaded({"codearts"}, uid) == set()
 
 
 def test_availability_ok_when_partial_full(uid):
-    """部分账号满载 → 平台仍可用（未满的账号能接）。"""
+    """部分账号满载不影响平台可用性（满载账号仍是「可用」账号）。"""
     a1 = new_account(uid, "a1")
     a2 = new_account(uid, "a2")
     fill(a1, n=3)
     snap = pool.platform_availability_map(uid, {"codearts"})
     assert snap["codearts"]["state"] == pool.PLATFORM_AVAILABLE
-    assert snap["codearts"]["ready_accounts"] == 1
+    # 「可用账号」按状态算（冷却/失效/额度耗尽才剔除），满载不算不可用
+    assert snap["codearts"]["ready_accounts"] == 2
 
 
 def test_order_members_moves_overloaded_to_tail(uid):
@@ -231,6 +238,78 @@ def test_status_exposes_max_concurrency(uid):
     rows = {r["id"]: r for r in pool.status(uid)}
     row = next(iter(rows.values()))
     assert row["max_concurrency"] == 3
+
+
+def test_order_members_sticky_ignores_overloaded(uid):
+    """粘性模式不让位：顺序完全由会话哈希决定，满载集合不参与重排。"""
+    eid = db.create_entry_model(uid, "entry-s", routing_mode=routing.ROUTING_STICKY)
+    db.add_entry_member(eid, uid, "codearts", "m1", sort_order=0)
+    db.add_entry_member(eid, uid, "workbuddy", "m2", sort_order=1)
+    entry = db.list_entry_models(uid)[0]
+    entry["members"] = db.list_entry_members(eid, uid)
+    key = routing.session_sticky_key("sid", {})
+    expected = [m["id"] for m in routing.sticky_order(entry["members"], key)]
+    got = [m["id"] for m, _ in routing.order_members(
+        entry, key, overloaded={"codearts"})]
+    assert got == expected
+    assert [s for _, s in routing.order_members(
+        entry, key, overloaded={"codearts"})] == (
+            [routing.ROUTE_STICKY] + [routing.ROUTE_STICKY_FALLBACK]
+            * (len(got) - 1))
+
+
+def test_account_level_override_wins_over_spec(uid):
+    """账号级上限 1 覆盖插件默认 3：一个槽位就满载，自动溢到其它账号。"""
+    a1 = db.create_account(uid, "codearts", "a1", "a1",
+                           {"accessToken": "t"}, None, max_concurrency=1)
+    a2 = new_account(uid, "a2")
+    fill(a1, n=1)
+    assert pool.max_concurrency_of_account(
+        {"platform": "codearts", "max_concurrency": 1}) == 1
+    picked = pool.pick("codearts", user_id=uid)
+    assert picked["id"] == a2
+
+
+def test_account_level_zero_overrides_spec(uid):
+    """账号级 0 = 显式不限：即使插件默认 3，也不判满载。"""
+    a1 = db.create_account(uid, "codearts", "a1", "a1",
+                           {"accessToken": "t"}, None, max_concurrency=0)
+    fill(a1, n=3)
+    assert pool.max_concurrency_of_account(
+        {"platform": "codearts", "max_concurrency": 0}) == 0
+    picked = pool.pick("codearts", user_id=uid)
+    assert picked["id"] == a1 and "_overloaded" not in picked
+    assert pool.platforms_overloaded({"codearts"}, uid) == set()
+
+
+def test_account_level_null_follows_spec_default(uid):
+    """未配置（NULL）跟随插件默认：codearts 仍按 3 路。"""
+    a1 = new_account(uid, "a1")
+    row = db.get_account(a1, uid)
+    assert pool.max_concurrency_of_account(row) == 3
+    fill(a1, n=3)
+    picked = pool.pick("codearts", user_id=uid)
+    assert picked["id"] == a1 and picked.get("_overloaded") is True
+
+
+def test_parse_account_concurrency():
+    assert pool.parse_account_concurrency(None) is None
+    assert pool.parse_account_concurrency("") is None
+    assert pool.parse_account_concurrency("  ") is None
+    assert pool.parse_account_concurrency(0) == 0
+    assert pool.parse_account_concurrency("4") == 4
+    assert pool.parse_account_concurrency(pool.MAX_ACCOUNT_CONCURRENCY) == \
+        pool.MAX_ACCOUNT_CONCURRENCY
+    for bad in ("abc", -1, 1.5, pool.MAX_ACCOUNT_CONCURRENCY + 1):
+        with pytest.raises(ValueError):
+            pool.parse_account_concurrency(bad)
+
+
+def test_status_exposes_effective_max_concurrency(uid):
+    a1 = db.create_account(uid, "codearts", "a1", "a1",
+                           {"accessToken": "t"}, None, max_concurrency=2)
+    rows = {r["id"]: r for r in pool.status(uid)}
+    assert rows[a1]["max_concurrency"] == 2
 
 
 # ── 忙码动态收窄（narrow）──────────────────────────────────────────────────

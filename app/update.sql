@@ -474,3 +474,14 @@ CREATE TABLE IF NOT EXISTS sync_state (
     meta_json  TEXT NOT NULL DEFAULT '{}',
     updated_at REAL NOT NULL DEFAULT 0
 );
+
+-- ========================================
+-- VERSION:v1.3.1
+-- 账号级并发上限：accounts 加 max_concurrency。
+--
+-- NULL / 列为空 = 跟随平台插件声明（PlatformSpec.max_concurrency，0 = 不限）；
+-- 0 = 该账号显式不限并发；>0 = 该账号硬上限。只约束反代的 (账号, 通道) 在途数，
+-- 与额度/冷却状态机无关；忙码动态收窄仍与生效上限取小者（只降不升）。
+-- ========================================
+
+ALTER TABLE accounts ADD COLUMN max_concurrency INTEGER;
