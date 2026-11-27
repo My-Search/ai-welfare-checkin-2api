@@ -745,7 +745,7 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
     if stream:
         return {"stream": _entry_stream(
             user_id, key_id, key_name, requested, entry, body, session_key,
-            ordered, flow_rec)}
+            ordered, flow_rec, overloaded)}
 
     last: dict | None = None
     last_source = ""
@@ -792,7 +792,7 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
 
 
 async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
-                        session_key, ordered, flow_rec):
+                        session_key, ordered, flow_rec, overloaded):
     """聚合路由流式主循环：成员失败（含**流中失败**）不断开客户端。
 
     每个成员先按普通逻辑建立流（账号轮转、首 chunk 预取都在 ``_run_member`` /
