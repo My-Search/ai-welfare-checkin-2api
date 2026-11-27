@@ -707,15 +707,17 @@ def test_growth_input_length_skips_tool_results():
 
 
 def test_codearts_stop_normalization():
-    """0.3.15 normalizeStop：数组取首个非空字符串；无有效值整个不发。"""
+    """0.3.25 normalizeStop：大陆网关**任何非空 stop 都拒收**（字符串也一样），
+    一律整条删掉（plugins#1120，2026-11-25 逐模型实测；旧 0.3.15 的「数组取首个
+    非空串」口径已失效，发出去就是 InferHub.001001005.400）。"""
     from app.platforms.codearts.proxy import prepare_chat_body
     out = prepare_chat_body({"model": "m", "messages": [], "stop": ["a", "b"]})
-    assert out["body"]["stop"] == "a"
+    assert "stop" not in out["body"]
     out2 = prepare_chat_body({"model": "m", "messages": [], "stop": ["", ""]})
     assert "stop" not in out2["body"]
     out3 = prepare_chat_body({"model": "m", "messages": [], "stop": ""})
     assert "stop" not in out3["body"]
     out4 = prepare_chat_body({"model": "m", "messages": [], "stop": "keep"})
-    assert out4["body"]["stop"] == "keep"
+    assert "stop" not in out4["body"]
     out5 = prepare_chat_body({"model": "m", "messages": []})
     assert "stop" not in out5["body"]

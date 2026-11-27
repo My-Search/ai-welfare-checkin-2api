@@ -1,4 +1,4 @@
-"""WebDAV 双向同步回归：三方合并 / 墓碑 / 删除保护 / 端到端加密。
+"""WebDAV 双向同步回归：三方合并 / 墓碑 / 删除意图 / 自愈 / 端到端加密。
 
 覆盖点（对应 ``services/webdav_sync`` 与 ``services/webdav_client``）：
 - 自然键：同平台同 uid 的账号两端 id 不同也能对齐；
@@ -6,7 +6,8 @@
 - 删除传播：一端删 → 墓碑同步到另一端；不会因为对方「还在」而复活；
 - 首次同步不误删：远端文件不存在时绝不删本地任何记录；
 - 凭证冲突：取 expiresAt 更晚的一方（refreshToken 轮换不可逆）；
-- 大量删除保护：超过阈值时抛 SyncDeleteGuard，确认后放行；
+- 删除按意图判定：真删直接传播（无人工确认）、本地清库从远端自愈、
+  远端文件回退把本地推回修复、含删除轮次可一键撤销（restore_snapshot）；
 - 同步文件端到端加密：落盘内容不含账号 uid / token 明文；
 - 传输层：非回环 http 被拒、URL 内嵌账号密码被拒、重定向不跟随。
 
@@ -396,30 +397,188 @@ def test_delete_propagates_between_deployments(tmp_env, fake_dav):
     assert {x["uid"] for x in db.list_accounts(u)} == {"U2"}
 
 
-def test_delete_guard_blocks_mass_deletion(tmp_env, fake_dav):
-    """远端被覆盖成空 records → 待删超阈值 → 中止并要求确认。"""
+def test_intentional_delete_propagates_without_confirm(tmp_env, fake_dav):
+    """用户真删 8 条 → 有删除意图 → 直接传播，不需要人工确认（旧阈值已移除）。"""
     u = _new_user("u")
     _configure(u)
-    for i in range(8):
+    aids = [_add_account(u, "workbuddy", f"U{i}") for i in range(8)]
+    webdav_sync.run_sync(u, manual=True)
+
+    for aid in aids:
+        db.delete_account(aid, u)
+    assert db.get_sync_delete_keys(u)                 # 删除意图已记录
+
+    r = webdav_sync.run_sync(u, manual=True)           # 无 allow_deletes 参数
+    assert r["ok"]
+    assert r["stats"]["deleted_remote"] == 8
+    assert len(db.list_accounts(u)) == 0
+    # 传播完成后删除意图被消费，不会在后续轮次里反复生效
+    assert db.get_sync_delete_keys(u) == set()
+    r2 = webdav_sync.run_sync(u, manual=True)
+    assert r2["stats"]["deleted_remote"] == 0
+
+
+def test_local_wipe_heals_from_remote(tmp_env, fake_dav):
+    """本地库被清空且无删除意图（重装/误删库）→ 从远端拉回，绝不传播清空。"""
+    u = _new_user("u")
+    _configure(u)
+    for i in range(6):
+        _add_account(u, "workbuddy", f"U{i}")
+    r0 = webdav_sync.run_sync(u, manual=True)
+    assert r0["ok"]
+
+    # 绕过 db 删除钩子，模拟「库被整体清空/重装」——没有任何删除意图
+    with db.db() as conn:
+        conn.execute("DELETE FROM accounts WHERE user_id=?", (u,))
+    assert db.list_accounts(u) == []
+
+    r = webdav_sync.run_sync(u, manual=True)
+    assert r["ok"]
+    assert r["stats"]["restored_local"] == 6          # 从远端自愈拉回
+    assert r["stats"]["deleted_remote"] == 0
+    assert len(db.list_accounts(u)) == 6
+
+
+def test_remote_file_regression_heals_remote(tmp_env, fake_dav):
+    """远端文件丢了记录且无墓碑（被回退/覆盖）→ 把本地推回远端修复。"""
+    u = _new_user("u")
+    _configure(u)
+    for i in range(5):
         _add_account(u, "workbuddy", f"U{i}")
     webdav_sync.run_sync(u, manual=True)
 
-    # 模拟远端被清空（保留信封与 user，records 为空）
+    # 模拟远端文件被回退成「只剩一条」的旧版本（无墓碑）
     passphrase = "sync-pass-123"
+    one = {"账号:workbuddy|U0": _acct("U0")}
     envelope = backup_crypto.encrypt_sync_state(
         {"format": "wc-checkin-sync-payload", "version": 1, "user": "u",
-         "records": {}}, passphrase)
+         "records": one}, passphrase)
     fake_dav.content = json.dumps(envelope).encode()
 
-    with pytest.raises(webdav_sync.SyncDeleteGuard) as ei:
-        webdav_sync.run_sync(u, manual=True)
-    assert ei.value.detail["to_delete"] == 8
-    assert len(db.list_accounts(u)) == 8        # 本地没被删
-
-    # 确认后放行
-    r = webdav_sync.run_sync(u, manual=True, allow_deletes=True)
+    r = webdav_sync.run_sync(u, manual=True)
     assert r["ok"]
-    assert len(db.list_accounts(u)) == 0
+    assert r["stats"]["healed_remote"] == 4            # U1..U4 推回远端
+    assert r["stats"]["deleted_local"] == 0
+    assert len(db.list_accounts(u)) == 5               # 本地一条都没丢
+
+    # 远端文件已修复：再同步一轮不再需要自愈
+    r2 = webdav_sync.run_sync(u, manual=True)
+    assert r2["stats"]["healed_remote"] == 0
+
+
+def test_restore_snapshot_undoes_last_delete(tmp_env, fake_dav):
+    """含删除的轮次会留快照；撤销后本地与远端都回到删除前。"""
+    u = _new_user("u")
+    _configure(u)
+    aids = [_add_account(u, "workbuddy", f"U{i}") for i in range(4)]
+    webdav_sync.run_sync(u, manual=True)
+
+    for aid in aids[:3]:
+        db.delete_account(aid, u)
+    r = webdav_sync.run_sync(u, manual=True)
+    assert r["deleted"] == 3
+    assert len(db.list_accounts(u)) == 1
+
+    rs = webdav_sync.restore_snapshot(u)
+    assert rs["ok"]
+    assert len(db.list_accounts(u)) == 4                # 本地恢复
+
+    # 远端也回到删除前：清掉水位当作另一台机器同步，应拿到 4 条
+    db.save_sync_state(u, None, {})
+    r2 = webdav_sync.run_sync(u, manual=True)
+    assert {x["uid"] for x in db.list_accounts(u)} == {f"U{i}" for i in range(4)}
+
+
+def test_restore_snapshot_without_deletes_is_rejected(tmp_env, fake_dav):
+    """没有删除的轮次不留快照 → 撤销给明确提示，不是静默成功。"""
+    u = _new_user("u")
+    _configure(u)
+    _add_account(u, "workbuddy", "U1")
+    webdav_sync.run_sync(u, manual=True)
+    with pytest.raises(webdav_sync.SyncError) as ei:
+        webdav_sync.restore_snapshot(u)
+    assert "快照" in str(ei.value)
+
+
+def test_collected_record_credentials_are_only_credentials(tmp_env, fake_dav):
+    """上传记录里的 credentials 必须只是凭证本体，不能是整条账号行。
+
+    回归：``_cred`` 曾把「账号行」当凭证解析，导致整行被塞进 credentials 列，
+    同步后另一端拿到的账号凭证变成一整行 JSON（登录直接失效）。
+    """
+    u = _new_user("u")
+    _configure(u)
+    _add_account(u, "workbuddy", "U1")
+    local = webdav_sync.collect_local(u)
+    cred = local["账号:workbuddy|U1"]["credentials"]
+    assert set(cred) == {"accessToken", "refreshToken", "expiresAt"}
+    assert "user_id" not in cred and "platform" not in cred
+
+
+def test_apply_snapshot_roundtrip_is_lossless(tmp_env, fake_dav):
+    """快照回滚写回本地后，再收集一次与快照完全一致（digest 级一致）。"""
+    u = _new_user("u")
+    _configure(u)
+    aids = [_add_account(u, "workbuddy", f"U{i}") for i in range(3)]
+    webdav_sync.run_sync(u, manual=True)
+    before = webdav_sync.collect_local(u)
+
+    for aid in aids:
+        db.delete_account(aid, u)
+    webdav_sync.run_sync(u, manual=True)
+    webdav_sync.restore_snapshot(u)
+
+    after = webdav_sync.collect_local(u)
+    assert set(after) == set(before)
+    for key in before:
+        assert webdav_sync._digest(after[key]) == webdav_sync._digest(before[key])
+
+
+def test_old_tombstones_are_not_counted_as_new_deletes(tmp_env, fake_dav):
+    """远端文件里携带的旧墓碑不算「本轮删除」，也不该触发任何拦截。
+
+    回归：旧版把这些旧墓碑一起计入待删条数，于是「很久以前删的 18 条」+
+    「今天真删的 3 条」被报成「本轮将删除 21 条」并卡住同步。
+    """
+    u = _new_user("u")
+    _configure(u)
+    for i in range(4):
+        _add_account(u, "workbuddy", f"U{i}")
+    webdav_sync.run_sync(u, manual=True)
+
+    # 远端文件里带上一条 30 天前的旧墓碑（早就删过，一直随文件保留）
+    meta = db.get_sync_state(u)["meta"]
+    old_ts = 1_700_000_000.0
+    meta["records"]["账号:workbuddy|OLD"] = {
+        "deleted_at": old_ts, "changed_at": old_ts,
+        "platform": "workbuddy", "name": "old"}
+    payload = {"format": "wc-checkin-sync-payload", "version": 1, "user": "u",
+               "records": meta["records"]}
+    fake_dav.content = json.dumps(backup_crypto.encrypt_sync_state(
+        payload, "sync-pass-123")).encode()
+
+    dt = _add_account(u, "workbuddy", "U9")          # 先加一条，再真删一条
+    db.delete_account(db.list_accounts(u)[0]["id"], u)
+    r = webdav_sync.run_sync(u, manual=True)
+    assert r["ok"]
+    assert r["deleted"] == 1                          # 只有今天的 1 条是真删
+    assert r["stats"]["deleted_remote"] == 1
+
+
+def test_snapshot_survives_rounds_without_new_deletes(tmp_env, fake_dav):
+    """有删除的轮次留下快照；之后无删除的轮次不清它（撤销随时可用）。"""
+    u = _new_user("u")
+    _configure(u)
+    for i in range(3):
+        _add_account(u, "workbuddy", f"U{i}")
+    webdav_sync.run_sync(u, manual=True)
+
+    db.delete_account(db.list_accounts(u)[0]["id"], u)
+    webdav_sync.run_sync(u, manual=True)
+    assert db.get_sync_state(u)["meta"]["prev"]["records"]
+
+    webdav_sync.run_sync(u, manual=True)              # 无新删除的一轮
+    assert db.get_sync_state(u)["meta"]["prev"]["records"]
 
 
 def test_sync_file_is_encrypted_at_rest(tmp_env, fake_dav):

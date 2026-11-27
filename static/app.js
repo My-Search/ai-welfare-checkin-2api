@@ -102,6 +102,8 @@ const ICONS = {
   list: '<path d="M8.5 6.5h12M8.5 12h12M8.5 17.5h12"/><circle cx="4.5" cy="6.5" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="17.5" r="1"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   refresh: '<path d="M20 11.5A8 8 0 0 0 6.3 6.3L4.5 8"/><path d="M4.5 4v4h4"/><path d="M4 12.5a8 8 0 0 0 13.7 5.2l1.8-1.7"/><path d="M19.5 20v-4h-4"/>',
+  // 撤销上一轮删除（回溯到快照）：逆时针箭头 + 时钟指针
+  history: '<path d="M4.2 11.5A8 8 0 1 1 6.4 17"/><path d="M4.2 5.5v6h6"/><path d="M12 7.8v4.6l3.4 2"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5.5 14.5c-1.1 0-2-.9-2-2v-7c0-1.1.9-2 2-2h7c1.1 0 2 .9 2 2"/>',
   "chevron-down": '<path d="m6.5 9.5 5.5 5.5 5.5-5.5"/>',
   "check-circle": '<circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.2 2.4 2.4 4.6-4.8"/>',
@@ -4309,6 +4311,9 @@ const WebdavSync = {
   renderStatus(res, extra) {
     const el = document.getElementById("sync-status");
     if (!el) return;
+    // 「撤销上次删除」按钮只在有可回滚快照时出现（含删除的轮次才会存快照）
+    const undo = document.getElementById("sync-undo");
+    if (undo) undo.hidden = !res.has_snapshot;
     const lines = [];
     if (extra) lines.push(extra);
     if (!res.configured) {
@@ -4393,12 +4398,12 @@ const WebdavSync = {
     if (btn) { btn.disabled = false; btn.innerHTML = old; }
   },
 
-  async run(allowDeletes = false) {
+  async run() {
     const btn = document.getElementById("sync-run");
     const old = btn ? btn.innerHTML : "";
     if (btn) { btn.disabled = true; btn.innerHTML = `${svgIcon("refresh")} 同步中…`; }
     try {
-      const res = await api("/api/sync/run", { method: "POST", body: { allow_deletes: allowDeletes } });
+      const res = await api("/api/sync/run", { method: "POST", body: {} });
       const s = res.stats || {};
       const a = res.applied || {};
       const parts = [];
@@ -4407,18 +4412,35 @@ const WebdavSync = {
       if (a.accounts_deleted) parts.push(`删除 ${a.accounts_deleted} 个账号`);
       if (a.groups_created) parts.push(`新增 ${a.groups_created} 个分组`);
       if (a.providers_created) parts.push(`新增 ${a.providers_created} 个提供商`);
+      // 智能同步的自愈动作（误清库拉回 / 远端文件回退修复）
+      if (s.restored_local) parts.push(`从远端恢复 ${s.restored_local} 条`);
+      if (s.healed_remote) parts.push(`修复远端 ${s.healed_remote} 条`);
+      if (s.deleted_remote || s.deleted_local) parts.push(`传播删除 ${res.deleted ?? (s.deleted_remote + s.deleted_local)} 条`);
       const msg = parts.length ? parts.join("，") : "两边数据已一致，无需改动";
       this.renderStatus(this.state || {}, `✓ 同步完成：${msg}（共 ${res.records} 条记录）`);
       toast("同步完成", "ok");
       await this.load();
       if (location.pathname === "/dashboard") Tree.load();
     } catch (e) {
-      // 大量删除保护：409 + 明细 → 弹确认
-      if (/将删除/.test(e.message) && !allowDeletes) {
-        const ok = confirm(e.message + "\n\n确认要删除这些记录吗？此操作不可恢复。");
-        if (ok) { if (btn) { btn.disabled = false; btn.innerHTML = old; } return this.run(true); }
-      }
       this.renderStatus(this.state || {}, "⚠️ " + e.message);
+      toast(e.message, "err");
+    }
+    if (btn) { btn.disabled = false; btn.innerHTML = old; }
+  },
+
+  async restoreSnapshot() {
+    if (!confirm("撤销上一轮含删除的同步？\n\n本地与远端将回滚到删除前的快照，之后新增的内容不受影响。")) return;
+    const btn = document.getElementById("sync-undo");
+    const old = btn ? btn.innerHTML : "";
+    if (btn) { btn.disabled = true; btn.innerHTML = `${svgIcon("refresh")} 撤销中…`; }
+    try {
+      const res = await api("/api/sync/restore-snapshot", { method: "POST", body: { confirm: true } });
+      const n = (res.keys || []).length || (res.applied ? res.applied.accounts_created : 0);
+      toast("已撤销上一轮删除", "ok");
+      this.renderStatus(this.state || {}, `✓ 已回滚到删除前快照（本轮涉及 ${n} 条删除）`);
+      await this.load();
+      if (location.pathname === "/dashboard") Tree.load();
+    } catch (e) {
       toast(e.message, "err");
     }
     if (btn) { btn.disabled = false; btn.innerHTML = old; }

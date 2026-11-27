@@ -27,22 +27,29 @@
   不会因为「B 那边还在」而复活。
 - 只有「base 里存在 + 远端文件存在 + 远端缺这条」才判为远端删除。远端文件
   首次创建（404）时绝不删任何东西——否则两台机器先后首次同步会互相清空。
-- **大量删除保护**：单轮待删记录超过阈值（且绝对数不小）时中止，要求人工
-  在设置页确认。防止「远端文件被别的东西覆盖成空文件」把本机账号全删掉。
+- **删除按意图判定（智能同步）**：本机 UI/导入删除时把自然键记入
+  ``sync_delete_journal``（``db.deletion_origin`` 区分来源）。据此：
+  - 有意图的删除直接传播，**无需人工确认**（旧版「条数阈值 + 设置页确认」
+    已移除——它分不清真删与事故，误清库后点一次确认照样传播）；
+  - 本地整库为空（重装/误清库）且无意图 → 视为事故，从远端拉回自愈；
+  - 远端文件缺记录且**无墓碑**（墓碑本该随文件留存 90 天）→ 视为远端文件
+    被回退/覆盖，把本地记录推回远端修复，绝不删本地数据；
+  - 本地非空且无意图的缺失（升级过渡/罕见损坏）维持删除传播（与旧版一致），
+    但含删除的轮次会先把删除前状态存进 ``sync_state.meta.prev``，可用
+    ``restore_snapshot`` 一键撤销整轮删除。
 
 ## 安全
 
 同步文件用同步口令 → PBKDF2 → AES-256-GCM 加密（``backup_crypto``），
 WebDAV 只见到密文；链路强制 https + 不跟随重定向（见 ``webdav_client``）。
 """
-import hashlib
 import json
 import threading
 import time
 from datetime import datetime
 
 from .. import db
-from ..core import at_rest, backup_crypto
+from ..core import at_rest, backup_crypto, sync_keys
 from ..platforms.base import credential_fingerprint
 from . import providers
 from .webdav_client import WebDAVClient, WebDAVError
@@ -52,15 +59,8 @@ SYNC_VERSION = 1
 # 墓碑保留期（天）：删除标记要留够「另一台机器离线多久回来也不会复活」的窗口。
 # 超过这个时间的墓碑在写远端前剔除，避免同步文件无限增长。若对端离线更久，
 # 它那边仍把记录当活的、本地已无 → 下一轮会重新打墓碑（删除再次传播），
-# 所以剔除是安全的。
+# 所以剔除是安全的。删除意图日志与之同窗清理。
 TOMBSTONE_TTL_DAYS = 90
-
-# 单轮删除保护：待删条数 >= 阈值且占已知记录的比例过高时中止
-DELETE_GUARD_MIN = 5          # 少于这个数不触发保护（小规模删除是正常操作）
-DELETE_GUARD_RATIO = 0.5      # 待删超过已知记录的 50% 视为异常
-
-# 已确认的「允许删除」标记有效期（秒）：用户确认后 10 分钟内放行一次
-DELETE_CONFIRM_TTL = 600
 
 AT_REST_PURPOSE_PASSWORD = "webdav-password"
 AT_REST_PURPOSE_PASSPHRASE = "webdav-passphrase"
@@ -68,14 +68,6 @@ AT_REST_PURPOSE_PASSPHRASE = "webdav-passphrase"
 
 class SyncError(Exception):
     """同步失败（可展示给用户的原因）。"""
-
-
-class SyncDeleteGuard(SyncError):
-    """待删记录过多，需人工确认。附带明细供设置页展示。"""
-
-    def __init__(self, message: str, detail: dict):
-        super().__init__(message)
-        self.detail = detail
 
 
 # ---------------------------------------------------------------------------
@@ -91,52 +83,24 @@ def _iso(ts) -> str | None:
 
 
 def _cred(acct: dict) -> dict:
-    """账号凭证 JSON → dict（坏数据一律当空）。"""
-    raw = acct.get("credentials")
-    if isinstance(raw, dict):
-        return raw
-    try:
-        data = json.loads(raw or "{}")
-    except (TypeError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    """账号行的凭证字段（dict 或 JSON 字符串）→ dict（坏数据一律当空）。"""
+    return sync_keys.credentials_of(acct.get("credentials"))
 
 
 def _account_key(acct: dict) -> str:
-    """账号自然键。
-
-    优先 ``uid``（平台用户标识，两端一致）。没有 uid 的账号（自定义提供商
-    的 API Key 账号）改用**密钥哈希**：这类账号两端各自添加时 id 必然不同，
-    按 id 对齐会得到两条互不相干的记录；按 API Key 对齐才能认出「同一个账号」。
-    """
-    platform = str(acct.get("platform") or "")
-    uid = str(acct.get("uid") or "")
-    if uid:
-        return f"账号:{platform}|{uid}"
-    cred = _cred(acct)
-    secret = str(cred.get("apiKey") or cred.get("access_key_id") or "")
-    if secret:
-        digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()[:16]
-        return f"账号:{platform}|key:{digest}"
-    return f"账号:{platform}|id:{acct.get('id')}"
+    """账号自然键（规则见 ``core/sync_keys``）。"""
+    return sync_keys.account_key(
+        acct.get("platform"), acct.get("uid"), _cred(acct),
+        fallback_id=acct.get("id"))
 
 
 def _group_key(group: dict, groups_by_id: dict) -> str:
     """分组自然键：平台 + 从根到本分组的名称路径。"""
-    path, seen = [], set()
-    cur = group.get("id")
-    while cur and cur in groups_by_id and cur not in seen:
-        seen.add(cur)
-        path.append(str(groups_by_id[cur].get("name") or ""))
-        cur = groups_by_id[cur].get("parent_id")
-        if cur and str(cur).startswith("root:"):
-            break
-    platform = str(group.get("platform") or "group")
-    return f"分组:{platform}|{'/'.join(reversed(path))}"
+    return sync_keys.group_key(group, groups_by_id)
 
 
 def _provider_key(p: dict) -> str:
-    return f"提供商:{p.get('slug') or p.get('id')}"
+    return sync_keys.provider_key(p)
 
 
 def _expires(cred: dict) -> float:
@@ -313,7 +277,8 @@ def _tombstone(record: dict) -> dict:
     return out
 
 
-def merge_states(local: dict, remote: dict, base: dict) -> tuple[dict, dict]:
+def merge_states(local: dict, remote: dict, base: dict, *,
+                 journal: set[str] | None = None) -> tuple[dict, dict]:
     """三方合并，返回 ``(合并结果, 统计)``。
 
     统计口径（``*_local`` = 改动落到本地库；``*_remote`` = 改动推给远端文件）：
@@ -326,11 +291,22 @@ def merge_states(local: dict, remote: dict, base: dict) -> tuple[dict, dict]:
     - 两边都有：一边是墓碑 → 删除胜出时墓碑推给活着的一侧；改过则活记录胜出。
     - 都是活记录 → 三方字段合并（两端不相干的改动都保住）。
 
+    删除的意图判定（``journal`` = 本机删除意图日志的自然键集合；``None`` 表示
+    无意图数据可用的兼容模式，维持旧判定——纯函数调用/旧用例不受影响）：
+
+    - 「本地缺 + 远端活着未改」：键在 journal → 本机删除过，传播墓碑；
+      journal 已知且键不在、且**本地整库为空** → 重装/误清库，从远端拉回
+      自愈（``restored_local``），绝不把清库当成删除传播出去；
+      其余（本地非空、无意图证据）→ 维持删除传播（旧语义，快照兜底）。
+    - 「远端缺 + 本地活着未改」：合法的远端删除一定以墓碑形式留在远端文件里
+      （那走墓碑分支）；这里连 key 都没有 → 远端文件被回退/覆盖，把本地记录
+      推回远端修复（``healed_remote``），绝不删本地数据。
+
     对每条自然键：只本地有 / 只远端有 / 两边都有 / 都没有（剔除）。
     """
     stats = {"added_local": 0, "added_remote": 0, "updated_local": 0,
              "updated_remote": 0, "deleted_local": 0, "deleted_remote": 0,
-             "unchanged": 0}
+             "restored_local": 0, "healed_remote": 0, "unchanged": 0}
     merged: dict[str, dict] = {}
     keys = set(local) | set(remote) | set(base)
     for key in keys:
@@ -344,13 +320,18 @@ def merge_states(local: dict, remote: dict, base: dict) -> tuple[dict, dict]:
             continue
         if l is None:                       # 只有远端有
             if b is not None and not r_del:
-                # base 有、本地没有、远端还活着 → 本地删除过
+                # base 有、本地没有、远端还活着 → 本地删除过（或本地意外丢失）
                 if _digest(r) != _digest(b):
                     merged[key] = r         # 改 vs 删：保留活记录，拉回本地
                     stats["updated_local"] += 1
-                else:
-                    merged[key] = _tombstone(r)
-                    stats["deleted_remote"] += 1
+                    continue
+                if journal is not None and key not in journal and not local:
+                    # 本地整库为空（重装/误清库）且无删除意图 → 从远端自愈拉回
+                    merged[key] = r
+                    stats["restored_local"] += 1
+                    continue
+                merged[key] = _tombstone(r)
+                stats["deleted_remote"] += 1
                 continue
             merged[key] = r
             if not r_del:
@@ -361,9 +342,11 @@ def merge_states(local: dict, remote: dict, base: dict) -> tuple[dict, dict]:
                 if _digest(l) != _digest(b):
                     merged[key] = l         # 改 vs 删：保留活记录，推给远端
                     stats["updated_remote"] += 1
-                else:
-                    merged[key] = _tombstone(l)
-                    stats["deleted_local"] += 1
+                    continue
+                # 远端缺且无墓碑 → 文件回退/被覆盖（合法删除会留墓碑）：
+                # 把本地记录推回远端修复，绝不删本地
+                merged[key] = l
+                stats["healed_remote"] += 1
                 continue
             merged[key] = l
             if not l_del:
@@ -665,12 +648,15 @@ def _passphrase(settings: dict) -> str:
         raise SyncError(f"同步口令无法解密：{e}") from e
 
 
-def run_sync(user_id: str, *, manual: bool = False,
-             allow_deletes: bool = False) -> dict:
+def run_sync(user_id: str, *, manual: bool = False) -> dict:
     """执行一轮双向同步，返回结果摘要（供 API/设置页展示）。
 
-    ``manual=True``（用户点「立即同步」）时：即使未开启自动同步也允许执行一次；
-    ``allow_deletes=True`` 时跳过「大量删除保护」（用户已在确认框里确认）。
+    ``manual=True``（用户点「立即同步」）时：即使未开启自动同步也允许执行一次。
+
+    删除**无需人工确认**（旧版的条数阈值确认已移除）：本机 UI/导入删除已把
+    自然键记入删除意图日志，有意图的删除直接传播；无意图的整库清空从远端
+    自愈拉回；远端文件回退则推回修复。含新删除的轮次会存下删除前状态
+    （``sync_state.meta.prev``），可用 :func:`restore_snapshot` 一键撤销。
     """
     settings = db.get_sync_settings(user_id)
     if not settings:
@@ -683,8 +669,9 @@ def run_sync(user_id: str, *, manual: bool = False,
     passphrase = _passphrase(settings)
     client = _client(settings)
     state = db.get_sync_state(user_id)
-    base = state.get("meta") or {}
-    base_records = base.get("records") if isinstance(base.get("records"), dict) else {}
+    meta = state.get("meta") or {}
+    base_records = meta.get("records") if isinstance(meta.get("records"), dict) else {}
+    journal = db.get_sync_delete_keys(user_id)   # 本机尚未传播的删除意图
 
     remote_body, etag = client.get()
     remote_exists = remote_body is not None
@@ -725,24 +712,28 @@ def run_sync(user_id: str, *, manual: bool = False,
         base_records = {}
         stats = {"added_local": len(local_records), "added_remote": 0,
                  "updated_local": 0, "updated_remote": 0, "deleted_local": 0,
-                 "deleted_remote": 0, "unchanged": 0}
+                 "deleted_remote": 0, "restored_local": 0, "healed_remote": 0,
+                 "unchanged": 0}
     else:
-        merged, stats = merge_states(local_records, remote_records, base_records)
+        merged, stats = merge_states(local_records, remote_records,
+                                     base_records, journal=journal)
 
-    # 大量删除保护：待删 = 合并结果里带墓碑的条数
-    tombstones = [k for k, v in merged.items() if v.get("deleted_at")]
-    if tombstones and not allow_deletes:
-        known = len({k for k in local_records})
-        if len(tombstones) >= DELETE_GUARD_MIN and known and \
-                len(tombstones) / max(1, known) >= DELETE_GUARD_RATIO:
-            raise SyncDeleteGuard(
-                f"本轮将删除 {len(tombstones)} 条记录（本地共 {known} 条），"
-                f"超过安全阈值，已中止。请确认远端文件没有被误覆盖/清空后，"
-                f"在设置页点「确认删除并同步」放行一次",
-                {"to_delete": len(tombstones), "local_total": known,
-                 "keys": tombstones[:50]})
+    # 本轮新判定的删除 = base 里原本活着、合并后成墓碑的记录。
+    # - base 已经是墓碑：几天前就删过，只是随文件保留，不算这一轮删的；
+    # - base 里根本没有：远端首次带来的墓碑（对端删的），本机没有可回滚的
+    #   原始内容，既不算「本地本轮删除」，也不该出现在撤销快照里。
+    # 有新删除的轮次把「删除前的整份状态」存下，供撤销；直到下一轮新删除把它
+    # 覆盖。没有新删除时保留旧快照：用户隔几小时才想起要撤销也还来得及。
+    new_deletes = [k for k, v in merged.items() if v.get("deleted_at")
+                   and base_records.get(k)
+                   and not (base_records.get(k) or {}).get("deleted_at")]
+    keep_prev = meta.get("prev") if isinstance(meta.get("prev"), dict) else None
+    prev_meta = ({"records": dict(base_records), "at": time.time(),
+                  "keys": new_deletes[:50]} if new_deletes else keep_prev)
 
-    applied = apply_to_local(user_id, merged, local_records)
+    # 应用合并结果（sync 来源：期间删除本地行不再记录意图，避免自我放大）
+    with db.deletion_origin("sync"):
+        applied = apply_to_local(user_id, merged, local_records)
 
     # 剔除过老的墓碑：否则同步文件会随删除操作无限增长。剔除是安全的——
     # 对端若离线超过 TTL 且仍持有活记录，下一轮会因「本地无、远端有、base 无」
@@ -767,12 +758,18 @@ def run_sync(user_id: str, *, manual: bool = False,
                 "请稍后重试（下一次同步会重新拉取并合并）") from e
         raise
 
-    # 水位：以「合并结果」为新的 base（下一轮的共同祖先）
-    new_base = {k: v for k, v in merged.items()}
-    db.save_sync_state(user_id, new_etag, {"records": new_base,
-                                          "version": SYNC_VERSION})
+    # 水位：以「合并结果」为新的 base（下一轮的共同祖先），并保留/清除撤销快照
+    new_meta: dict = {"records": {k: v for k, v in merged.items()},
+                      "version": SYNC_VERSION}
+    if prev_meta:
+        new_meta["prev"] = prev_meta
+    db.save_sync_state(user_id, new_etag, new_meta)
     now = time.time()
     db.save_sync_settings(user_id, last_run_at=now, last_ok_at=now, last_error="")
+
+    # 删除意图已随墓碑传播（并已并入 base）→ 清日志；超期意图顺手清理
+    db.clear_sync_deletes(user_id, new_deletes)
+    db.prune_sync_deletes(user_id, now - TOMBSTONE_TTL_DAYS * 86400)
 
     return {
         "ok": True,
@@ -782,7 +779,10 @@ def run_sync(user_id: str, *, manual: bool = False,
         "stats": stats,
         "applied": applied,
         "records": len(merged),
-        "tombstones": len(tombstones),
+        "tombstones": sum(1 for v in merged.values() if v.get("deleted_at")),
+        "deleted": len(new_deletes),
+        "restored": stats["restored_local"],
+        "healed": stats["healed_remote"],
     }
 
 
@@ -819,6 +819,52 @@ def run_sync_locked(user_id: str, **kwargs) -> dict:
         return run_sync(user_id, **kwargs)
     finally:
         lock.release()
+
+
+def restore_snapshot(user_id: str) -> dict:
+    """撤销上一轮含删除的同步：本地与远端整体回滚到删除前的快照。
+
+    快照是那一轮**推送前的 base**（上一次成功同步的合并结果），回滚后两端
+    都回到「删除尚未发生」的状态；之后用户新做的其它改动（如新增账号）会在
+    下一轮作为 added_local 重新推上去，不会丢。远端用条件写防并发覆盖。
+    """
+    settings = db.get_sync_settings(user_id)
+    if not settings:
+        raise SyncError("尚未配置 WebDAV 同步")
+    if not (settings.get("url") or "").strip():
+        raise SyncError("尚未填写 WebDAV 地址")
+    passphrase = _passphrase(settings)
+    client = _client(settings)
+    meta = db.get_sync_state(user_id).get("meta") or {}
+    prev = meta.get("prev") if isinstance(meta.get("prev"), dict) else None
+    prev_records = (prev or {}).get("records")
+    if not isinstance(prev_records, dict) or not prev_records:
+        raise SyncError("没有可撤销的删除快照（上一轮同步没有删除记录）")
+
+    local_records = collect_local(user_id)
+    with db.deletion_origin("sync"):
+        applied = apply_to_local(user_id, prev_records, local_records)
+
+    envelope = backup_crypto.encrypt_sync_state(
+        _payload(prev_records, user_id), passphrase)
+    body = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+    remote_body, etag = client.get()
+    try:
+        new_etag = client.put(body, etag if remote_body is not None else None)
+    except WebDAVError as e:
+        if e.status == 412:
+            raise SyncError(
+                "远端文件在撤销过程中被其它设备改写，已中止。"
+                "请先执行一次「立即同步」再撤销") from e
+        raise
+
+    now = time.time()
+    # base 回到快照状态；prev 随之消费（整份覆盖写，不含 prev）
+    db.save_sync_state(user_id, new_etag,
+                       {"records": dict(prev_records), "version": SYNC_VERSION})
+    db.save_sync_settings(user_id, last_run_at=now, last_ok_at=now, last_error="")
+    return {"ok": True, "at": now, "applied": applied,
+            "keys": (prev or {}).get("keys") or []}
 
 
 def test_connection(user_id: str, overrides: dict | None = None) -> dict:

@@ -237,6 +237,7 @@
     <button class="btn btn-primary" id="sync-save" onclick="WebdavSync.save()">{{ icon('check-circle') }} 保存同步设置</button>
     <button class="btn btn-ghost" id="sync-test" onclick="WebdavSync.test()">{{ icon('server') }} 测试连接</button>
     <button class="btn btn-ghost" id="sync-run" onclick="WebdavSync.run()">{{ icon('refresh') }} 立即同步</button>
+    <button class="btn btn-ghost" id="sync-undo" onclick="WebdavSync.restoreSnapshot()" hidden>{{ icon('history') }} 撤销上次删除</button>
     <button class="btn btn-ghost" id="sync-reset" onclick="WebdavSync.reset()">{{ icon('trash') }} 清除同步配置</button>
   </div>
   <div class="notice" id="sync-status" hidden></div>

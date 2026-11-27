@@ -485,3 +485,29 @@ CREATE TABLE IF NOT EXISTS sync_state (
 -- ========================================
 
 ALTER TABLE accounts ADD COLUMN max_concurrency INTEGER;
+
+-- ========================================
+-- VERSION:v1.4.0
+-- 同步删除意图日志（智能同步）：删除/覆盖导入时记录被删记录的自然键，
+-- 供下一轮 WebDAV 同步区分「用户真删了」与「本地库被清空/回滚」。
+--
+-- 曾用「待删条数阈值 + 设置页人工确认」拦截大量删除，但它分不清意图：
+-- 用户真删 20 条也被拦；而误清库后点一次确认照样把事故传播出去。
+-- 改为意图判定：有日志的删除直接传播；无意图的整库清空从远端拉回自愈；
+-- 远端文件回退（缺记录且无墓碑）则把本地推回远端修复。含删除的轮次会
+-- 预先在 sync_state.meta.prev 存快照，可一键撤销整轮删除。
+--
+-- 每用户每键一行（保留最近一次删除意图）；记录复活（新增钩子）或墓碑
+-- 成功传播后即清除；超 90 天（与墓碑 TTL 一致）随同步轮清理。
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS sync_delete_journal (
+    user_id    TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    deleted_at REAL NOT NULL,
+    origin     TEXT NOT NULL DEFAULT 'user',
+    PRIMARY KEY (user_id, key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_delete_journal_user
+    ON sync_delete_journal(user_id);

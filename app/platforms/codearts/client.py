@@ -17,7 +17,8 @@ SDK-HMAC-SHA256 签名，且 **只签 :data:`~.constants.SIGNED_HOSTS` 两个主
 import json
 import threading
 
-from ..base import BaseClient, PlatformError, http_request
+from ..base import (BaseClient, PlatformError, http_request,
+                    forget_rotation, recall_rotation, remember_rotation)
 from . import constants as C
 from . import oauth as oauth_mod
 
@@ -74,19 +75,41 @@ class CodeArtsClient(BaseClient):
         return self.token
 
     # ── token 刷新 ──────────────────────────────────────────────────────────
-    def refresh(self) -> bool:
-        try:
-            nxt = oauth_mod.refresh_credential(self.cred)
-        except PlatformError as e:
-            if C.is_dead_refresh_token(str(e)) or "请重新登录" in str(e):
-                self.mark_refresh_rejected(True)
-            return False
+    def _rotation_key(self, cred: dict) -> str:
+        """「花掉的刷新材料」的缓存键（refreshToken + code_verifier）。"""
+        raw = f"{cred.get('refreshToken') or ''}|{cred.get('code_verifier') or ''}"
+        return "codearts\n" + raw
+
+    def _adopt(self, nxt: dict) -> None:
         keep = {k: v for k, v in self.cred.items() if k.startswith("_")}
         self.cred.clear()
         self.cred.update(nxt)
         self.cred.update(keep)
         self._session_ids = None
         self.cred["_refresh_rejected"] = False
+
+    def refresh(self) -> bool:
+        """刷新 STS 凭证。
+
+        CodeArts 的 refresh_token 同样**一次性**：换成功但没落库（库文件被占用、
+        写盘失败），下一次就会拿已经用过的 token 再换 → ``STS5.1806 the refresh
+        token has been used`` → 账号被登出。因此先用进程内「继任者」缓存接班，
+        再决定是否真的去花这个 token。
+        """
+        key = self._rotation_key(self.cred)
+        cached = recall_rotation(key)
+        if cached is not None:
+            self._adopt(cached)
+            return True
+        try:
+            nxt = oauth_mod.refresh_credential(self.cred)
+        except PlatformError as e:
+            if C.is_dead_refresh_token(str(e)) or "请重新登录" in str(e):
+                forget_rotation(key)
+                self.mark_refresh_rejected(True)
+            return False
+        remember_rotation(key, nxt)
+        self._adopt(nxt)
         return True
 
     # ── 签名请求 ────────────────────────────────────────────────────────────

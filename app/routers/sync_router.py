@@ -4,7 +4,8 @@
 - GET  /api/sync/settings          读取配置（口令只回「是否已设置」，绝不回明文）
 - POST /api/sync/settings          保存配置（口令留空 = 保持原值）
 - POST /api/sync/test              测试连接（可用未保存的表单值）
-- POST /api/sync/run               立即同步一次（可带 allow_deletes 放行大量删除）
+- POST /api/sync/run               立即同步一次（删除按意图自动判定，无需确认）
+- POST /api/sync/restore-snapshot  撤销上一轮含删除的同步（回滚到删除前快照）
 - POST /api/sync/reset             清除本地同步配置与水位（不动远端文件）
 - GET  /api/sync/status            状态摘要（供设置页轮询/展示）
 
@@ -34,6 +35,8 @@ def _settings_view(user_id: str) -> dict:
     """配置视图：口令只回布尔，不回明文（也不回密文）。"""
     row = db.get_sync_settings(user_id) or {}
     state = db.get_sync_state(user_id)
+    meta = state.get("meta") or {}
+    prev = meta.get("prev") if isinstance(meta.get("prev"), dict) else {}
     return {
         "configured": bool(row),
         "enabled": bool(row.get("enabled")),
@@ -52,7 +55,9 @@ def _settings_view(user_id: str) -> dict:
         "last_ok_at": row.get("last_ok_at"),
         "last_error": row.get("last_error") or "",
         "last_sync_at": state.get("last_sync_at"),
-        "records": len((state.get("meta") or {}).get("records") or {}),
+        "records": len((meta.get("records") or {}) if isinstance(meta.get("records"), dict) else {}),
+        "has_snapshot": bool(prev.get("records")),
+        "snapshot_at": prev.get("at"),
     }
 
 
@@ -158,23 +163,40 @@ async def test_connection(body: dict | None = None, request: Request = None,
 async def run_now(body: dict | None = None, user=Depends(require_user)):
     """立即同步一次（人工触发）。
 
-    ``allow_deletes=true``：用户已在确认框里同意「删除大量记录」，放行一次。
-    第一次触发若撞上删除保护，会返回 409 + 明细，前端据此弹确认框。
+    删除按意图自动判定（见 ``services/webdav_sync``）：本机删除时已记录
+    意图日志，无需人工确认；误清库自动从远端自愈；远端文件回退自动修复。
+    ``body`` 仅作兼容保留，不再接收 allow_deletes。
     """
-    body = body or {}
     try:
         return await run_in_threadpool(
-            webdav_sync.run_sync_locked, user["id"], manual=True,
-            allow_deletes=bool(body.get("allow_deletes")))
-    except webdav_sync.SyncDeleteGuard as e:
-        webdav_sync.record_error(user["id"], str(e))
-        raise HTTPException(409, {"message": str(e), "detail": e.detail})
+            webdav_sync.run_sync_locked, user["id"], manual=True)
     except (webdav_sync.SyncError, webdav_client.WebDAVError) as e:
         webdav_sync.record_error(user["id"], str(e))
         raise HTTPException(400, str(e))
     except Exception as e:      # 兜底：把原因落库，设置页能直接看到
         webdav_sync.record_error(user["id"], f"同步异常: {e}")
         raise HTTPException(500, f"同步异常：{e}")
+
+
+@router.post("/restore-snapshot")
+async def restore_snapshot(body: dict | None = None, user=Depends(require_user)):
+    """撤销上一轮含删除的同步（回滚本地与远端到删除前快照）。
+
+    需要显式确认（confirm=true）：这是一次覆盖写远端的显式回滚操作，
+    与自动同步的静默自愈不同。
+    """
+    if not (body or {}).get("confirm"):
+        raise HTTPException(400, "撤销删除需要确认（confirm=true）")
+    lock = webdav_sync.user_lock(user["id"])
+    if not lock.acquire(blocking=False):
+        raise HTTPException(409, "该用户已有同步任务在执行，请稍后再试")
+    try:
+        return await run_in_threadpool(webdav_sync.restore_snapshot, user["id"])
+    except (webdav_sync.SyncError, webdav_client.WebDAVError) as e:
+        webdav_sync.record_error(user["id"], str(e))
+        raise HTTPException(400, str(e))
+    finally:
+        lock.release()
 
 
 @router.get("/status")

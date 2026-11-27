@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config
+from .core import sync_keys
 
 _local = threading.local()
 
@@ -385,6 +386,11 @@ def create_group(user_id: str, name: str, parent_id: str | None,
             "sort_order, created_at) VALUES(?,?,?,?,?,?,?)",
             (gid, user_id, parent_id, name, platform, sort_order, now_ts()),
         )
+    # 分组复活：清掉同名路径的旧删除意图（删除后重建不应再被当成待删）
+    groups = list_groups(user_id)
+    g = next((x for x in groups if x["id"] == gid), None)
+    if g:
+        _clear_deletes(user_id, [sync_keys.group_key(g, {x["id"]: x for x in groups})])
     return get_group(gid, user_id)
 
 
@@ -405,6 +411,9 @@ def delete_group(gid: str, user_id: str) -> None:
     g = get_group(gid, user_id)
     if not g:
         return
+    # 删除意图：分组按路径对齐，记录被删分组（含已随树变化的路径语义）
+    groups = list_groups(user_id)
+    _record_deletes(user_id, [sync_keys.group_key(g, {x["id"]: x for x in groups})])
     parent = g["parent_id"]
     with db() as conn:
         conn.execute("UPDATE groups_ SET parent_id=? WHERE parent_id=? AND user_id=?",
@@ -452,6 +461,8 @@ def create_custom_provider(user_id: str, name: str, base_url: str, slug: str,
             (pid, user_id, name, base_url, slug, static_models,
              created_at if created_at is not None else now_ts()),
         )
+    # 提供商复活（同名 slug 重建 / 同步拉回）：作废旧删除意图
+    _clear_deletes(user_id, [sync_keys.provider_key({"slug": slug, "id": pid})])
     return get_custom_provider(pid, user_id)
 
 
@@ -474,8 +485,22 @@ def delete_custom_provider(pid: str, user_id: str) -> None:
 
     账号的 platform 为 ``custom:<pid>``，日志按账号 id 清除（与 delete_account
     同口径），proxy_logs 保留（历史审计按平台串展示）。
+
+    删除意图：提供商与其名下账号、分组全部记入日志（一次删除是一个意图），
+    同步据此把整棵提供商子树传播到远端。
     """
     platform = f"custom:{pid}"
+    keys = [sync_keys.provider_key({"id": pid,
+                                    "slug": (get_custom_provider(pid, user_id)
+                                             or {}).get("slug")})]
+    with db() as conn:
+        for r in conn.execute("SELECT * FROM accounts WHERE user_id=? AND platform=?",
+                              (user_id, platform)).fetchall():
+            keys.append(_account_row_key(dict(r)))
+    groups = [g for g in list_groups(user_id) if g.get("platform") == platform]
+    by_id = {g["id"]: g for g in groups}
+    keys.extend(sync_keys.group_key(g, by_id) for g in groups)
+    _record_deletes(user_id, keys)
     with db() as conn:
         acc_ids = [r["id"] for r in conn.execute(
             "SELECT id FROM accounts WHERE user_id=? AND platform=?",
@@ -549,11 +574,23 @@ def create_account(user_id: str, platform: str, name: str, uid: str,
              created_at if created_at is not None else now_ts(),
              enabled, max_concurrency),
         )
+    # 账号复活（重新添加 / 同步拉回 / 撤销快照）：作废同键的旧删除意图
+    _clear_deletes(user_id, [_account_row_key({"id": aid, "platform": platform,
+                                               "uid": uid, "credentials": credentials})])
     return aid
 
 
 def wipe_accounts_and_groups(user_id: str) -> None:
-    """清空**该用户**的全部账号与分组（不含签到日志、用户等）。用于覆盖导入。"""
+    """清空**该用户**的全部账号与分组（不含签到日志、用户等）。用于覆盖导入。
+
+    覆盖导入是有意图的整体替换：被清掉的记录全部写入删除意图日志（origin
+    取当前上下文——覆盖导入时为 ``restore``），同步据此把删除传播到远端。
+    """
+    groups = list_groups(user_id)
+    keys = _group_keys_of(user_id, groups)
+    for a in list_accounts(user_id):
+        keys.append(_account_row_key(a))
+    _record_deletes(user_id, keys)
     with db() as conn:
         conn.execute("DELETE FROM accounts WHERE user_id=?", (user_id,))
         conn.execute("DELETE FROM groups_ WHERE user_id=?", (user_id,))
@@ -597,6 +634,15 @@ def update_account_credentials_if_current(aid: str, user_id: str, credentials,
 
 
 def delete_account(aid: str, user_id: str) -> None:
+    """删除账号（含签到日志）。删除意图记入日志，同步据此传播到远端。"""
+    row = None
+    with db() as conn:
+        r = conn.execute("SELECT * FROM accounts WHERE id=? AND user_id=?",
+                         (aid, user_id)).fetchone()
+        row = dict(r) if r else None
+    if row is None:
+        return
+    _record_deletes(user_id, [_account_row_key(row)])
     with db() as conn:
         conn.execute("DELETE FROM accounts WHERE id=? AND user_id=?", (aid, user_id))
         conn.execute("DELETE FROM checkin_logs WHERE account_id=? AND user_id=?",
@@ -662,10 +708,12 @@ def delete_orphan_accounts(user_id: str, supported: tuple[str, ...]) -> list[dic
     """删除该用户下的全部孤儿账号（含签到日志），返回被删账号的行。
 
     与 ``delete_account`` 一致：账号行与其签到日志一并清除；分组不动。
+    清理孤儿账号是显式操作，同样记入删除意图日志。
     """
     orphans = list_orphan_accounts(user_id, supported)
     if not orphans:
         return []
+    _record_deletes(user_id, [_account_row_key(a) for a in orphans])
     ids = [a["id"] for a in orphans]
     marks = ",".join("?" * len(ids))
     with db() as conn:
@@ -681,17 +729,30 @@ def delete_platform_data(platform: str) -> int:
 
     插件强制卸载用：安装状态是全局的，卸载时残留账号对所有用户不可见，
     由管理员显式选择一并删除。分组挂在 root:<platform> 下，随账号一并清除。
+
+    删除意图按受影响用户逐个记录（各用户的同步独立判定）。
     """
     with db() as conn:
-        ids = [r["id"] for r in conn.execute(
-            "SELECT id FROM accounts WHERE platform=?", (platform,)).fetchall()]
+        acct_rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM accounts WHERE platform=?", (platform,)).fetchall()]
+        group_rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM groups_ WHERE platform=?", (platform,)).fetchall()]
+        ids = [r["id"] for r in acct_rows]
         if ids:
             marks = ",".join("?" * len(ids))
             conn.execute(
                 f"DELETE FROM checkin_logs WHERE account_id IN ({marks})", ids)
         conn.execute("DELETE FROM accounts WHERE platform=?", (platform,))
         conn.execute("DELETE FROM groups_ WHERE platform=?", (platform,))
-        return len(ids)
+    keys_by_user: dict[str, list[str]] = {}
+    for a in acct_rows:
+        keys_by_user.setdefault(a["user_id"], []).append(_account_row_key(a))
+    for user_id in {g["user_id"] for g in group_rows}:
+        keys_by_user.setdefault(user_id, []).extend(_group_keys_of(
+            user_id, [g for g in group_rows if g["user_id"] == user_id]))
+    for uid, keys in keys_by_user.items():
+        _record_deletes(uid, keys)
+    return len(ids)
 
 
 def set_account_result(aid: str, ok: bool, status: str, credits: str) -> None:
@@ -1374,3 +1435,90 @@ def delete_sync_data(user_id: str) -> None:
     with db() as conn:
         conn.execute("DELETE FROM sync_settings WHERE user_id=?", (user_id,))
         conn.execute("DELETE FROM sync_state WHERE user_id=?", (user_id,))
+        conn.execute("DELETE FROM sync_delete_journal WHERE user_id=?", (user_id,))
+
+
+# ---------------------------------------------------------------------------
+# sync_delete_journal（删除意图日志：智能同步的意图证据，见 update.sql v1.4.0）
+#
+# 三方合并只能从「base 有、本地无」**推断**删除，推不断真删与误清库；有了
+# 删除发生时记下的意图，同步才能自动做对的事：真删传播、误删自愈（见
+# webdav_sync.run_sync）。所有删除路径都经由 db 层挂钩自动记录，调用方无需
+# 关心；唯一要显式标来源的是覆盖导入（restore）与同步自身（sync，不记录）。
+# ---------------------------------------------------------------------------
+_delete_origin = threading.local()
+
+
+@contextmanager
+def deletion_origin(origin: str):
+    """标记当前线程随后发生的记录删除的来源。
+
+    ``user``（默认）：界面/管理员操作，按「有意图」传播；
+    ``restore``：覆盖导入连带的清空，同样视为有意图；
+    ``sync``：同步自身应用远端墓碑/自愈写回——**不记录**，否则会把同步
+    产生的删除误当成本机新意图，一层层自我放大。
+    """
+    prev = getattr(_delete_origin, "v", None)
+    _delete_origin.v = origin
+    try:
+        yield
+    finally:
+        _delete_origin.v = prev
+
+
+def _record_deletes(user_id: str, keys) -> None:
+    """按当前 origin 记录删除意图（同键覆盖保留最近一次）；sync 来源跳过。"""
+    origin = getattr(_delete_origin, "v", None) or "user"
+    keys = [k for k in keys if k]
+    if origin == "sync" or not keys:
+        return
+    ts = now_ts()
+    with db() as conn:
+        conn.executemany(
+            "INSERT INTO sync_delete_journal(user_id, key, deleted_at, origin) "
+            "VALUES(?,?,?,?) ON CONFLICT(user_id, key) DO UPDATE SET "
+            "deleted_at=excluded.deleted_at, origin=excluded.origin",
+            [(user_id, k, ts, origin) for k in set(keys)])
+
+
+def _clear_deletes(user_id: str, keys) -> None:
+    keys = [k for k in keys if k]
+    if not keys:
+        return
+    marks = ",".join("?" * len(keys))
+    with db() as conn:
+        conn.execute(
+            f"DELETE FROM sync_delete_journal WHERE user_id=? AND key IN ({marks})",
+            (user_id, *keys))
+
+
+def get_sync_delete_keys(user_id: str) -> set[str]:
+    """本机尚未传播的删除意图（自然键集合）。"""
+    with db() as conn:
+        rows = conn.execute("SELECT key FROM sync_delete_journal WHERE user_id=?",
+                            (user_id,)).fetchall()
+        return {r["key"] for r in rows}
+
+
+def clear_sync_deletes(user_id: str, keys) -> None:
+    """清除已消费（墓碑已传播）或已作废（记录复活）的删除意图。"""
+    _clear_deletes(user_id, keys)
+
+
+def prune_sync_deletes(user_id: str, older_than: float) -> None:
+    """清理超期删除意图（与墓碑 TTL 同窗口，防止日志无限增长）。"""
+    with db() as conn:
+        conn.execute("DELETE FROM sync_delete_journal "
+                     "WHERE user_id=? AND deleted_at<?", (user_id, older_than))
+
+
+def _account_row_key(row: dict) -> str:
+    return sync_keys.account_key(
+        row.get("platform"), row.get("uid"),
+        sync_keys.credentials_of(row.get("credentials")),
+        fallback_id=row.get("id"))
+
+
+def _group_keys_of(user_id: str, groups: list) -> list[str]:
+    by_id = {g["id"]: g for g in groups}
+    return [sync_keys.group_key(g, by_id) for g in groups]

@@ -68,6 +68,58 @@ def refresh_lock(key: str) -> threading.Lock:
         return lock
 
 
+# 一次性 refreshToken 的「继任者」缓存。
+#
+# 上游是轮换语义：旧 refreshToken 换过一次就永久作废。如果换回来的新凭证
+# **没能落库**（Windows 上库文件被别的程序占用、写盘失败），或本进程读到的
+# 还是旧凭证，下一次刷新就会拿已作废的 token 再换一次 → ``invalid_grant``
+# → 账号被登出。这里把「花掉的 token → 换回来的凭证」在进程内记住 30 天，
+# 后来的请求直接接班、不再重复花同一个 token（对齐 magpie minimax 0.2.10
+# 的 ``KEEP_RENEWED_MS``）。
+_ROTATIONS: dict[str, tuple[dict, float]] = {}
+_ROTATIONS_LOCK = threading.Lock()
+_ROTATIONS_MAX = 512
+ROTATION_TTL = 30 * 24 * 3600
+
+
+def remember_rotation(key: str, credentials: dict, ttl: float | None = None) -> None:
+    """记住某个**已被花掉**的 refreshToken 换回来的凭证。"""
+    if not key:
+        return
+    now = time.time()
+    ttl = ROTATION_TTL if ttl is None else float(ttl)
+    with _ROTATIONS_LOCK:
+        _ROTATIONS[key] = (dict(credentials), now + ttl)
+        if len(_ROTATIONS) > _ROTATIONS_MAX:
+            for k, (_, exp) in sorted(_ROTATIONS.items(), key=lambda kv: kv[1][1])[:64]:
+                _ROTATIONS.pop(k, None)
+        for k in [k for k, (_, exp) in _ROTATIONS.items() if exp <= now]:
+            _ROTATIONS.pop(k, None)
+
+
+def recall_rotation(key: str) -> dict | None:
+    """取某个 refreshToken 换回来的凭证（过期返回 None）。"""
+    if not key:
+        return None
+    now = time.time()
+    with _ROTATIONS_LOCK:
+        hit = _ROTATIONS.get(key)
+        if hit is None:
+            return None
+        if hit[1] <= now:
+            _ROTATIONS.pop(key, None)
+            return None
+        return dict(hit[0])
+
+
+def forget_rotation(key: str) -> None:
+    """凭证被明确拒绝时丢掉继任者，避免拿同一份死凭证反复接班。"""
+    if not key:
+        return
+    with _ROTATIONS_LOCK:
+        _ROTATIONS.pop(key, None)
+
+
 def credential_fingerprint(credentials) -> str:
     """凭证指纹：``accessToken|refreshToken`` 的短哈希。
 

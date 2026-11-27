@@ -12,7 +12,8 @@ import json
 import re
 import time
 
-from ..base import BaseClient, PlatformError, http_request
+from ..base import (BaseClient, PlatformError, http_request,
+                    forget_rotation, recall_rotation, remember_rotation)
 from . import constants as C
 from . import oauth
 
@@ -101,32 +102,60 @@ class MiniMaxClient(BaseClient):
         return self.token
 
     # --- 刷新（一次性 refresh token）-----------------------------------------
+    def _rotation_key(self, spent: str) -> str:
+        """「花掉的 refreshToken」的缓存键：站点 + token。"""
+        return f"minimax:{self.site.get('id') or self.platform}\n{spent}"
+
+    def _apply_token(self, got: dict) -> None:
+        self.cred.update({
+            "accessToken": got["accessToken"],
+            "refreshToken": got["refreshToken"] or self.refresh_token,
+            "expiresAt": got["expiresAt"],
+            "issuedAt": got.get("issuedAt") or time.time(),
+        })
+        for key in ("subject", "accountId"):
+            if got.get(key):
+                self.cred[key] = got[key]
+        self.mark_refresh_rejected(False)
+
     def refresh(self) -> bool:
         """refresh token 换新；被明确拒绝才标 ``_refresh_rejected``。
 
         上游是轮换语义：换成功必须整体覆盖（含新的 refreshToken），否则下一次
         会拿着已作废的旧 token 再换一次 → invalid_grant → 账号被登出。
+
+        另一条同等重要的保护：**新凭证没落库**时（Windows 上库文件被占用、
+        写盘失败），下一个请求从库里读到的还是被花掉的旧 refreshToken。这里
+        先查进程内「继任者」缓存（``base.remember_rotation``，30 天），有就直接
+        接班，绝不再花一次旧 token。
         """
-        if not self.refresh_token:
+        spent = self.refresh_token
+        if not spent:
             self.mark_refresh_rejected(True)
             return False
+        key = self._rotation_key(spent)
+        cached = recall_rotation(key)
+        if cached is not None:
+            self._apply_token(cached)
+            return True
         try:
-            fresh = oauth.refresh_access(self.site, self.refresh_token)
+            fresh = oauth.refresh_access(self.site, spent)
         except PlatformError as e:
             if oauth.is_dead_refresh_error(e):
+                forget_rotation(key)
                 self.mark_refresh_rejected(True)
             return False
-        now = time.time()
-        self.cred.update({
+        got = {
             "accessToken": fresh["accessToken"],
-            "refreshToken": fresh["refreshToken"] or self.refresh_token,
+            "refreshToken": fresh["refreshToken"],
             "expiresAt": fresh["expiresAt"],
-            "issuedAt": now,
-        })
-        for key in ("subject", "accountId"):
-            if fresh.get(key):
-                self.cred[key] = fresh[key]
-        self.mark_refresh_rejected(False)
+            "issuedAt": time.time(),
+        }
+        for extra in ("subject", "accountId"):
+            if fresh.get(extra):
+                got[extra] = fresh[extra]
+        remember_rotation(key, got)
+        self._apply_token(got)
         return True
 
     # --- 账号 API（签名）-----------------------------------------------------

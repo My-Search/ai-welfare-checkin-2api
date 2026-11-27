@@ -951,46 +951,49 @@ def import_payloads(files: list, mode: str = "merge",
         mode = "merge"
     # 先解密（可能抛 ImportPasswordRequired / BackupCryptoError），再动数据
     payloads = _iter_payloads(files, password)
-    imp = _Importer(user_id, mode)
-    errors = []
-    low_name = ""
+    # replace 的清空是用户显式选择的整体替换 → 删除意图标记为 restore，
+    # 同步据此把替换结果传播到远端（智能同步按意图自动放行，无需人工确认）
+    with db.deletion_origin("restore"):
+        imp = _Importer(user_id, mode)
+        errors = []
+        low_name = ""
 
-    for name, payload in payloads:
-        if isinstance(payload, dict) and "__error__" in payload:
-            errors.append({"name": name, "error": payload["__error__"]})
-            continue
-        low_name = (name or "").lower()
-        try:
-            if isinstance(payload, dict) and isinstance(payload.get("wcCheckin"), dict):
-                _import_native(payload["wcCheckin"], imp)
-            elif isinstance(payload, dict) and "providerConnections" in payload:
-                _import_connections(payload.get("providerConnections") or [], imp)
-                wc = payload.get("wcCheckin")
-                if isinstance(wc, dict) and wc.get("settings", {}).get("schedule"):
-                    db.set_user_schedule(
-                        user_id, schedule=str(wc["settings"]["schedule"]).strip())
-                    imp.report.settings_applied = True
-                off = (wc or {}).get("settings", {}).get("scheduleOffset") \
-                    if isinstance(wc, dict) else None
-                if off is not None and str(off).strip() != "":
-                    try:
-                        db.set_user_schedule(user_id, offset=str(int(str(off).strip())))
+        for name, payload in payloads:
+            if isinstance(payload, dict) and "__error__" in payload:
+                errors.append({"name": name, "error": payload["__error__"]})
+                continue
+            low_name = (name or "").lower()
+            try:
+                if isinstance(payload, dict) and isinstance(payload.get("wcCheckin"), dict):
+                    _import_native(payload["wcCheckin"], imp)
+                elif isinstance(payload, dict) and "providerConnections" in payload:
+                    _import_connections(payload.get("providerConnections") or [], imp)
+                    wc = payload.get("wcCheckin")
+                    if isinstance(wc, dict) and wc.get("settings", {}).get("schedule"):
+                        db.set_user_schedule(
+                            user_id, schedule=str(wc["settings"]["schedule"]).strip())
                         imp.report.settings_applied = True
-                    except ValueError:
-                        pass
-            elif isinstance(payload, list):
-                _import_bare(payload, imp, hint=low_name)
-            elif isinstance(payload, dict):
-                # 单条裸凭证；若字段形似 9router 连接也按连接处理
-                if payload.get("provider") or (payload.get("authType") and
-                                               payload.get("accessToken")):
-                    _import_connections([payload], imp)
+                    off = (wc or {}).get("settings", {}).get("scheduleOffset") \
+                        if isinstance(wc, dict) else None
+                    if off is not None and str(off).strip() != "":
+                        try:
+                            db.set_user_schedule(user_id, offset=str(int(str(off).strip())))
+                            imp.report.settings_applied = True
+                        except ValueError:
+                            pass
+                elif isinstance(payload, list):
+                    _import_bare(payload, imp, hint=low_name)
+                elif isinstance(payload, dict):
+                    # 单条裸凭证；若字段形似 9router 连接也按连接处理
+                    if payload.get("provider") or (payload.get("authType") and
+                                                   payload.get("accessToken")):
+                        _import_connections([payload], imp)
+                    else:
+                        _import_bare([payload], imp, hint=low_name)
                 else:
-                    _import_bare([payload], imp, hint=low_name)
-            else:
-                errors.append({"name": name, "error": "无法识别的文件格式"})
-        except Exception as e:  # 单文件失败不影响其余文件
-            errors.append({"name": name, "error": f"导入失败: {e}"})
+                    errors.append({"name": name, "error": "无法识别的文件格式"})
+            except Exception as e:  # 单文件失败不影响其余文件
+                errors.append({"name": name, "error": f"导入失败: {e}"})
 
     result = imp.report.as_dict()
     result["errors"] = errors

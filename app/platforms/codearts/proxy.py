@@ -47,6 +47,11 @@ logger = logging.getLogger(__name__)
 MAX_OUTPUT_TOKENS = C.MAX_OUTPUT_TOKENS
 NO_THINKING = C.NO_THINKING
 
+#: GLM 系列：一次工具调用的参数会憋到整段写完才一次性发，网关 60s 收不到字节
+#: 就掐流（plugins#1120，2026-11-25 实测 glm-5.3-flash：600 行工具参数在 60s
+#: 处被切、ECONNRESET）。带工具时显式要 ``tool_stream``，参数边写边发。
+_GLM_MODEL_RE = re.compile(r"^glm-", re.I)
+
 #: benefit 纠偏重发的上限：带头原发 → 领取后重发 → 去头重发（上游循环里
 #: claimTried/noBenefit 两个标记天然把它收敛到 3 次以内）
 _BENEFIT_MAX_ATTEMPTS = 3
@@ -72,21 +77,14 @@ class UpstreamError(Exception):
 # 请求构造
 # ---------------------------------------------------------------------------
 def _normalize_stop(body: dict) -> None:
-    """stop 参数归一（magpie 0.3.15 normalizeStop，magpie#6342）：
+    """stop 参数：大陆网关**任何非空 stop 都拒收**，一律整条删掉。
 
-    网关只吃**单个字符串**——数组会 500；空字符串也不收。数组取首个非空
-    串（客户端传多个时只发第一个，与「数组整包拒绝」相比是可用性最优）；
-    没有非空串（空数组 / 全空串 / 空串 / 非字符串）整个删掉。
+    magpie 0.3.25（plugins#1120，2026-11-25 逐模型实测）：曾按 magpie#6342 的
+    「只收单个字符串」口径发首个非空串，现已不成立——字符串也会回
+    ``InferHub.001001005.400`` The request param is invalid。回复跑到停止词之外，
+    好过整条请求被 400 拒掉；空串/空数组本来也没有语义，一并删。
     """
-    if "stop" not in body:
-        return
-    v = body.get("stop")
-    if isinstance(v, list):
-        v = next((x for x in v if isinstance(x, str) and x != ""), None)
-    if isinstance(v, str) and v != "":
-        body["stop"] = v
-    else:
-        body.pop("stop", None)
+    body.pop("stop", None)
 
 
 def prepare_chat_body(body: dict) -> dict:
@@ -95,6 +93,9 @@ def prepare_chat_body(body: dict) -> dict:
     out = dict(body or {})
     out["model"] = C.upstream_model_id(str(out.get("model") or ""))
     _normalize_stop(out)
+    if (_GLM_MODEL_RE.match(str(out.get("model") or ""))
+            and out.get("tools") and out.get("tool_stream") is None):
+        out["tool_stream"] = True
 
     # 工具名裁剪在前、tool_choice 折叠在后（agent2api 同序）：指名对象形态
     # 会被整个折掉，裁剪给它留不留短名都无所谓

@@ -827,10 +827,25 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 - 首次同步（远端无文件）→ 以本地为种子，**绝不删任何东西**
 - 墓碑保留 90 天后清理，避免同步文件无限增长
 
-### 大量删除保护
+### 删除按意图判定（智能同步）
 
-若单轮待删记录 ≥5 条且占本地已知记录 ≥50%，同步会**中止**并返回明细，
-需在设置页确认后才放行一次。防的是「远端文件被别的程序覆盖成空文件」把本机账号全删掉。
+旧版用「单轮待删 ≥5 条且占本地 ≥50% 就中止、等人工确认」的阈值保护。它分不清
+「用户真删了 20 条」和「库被清空」——前者被误拦，后者点一次确认照样把事故传播出去。
+现在改为**看删除意图**，不再需要任何人工确认：
+
+| 情况 | 判定 | 动作 |
+| --- | --- | --- |
+| 本机 UI / 批量清理 / 覆盖导入删的 | 有意图（`db.sync_delete_journal` 有记录） | 墓碑直接传播，另一端同步删除 |
+| 本地整库为空、无意图 | 重装 / 误清库 | **从远端拉回全部记录自愈**，绝不传播清空 |
+| 远端文件缺记录且无墓碑 | 远端文件被回退 / 覆盖 | **把本地记录推回远端修复**，绝不删本地 |
+| 本地非空、无意图的缺失 | 升级过渡等罕见情况 | 维持删除传播，但先存快照 |
+
+含删除的轮次会把「删除前的整份状态」存进 `sync_state.meta.prev`，设置页据此出现
+**「撤销上次删除」**按钮（`POST /api/sync/restore-snapshot`），一键把本地与远端
+一起回滚到删除前；之后新加的内容不受影响。
+
+删除意图日志与墓碑同寿命（90 天）自动清理，记录复活（重新添加 / 同步拉回 /
+撤销快照）时立即作废。
 
 ### API
 
@@ -847,15 +862,15 @@ curl -b cookies.txt -H 'Content-Type: application/json' -d '{
 curl -b cookies.txt -X POST -H 'Content-Type: application/json' -d '{}' \
   https://localhost:8765/api/sync/test
 
-# 立即同步一次
+# 立即同步一次（删除按意图自动判定，无需额外参数）
 curl -b cookies.txt -X POST -H 'Content-Type: application/json' -d '{}' \
   https://localhost:8765/api/sync/run
 
-# 大量删除保护触发后，确认放行一次
+# 撤销上一轮含删除的同步（回滚本地与远端到删除前快照）
 curl -b cookies.txt -X POST -H 'Content-Type: application/json' \
-  -d '{"allow_deletes":true}' https://localhost:8765/api/sync/run
+  -d '{"confirm":true}' https://localhost:8765/api/sync/restore-snapshot
 
-# 状态（含 last_error / records / last_ok_at）
+# 状态（含 last_error / records / last_ok_at / has_snapshot）
 curl -b cookies.txt https://localhost:8765/api/sync/status
 ```
 
