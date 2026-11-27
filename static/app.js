@@ -1712,6 +1712,12 @@ function manualPlaceholder(platform) {
   return platformMeta(platform)?.paste?.placeholder || "accessToken=...";
 }
 
+/** 从账号名里取手机号（Loomy 默认命名 `Loomy-手机号`），没有返回空串。 */
+function phoneFromAccountName(name) {
+  const m = String(name || "").match(/1[3-9]\d{9}/);
+  return m ? m[0] : "";
+}
+
 /** 把粘贴文本解析成凭证对象：整段 JSON / 逐行 k=v / 裸 token。 */
 function parseManualCreds(platform, text) {
   const raw = String(text || "").trim();
@@ -2015,6 +2021,13 @@ const AddModal = {
       const code = document.getElementById("add-sms-code");
       if (phone) phone.value = "";
       if (code) code.value = "";
+      // 提示按平台生成：这段文案原先写死「AutoClaw 国内版」，Loomy 选到同一区块
+      // 时标签会张冠李戴。
+      const smsTip = document.getElementById("add-sms-tip");
+      if (smsTip && smsFlow) {
+        smsTip.innerHTML = `${esc(platformLabel(platform))} 上游没有 OAuth。`
+          + "可用<b>手机号 + 短信验证码</b>登录，或直接粘贴客户端凭证。";
+      }
     }
     if (manualOnly || isCustom) {
       box.hidden = false;
@@ -2040,7 +2053,7 @@ const AddModal = {
     const smsFlow = smsFlowOf(platform);
     if (!smsFlow?.send) { toast("该平台不支持验证码登录", "err"); return; }
     const phone = document.getElementById("add-sms-phone").value.trim();
-    if (!phone) { toast("请先填写手机号", "err"); return; }
+    if (!/^1[3-9]\d{9}$/.test(phone)) { toast("请填写 11 位中国大陆手机号", "err"); return; }
     const btn = document.getElementById("add-sms-send");
     btn.disabled = true;
     try {
@@ -2352,6 +2365,7 @@ const AddModal = {
 /* ---------- 重新授权弹窗（编辑账号时凭证失效） ---------- */
 const ReauthModal = {
   account: null,
+  smsSession: "",
   async open(accountId) {
     const a = await this.findAccount(accountId);
     if (!a) { toast("账号不存在", "err"); return; }
@@ -2366,15 +2380,30 @@ const ReauthModal = {
     const tip = document.getElementById("reauth-tip");
     const manualPlatform = MANUAL_PLATFORMS.includes(a.platform) || isCustomPlatform(a.platform);
     const meta = platformMeta(a.platform);
+    const smsFlow = smsFlowOf(a.platform);
     const genericReauth = `将打开 ${esc(platformLabel(a.platform))} 授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。`;
-    tip.innerHTML = manualPlatform
-      ? (isCustomPlatform(a.platform)
-        ? "请粘贴新的 API Key 覆盖该账号（保存时会先校验连通性），<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
-        : "该平台没有 OAuth：请粘贴新的凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。")
-      : (meta?.auth?.reauthHint || genericReauth);
+    tip.innerHTML = smsFlow
+      ? "该平台没有 OAuth，用<b>手机号 + 短信验证码</b>登录（与「添加账号」同一条通道），"
+        + "登录后自动用新凭证覆盖该账号，<b>不会新建账号</b>；也可以不收验证码，直接粘贴新的凭证。"
+      : (manualPlatform
+        ? (isCustomPlatform(a.platform)
+          ? "请粘贴新的 API Key 覆盖该账号（保存时会先校验连通性），<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
+          : "该平台没有 OAuth：请粘贴新的凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。")
+        : (meta?.auth?.reauthHint || genericReauth));
     tip.hidden = false;
     document.getElementById("reauth-link-row").hidden = true;
     document.getElementById("reauth-manual").hidden = true;
+    // 验证码登录区块：与添加账号同一条通道（Loomy / AutoClaw 国内版）
+    const smsBox = document.getElementById("reauth-sms");
+    if (smsBox) {
+      smsBox.hidden = !smsFlow;
+      this.smsSession = "";
+      const phoneEl = document.getElementById("reauth-sms-phone");
+      const codeEl = document.getElementById("reauth-sms-code");
+      // 账号名里带手机号（Loomy 默认命名 `Loomy-手机号`）时预填，省得手抄错
+      if (phoneEl) phoneEl.value = phoneFromAccountName(a.name);
+      if (codeEl) codeEl.value = "";
+    }
     // 无 OAuth 平台：显示「粘贴凭证」表单，隐藏授权按钮
     const credBox = document.getElementById("reauth-cred");
     if (credBox) {
@@ -2398,6 +2427,7 @@ const ReauthModal = {
     AuthFlow.stop();
     if (this.popup && !this.popup.closed) this.popup.close();
     this.popup = null;
+    this.smsSession = "";
     document.getElementById("modal-reauth").hidden = true;
     this.account = null;
   },
@@ -2414,7 +2444,10 @@ const ReauthModal = {
     const a = this.account;
     if (!a) return;
     if (MANUAL_PLATFORMS.includes(a.platform)) {
-      document.getElementById("reauth-cred-input")?.focus();
+      // 验证码平台优先聚焦手机号（「添加账号」也是这么引导的）
+      const sms = smsFlowOf(a.platform);
+      (sms ? document.getElementById("reauth-sms-phone")
+        : document.getElementById("reauth-cred-input"))?.focus();
       return;
     }
     const slow = !!platformMeta(a.platform)?.auth?.slowPrepare;
@@ -2485,6 +2518,57 @@ const ReauthModal = {
       if (!popup && this.popup && !this.popup.closed) this.popup.close();
       btn.disabled = false;
       this.fail(e.message);
+    }
+  },
+  async sendSmsCode() {
+    const a = this.account;
+    const smsFlow = a && smsFlowOf(a.platform);
+    if (!smsFlow?.send) { toast("该平台不支持验证码登录", "err"); return; }
+    const phone = document.getElementById("reauth-sms-phone").value.trim();
+    if (!/^1[3-9]\d{9}$/.test(phone)) { toast("请填写 11 位中国大陆手机号", "err"); return; }
+    const btn = document.getElementById("reauth-sms-send");
+    btn.disabled = true;
+    try {
+      const res = await api(smsFlow.send, { method: "POST", body: { phone } });
+      this.smsSession = res.device_id || res.msgid || res.msg_id || "";
+      toast("验证码已发送", "ok");
+      document.getElementById("reauth-sms-code").focus();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  },
+  /** 手机号 + 验证码登录，然后用新凭证覆盖已有账号（不新建）。 */
+  async loginSms() {
+    const a = this.account;
+    const smsFlow = a && smsFlowOf(a.platform);
+    if (!smsFlow?.login) { toast("该平台不支持验证码登录", "err"); return; }
+    const phone = document.getElementById("reauth-sms-phone").value.trim();
+    const code = document.getElementById("reauth-sms-code").value.trim();
+    if (!phone || !code) { toast("请填写手机号与验证码", "err"); return; }
+    const oldUid = String(a.uid || "").trim();
+    const btn = document.getElementById("reauth-sms-login");
+    btn.disabled = true;
+    try {
+      // 会话键由平台声明（autoclaw=device_id，loomy=msgid），没有就不带
+      const body = { phone, code };
+      if (this.smsSession) body[smsFlow.session_body || "device_id"] = this.smsSession;
+      const res = await api(smsFlow.login, { method: "POST", body });
+      const newUid = String(res.uid || "").trim();
+      // 登录到的是另一个号：覆盖会把原账号的凭证换掉，先让用户确认
+      if (newUid && oldUid && newUid !== oldUid) {
+        const ok = confirm(
+          `这次登录的手机号对应另一个账号（uid ${newUid}），与当前账号（uid ${oldUid}）不一致。\n`
+          + "覆盖后该账号原有凭证会被替换；如果这是两个不同的号，请到「添加账号」新建。\n\n确定继续覆盖？");
+        if (!ok) return;
+      }
+      toast("登录成功，正在更新授权…", "ok");
+      await this.apply(a.platform, newUid, res.credentials);
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
     }
   },
   async submitCred() {

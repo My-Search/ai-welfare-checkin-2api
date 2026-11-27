@@ -118,10 +118,10 @@
               onclick="AddModal.submitManual()">{{ icon('key') }} 保存凭证并添加</button>
           </div>
         </div>
-        <!-- AutoClaw 国内版：手机验证码登录（上游没有 OAuth） -->
+        <!-- 手机验证码登录平台（Loomy（讯飞）/ AutoClaw 国内版，上游没有 OAuth） -->
         <div class="oauth-manual" id="add-sms" hidden>
-          <div class="oauth-manual-tip">
-            AutoClaw 国内版上游没有 OAuth。可用<b>手机验证码登录</b>，或直接粘贴客户端凭证。
+          <div class="oauth-manual-tip" id="add-sms-tip">
+            该平台上游没有 OAuth。可用<b>手机号 + 短信验证码</b>登录，或直接粘贴客户端凭证。
           </div>
           <input id="add-sms-phone" class="input" inputmode="numeric"
             placeholder="11 位中国大陆手机号">
@@ -217,6 +217,26 @@
           <option value="zai" selected>Z.ai</option>
         </select>
         <button class="btn btn-primary" id="reauth-btn" onclick="ReauthModal.start()">{{ icon('key') }} 开始重新授权</button>
+      </div>
+      <!-- 手机验证码登录平台（Loomy（讯飞）/ AutoClaw 国内版）：与「添加账号」
+           走同一条通道，重新授权不再只能粘贴凭证 -->
+      <div class="oauth-manual" id="reauth-sms" hidden>
+        <div class="oauth-manual-tip" id="reauth-sms-tip">
+          该平台用<b>手机号 + 短信验证码</b>登录（与「添加账号」同一条通道）。
+          登录成功后用新凭证覆盖该账号，不会新建账号。
+        </div>
+        <input id="reauth-sms-phone" class="input" inputmode="numeric"
+          placeholder="11 位中国大陆手机号">
+        <div class="oauth-manual-actions">
+          <button class="btn btn-ghost btn-sm" id="reauth-sms-send"
+            onclick="ReauthModal.sendSmsCode()">{{ icon('key') }} 发送验证码</button>
+        </div>
+        <input id="reauth-sms-code" class="input" inputmode="numeric"
+          placeholder="6 位短信验证码">
+        <div class="oauth-manual-actions">
+          <button class="btn btn-primary btn-sm" id="reauth-sms-login"
+            onclick="ReauthModal.loginSms()">{{ icon('check-circle') }} 登录并覆盖凭证</button>
+        </div>
       </div>
       <!-- 无 OAuth 平台：粘贴新凭证覆盖 -->
       <div class="oauth-manual" id="reauth-cred" hidden>
