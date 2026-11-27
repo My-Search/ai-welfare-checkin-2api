@@ -703,7 +703,9 @@ def run_token_keepalive() -> tuple[int, int]:
                         rejected = bool(client.cred.get("_refresh_rejected")) \
                             or getattr(client, "refresh_rejected", False)
                         if ok:
-                            client._persist()
+                            # 落库失败（库被占用/写盘失败）只记日志，别让整轮巡检
+                            # 在这里中断；新凭证已在内存，继任者缓存负责后续接力
+                            client._persist_safely()
                             refreshed += 1
                             heal = expired
                             print(f"[keepalive] ✓ 「{account['name']}」token 已续期，"

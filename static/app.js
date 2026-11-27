@@ -1634,6 +1634,13 @@ const AuthFlow = {
     });
     this.poll(`${auth.poll}?flow_id=${res.flow_id}`, auth.interval || 3000);
   },
+  /** 粘贴回调返回 ``pending``（如 CodeArts 的 secret 链接）后，续上原流程的轮询。 */
+  resume(flowId) {
+    const auth = platformMeta(this.ctx?.platform)?.auth;
+    if (!flowId || !auth?.poll) return false;
+    this.poll(`${auth.poll}?flow_id=${flowId}`, auth.interval || 3000);
+    return true;
+  },
   poll(url, interval, kind) {
     // 串行轮询：上一次请求返回后才排下一次（不再用 setInterval）。
     // setInterval 在上一次没返回时会继续堆叠新请求，服务端慢/卡时会把
@@ -1813,7 +1820,6 @@ async function verifyPastedCreds(platform, text, credentials) {
   }
 }
 
-/** 校验粘贴的是不是「回调链接」而不是授权页/登录页地址。返回错误文案，空串=通过。 */
 /** 校验粘贴的是不是「回调链接」而不是授权页/登录页地址。返回错误文案，空串=通过。
 
     校验规则来自平台 manifest（auth.callbackPaste.validate：hosts/paths/schemes）。
@@ -1835,6 +1841,40 @@ function validateCallbackUrl(platform, raw) {
   }
   return "";
 }
+
+/** 粘贴回调这一步的引导文案（按平台），endpoint 一律取自 manifest。 */
+const CALLBACK_PASTE_UI = {
+  codearts: {
+    tip: "登录过程中可能有两跳（门户中转），最后浏览器会回到 "
+      + "<code>http://127.0.0.1:18080/oauth/callback?code=…</code>。<b>本机部署</b>会自动完成；"
+      + "<b>服务器部署</b>时该地址在你本机、页面打不开是正常的。请复制<b>地址栏里的完整链接</b>"
+      + "粘贴提交；登录页「复制链接」给的 <code>secret=…</code> 形态也能用"
+      + "（但拿不到刷新令牌，约一小时后需重登）。",
+    placeholder: "http://127.0.0.1:18080/oauth/callback?code=...",
+  },
+  raccoon: {
+    tip: "登录成功后浏览器会跳转到 <code>http://127.0.0.1:18080/auth/callback?code=…</code>"
+      + "（或 <code>office-raccoon://…</code>）。<b>本机部署</b>会自动完成；"
+      + "<b>服务器部署</b>时页面打不开是正常的，请复制<b>地址栏里的完整链接</b>粘贴到下面提交。",
+    placeholder: "http://127.0.0.1:18080/auth/callback?code=...&state=...",
+  },
+  "autoclaw-intl": {
+    tip: "登录成功后浏览器会跳转到 <code>http://localhost:&lt;端口&gt;/auth/callback-…?code=…</code>，"
+      + "本机没有监听该端口、页面打不开是正常的。<b>请复制地址栏里的完整链接</b>粘贴到下面提交。",
+    placeholder: "http://localhost:18432/auth/callback-zai?code=...&state=...",
+  },
+  trae: {
+    tip: "登录成功后浏览器会跳转到 <code>127.0.0.1:18080/authorize?refreshToken=…</code>，"
+      + "服务器部署时收不到，请复制<b>地址栏里的完整链接</b>粘贴到下面提交。",
+    placeholder: "http://127.0.0.1:18080/authorize?refreshToken=...",
+  },
+};
+
+/** 该平台是否支持「粘贴回调链接」，以及提交端点（manifest: auth.callbackPaste）。 */
+function callbackPasteMeta(platform) {
+  return platformMeta(platform)?.auth?.callbackPaste || null;
+}
+
 
 /* ---------- 添加账号弹窗 ---------- */
 const AddModal = {
@@ -2165,20 +2205,15 @@ const AddModal = {
     const tip = document.getElementById("oauth-manual-tip");
     const input = document.getElementById("oauth-manual-input");
     if (tip && input && showManual) {
-      if (platform === "raccoon") {
-        tip.innerHTML = "登录成功后浏览器会跳转到 <code>http://127.0.0.1:18080/auth/callback?code=…</code>"
-          + "（或 <code>office-raccoon://…</code>）。<b>本机部署</b>会自动完成；"
-          + "<b>服务器部署</b>时页面打不开是正常的，请复制<b>地址栏里的完整链接</b>粘贴到下面提交。";
-        input.placeholder = "http://127.0.0.1:18080/auth/callback?code=...&state=...";
-      } else if (platform === "autoclaw-intl") {
-        tip.innerHTML = "登录成功后浏览器会跳转到 <code>http://localhost:&lt;端口&gt;/auth/callback-…?code=…</code>，"
-          + "本机没有监听该端口、页面打不开是正常的。<b>请复制地址栏里的完整链接</b>粘贴到下面提交。";
-        input.placeholder = "http://localhost:18432/auth/callback-zai?code=...&state=...";
+      const ui = CALLBACK_PASTE_UI[platform];
+      if (ui) {
+        tip.innerHTML = ui.tip;
+        input.placeholder = ui.placeholder;
       }
     }
     const status = document.getElementById("oauth-status");
     status.className = "oauth-status";
-    const manualKind = platform === "raccoon" || platform === "autoclaw-intl";
+    const manualKind = !!callbackPasteMeta(platform);
     document.getElementById("oauth-status-text").textContent = manualKind
       ? "等待你粘贴回调链接（授权完成后复制浏览器地址栏里的完整链接）…"
       : "等待你在授权页面完成登录…";
@@ -2213,12 +2248,15 @@ const AddModal = {
       });
       if (res.status === "done") {
         toast("回调已接收，正在保存账号…", "ok");
-        if (platform === "trae") {
-          await this.saveAccount("trae", res.screen_name || res.user_id || "trae",
-            res.credentials);
-        } else {
-          await this.saveAccount(platform, res.uid || "", res.credentials);
-        }
+        await this.saveAccount(platform, res.uid || res.screen_name || res.user_id || "",
+                               res.credentials);
+      } else if (res.status === "pending") {
+        // CodeArts 的 secret 链接要走门户 ticket 通道，结果稍后才回：
+        // 续上原流程的轮询，done 时会走 onGranted 保存账号。
+        toast("已收到链接，等待门户返回结果…", "ok");
+        document.getElementById("oauth-status-text").textContent =
+          "已收到链接，等待门户返回结果…";
+        AuthFlow.resume(this.flow?.flow_id);
       } else {
         this.failStatus(`添加失败：${res.error || "未知错误"}`);
       }
@@ -2413,25 +2451,21 @@ const ReauthModal = {
           if (info.manual) {
             const tip = document.getElementById("reauth-manual").querySelector(".oauth-manual-tip");
             const input = document.getElementById("reauth-manual-input");
-            if (a.platform === "raccoon") {
-              if (tip) tip.innerHTML = "登录后浏览器会跳转到 <code>http://127.0.0.1:18080/auth/callback?code=…</code>"
-                + "（或 <code>office-raccoon://…</code>）。本机部署会自动完成；服务器部署时页面打不开是正常的，"
-                + "请复制<b>地址栏里的完整链接</b>粘贴到下面提交。";
-              if (input) input.placeholder = "http://127.0.0.1:18080/auth/callback?code=...&state=...";
-            } else if (a.platform === "autoclaw-intl") {
-              if (tip) tip.innerHTML = "登录后浏览器会跳转到 <code>http://localhost:&lt;端口&gt;/auth/callback-…?code=…</code>，"
-                + "本机没有监听该端口、打不开是正常的。请复制<b>地址栏里的完整链接</b>粘贴到下面提交。";
-              if (input) input.placeholder = "http://localhost:18432/auth/callback-zai?code=...&state=...";
+            const ui = CALLBACK_PASTE_UI[a.platform];
+            if (ui) {
+              if (tip) tip.innerHTML = ui.tip;
+              if (input) input.placeholder = ui.placeholder;
             }
           }
           const status = document.getElementById("reauth-status");
           status.hidden = false;
           status.className = "oauth-status";
+          const manualKind = !!callbackPasteMeta(a.platform);
           document.getElementById("reauth-status-text").textContent =
-            info.manual && (a.platform === "raccoon" || a.platform === "autoclaw-intl")
+            manualKind
               ? "等待你粘贴回调链接（授权完成后复制浏览器地址栏里的完整链接）…"
               : "等待你在授权页面完成登录…";
-          if (info.manual && (a.platform === "raccoon" || a.platform === "autoclaw-intl")) {
+          if (manualKind) {
             setTimeout(() => document.getElementById("reauth-manual-input")?.focus(), 60);
           }
         },
@@ -2498,21 +2532,23 @@ const ReauthModal = {
     const btn = document.getElementById("reauth-manual-btn");
     btn.disabled = true;
     try {
-      const endpoint = platform === "raccoon"
-        ? "/api/oauth/raccoon/callback"
-        : platform === "autoclaw-intl"
-          ? "/api/oauth/autoclaw-intl/callback"
-          : "/api/oauth/trae/manual-callback";
+      // 端点一律取平台 manifest（auth.callbackPaste.endpoint）：
+      // 之前这里按平台硬编码、非 raccoon/autoclaw-intl 一律落到 Trae 的解析器，
+      // CodeArts 的回调就被当成 Trae 的（报「没有 token 参数」）。
+      const endpoint = callbackPasteMeta(platform)?.endpoint;
+      if (!endpoint) { this.fail("该平台不支持回调粘贴"); return; }
       const res = await api(endpoint, {
         method: "POST", body: { flow_id: this.flowId, url },
       });
       if (res.status === "done") {
         toast("回调已接收，正在更新授权…", "ok");
-        if (platform === "trae") {
-          await this.apply("trae", res.screen_name || res.user_id || "", res.credentials);
-        } else {
-          await this.apply(platform, res.uid || "", res.credentials);
-        }
+        await this.apply(platform, res.uid || res.screen_name || res.user_id || "",
+                         res.credentials);
+      } else if (res.status === "pending") {
+        toast("已收到链接，等待门户返回结果…", "ok");
+        document.getElementById("reauth-status-text").textContent =
+          "已收到链接，等待门户返回结果…";
+        AuthFlow.resume(this.flowId);
       } else {
         this.fail(`重新授权失败：${res.error || "未知错误"}`);
       }

@@ -323,6 +323,13 @@ class BaseClient:
 
         返回 True 表示 token 可用（可能刚刷新）；False 表示刷新被明确拒绝
         且 token 已过期，需要重新登录。额度/反代等只读场景使用。
+
+        两层保护（任何平台通用）：
+        - **继任者缓存**：refreshToken 轮换后若落库失败，下一请求会读到被花掉
+          的旧 token；这里按「平台 + 账号 + 凭证指纹」记住它换回来的那份，
+          直接接班，绝不再花第二次。
+        - **落库失败不炸请求**：``_persist`` 抛异常（库被占用/写盘失败）只记日志，
+          本次请求仍用内存里的新凭证；缓存负责让后续请求接力。
         """
         if not self.needs_refresh():
             return True
@@ -330,11 +337,39 @@ class BaseClient:
             self.reload_credentials()
             if not self.needs_refresh():
                 return True
+            key = self.rotation_key()
+            cached = recall_rotation(key)
+            if cached is not None:
+                self._adopt_rotation(cached)
+                self._persist_safely()
+                return True
             if self.refresh():
-                self._persist()
+                remember_rotation(key, self.to_cred())
+                self._persist_safely()
                 return True
             # 刷新失败：未过期仍可继续用旧 token，已过期且被拒绝则不可用
             return not self.token_dead()
+
+    def rotation_key(self) -> str:
+        """当前凭证（即将被花掉的那份）的继任者缓存键。"""
+        return (f"{self.platform}:{self.account_id or 'anon'}:"
+                f"{credential_fingerprint(self.cred)}")
+
+    def _adopt_rotation(self, got: dict) -> None:
+        """接班：用继任者凭证替换内存凭证，保留 ``_`` 开头的运行时标记。"""
+        keep = {k: v for k, v in self.cred.items() if k.startswith("_")}
+        self.cred.clear()
+        self.cred.update(got)
+        self.cred.update(keep)
+        self.cred["_refresh_rejected"] = False
+
+    def _persist_safely(self) -> None:
+        """落库失败只记日志：凭据已在内存生效，缓存负责后续接力。"""
+        try:
+            self._persist()
+        except Exception as exc:  # noqa: BLE001 - 写盘失败不该炸掉在途请求
+            print(f"[token] 凭证落库失败（{type(exc).__name__}: {exc}），"
+                  "本次沿用内存凭证，后续由继任者缓存接力", flush=True)
 
     def mark_refresh_rejected(self, val: bool = True) -> None:
         """只记在内存，**不落库**。

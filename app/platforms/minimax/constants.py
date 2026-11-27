@@ -89,8 +89,11 @@ DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 #: 设备码没给有效期时的兜底（magpie SIGN_IN_MS）
 DEVICE_CODE_TTL = 10 * 60
 
-#: access token 临期窗口：**提前 2 分钟**换（magpie EARLY_MS，请求前检查）
-ACCESS_MARGIN = 2 * 60
+#: access token 临期窗口：**提前 10 分钟**换。
+#: 上游 magpie 0.2.10 的 ``LEAD_MS`` 就是 10 分钟（"and this close, magpie
+#: renews it ahead of time"）；原来的 2 分钟（EARLY_MS，只是请求前那道检查）
+#: 小于保活巡检的 10 分钟节拍，token 会在两次巡检之间过期 → 那段时间全是 401。
+ACCESS_MARGIN = 10 * 60
 
 #: 刷新被明确拒绝（= 登录失效）的唯一口径：invalid_grant + HTTP 400。
 #: 5xx / 超时 / 其它错误都只是「这次没换成」，登录态保留（magpie signedOut）。

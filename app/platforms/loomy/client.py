@@ -69,7 +69,13 @@ class LoomyClient(BaseClient):
 
     # --- token 刷新 ---------------------------------------------------------
     def refresh(self) -> bool:
-        """Loomy 无续期接口：session 到期只能重登，永不成功。"""
+        """Loomy 无续期接口：session 到期只能重登，永不成功。
+
+        与 ZCode 同语义：置 ``_refresh_rejected``，让保活巡检在 session 过期后
+        直接报「登录已失效，请重新授权」，而不是每轮当网络故障空打一次、
+        永远停在「刷新未成功（下轮重试）」。
+        """
+        self.cred["_refresh_rejected"] = True
         return False
 
     # --- 账号域（HMAC-SHA1 签名）--------------------------------------------

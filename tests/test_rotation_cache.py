@@ -132,3 +132,66 @@ def test_codearts_used_token_error_forgets(monkeypatch):
     assert c.refresh() is False
     assert c.cred.get("_refresh_rejected") is True
     assert base.recall_rotation(key) is None
+
+
+# ── 通用层：BaseClient.ensure_token 对所有平台生效 ─────────────────────────
+class _DummyClient(base.BaseClient):
+    """最小可刷新客户端：refresh 一次就把 accessToken 前进一格。"""
+
+    platform = "dummy"
+    refresh_margin = 60
+
+    def __init__(self, creds, on_change=None):
+        super().__init__(creds, on_change)
+        self.calls = 0
+
+    def refresh(self) -> bool:
+        self.calls += 1
+        self.cred.update({"accessToken": f"A{self.calls}",
+                          "expiresAt": time.time() + 3600})
+        return True
+
+
+def _old_creds():
+    return {"accessToken": "A0", "refreshToken": "R0", "expiresAt": 0}
+
+
+def test_base_adopts_rotation_when_write_failed():
+    """落库抛异常也不炸请求；下一个客户端直接接班，不再花一次 refreshToken。"""
+    def boom(_cred):
+        raise RuntimeError("database is locked")
+
+    c1 = _DummyClient(_old_creds(), boom)
+    c1.account_id = "acc-1"
+    assert c1.ensure_token() is True
+    assert c1.cred["accessToken"] == "A1"
+    assert c1.calls == 1
+
+    # 模拟进程内下一个请求读到库里的旧凭证
+    c2 = _DummyClient(_old_creds(), boom)
+    c2.account_id = "acc-1"
+    assert c2.ensure_token() is True
+    assert c2.cred["accessToken"] == "A1"
+    assert c2.calls == 0
+
+
+def test_base_persist_failure_is_logged_not_raised():
+    calls = []
+
+    def boom(cred):
+        calls.append(cred)
+        raise RuntimeError("disk full")
+
+    c = _DummyClient(_old_creds(), boom)
+    c.account_id = "acc-2"
+    assert c.ensure_token() is True       # 不抛
+    assert len(calls) == 1                # 确实尝试过落库
+    assert c.cred["accessToken"] == "A1"
+
+
+def test_loomy_marks_refresh_rejected():
+    """Loomy 无续期接口：过期后应报「请重新授权」，不是无限重试。"""
+    from app.platforms.loomy.client import LoomyClient
+    c = LoomyClient({"accessToken": "sess", "expiresAt": 0})
+    assert c.refresh() is False
+    assert c.cred.get("_refresh_rejected") is True
