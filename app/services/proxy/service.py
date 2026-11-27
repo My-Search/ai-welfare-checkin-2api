@@ -1143,15 +1143,19 @@ async def test_entry_members(entry: dict, user_id: str) -> dict:
 
     async def one(member):
         async with sem:
-            return await _test_member(member, user_id)
+            return await test_entry_member(member, user_id)
 
     results = await asyncio.gather(*(one(m) for m in members))
     return {"results": results, "total": len(results),
             "available": sum(1 for r in results if r.get("ok"))}
 
 
-async def _test_member(member: dict, user_id: str) -> dict:
-    """测试单个成员：最多换 ``TEST_MAX_ACCOUNTS`` 个账号，成功即返回。"""
+async def test_entry_member(member: dict, user_id: str) -> dict:
+    """单独测试一个成员：最多换 ``TEST_MAX_ACCOUNTS`` 个账号，成功即返回。
+
+    批量测活与成员行单独测活共用这一条路径，保证「全测」和「单测」的
+    ``status`` / ``latency_ms`` / ``account`` 口径一致。
+    """
     platform = member["platform"]
     mid = member.get("id") or ""
     availability = pool.platform_availability_map(user_id, {platform})

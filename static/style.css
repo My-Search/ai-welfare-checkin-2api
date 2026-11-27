@@ -884,6 +884,22 @@ img.platform-icon { display: block; object-fit: cover; }
   resize: vertical; min-height: 52px;
 }
 .oauth-manual-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+/* 登录方式切换：手机验证码 / Cookie·凭证 二选一（默认验证码） */
+.login-method-switch {
+  display: flex; gap: 4px; padding: 3px; margin: 10px 0 2px;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--surface-5);
+}
+.login-method-switch[hidden] { display: none; }
+.login-method {
+  flex: 1; padding: 6px 10px; border: 0; border-radius: 7px; background: transparent;
+  font: inherit; font-size: 12.5px; color: var(--muted); cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.login-method:hover { color: var(--text); }
+.login-method.is-active {
+  background: var(--card); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .06);
+}
 .oauth-status { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
 .oauth-status.done { color: var(--ok); }
 .oauth-status.failed { color: var(--err); }
@@ -1723,6 +1739,15 @@ img.platform-icon { display: block; object-fit: cover; }
 .member-test-btn .icon { width: 16px; height: 16px; }
 .member-test-btn.is-testing { cursor: wait; }
 .member-test-btn .spinner-sm { width: 13px; height: 13px; }
+/* 单成员测活：贴在成员行里的小按钮，只测这一行；结果胶囊紧跟在右侧 */
+.member-one-test {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  padding: 3px 7px; font-size: 11.5px; line-height: 1.5;
+  color: var(--muted);
+}
+.member-one-test .icon { width: 13px; height: 13px; }
+.member-one-test.is-testing { cursor: wait; }
+.member-one-test .spinner-sm { width: 12px; height: 12px; }
 .member-ops { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
 .member-ops .icon-btn { margin-left: auto; }
 .checkbox-inline { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text); cursor: pointer; }

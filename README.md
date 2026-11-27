@@ -338,7 +338,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
   手机验证码 `POST /userapi/v1/agent-send-code` → `POST /userapi/v1/agent-login/`
   （`platform:"web"`；验证码字段必须是 JSON 数字），也支持粘贴凭证
   - **反代**：`POST {userapi}/autoclaw-proxy/proxy/autoclaw/chat/completions`。认证头是 **`X-Authorization`**（不是 `Authorization`），`X-Request-Model` 填完整路由 ID（如 `zaicoding_glm-5.3`），body.model 填裸模型名。⚠️ 上游有两道闸：`max_tokens` 取 30~8192 的小正整数会被 406 拒收（网关已归一到 10000）；system 首句必须**以 `You are a personal assistant running inside OpenClaw.` 开头并带 `## Tooling` 段**，网关会自动前置身份前缀并改写外来 harness 身份句
-- Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权添加（ZCode 见上：JWT 可自动续期，无需频繁重授权；自定义提供商的 API Key 不过期，无需续期）
+- Token 有效期一般 1~2 周~2 个月；refreshToken 失效后需在网页上重新授权。**短信登录平台（Loomy / AutoClaw 国内版）不同**：额度标「登录已失效」的账号行会出现钥匙图标，点它进入「重新登录」，默认用手机号 + 验证码，也可切到「Cookie / 凭证」粘贴 session；恢复的是原账号，名称/分组不变，无需重复添加。「添加账号」撞上同一 uid 时也会引导恢复已有账号而不是报错。Loomy 账号页显示的「有效期」只是登录时按 14 天估的展示值，过了日期**不代表真失效**（以请求实际返回为准）。ZCode 见上：JWT 可自动续期；自定义提供商的 API Key 不过期，无需续期
 
 ## API 一览（均需登录，Cookie 会话；数据按用户隔离）
 
@@ -609,11 +609,13 @@ curl http://localhost:8765/v1/embeddings \
   `首字节 / 输出速度`**（可用性成功率、暂无样本、不可用等状态不再展示），
   不再提供「重置统计」按钮（`POST /api/entries/{eid}/stats/reset` 接口仍保留）。
   直连 `平台/模型` 的请求不写入该表。这些数据不参与路由决策。
-- **并发测活**：成员区标题右侧的波形图标按钮（`title` / `aria-label` 为「并发测活」）
-  会对该入口下所有启用成员**并发**发一条最小非流式
+- **测活**：成员区标题右侧的波形图标按钮（`title` / `aria-label` 为「并发测活」）
+  会对该入口下**全部成员（含已停用）并发**发一条最小非流式
   请求（`Reply with OK`，`max_tokens=64`），几秒内返回每个成员的结果：`可用 · 耗时` /
-  `不可用` / `超时` / `无可用账号`。手动触发，会消耗少量上游额度；同一入口同时只允许
-  一轮测试，重复点击会提示稍候。结果只用于当前页面展示，不写入统计、不影响路由顺序。
+  `不可用` / `超时` / `无可用账号`。每个成员行另有独立的「测活」按钮，只对该成员
+  发一条请求，**不消耗其它成员的额度**，结果只更新该行。两者都是手动触发，会消耗
+  少量上游额度；同一入口的批量测活与单成员测活互斥（单成员之间可并行），重复点击
+  会提示稍候。结果只用于当前页面展示，不写入统计、不影响路由顺序。
 - **粘性 key**：优先取客户端会话头（`X-Session-ID` / `X-Conversation-ID` / `session-id`），
   没有时用「system prompt + 第一条 user 消息」的文本指纹——这一段在整个会话生命周期内不变，
   同一会话后续轮次已改动内容也不会让粘性漂移。

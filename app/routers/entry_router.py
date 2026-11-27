@@ -22,8 +22,11 @@ from ..services.proxy import (catalog, flow as flow_bus, member_stats, pool,
 
 router = APIRouter(prefix="/api/entries", dependencies=[Depends(require_user)])
 
-# 同一入口模型同时只允许一轮并发测活，避免重复点击把上游额度打空。
+# 测活并发保护：整入口（批量）与单成员各用一把「逻辑锁」，避免重复点击
+# 把上游额度打空。批量测活期间不允许再单独测某个成员；单独测成员时也
+# 不允许再发起批量测活（单成员之间互不影响）。
 _TESTING: set[str] = set()
+_TESTING_MEMBERS: set[str] = set()
 
 # 对外模型名：不含 "/"（含 "/" 会被反代当成平台前缀直连），也不允许空白
 _NAME_MAX = 64
@@ -379,11 +382,45 @@ async def get_stats(eid: str, user=Depends(require_user)):
     return {"stats": stats, "availability": availability}
 
 
+def _entry_test_busy(eid: str) -> bool:
+    """该入口是否已有测活在跑（整入口批量或任一成员的单独测活）。"""
+    if eid in _TESTING:
+        return True
+    prefix = f"{eid}/"
+    return any(key.startswith(prefix) for key in _TESTING_MEMBERS)
+
+
+@router.post("/{eid}/members/{mid}/test")
+async def test_member(eid: str, mid: str, user=Depends(require_user)):
+    """单独测活：只对该成员（含已停用）发一条最小请求，不消耗其它成员额度。
+
+    与批量测活共用上游测试参数；单成员测试之间可并行，但同一入口的批量
+    测活与单独测活互斥，避免同一条请求被打两遍。
+    """
+    uid = user["id"]
+    if not db.get_entry_model(eid, uid):
+        raise HTTPException(404, "入口模型不存在")
+    member = next((m for m in db.list_entry_members(eid, uid)
+                   if m["id"] == mid), None)
+    if not member:
+        raise HTTPException(404, "成员不存在")
+    key = f"{eid}/{mid}"
+    if eid in _TESTING or key in _TESTING_MEMBERS:
+        raise HTTPException(429, "该入口模型正在测活中，请稍候")
+    _TESTING_MEMBERS.add(key)
+    try:
+        result = await service.test_entry_member(member, uid)
+    finally:
+        _TESTING_MEMBERS.discard(key)
+    return {"result": result}
+
+
 @router.post("/{eid}/test")
 async def test_members(eid: str, user=Depends(require_user)):
     """并发测活：对入口下全部成员（含已停用）并发发一条最小请求，快速看哪些可用。
 
-    手动触发，会消耗少量上游额度。同一入口同时只允许一轮测试。
+    手动触发，会消耗少量上游额度。同一入口（整批或任一成员单独测活）同时
+    只允许一轮测试。
     """
     uid = user["id"]
     entry = db.get_entry_model(eid, uid)
@@ -392,7 +429,7 @@ async def test_members(eid: str, user=Depends(require_user)):
     entry["members"] = db.list_entry_members(eid, uid)
     if not entry["members"]:
         raise HTTPException(400, "没有成员")
-    if eid in _TESTING:
+    if _entry_test_busy(eid):
         raise HTTPException(429, "该入口模型正在测试中，请稍候")
     _TESTING.add(eid)
     try:

@@ -28,6 +28,13 @@ function smsFlowOf(platform) {
   return (platformMeta(platform)?.auth?.sms) || null;
 }
 
+/** 同时支持「手机验证码」与「粘贴 Cookie / 凭证」的平台：需要方式切换。 */
+function hasBothLoginFlows(platform) {
+  // manifest 只序列化「开启粘贴」的平台（paste 为真即代表可用），没有 enabled 字段
+  return !!smsFlowOf(platform) && MANUAL_PLATFORMS.includes(platform)
+    && !!platformMeta(platform)?.paste;
+}
+
 function applyPlatformMeta(list) {
   PLATFORM_META_LIST.length = 0;
   PLATFORM_META_LIST.push(...list);
@@ -894,6 +901,8 @@ const Tree = {
       : "";
     const toggleIcon = a.enabled ? svgIcon("pause") : svgIcon("power");
     const qs = quotaState(a.quota, a.platform);
+    // 登录已失效：行内直接给「用手机验证码重新登录」入口（不再要求先进账号设置）
+    const quotaExpired = !!a.quota?.expired;
     const isZcode = a.platform === "zcode";
     const refreshing = this.refreshing.has(a.id);
     const detailOpen = this.detailOpen.has(a.id);
@@ -966,6 +975,7 @@ const Tree = {
         </span>
         <span class="tree-actions">
           ${(platformMeta(a.platform)?.hasCheckin === false) ? "" : `<button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>`}
+          ${quotaExpired ? `<button class="icon-btn reauth-quick" title="登录已失效：重新登录（默认手机验证码，也可切换 Cookie / 凭证；名称与分组保持不变）" data-reauth="${a.id}">${svgIcon("key")}</button>` : ""}
           ${platformMeta(a.platform)?.extra?.claimGift ? `<button class="icon-btn claim-btn" title="领取活动套餐（需人机验证）" data-zcode-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
           <button class="icon-btn" title="${a.enabled ? "停用（仅退出反代，签到/续期照常）" : "启用"}" data-toggle-enable="${a.id}" data-enabled="${a.enabled}">${toggleIcon}</button>
@@ -1057,6 +1067,14 @@ const Tree = {
     // 编辑按钮（改名 / 移动）
     root.querySelectorAll("[data-edit]").forEach((el) => {
       el.onclick = (ev) => { ev.stopPropagation(); RenameModal.open(el.dataset.edit, el.dataset.type); };
+    });
+
+    // 登录已失效账号的快捷入口：直接打开「重新登录」弹窗（验证码平台主路径）
+    root.querySelectorAll("[data-reauth]").forEach((el) => {
+      el.onclick = (ev) => {
+        ev.stopPropagation();
+        ReauthModal.open(el.dataset.reauth);
+      };
     });
     // 添加子分组
     root.querySelectorAll("[data-addgroup]").forEach((el) => {
@@ -1718,6 +1736,20 @@ function phoneFromAccountName(name) {
   return m ? m[0] : "";
 }
 
+/** 在账号树里按「平台 + uid」找已有账号（「重新添加已失效账号」的落点）。 */
+function findTreeAccount(platform, uid, data = null) {
+  const wanted = String(uid || "").trim();
+  if (!wanted) return null;
+  let found = null;
+  const walk = (node) => {
+    if (node.type === "account" && node.platform === platform
+        && String(node.uid || "").trim() === wanted) found = node;
+    (node.children || []).forEach(walk);
+  };
+  ((data || Tree.data)?.platforms || []).forEach(walk);
+  return found;
+}
+
 /** 把粘贴文本解析成凭证对象：整段 JSON / 逐行 k=v / 裸 token。 */
 function parseManualCreds(platform, text) {
   const raw = String(text || "").trim();
@@ -1886,6 +1918,7 @@ function callbackPasteMeta(platform) {
 const AddModal = {
   flow: null, timer: null, groups: [], tree: null,
   smsDeviceId: "", smsMsgId: "",
+  method: "sms",   // 登录方式：sms=手机验证码（默认）/ cred=粘贴 Cookie·凭证
   async open() {
     document.getElementById("modal-add").hidden = false;
     document.getElementById("add-step1").hidden = false;
@@ -1999,12 +2032,16 @@ const AddModal = {
                                      || auth.type === "url-poll"));
     const manualOnly = MANUAL_PLATFORMS.includes(platform);
     const isCustom = isCustomPlatform(platform);
+    const smsFlow = smsFlowOf(platform);
+    // 短信 + 粘贴都能用 → 给「手机验证码 / Cookie·凭证」切换，默认验证码
+    const both = hasBothLoginFlows(platform);
     btn.hidden = manualOnly || isCustom || !oauthCapable;
     const pasteToggle = document.getElementById("add-paste-toggle");
     if (pasteToggle) {
-      // custom 平台的粘贴框默认常驻（无 OAuth 可切换），切换钮只给 OAuth+兜底平台
-      pasteToggle.hidden = !(manualOnly || OAUTH_PASTE_FALLBACK.includes(platform));
-      pasteToggle.textContent = manualOnly ? "填写凭证" : "或粘贴凭证添加";
+      // 短信/纯粘贴平台靠「方式切换」或常驻凭证框，不再额外放「填写凭证」按钮；
+      // 只有 OAuth + 粘贴兜底平台需要这个切换
+      pasteToggle.hidden = !OAUTH_PASTE_FALLBACK.includes(platform);
+      pasteToggle.textContent = "或粘贴凭证添加";
     }
     const vendorRow = document.getElementById("add-vendor-row");
     if (vendorRow) vendorRow.hidden = !auth?.vendor;
@@ -2013,7 +2050,6 @@ const AddModal = {
     box.hidden = true;
     const smsBox = document.getElementById("add-sms");
     if (smsBox) {
-      const smsFlow = smsFlowOf(platform);
       smsBox.hidden = !smsFlow;
       this.smsDeviceId = "";
       this.smsMsgId = "";
@@ -2025,14 +2061,48 @@ const AddModal = {
       // 时标签会张冠李戴。
       const smsTip = document.getElementById("add-sms-tip");
       if (smsTip && smsFlow) {
-        smsTip.innerHTML = `${esc(platformLabel(platform))} 上游没有 OAuth。`
-          + "可用<b>手机号 + 短信验证码</b>登录，或直接粘贴客户端凭证。";
+        smsTip.innerHTML = `${esc(platformLabel(platform))}上游没有 OAuth，默认用`
+          + "<b>手机号 + 短信验证码</b>登录。";
       }
     }
-    if (manualOnly || isCustom) {
+    const switchEl = document.getElementById("add-method-switch");
+    if (switchEl) switchEl.hidden = !both;
+    if (both) {
+      this.setMethod("sms");
+    } else if (smsFlow) {
+      // 短信平台（即使没开粘贴兜底）默认且只走验证码
+      this.method = "sms";
+    } else if (manualOnly || isCustom) {
+      this.method = "cred";
       box.hidden = false;
       document.getElementById("add-manual-tip").innerHTML = manualTip(platform);
       document.getElementById("add-manual-input").placeholder = manualPlaceholder(platform);
+    } else {
+      this.method = "";
+    }
+  },
+  /** 切换登录方式：手机验证码（默认）/ 粘贴 Cookie·凭证（仅双通道平台可切）。 */
+  setMethod(method) {
+    const platform = this.platformOfGroup();
+    if (!hasBothLoginFlows(platform)) return;
+    const wantSms = method !== "cred";
+    this.method = wantSms ? "sms" : "cred";
+    const smsBox = document.getElementById("add-sms");
+    const credBox = document.getElementById("add-manual");
+    if (smsBox) smsBox.hidden = !wantSms;
+    if (credBox) {
+      credBox.hidden = wantSms;
+      if (!wantSms) {
+        document.getElementById("add-manual-tip").innerHTML = manualTip(platform);
+        document.getElementById("add-manual-input").placeholder = manualPlaceholder(platform);
+        document.getElementById("add-manual-input").focus();
+      }
+    }
+    const sw = document.getElementById("add-method-switch");
+    if (sw) {
+      sw.querySelectorAll(".login-method").forEach((el) => {
+        el.classList.toggle("is-active", el.dataset.method === (wantSms ? "sms" : "cred"));
+      });
     }
   },
   togglePaste() {
@@ -2324,13 +2394,33 @@ const AddModal = {
       this.pollFirstCheckin(res.id, platform, uid);
     } catch (e) {
       if (e.message.includes("已存在")) {
-        // 重复账号：后端已拒绝，直接关闭弹窗即可（账号列表本来就有）
-        toast(e.message, "err");
-        this.close();
+        // 「重新添加」撞上已有账号：不直接失败——用这次登录的凭证恢复它，
+        // 保留添加时的名称/分组/备注/启用状态（Loomy 登录失效后最常见的路径）。
+        await this.recoverExisting(platform, uid, credentials, e.message);
         return;
       }
       this.failStatus(`保存失败：${e.message}`);
     }
+  },
+  /** 添加时提示「已存在相同账号」：改为恢复该账号（不新建、不改名、不移组）。 */
+  async recoverExisting(platform, uid, credentials, fallbackMsg) {
+    let existed = findTreeAccount(platform, uid);
+    if (!existed) {
+      try {
+        const data = await api("/api/tree");
+        existed = findTreeAccount(platform, uid, data);
+      } catch (e) { /* 拉树失败就用后端原文提示 */ }
+    }
+    if (!existed) { toast(fallbackMsg, "err"); this.close(); return; }
+    const who = smsFlowOf(platform) ? "该手机号" : "这次登录的账号";
+    const ok = confirm(
+      `${who}对应已有账号「${existed.name}」，它可能已经登录失效。\n\n`
+      + "是否用这次登录的结果直接恢复它？\n"
+      + "恢复后名称、分组、备注与启用状态都保持添加时的样子，不会新建账号。");
+    if (!ok) { this.close(); return; }
+    this.close();
+    await ReauthModal.open(existed.id);
+    await ReauthModal.apply(platform, uid, credentials);
   },
   async pollFirstCheckin(accountId, platform, uid) {
     const word = "首次签到";
@@ -2366,6 +2456,7 @@ const AddModal = {
 const ReauthModal = {
   account: null,
   smsSession: "",
+  method: "sms",   // 登录方式：sms=手机验证码（默认）/ cred=粘贴 Cookie·session
   async open(accountId) {
     const a = await this.findAccount(accountId);
     if (!a) { toast("账号不存在", "err"); return; }
@@ -2381,10 +2472,12 @@ const ReauthModal = {
     const manualPlatform = MANUAL_PLATFORMS.includes(a.platform) || isCustomPlatform(a.platform);
     const meta = platformMeta(a.platform);
     const smsFlow = smsFlowOf(a.platform);
+    // 验证码平台按钮/入口都叫「重新登录」，弹窗标题跟随，避免「授权」听起来像 OAuth
+    if (smsFlow) document.getElementById("reauth-title").textContent = "重新登录";
     const genericReauth = `将打开 ${esc(platformLabel(a.platform))} 授权页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。`;
     tip.innerHTML = smsFlow
-      ? "该平台没有 OAuth，用<b>手机号 + 短信验证码</b>登录（与「添加账号」同一条通道），"
-        + "登录后自动用新凭证覆盖该账号，<b>不会新建账号</b>；也可以不收验证码，直接粘贴新的凭证。"
+      ? `用<b>手机号 + 短信验证码</b>重新登录即可恢复该账号（与「添加账号」同一条通道）；`
+        + "登录后<b>沿用原来的名称、分组与启用状态</b>，不会新建账号。"
       : (manualPlatform
         ? (isCustomPlatform(a.platform)
           ? "请粘贴新的 API Key 覆盖该账号（保存时会先校验连通性），<b>不会新建账号</b>，原分组、备注名与启用状态均保留。"
@@ -2403,18 +2496,34 @@ const ReauthModal = {
       // 账号名里带手机号（Loomy 默认命名 `Loomy-手机号`）时预填，省得手抄错
       if (phoneEl) phoneEl.value = phoneFromAccountName(a.name);
       if (codeEl) codeEl.value = "";
-    }
-    // 无 OAuth 平台：显示「粘贴凭证」表单，隐藏授权按钮
-    const credBox = document.getElementById("reauth-cred");
-    if (credBox) {
-      credBox.hidden = !manualPlatform;
-      document.getElementById("reauth-btn").hidden = manualPlatform;
-      if (manualPlatform) {
-        document.getElementById("reauth-cred-tip").innerHTML = manualTip(a.platform);
-        document.getElementById("reauth-cred-input").placeholder = manualPlaceholder(a.platform);
-        document.getElementById("reauth-cred-input").value = "";
+      // 账号名里没有完整手机号时，至少把上次登录的尾号告诉用户
+      const hintEl = document.getElementById("reauth-sms-hint");
+      if (hintEl) {
+        const tail = String(a.phone_tail || "").trim();
+        hintEl.textContent = tail
+          ? `该账号上次登录手机号：${tail}；换号登录会把凭证覆盖成新的手机号。`
+          : "用添加该账号时的手机号接收验证码；换号登录会覆盖成新的手机号。";
       }
     }
+    // 登录方式：短信平台默认验证码，可切到「粘贴 Cookie / session」；
+    // 纯粘贴平台只给凭证框。两者都保留，不再让人以为只能填 cookie。
+    const both = hasBothLoginFlows(a.platform);
+    const pasteOnly = manualPlatform && !smsFlow;
+    const credBox = document.getElementById("reauth-cred");
+    if (credBox) {
+      credBox.hidden = !pasteOnly;
+      document.getElementById("reauth-btn").hidden = manualPlatform;
+      const credInput = document.getElementById("reauth-cred-input");
+      if (manualPlatform) {
+        credInput.value = "";
+        credInput.placeholder = manualPlaceholder(a.platform);
+        document.getElementById("reauth-cred-tip").innerHTML = manualTip(a.platform);
+      }
+    }
+    const switchEl = document.getElementById("reauth-method-switch");
+    if (switchEl) switchEl.hidden = !both;
+    this.method = both ? "sms" : "";
+    if (both) this.setMethod("sms");
     const vendorSel = document.getElementById("reauth-autoclaw-vendor");
     if (vendorSel) vendorSel.hidden = !platformMeta(a.platform)?.auth?.vendor;
     const status = document.getElementById("reauth-status");
@@ -2431,6 +2540,41 @@ const ReauthModal = {
     document.getElementById("modal-reauth").hidden = true;
     this.account = null;
   },
+  /** 切换登录方式：手机验证码（默认）/ 粘贴 Cookie·session（仅双通道平台可切）。 */
+  setMethod(method) {
+    const a = this.account;
+    if (!a) return;
+    if (!hasBothLoginFlows(a.platform)) return;
+    const wantSms = method !== "cred";
+    this.method = wantSms ? "sms" : "cred";
+    const smsBox = document.getElementById("reauth-sms");
+    const credBox = document.getElementById("reauth-cred");
+    if (smsBox) smsBox.hidden = !wantSms;
+    if (credBox) {
+      credBox.hidden = wantSms;
+      if (!wantSms) {
+        document.getElementById("reauth-cred-tip").innerHTML = manualTip(a.platform);
+        const input = document.getElementById("reauth-cred-input");
+        input.placeholder = manualPlaceholder(a.platform);
+        input.focus();
+      }
+    }
+    const sw = document.getElementById("reauth-method-switch");
+    if (sw) {
+      sw.querySelectorAll(".login-method").forEach((el) => {
+        el.classList.toggle("is-active", el.dataset.method === (wantSms ? "sms" : "cred"));
+      });
+    }
+    const tip = document.getElementById("reauth-tip");
+    if (tip) {
+      tip.innerHTML = wantSms
+        ? "用<b>手机号 + 短信验证码</b>重新登录即可恢复该账号；登录后"
+          + "<b>沿用原来的名称、分组与启用状态</b>，不会新建账号。"
+          + "也可切到「Cookie / 凭证」粘贴新的 session。"
+        : "请粘贴新的 <b>Cookie / session 凭证</b>覆盖该账号（保存时先校验可用性），"
+          + "<b>不会新建账号</b>，原名称、分组与启用状态均保留。";
+    }
+  },
   async findAccount(accountId) {
     try {
       const data = await api("/api/tree");
@@ -2443,6 +2587,12 @@ const ReauthModal = {
   async start() {
     const a = this.account;
     if (!a) return;
+    if (smsFlowOf(a.platform)) {
+      // 验证码平台没有 OAuth：主按钮已隐藏，这里再兜一层（防旧页面/重复点击）
+      document.getElementById("reauth-sms-phone")?.focus();
+      toast("该平台用手机号 + 短信验证码登录，请在下方填写", "warn");
+      return;
+    }
     if (MANUAL_PLATFORMS.includes(a.platform)) {
       // 验证码平台优先聚焦手机号（「添加账号」也是这么引导的）
       const sms = smsFlowOf(a.platform);
@@ -2649,6 +2799,7 @@ const ReauthModal = {
   // 授权拿到凭证：覆盖已有账号，随后实际校验一次是否真的可用
   async apply(platform, uid, credentials) {
     const a = this.account;
+    if (!a) { toast("账号不存在，无法恢复", "err"); return; }
     const statusEl = document.getElementById("reauth-status");
     const statusText = document.getElementById("reauth-status-text");
     statusEl.hidden = false;
@@ -2676,7 +2827,7 @@ const ReauthModal = {
     }
 
     statusEl.className = "oauth-status done";
-    statusText.textContent = "授权已更新，账号恢复正常";
+    statusText.textContent = "已恢复该账号：名称、分组、备注与启用状态均保持原样";
     document.getElementById("reauth-btn").disabled = false;
     toast("重新授权成功", "ok");
     this.close();
@@ -3020,8 +3171,14 @@ const RenameModal = {
     const expired = this.type === "account" && !!q?.expired;
     this.quotaExpired = expired;
     if (!expired) { box.hidden = true; return; }
-    const reason = q.error || "登录已失效，请重新授权";
+    const reason = q.error || "登录已失效，请重新登录";
     document.getElementById("rename-reauth-text").textContent = reason;
+    const btn = box.querySelector("button");
+    if (btn) {
+      btn.innerHTML = smsFlowOf(this.account?.platform)
+        ? `${svgIcon("key")} 重新登录`
+        : `${svgIcon("key")} 重新授权`;
+    }
     box.hidden = false;
   },
   async reauth() {

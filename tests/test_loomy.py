@@ -8,6 +8,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 
 import pytest
 
@@ -297,6 +298,33 @@ def test_catalog_vision_bit_overrides_name_rule(monkeypatch):
     # 目录查不到 → 回落旧名判据（冷启动不静默改变转发形态）
     assert C.prefers_tag_format("deepseek-v4-somthing-new")
     assert not C.prefers_tag_format("GLM-5.3-Flash")
+
+
+def test_session_ttl_is_advisory_not_local_expiry():
+    """本地 14 天 ``expiresAt`` 只是客户端估算，不能据此判「登录已失效」。
+
+    2026-11 实测：多枚 session 过了 ``expiresAt`` 仍能正常查询/签到。若沿用
+    基类「到期即 refresh」的默认，``refresh()`` 会置 ``_refresh_rejected``，
+    ``ensure_token`` 随即 False，额度刷新把账号标死，用户被迫重登/重加。
+    """
+    creds = {"accessToken": "session-x", "expiresAt": time.time() - 86400,
+             "issuedAt": time.time() - 15 * 86400, "uid": "u1",
+             "phoneTail": "183****0911"}
+    client = LoomyClient(creds)
+    assert client.expires_at < time.time()        # 本地估算确实到期
+    assert client.access_expired is False         # 但不拿它判死（反代/额度照常）
+    assert client.needs_refresh() is False        # 也不触发「续期」
+    assert client.ensure_token() is True          # 请求照发
+    assert not client.cred.get("_refresh_rejected")
+
+
+def test_raised_auth_error_counts_as_expired():
+    """客户端直接 raise 的鉴权错误必须按失效处理（Loomy 401/403 即如此）。"""
+    from app.services.quota_service import _looks_like_auth_error
+
+    assert _looks_like_auth_error("Loomy 登录态已失效，请重新登录")
+    assert _looks_like_auth_error("登录已失效，请重新授权")
+    assert not _looks_like_auth_error("Loomy 接口返回 HTTP 502")
 
 
 def test_empty_catalog_refresh_keeps_old_table(monkeypatch):

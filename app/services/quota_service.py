@@ -47,6 +47,22 @@ def _set_state(account_id: str, refreshing: bool) -> None:
         _states[account_id] = {"refreshing": refreshing, "ts": time.time()}
 
 
+_AUTH_MESSAGE_HINTS = ("登录态已失效", "登录已失效", "请重新登录", "请重新授权",
+                       "token invalid", "invalid token", "invalid_grant",
+                       "unauthorized")
+
+
+def _looks_like_auth_error(message: str) -> bool:
+    """``PlatformError`` 文案是否属于「登录态失效」（响应没回来时的兜底）。
+
+    有些客户端在 401/403 时直接 raise（如 Loomy 的 ``_token_request``），
+    响应体到不了 :func:`_is_auth_error`；若不按失效落库，账号只会显示一次
+    「网络请求失败」，用户永远看不到重新登录入口。
+    """
+    text = str(message or "").lower()
+    return any(hint.lower() in text for hint in _AUTH_MESSAGE_HINTS)
+
+
 def _is_auth_error(payload: dict) -> bool:
     """判断响应是否为登录/鉴权失效（避免把 token 失效误当成 0 额度）。"""
     if not isinstance(payload, dict):
@@ -149,7 +165,11 @@ def refresh_account_quota(account: dict) -> dict:
                 result["cred_fingerprint"] = credential_fingerprint(
                     account.get("credentials"))
         except PlatformError as e:
-            result = credit_parse.error_result(f"网络请求失败: {e}")
+            # 鉴权失败直接抛错的平台（Loomy 401/403 在 _token_request 里 raise）
+            # 同样要落成「登录已失效」，否则账号不会被提示重新登录。
+            expired = _looks_like_auth_error(str(e))
+            result = credit_parse.error_result(
+                str(e) if expired else f"网络请求失败: {e}", expired=expired)
         except Exception as e:  # 防御：任何异常都不应中断刷新循环
             result = credit_parse.error_result(f"查询异常: {e}")
     finally:

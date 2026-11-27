@@ -50,8 +50,9 @@ class LoomyClient(BaseClient):
     platform = "loomy"
     display_name = "Loomy"
 
-    #: session 是 14 天绝对有效期（登录时刻 + SESSION_TTL），不是「签发后
-    #: N 小时内可用」——全局 REFRESH_MARGIN 窗口不适用，登录时写入 expiresAt。
+    #: ``expiresAt`` 只是登录时按 14 天估的**展示值**，上游实际寿命常更长
+    #: （实测到期后仍能查询/签到）。因此 ``access_expired``/``needs_refresh``
+    #: 都不拿它判死，真实失效只认上游业务码/HTTP 401。
     refresh_margin = 0
 
     def __init__(self, credentials: dict, on_credentials_change=None):
@@ -68,12 +69,37 @@ class LoomyClient(BaseClient):
         return self.token
 
     # --- token 刷新 ---------------------------------------------------------
+    @property
+    def access_expired(self) -> bool:
+        """本地 ``expiresAt`` 不可信，恒按「未过期」处理。
+
+        理由同 :meth:`needs_refresh`：14 天是登录时按客户端参数估的，实测多枚
+        session 到期后仍能查询/签到。若如实返回 True，额度刷新会停在
+        「Token 续期暂未成功」、反代会走 503 ``token_stale`` 软冷却，把其实
+        可用的账号挡在门外。真实失效只认上游 401/403 或 020002/100002。
+        """
+        return False
+
+    def needs_refresh(self) -> bool:
+        """永不按本地 ``expiresAt`` 判死：Loomy 的 session 只能重登，无法续期。
+
+        ``expiresAt`` 是登录时按客户端请求的 14 天估出来的，**不是上游的真实
+        寿命**（实测多枚 session 过了 14 天仍能正常查询/签到）。若沿用基类
+        默认（到期 → refresh）， ``refresh()`` 会置 ``_refresh_rejected``，
+        ``ensure_token`` 随即返回 False，额度刷新就把账号标成「登录已失效」——
+        用户被引去重新登录/重加，而旧 session 其实还活着。
+
+        因此这里一律返回 False（不做本地临期判定），请求照发，由上游
+        ``020002`` / ``100002``（见 :data:`SESSION_DEAD_CODES`）或 HTTP 401/403
+        决定是否真的失效；失效时再走短信验证码恢复。
+        """
+        return False
+
     def refresh(self) -> bool:
         """Loomy 无续期接口：session 到期只能重登，永不成功。
 
-        与 ZCode 同语义：置 ``_refresh_rejected``，让保活巡检在 session 过期后
-        直接报「登录已失效，请重新授权」，而不是每轮当网络故障空打一次、
-        永远停在「刷新未成功（下轮重试）」。
+        正常链路不会走到这里（``needs_refresh`` 恒 False）；保留实现是为了
+        基类接口完整，同时避免误调用时静默无动作。
         """
         self.cred["_refresh_rejected"] = True
         return False

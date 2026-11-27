@@ -30,6 +30,8 @@ const ROUTING_NOTES = {
 };
 /** 并发测活按钮的说明；按钮只显示图标，完整语义放在 title / aria-label。 */
 const MEMBER_TEST_TIP = "并发测活：对全部成员（含已停用）发起最小请求，快速检查是否可用；会消耗少量上游额度";
+/** 单成员测活：只测这一行，不碰其它成员；同样会消耗少量上游额度。 */
+const MEMBER_ONE_TEST_TIP = "单独测活：只对这个成员（含已停用）发一条最小请求，不消耗其它成员的额度；会消耗少量上游额度";
 /** 请求点走完单程的时长（毫秒）。去程比回程稍慢，读起来像「发出 → 返回」。 */
 const TOKEN_OUT_MS = 1400;
 const TOKEN_BACK_MS = 1100;
@@ -1422,6 +1424,55 @@ const Entries = {
     }
   },
 
+  /** 单成员测活按钮：只换这一行的图标为转圈，不影响顶部批量测活按钮。 */
+  setMemberTestButtonState(btn, testing) {
+    if (!btn) return;
+    btn.disabled = testing;
+    btn.classList.toggle("is-testing", testing);
+    btn.setAttribute("aria-busy", testing ? "true" : "false");
+    btn.title = testing ? "正在单独测活…" : MEMBER_ONE_TEST_TIP;
+    btn.setAttribute("aria-label", testing ? "正在单独测活" : MEMBER_ONE_TEST_TIP);
+    btn.innerHTML = testing
+      ? `<span class="spinner spinner-sm" aria-hidden="true"></span>`
+      : `${svgIcon("pulse")}<span>测活</span>`;
+  },
+
+  /** 单独测一个成员：只发一条最小请求，不改其它成员的展示结果。 */
+  async testMember(mid) {
+    const e = this.current();
+    if (!e) return;
+    const m = (e.members || []).find((x) => x.id === mid);
+    if (!m) return;
+    const row = document.querySelector(
+      `#member-list .member-row[data-member="${CSS.escape(mid)}"]`);
+    const btn = row && row.querySelector(".member-one-test");
+    this.setMemberTestButtonState(btn, true);
+    try {
+      const res = await api(`/api/entries/${e.id}/members/${mid}/test`,
+                            { method: "POST", body: {} });
+      m.test = res.result || null;
+      this.paintMemberTest(e.id, m);
+      const r = m.test;
+      if (!r) { toast("测活没有返回结果", "err"); return; }
+      const ms = r.latency_ms != null
+        ? (r.latency_ms >= 1000 ? `${(r.latency_ms / 1000).toFixed(1)}s`
+          : `${Math.round(r.latency_ms)}ms`) : "";
+      if (r.ok) {
+        toast(`测活通过：${m.label} 可用${ms ? " · " + ms : ""}`, "ok");
+      } else if (r.status === "circuit_open" || r.status === "no_account") {
+        toast(`测活未通过：${m.label} 无可用账号`, "err");
+      } else if (r.status === "timeout") {
+        toast(`测活超时：${m.label}`, "err");
+      } else {
+        toast(`测活未通过：${m.label} 不可用${ms ? " · " + ms : ""}`, "err");
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      this.setMemberTestButtonState(btn, false);
+    }
+  },
+
   paintMemberTest(entryId, m) {
     if (entryId !== this.selectedId) return;
     const row = document.querySelector(
@@ -1434,8 +1485,13 @@ const Entries = {
     if (old && fresh) row.replaceChild(fresh, old);
     else if (old) old.remove();
     else if (fresh) {
-      const ops = row.querySelector(".member-ops");
-      if (ops) row.insertBefore(fresh, ops);
+      // 新结果紧跟「测活」按钮，读起来是「点测活 → 右侧出结果」
+      const action = row.querySelector(".member-one-test");
+      if (action) action.insertAdjacentElement("afterend", fresh);
+      else {
+        const ops = row.querySelector(".member-ops");
+        if (ops) row.insertBefore(fresh, ops);
+      }
     }
   },
 
@@ -1629,6 +1685,7 @@ const Entries = {
         <span class="tag ${m.platform}">${esc(this.sourcePlatformLabel(m.platform))}</span>
         <code class="member-model">${esc(m.model)}</code>
       </span>
+      ${this.memberTestActionHtml(m)}
       ${this.memberTestHtml(m)}
       ${this.memberAvailabilityHtml(m)}
       ${this.memberStatsHtml(m)}
@@ -1645,6 +1702,13 @@ const Entries = {
         <button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>
       </span>
     </div>`;
+  },
+
+  /** 单成员测活按钮：只测当前这一行，结果仍显示在行内。 */
+  memberTestActionHtml(m) {
+    return `<button type="button" class="btn btn-ghost btn-sm member-one-test"
+      data-member-test="${m.id}" draggable="false"
+      title="${esc(MEMBER_ONE_TEST_TIP)}" aria-label="${esc(MEMBER_ONE_TEST_TIP)}">${svgIcon("pulse")}<span>测活</span></button>`;
   },
 
   /** 就地更新成员的首字节 / 输出速度胶囊（不重绘整块面板）。 */
@@ -1798,6 +1862,13 @@ const Entries = {
           toast("已移除成员", "ok");
           await this.load();
         } catch (err) { toast(err.message, "err"); }
+      };
+    });
+    // 单成员测活：只测这一行；批量测活进行中时后端会回 429
+    list.querySelectorAll("[data-member-test]").forEach((b) => {
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        this.testMember(b.dataset.memberTest);
       };
     });
     // 移动端没有拖拽，用上下按钮调顺序（桌面端这两个按钮隐藏）
