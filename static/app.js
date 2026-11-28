@@ -4152,7 +4152,17 @@ const ProxyLogs = {
         const title = [alt, rate ? `消耗倍率 ${rate}` : "", "点击复制模型 ID"]
           .filter(Boolean).join(" · ");
         const cls = isName ? "model-chip is-name" : "model-chip";
-        return `<button type="button" class="${cls}" data-model="${esc(m.id)}" title="${esc(title)}">${esc(text)}${rateHtml}</button>`;
+        // 测试台「调用模型」下拉框的选项值是 平台/模型，而 chip 的 data-model
+        // 只有模型 ID，故额外带一份完整值供「测试」按钮预选下拉框。
+        const modelFull = `${esc(g.platform)}/${esc(m.id)}`;
+        return `<div class="${cls}" role="button" tabindex="0"
+            data-model="${esc(m.id)}" data-model-full="${modelFull}" title="${esc(title)}">
+          <span class="model-chip-label">${esc(text)}${rateHtml}</span>
+          <span class="model-chip-actions">
+            <button type="button" class="icon-btn chip-act" title="复制模型 ID" aria-label="复制模型 ID" data-act="copy">${svgIcon("copy")}</button>
+            <button type="button" class="icon-btn chip-act" title="在测试台测试该模型" aria-label="在测试台测试该模型" data-act="test">${svgIcon("play")}</button>
+          </span>
+        </div>`;
       }).join("");
       return `<div class="model-group">
         <div class="model-group-head">
@@ -4165,9 +4175,30 @@ const ProxyLogs = {
         <div class="model-chips">${chips}</div>
       </div>`;
     }).join("");
-    el.querySelectorAll("[data-model]").forEach((b) => {
-      b.onclick = () => navigator.clipboard.writeText(b.dataset.model)
-        .then(() => toast(`已复制 ${b.dataset.model}`, "ok")).catch(() => toast("复制失败", "err"));
+    el.querySelectorAll(".model-chip").forEach((c) => {
+      const doCopy = () => navigator.clipboard.writeText(c.dataset.model)
+        .then(() => toast(`已复制 ${c.dataset.model}`, "ok")).catch(() => toast("复制失败", "err"));
+      // 整块点击（含键盘 Enter/空格）复制模型 ID；点内部操作按钮时不触发
+      c.onclick = (e) => {
+        if (e.target.closest(".model-chip-actions")) return;
+        doCopy();
+      };
+      c.onkeydown = (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        if (e.target.closest(".model-chip-actions")) return;
+        e.preventDefault();
+        doCopy();
+      };
+      c.querySelectorAll("[data-act]").forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          if (b.dataset.act === "test") {
+            ProxyPlayground.openWith(c.dataset.modelFull);
+          } else {
+            doCopy();
+          }
+        };
+      });
     });
   },
   async loadModels(force) {
@@ -4282,12 +4313,33 @@ _logPage: 1,
 /* ---------- API 在线测试台 (Playground) ---------- */
 const ProxyPlayground = {
   open() {
+    this.openWith();
+  },
+  /** 打开测试台并预选模型。modelFull 为「平台/模型」，与「调用模型」下拉框
+      的选项值一致；不传则维持下拉框原有默认项。预选后聚焦提示词输入框，
+      方便直接修改后点「发送请求」。 */
+  openWith(modelFull) {
     const modal = document.getElementById("modal-playground");
     if (!modal) return;
     this.populateKeys();
     this.populateModels();
     document.getElementById("playground-result").hidden = true;
+    if (modelFull) {
+      this.selectModel(modelFull);
+      const prompt = document.getElementById("playground-prompt");
+      if (prompt) prompt.focus();
+    }
     modal.hidden = false;
+  },
+  /** 在下拉框中选中目标模型；精确值缺失时按「/模型ID」后缀兜底匹配。 */
+  selectModel(modelFull) {
+    const sel = document.getElementById("playground-model");
+    if (!sel) return;
+    const opts = Array.from(sel.options);
+    if (opts.some((o) => o.value === modelFull)) { sel.value = modelFull; return; }
+    const suffix = "/" + String(modelFull).split("/").pop();
+    const hit = opts.find((o) => o.value.endsWith(suffix));
+    if (hit) sel.value = hit.value;
   },
   close() {
     const modal = document.getElementById("modal-playground");

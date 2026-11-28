@@ -765,6 +765,19 @@ img.platform-icon { display: block; object-fit: cover; }
   background: var(--hover-blue-2);
 }
 
+/* chip 右侧的「复制 / 测试」操作按钮：未悬停时完全不占布局空间，
+   悬停（或键盘聚焦到 chip 内）时才在右侧显示出来。复制按钮与整块点击
+   复制等价，测试按钮直接带模型打开测试台。仅作用于反代页的 chip
+   （聚合路由页的 palette-chip 是纯展示标签，无操作按钮，不套用 flex
+   布局与按钮规则）。 */
+.model-chip:not(.palette-chip) { display: inline-flex; align-items: center; gap: 4px; }
+.model-chip-actions { display: none; }
+.model-chip:hover .model-chip-actions,
+.model-chip:focus-within .model-chip-actions { display: inline-flex; align-items: center; gap: 2px; }
+/* 操作按钮比树行里的 icon-btn 更小，减少显示时的占用 */
+.chip-act { padding: 1px; }
+.chip-act .icon { width: 12px; height: 12px; }
+
 /* ---- 分段切换（卡片头部：ID / 名称）---- */
 .head-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .seg-toggle {
