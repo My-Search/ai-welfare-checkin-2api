@@ -77,6 +77,50 @@
     </div>
   </div>
 </div>
+
+<!-- API 调试测试台弹窗（与「API 反代」页同款，模型标签的「测试」按钮在此预选模型） -->
+<div class="modal-mask" id="modal-playground" hidden>
+  <div class="modal" style="max-width:640px">
+    <div class="modal-head">
+      <h3>{{ icon('sparkle') }} API 在线测试台</h3>
+      <button class="modal-close" onclick="ProxyPlayground.close()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted" style="margin-top:0;font-size:12.5px">
+        直接向 <code>/v1/chat/completions</code> 发送单次请求，实时验证 Key 与上游模型的连通性及响应速度。
+      </p>
+      <div class="settings-row" style="gap:10px">
+        <div style="flex:1">
+          <label class="field-label">鉴权 Key</label>
+          <select id="playground-key" class="input input-select" style="width:100%"></select>
+        </div>
+        <div style="flex:1">
+          <label class="field-label">调用模型</label>
+          <select id="playground-model" class="input input-select" style="width:100%"></select>
+        </div>
+      </div>
+      <label class="field-label" style="margin-top:10px">测试提示词</label>
+      <textarea id="playground-prompt" class="input" rows="2" style="font-size:13px" placeholder="输入测试问题...">你好，请用一句话介绍你自己。</textarea>
+      <div class="settings-row" style="margin-top:10px;justify-content:space-between;align-items:center">
+        <label class="checkbox-inline" style="font-size:12.5px">
+          <input type="checkbox" id="playground-stream" checked> 流式传输 (SSE)
+        </label>
+        <button class="btn btn-primary btn-sm" id="playground-send-btn" onclick="ProxyPlayground.send()">
+          {{ icon('play') }} 发送请求
+        </button>
+      </div>
+
+      <!-- 响应区域 -->
+      <div id="playground-result" class="playground-result" hidden style="margin-top:14px">
+        <div class="playground-result-head">
+          <span class="tag" id="playground-status-badge">等待响应…</span>
+          <span class="muted" id="playground-meta-info" style="font-size:12px"></span>
+        </div>
+        <pre class="playground-output" id="playground-output"></pre>
+      </div>
+    </div>
+  </div>
+</div>
 {% endblock %}
 {% block extra_modals %}{% endblock %}
 {% block scripts %}{{ super() }}<script src="/static/entries.js?v={{ static_ver('entries.js') }}"></script>{% endblock %}

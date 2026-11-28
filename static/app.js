@@ -3954,10 +3954,11 @@ const ApiKeys = {
   createdKey: "",
   async load() {
     const body = document.getElementById("apikey-body");
-    if (!body) return;
     try {
       const res = await api("/api/apikeys");
       this.list = res.keys;
+      // 无表格容器（如聚合路由页）：只存数据供在线测试台的 Key 下拉框使用，不渲染
+      if (!body) return;
       if (!res.keys.length) {
         body.innerHTML = `<tr><td colspan="6" class="empty">还没有 API Key，点击右上角新建。</td></tr>`;
         return;
@@ -4317,19 +4318,23 @@ const ProxyPlayground = {
   },
   /** 打开测试台并预选模型。modelFull 为「平台/模型」，与「调用模型」下拉框
       的选项值一致；不传则维持下拉框原有默认项。预选后聚焦提示词输入框，
-      方便直接修改后点「发送请求」。 */
-  openWith(modelFull) {
+      方便直接修改后点「发送请求」。弹窗立即显示，鉴权 Key 列表缺失时
+      （如聚合路由页没有 Key 表格）先补拉再填充下拉框。 */
+  async openWith(modelFull) {
     const modal = document.getElementById("modal-playground");
     if (!modal) return;
+    document.getElementById("playground-result").hidden = true;
+    modal.hidden = false;
+    if (!ApiKeys.list.length) {
+      try { await ApiKeys.load(); } catch (e) { /* 拉取失败时 populateKeys 给出提示 */ }
+    }
     this.populateKeys();
     this.populateModels();
-    document.getElementById("playground-result").hidden = true;
     if (modelFull) {
       this.selectModel(modelFull);
       const prompt = document.getElementById("playground-prompt");
       if (prompt) prompt.focus();
     }
-    modal.hidden = false;
   },
   /** 在下拉框中选中目标模型；精确值缺失时按「/模型ID」后缀兜底匹配。 */
   selectModel(modelFull) {

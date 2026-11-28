@@ -76,6 +76,10 @@ const Entries = {
       if (!this._sourcesLoaded || forceSources) {
         this.sources = res.sources || [];
         this._sourcesLoaded = true;
+        // 同步给在线测试台：聚合路由页没有反代页的 model-catalog，
+        // 测试台的「调用模型」下拉框依赖 ProxyLogs.lastStatus.catalog，
+        // 两份清单同源（后端同一份模型表），直接复用避免重复拉取。
+        if (typeof ProxyLogs !== "undefined") ProxyLogs.lastStatus = { catalog: this.sources };
       }
       if (this.selectedId && !this.entries.some((e) => e.id === this.selectedId)) {
         this.selectedId = "";
@@ -2098,7 +2102,7 @@ const Entries = {
           ${meta ? `<span class="muted" title="${esc(meta)}">${esc(meta)}</span>` : ""}
         </div>
         <div class="palette-chips">
-          ${g.models.map((m) => this.paletteChip(m)).join("")}
+          ${g.models.map((m) => this.paletteChip(m, g)).join("")}
         </div>
       </div>`;
     }).join("");
@@ -2136,8 +2140,10 @@ const Entries = {
     return { text: name, isName: true };
   },
 
-  /** 单个模型标签。拖拽/复制始终使用真实 ID，显示文本随模式切换。 */
-  paletteChip(m) {
+  /** 单个模型标签。拖拽/复制始终使用真实 ID，显示文本随模式切换。
+      右侧带「复制 / 测试」两个操作按钮（悬停显示）：复制与整块点击等价，
+      测试直接带「平台/模型」打开在线测试台并预选。 */
+  paletteChip(m, g) {
     const ref = m.id;
     const rate = fmtRate(m.rate);
     const rateHtml = rate ? ` <span class="model-rate">(${esc(rate)})</span>` : "";
@@ -2145,9 +2151,17 @@ const Entries = {
     const alt = isName ? `ID：${ref}` : (m.name && m.name !== m.id ? `名称：${m.name}` : "");
     const title = [alt, rate ? `消耗倍率 ${rate}` : "", "点击复制模型 ID"]
       .filter(Boolean).join(" · ");
+    // 测试台「调用模型」下拉框的选项值是 平台/模型，与反代页 chip 同款
+    const modelFull = `${esc(g.platform)}/${esc(m.id)}`;
     return `<span class="model-chip palette-chip${isName ? " is-name" : ""}"
-                  draggable="true" data-ref="${esc(ref)}"
-                  title="${esc(title)}">${esc(text)}${rateHtml}</span>`;
+                  draggable="true" data-ref="${esc(ref)}" data-model-full="${modelFull}"
+                  title="${esc(title)}">
+      <span class="model-chip-label">${esc(text)}${rateHtml}</span>
+      <span class="model-chip-actions">
+        <button type="button" class="icon-btn chip-act" title="复制模型 ID" aria-label="复制模型 ID" data-act="copy" draggable="false">${svgIcon("copy")}</button>
+        <button type="button" class="icon-btn chip-act" title="在测试台测试该模型" aria-label="在测试台测试该模型" data-act="test" draggable="false">${svgIcon("play")}</button>
+      </span>
+    </span>`;
   },
 
   bindPalette(el) {
@@ -2164,8 +2178,23 @@ const Entries = {
         this._dragRef = "";
         this.stopDragScroll();
       };
-      chip.onclick = () => navigator.clipboard.writeText(chip.dataset.ref)
-        .then(() => toast(`已复制 ${chip.dataset.ref}`, "ok")).catch(() => toast("复制失败", "err"));
+      // 整块点击复制模型 ID；点内部操作按钮时不触发
+      chip.onclick = (e) => {
+        if (e.target.closest(".model-chip-actions")) return;
+        navigator.clipboard.writeText(chip.dataset.ref)
+          .then(() => toast(`已复制 ${chip.dataset.ref}`, "ok")).catch(() => toast("复制失败", "err"));
+      };
+      chip.querySelectorAll("[data-act]").forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          if (b.dataset.act === "test") {
+            ProxyPlayground.openWith(chip.dataset.modelFull);
+          } else {
+            navigator.clipboard.writeText(chip.dataset.ref)
+              .then(() => toast(`已复制 ${chip.dataset.ref}`, "ok")).catch(() => toast("复制失败", "err"));
+          }
+        };
+      });
     });
   },
 };
