@@ -194,6 +194,13 @@ class LoomyClient(BaseClient):
             parts.append(f"永久 {int(permanent)}")
         return f"当前积分: {' / '.join(parts)}" if parts else ""
 
+    def probe(self) -> dict:
+        """保存前测活：钱包接口（session 失效/业务码 020002 会明确抛）。"""
+        if not self.token:
+            raise PlatformError("凭证缺少 session")
+        self._wallets()
+        return self.to_cred()
+
     def _wallets(self) -> dict:
         """解析双钱包：``(daily, permanent)``，缺失的字段不编造。"""
         payload = self.query_points()

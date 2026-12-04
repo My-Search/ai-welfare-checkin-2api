@@ -259,6 +259,13 @@ class RaccoonClient(BaseClient):
             return ""
         return f"当前积分: {_to_int(data.get('available_points')) or 0}"
 
+    def probe(self) -> dict:
+        """保存前测活：balance 是最便宜的鉴权读（设置页 403 会自动兜底）。"""
+        if not self.ensure_token():
+            raise PlatformError("小浣熊登录态已失效，请重新登录")
+        self.query_balance()
+        return self.to_cred()
+
     def query_balance(self) -> dict:
         """可用积分数据：balance 仍优先（该调用顺手发放每日积分）；失败时
         兜底 setting_info（上游 availablePoints，magpie L643-664）。两次都

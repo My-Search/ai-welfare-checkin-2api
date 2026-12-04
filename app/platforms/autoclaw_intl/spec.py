@@ -52,6 +52,7 @@ SPEC = PlatformSpec(
             "<br>支持裸 token、逐行 <code>键=值</code>，或整段 JSON。",
         placeholder="accessToken=...\nrefreshToken=...\ndeviceId=...",
         token_field="accessToken",
+        check="/api/accounts/probe",
     ),
     extra={"quotaMergeWith": "autoclaw"},
 )

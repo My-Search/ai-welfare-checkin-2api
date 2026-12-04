@@ -680,6 +680,38 @@ def _renewed_token(account: dict, fallback: str) -> str:
     return tok or fallback
 
 
+async def _release_queue(account: dict, session: cosy.Session, model: str,
+                         payload: dict, started_at: float) -> None:
+    """10605 排队后 best-effort 释放上游租约（``ask/finish``）。
+
+    magpie ``queueFinish`` 同款：body 先序列化 ``{model_key, request_set_id,
+    user_id, time_consumed}`` 成字符串，再套 ``{payload, encodeVersion:"1"}``
+    编码；超时约 3s，失败静默（不影响已经返回给客户端的答复）。
+    """
+    request_set_id = str(payload.get("request_set_id") or "")
+    if not request_set_id:
+        return
+    try:
+        inner = json.dumps({
+            "model_key": model,
+            "request_set_id": request_set_id,
+            "user_id": session.identity.uid,
+            "time_consumed": max(0, int((time.monotonic() - started_at) * 1000)),
+        }, ensure_ascii=False, separators=(",", ":"))
+        outer = json.dumps({"payload": inner, "encodeVersion": "1"},
+                           ensure_ascii=False, separators=(",", ":"))
+        wire = cosy.encode(outer.encode("utf-8"))
+        headers = _sign_headers(
+            session, wire, cosy.path_sig_from(region.QUEUE_FINISH_URL),
+            "application/json", model_key=model,
+            model_source=_model_source(payload))
+        await http.get_client().post(
+            region.QUEUE_FINISH_URL, content=wire.encode("utf-8"),
+            headers=headers, timeout=3.0)
+    except Exception:
+        pass
+
+
 async def stream_chat(account: dict, body: dict, access_token: str,
                       model_meta: dict | None = None):
     """向上游发起流式请求，yield OpenAI SSE 文本（含结尾 [DONE]）。
@@ -702,6 +734,8 @@ async def stream_chat(account: dict, body: dict, access_token: str,
     import asyncio as _asyncio
     attempts = 0
     relogged = False  # 401 lapsed 已续期重发过一次（上游 ask() 的 relogin 语义）
+    queued = False
+    queue_started = time.monotonic()
     client = http.get_client()
     while True:
         plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -738,6 +772,9 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                         if emitted:
                             raise UpstreamError(429, chunk["_error"])
                         attempts += 1
+                        if not queued:
+                            queued = True
+                            queue_started = time.monotonic()
                         if attempts >= 10:
                             raise UpstreamError(503, chunk["_error"])
                         retry_after = min(max(float(chunk.get("_retry") or 2.0),
@@ -795,6 +832,8 @@ async def stream_chat(account: dict, body: dict, access_token: str,
             if saw_done or retry_after is not None:
                 break
         if retry_after is None:
+            if queued:
+                await _release_queue(account, session, model, payload, queue_started)
             return
         await _asyncio.sleep(retry_after)
 
@@ -1087,6 +1126,8 @@ async def collect_chat(account: dict, body: dict, access_token: str,
     import asyncio as _asyncio
     attempts = 0
     relogged = False  # 401 lapsed 已续期重发过一次（上游 ask() 的 relogin 语义）
+    queued = False
+    queue_started = time.monotonic()
     client = http.get_client()
     while True:
         plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1113,6 +1154,9 @@ async def collect_chat(account: dict, body: dict, access_token: str,
                 for chunk in _iter_inner_chunks(line):
                     if chunk.get("_queue"):
                         attempts += 1
+                        if not queued:
+                            queued = True
+                            queue_started = time.monotonic()
                         if attempts >= 10:
                             raise UpstreamError(503, chunk["_error"])
                         retry_after = min(max(float(chunk.get("_retry") or 2.0), 0.5), 30.0)
@@ -1146,6 +1190,8 @@ async def collect_chat(account: dict, body: dict, access_token: str,
                 break
         await _asyncio.sleep(retry_after)
 
+    if queued:
+        await _release_queue(account, session, model, payload, queue_started)
     message = {"role": "assistant", "content": "".join(content)}
     if reasoning:
         message["reasoning_content"] = "".join(reasoning)

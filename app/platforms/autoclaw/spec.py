@@ -64,5 +64,6 @@ SPEC = PlatformSpec(
             "时一并粘贴，可自动续期。<br>支持裸 token、逐行 <code>键=值</code>，或整段 JSON。",
         placeholder="accessToken=...\nrefreshToken=...\ndeviceId=...",
         token_field="accessToken",
+        check="/api/accounts/probe",
     ),
 )

@@ -264,6 +264,18 @@ class BaseClient:
     def query_credits_only(self) -> str:
         return ""
 
+    def probe(self) -> dict:
+        """保存前测活：凭证是否可用。失败抛 :class:`PlatformError`。
+
+        默认只做「确保 token 可用」——不额外打上游：对 OAuth 平台，登录
+        流程已经验过身份；对粘贴平台，子类应覆盖本方法做一次最便宜的鉴权
+        请求（余额 / 用户信息），把拼错、过期、缺关键键挡在入库之前。
+        成功返回可入库的凭证（可能含刷新后的新 token）。
+        """
+        if not self.ensure_token():
+            raise PlatformError("登录态已失效，请重新登录")
+        return self.to_cred()
+
     def primary_token(self) -> str:
         """反代/需鉴权场景用的主 token。
 

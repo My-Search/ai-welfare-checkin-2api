@@ -18,6 +18,7 @@
 
 参考：Agent2API ``providers/{raccoon,autoclaw}``。
 """
+import hashlib
 import json
 import re
 import time
@@ -322,6 +323,51 @@ def _hex(n: int) -> str:
 # ---------------------------------------------------------------------------
 # 请求构造
 # ---------------------------------------------------------------------------
+def _raccoon_text_of(message: dict) -> str:
+    """取一条消息的纯文本（content 可能是字符串或分段数组）。"""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
+def _raccoon_first_user_text(payload: dict) -> str:
+    for message in payload.get("messages") or []:
+        if isinstance(message, dict) and message.get("role") == "user":
+            text = _raccoon_text_of(message).strip()
+            if text:
+                return text
+    return ""
+
+
+def _raccoon_session_id(account: dict, payload: dict) -> str:
+    """会话稳定 ID：无入站会话头时由「账号 + 首条用户消息」派生。
+
+    magpie 同款：SHA-256 前 16 字节，置 UUID v4 版本位/变体位。同一轮对话
+    内上游靠它把多轮串起来；首条消息变（新会话）即换 ID。
+    """
+    seed = str(account.get("uid") or account.get("id") or "")
+    digest = bytearray(hashlib.sha256(
+        f"raccoon-session|{seed}\0{_raccoon_first_user_text(payload)}".encode("utf-8")
+    ).digest()[:16])
+    digest[6] = (digest[6] & 0x0F) | 0x40
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(digest)))
+
+
+def _raccoon_turn_id(session_id: str, payload: dict) -> str:
+    """每条用户消息一个 turn：``{session}-turn-{用户消息数}``。"""
+    turns = sum(1 for m in payload.get("messages") or []
+                if isinstance(m, dict) and m.get("role") == "user")
+    return f"{session_id}-turn-{turns}" if turns else ""
+
+
 def _prepare(account: dict, body: dict, token: str) -> tuple[str, dict, dict, str]:
     """返回 ``(url, headers, payload, requested_model)``。"""
     platform = account.get("platform") or ""
@@ -351,6 +397,12 @@ def _prepare(account: dict, body: dict, token: str) -> tuple[str, dict, dict, st
             "Accept": "*/*",
             "Authorization": f"Bearer {token}",
         }
+        # 会话身份头：上游用它串多轮 / 区分 turn（缺失时每轮都像新会话）。
+        session_id = _raccoon_session_id(account, payload)
+        headers["X-RACCOON-Session-ID"] = session_id
+        turn_id = _raccoon_turn_id(session_id, payload)
+        if turn_id:
+            headers["X-RACCOON-Turn-ID"] = turn_id
         payload["stream"] = True
         return f"{llm_base_url()}/chat/completions", headers, payload, requested
 

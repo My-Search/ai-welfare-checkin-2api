@@ -135,6 +135,54 @@ async def create_account(body: dict, user=Depends(require_user)):
     return {"id": aid, "ok": True}
 
 
+@router.post("/accounts/probe")
+async def probe_pasted_credentials(body: dict, user=Depends(require_user)):
+    """粘贴凭证的保存前测活（平台 ``paste.check`` 的统一入口）。
+
+    入参 ``{platform, credentials?, <token_field>?}``。前端在解析出完整
+    ``credentials`` 后连同平台一起提交；只给单 token 的旧调用也兼容（按
+    平台主凭证字段兜底）。成功返回 ``{ok, credentials}``——若测活过程中
+    refreshToken 轮换，返回的是新凭证，前端应优先用它入库。
+    """
+    platform = str((body or {}).get("platform") or "").strip()
+    if not platform or providers.is_custom(platform):
+        raise HTTPException(400, "该平台不支持凭证测活")
+    p = platform_registry.get(platform)
+    if p is None or not p.spec.addable or not p.client_cls:
+        raise HTTPException(400, "该平台不支持凭证测活")
+
+    raw_creds = (body or {}).get("credentials")
+    if isinstance(raw_creds, dict) and raw_creds:
+        credentials = dict(raw_creds)
+    else:
+        field = p.token_field or "accessToken"
+        raw = str((body or {}).get(field) or "").strip()
+        if not raw:
+            raise HTTPException(400, "缺少凭证")
+        credentials = {field: raw}
+
+    client = p.client_cls(credentials, None)
+    # 与真实账号同一把刷新锁：测活若触发 refresh，按「平台 + 用户」串行，
+    # 不会与页面并发的其它测活互相花掉一次性 refreshToken。
+    client.account_id = f"probe:{user['id']}:{platform}"
+    try:
+        # 同步网络调用：放线程池，避免阻塞事件循环
+        await run_in_threadpool(client.probe)
+    except PlatformError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001 - 上游千奇百怪，统一转成可读失败
+        raise HTTPException(400, f"凭证校验失败：{type(e).__name__}: {e}")
+
+    creds = client.to_cred()
+    uid = ""
+    if p.uid_extractor:
+        try:
+            uid = str(p.uid_extractor(creds) or "")
+        except Exception:
+            uid = ""
+    return {"ok": True, "credentials": creds, "uid": uid}
+
+
 @router.post("/accounts/{aid}/reauth")
 async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
     """登录失效账号的重新授权：用新凭证覆盖已有账号，不新建账号。

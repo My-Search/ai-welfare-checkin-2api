@@ -59,6 +59,7 @@ SPEC = PlatformSpec(
             "<br>支持逐行 <code>键=值</code> 或整段 JSON。",
         placeholder='{"access_key_id": "...", "secret_access_key": "...", ...}',
         token_field="access_key_id",
+        check="/api/accounts/probe",
     ),
     quota=QuotaSpec(evidence="parsed"),
     # 每账号 3 并发会话（constants.py 顶部注释 / magpie TM.00001041「并发会话数

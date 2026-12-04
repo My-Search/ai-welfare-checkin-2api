@@ -310,6 +310,15 @@ class CodeArtsClient(BaseClient):
                 return f"当前积分: {C.format_credit(remain)}"
         return ""
 
+    def probe(self) -> dict:
+        """保存前测活：STS/DPoP 签名请求打一次统计接口。"""
+        missing = [k for k in ("access_key_id", "secret_access_key",
+                               "security_token") if not self.cred.get(k)]
+        if missing:
+            raise PlatformError(f"凭证缺少 {', '.join(missing)}")
+        self.query_credits_detail()
+        return self.to_cred()
+
     # ── 福利（免费额度）权益 ────────────────────────────────────────────────
     def claim_benefit(self) -> dict:
         """领取当日免费权益：``POST /api/v1/benefit/claim``，空 JSON 体。

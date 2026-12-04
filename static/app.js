@@ -1845,7 +1845,9 @@ async function verifyPastedCreds(platform, text, credentials) {
   const check = platformMeta(platform)?.paste?.check;
   if (!check) return credentials;
   const field = platformMeta(platform)?.paste?.tokenField || "accessToken";
-  const body = { [field]: credentials[field] || text };
+  // 带上平台与已解析的完整凭证：通用测活端点按平台构客户端（CodeArts 这类
+  // 多字段凭证只传 access_key_id 探不了）；旧端点只会读自己认识的字段。
+  const body = { platform, credentials, [field]: credentials[field] || text };
   try {
     const res = await api(check, { method: "POST", body });
     if (res && res.credentials && Object.keys(res.credentials).length) {

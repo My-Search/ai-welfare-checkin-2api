@@ -479,6 +479,7 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
     obj["function"] = FUNCTION
 
     model = str(obj.get("model") or "").strip()
+    requested_model = model
     if not model:
         model = "glm-5.2"
     obj["config_name"] = model
@@ -560,6 +561,18 @@ def prepare_body(body: dict, model_meta: dict | None = None) -> dict:
         params = _max_mode_params(model, meta, obj)
         if params:
             obj.update(params)
+
+    # 输出上限按模型目录钳制：超过模型 max_tokens 时上游会静默砍到 2000
+    # （magpie entmodels 同款口径）。目录有上限 → min(asked, cap)；没给
+    # asked 就用 cap。无 model_name 的旧客户端默认 2000，避免被砍后只剩
+    # 极短回复。
+    cap = meta.get("max_tokens")
+    asked = obj.get("max_tokens")
+    asked_ok = isinstance(asked, (int, float)) and not isinstance(asked, bool) and asked > 0
+    if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap > 0:
+        obj["max_tokens"] = min(int(asked), int(cap)) if asked_ok else int(cap)
+    elif not requested_model:
+        obj["max_tokens"] = min(int(asked), 2000) if asked_ok else 2000
     return obj
 
 

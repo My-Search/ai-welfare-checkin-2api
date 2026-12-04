@@ -17,6 +17,7 @@
 """
 import hashlib
 import os
+import threading
 import time
 import uuid
 
@@ -51,6 +52,74 @@ MODEL_ROUTES = (
 )
 DEFAULT_ROUTE = "zai_auto"
 _KNOWN_ROUTE_PREFIXES = ("zaicoding_", "zai_")
+
+#: 远程模型目录缓存（按 region 分桶，5 分钟；失败保留上次成功结果）
+_MODEL_CACHE_TTL = 300
+_MODEL_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_REMOTE_ROUTES: dict[str, str] = {}
+_REMOTE_LOCK = threading.Lock()
+
+
+def catalog_url(region: str = "cn") -> str:
+    """``{...}/proxy/autoclaw-model-config``（配置基址保留 ``/proxy/``）。"""
+    base = upstream_base(region).rstrip("/")
+    idx = base.rfind("/proxy/")
+    return (base[:idx + 7] if idx >= 0 else base + "/") + "autoclaw-model-config"
+
+
+def _remember_routes(models: list[dict]) -> None:
+    """把远程目录里的可路由名记进内存，供 ``resolve_route`` 命中新模型。"""
+    routes = {}
+    for model in models:
+        route = str(model.get("routeId") or "").strip()
+        if not route:
+            continue
+        for key in (model.get("id"), model.get("name"), route):
+            name = str(key or "").strip().lower()
+            if name:
+                routes[name] = route
+    with _REMOTE_LOCK:
+        _REMOTE_ROUTES.clear()
+        _REMOTE_ROUTES.update(routes)
+
+
+def _normalize_catalog_entry(entry) -> dict | None:
+    """目录条目：裸字符串或对象 → ``{id,name,routeId,...}``。"""
+    if isinstance(entry, str):
+        mid = entry.strip()
+        if not mid:
+            return None
+        out = {"id": mid, "name": mid}
+        if _is_route_id(mid):
+            out["routeId"] = mid
+        return out
+    if not isinstance(entry, dict):
+        return None
+    mid = str(entry.get("id") or entry.get("model") or "").strip()
+    route = str(entry.get("routeId") or entry.get("route_id") or "").strip()
+    if not mid:
+        mid = route
+    if not mid:
+        return None
+    out = {"id": mid, "name": str(entry.get("name") or mid)}
+    if route:
+        out["routeId"] = route
+    if isinstance(entry.get("input"), dict) and entry["input"].get("image"):
+        out["vision"] = True
+    if entry.get("reasoning") is not None:
+        out["reasoning"] = bool(entry.get("reasoning"))
+    for src, dst in (("contextWindow", "context_window"),
+                     ("context_window", "context_window"),
+                     ("maxTokens", "max_tokens"),
+                     ("max_tokens", "max_tokens")):
+        value = entry.get(src)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            out[dst] = int(value)
+    # 倍率原样透传（低/中/高字符串），不换算数字——展示端按上游口径显示
+    level = entry.get("creditConsumptionLevel")
+    if level is not None:
+        out["creditConsumptionLevel"] = level
+    return out
 
 
 def userapi_base(region: str = "cn") -> str:
@@ -154,6 +223,10 @@ def resolve_route(raw_model: str) -> tuple[str, str]:
     if not name:
         return DEFAULT_ROUTE, strip_route_prefix(DEFAULT_ROUTE)
     lowered = name.lower()
+    with _REMOTE_LOCK:
+        remote = _REMOTE_ROUTES.get(lowered)
+    if remote:
+        return remote, strip_route_prefix(remote)
     for mid, route_id, display in MODEL_ROUTES:
         if lowered in (mid.lower(), display.lower(), route_id.lower()):
             return route_id, strip_route_prefix(route_id)
@@ -321,6 +394,17 @@ class AutoClawClient(BaseClient):
         total = _num(data.get("total_balance"))
         return f"当前积分: {int(total)}" if total is not None else ""
 
+    def probe(self) -> dict:
+        """保存前测活：签名头 + 钱包接口，401/业务失效码直接抛。"""
+        if not self.token:
+            raise PlatformError("凭证缺少 accessToken")
+        if not self.ensure_token():
+            raise PlatformError("AutoClaw 登录态已失效，请重新登录")
+        resp = self.query_credits_detail()
+        if self._auth_expired(resp):
+            raise PlatformError("AutoClaw 登录态已失效，请重新登录")
+        return self.to_cred()
+
     # --- 签到 --------------------------------------------------------------
     def run_checkin(self) -> dict:
         result = {"platform": self.platform, "uid": self.cred.get("uid", "")}
@@ -386,7 +470,44 @@ class AutoClawClient(BaseClient):
 
     # --- 模型清单 ----------------------------------------------------------
     def fetch_models(self) -> list[dict]:
-        return [{"id": mid, "name": display} for mid, _route, display in MODEL_ROUTES]
+        """远程目录 ``autoclaw-model-config``（5 分钟缓存，失败回上次/静态表）。
+
+        参考 Agent2API ``providers/autoclaw/catalog.rs``：响应顶层 ``models``，
+        条目可为裸字符串或对象；``routeId`` 是真正的 ``X-Request-Model``，
+        ``creditConsumptionLevel`` 原样透传。缓存按 region 分桶，避免国内/国际
+        互相覆盖；失败不抛——目录拉不到时仍可用静态路由表。
+        """
+        region = self.region
+        now = time.time()
+        with _REMOTE_LOCK:
+            cached = _MODEL_CACHE.get(region)
+        if cached and now - cached[0] < _MODEL_CACHE_TTL:
+            return [dict(item) for item in cached[1]]
+
+        try:
+            resp = http_request(
+                "GET", catalog_url(region), signed_auth_headers(self.token),
+                timeout=10)
+            status = resp.get("_status")
+            if status and status != 200:
+                raise PlatformError(f"模型目录返回 HTTP {status}")
+            raw = resp.get("models")
+            if not isinstance(raw, list):
+                raise PlatformError("模型目录缺少 models 列表")
+            models = [m for m in (_normalize_catalog_entry(item) for item in raw) if m]
+            if not models:
+                raise PlatformError("模型目录为空")
+            _remember_routes(models)
+            with _REMOTE_LOCK:
+                _MODEL_CACHE[region] = (now, models)
+            return [dict(item) for item in models]
+        except Exception:
+            with _REMOTE_LOCK:
+                cached = _MODEL_CACHE.get(region)
+            if cached:
+                return [dict(item) for item in cached[1]]
+            return [{"id": mid, "name": display}
+                    for mid, _route, display in MODEL_ROUTES]
 
     def to_cred(self) -> dict:
         out = {

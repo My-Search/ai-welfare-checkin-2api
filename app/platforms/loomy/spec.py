@@ -38,6 +38,7 @@ SPEC = PlatformSpec(
             "<br>支持裸 session、逐行 <code>键=值</code>，或整段 JSON。",
         placeholder="session=...（或直接粘贴 session 值）",
         token_field="accessToken",
+        check="/api/accounts/probe",
     ),
 )
 

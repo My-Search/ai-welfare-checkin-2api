@@ -56,6 +56,7 @@ SPEC = PlatformSpec(
             "<br>支持裸 token、逐行 <code>键=值</code>，或整段 JSON。",
         placeholder="eyJhbGciOi...（accessToken）或 accessToken=... / refreshToken=...",
         token_field="accessToken",
+        check="/api/accounts/probe",
     ),
 )
 

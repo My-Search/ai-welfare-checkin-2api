@@ -19,6 +19,10 @@ COSY_CLIENT_TYPE = "5"
 CHAT_STREAM_URL = ("https://gateway.qoder.com.cn/algo/api/v2/service/pro/"
                    "sse/agent_chat_generation?FetchKeys=llm_model_result"
                    "&AgentId=agent_common&Encode=1")
+# 排队租约释放：10605 入列后上游按 request_set_id 占着队列位，正常结束/放弃
+# 时要显式 finish，否则租约一直挂到 TTL（magpie QUEUE_FINISH_PATH 同款）。
+QUEUE_FINISH_URL = ("https://gateway.qoder.com.cn/algo/api/v2/service/"
+                    "ask/finish?Encode=1")
 MODEL_LIST_URL = "https://gateway.qoder.com.cn/algo/api/v2/model/list?Encode=1"
 JOB_TOKEN_URL = "https://gateway.qoder.com.cn/algo/api/v3/user/jobToken?Encode=1"
 

@@ -460,6 +460,13 @@ class MiniMaxClient(BaseClient):
             return ""
         return f"当前额度: {parsed.get('remaining', 0):g} / {parsed.get('capacity', 0):g}"
 
+    def probe(self) -> dict:
+        """保存前测活：``/v1/api/user/info``（401/业务失效码会明确抛）。"""
+        if not self.token:
+            raise PlatformError("凭证缺少 accessToken")
+        self.fetch_identity()
+        return self.to_cred()
+
     # --- 每日签到 -----------------------------------------------------------
     def run_checkin(self) -> dict:
         """读面板 → 可领则领 → 按 claim_result 定案（magpie ``checkinOf``）。

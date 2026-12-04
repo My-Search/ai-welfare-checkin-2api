@@ -29,6 +29,7 @@ _SHARED = dict(
             "<code>键=值</code>，或整段 JSON。",
         placeholder="accessToken=...\nrefreshToken=...",
         token_field="accessToken",
+        check="/api/accounts/probe",
     ),
 )
 

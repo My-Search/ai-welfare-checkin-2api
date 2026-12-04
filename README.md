@@ -1,10 +1,11 @@
-# Web Auto Checkin — WorkBuddy（国内版/国际版）/ Trae / Qoder / ZCode / 小浣熊 / AutoClaw / 自定义提供商 自动签到平台
+# Web Auto Checkin — WorkBuddy（国内版/国际版）/ Trae / Qoder / ZCode / 小浣熊 / AutoClaw / CodeArts / Loomy / MiniMax / DuMate / OpenCode Zen / 自定义提供商 自动签到与 API 反代平台
 
 参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**：在网页上完成
 WorkBuddy（腾讯 CodeBuddy 国内版 `codebuddy.cn`、国际版 `workbuddy.ai`）、
 Trae（字节 Trae Work 国内版）、Qoder（qoder.com.cn 国内版）、
 ZCode（zcode.z.ai / z.ai 国际站）、
-商汤小浣熊（xiaohuanxiong.com）、AutoClaw（国内版 `autoglm` / 国际版 `autoglm.ai`）
+商汤小浣熊（xiaohuanxiong.com）、AutoClaw（国内版 `autoglm` / 国际版 `autoglm.ai`）、
+华为云 CodeArts、Loomy、MiniMax Code（国内 / 国际）、DuMate、OpenCode Zen（无账号免费层）
 以及**自定义提供商**（任意 OpenAI 兼容中转/网关，每个 API Key 一个账号）
 的账号添加、树状分组管理、手动/定时自动签到、活动福利领取、额度可视化与 API 反代。
 
@@ -51,7 +52,7 @@ ZCode（zcode.z.ai / z.ai 国际站）、
     上传 zip 或填 GitHub 仓库地址即可装入，落盘 `data/plugins/<key>/`（随数据卷持久化，
     装完即用，卸载连目录一起删）。插件结构、PlatformSpec 字段与打包规范见
     [docs/plugins.md](docs/plugins.md)
-- **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode / 商汤小浣熊 / AutoClaw 国内版 / AutoClaw 国际版 + 各用户的自定义提供商）→ 任意层级分组 → 账号
+- **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode / 商汤小浣熊 / AutoClaw 国内版 / AutoClaw 国际版 / CodeArts / Loomy / MiniMax 国内 / MiniMax 国际 / DuMate + 各用户的自定义提供商）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除。**停用只表示不参与 API 反代**：
     定时/手动签到、token 续期、额度刷新都照常执行
@@ -403,7 +404,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 ### 模型列表（`/v1/models`）
 
 模型名统一为 `平台/模型`（如 `trae/glm-5.2`、`workbuddy-intl/gpt-6-astra`、`qoder/auto`、`zcode/GLM-5.3`、`opencode-zen/mimo-v2.6-flash-free`）。
-**WorkBuddy（国内版/国际版）、Trae、Qoder、ZCode、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
+**WorkBuddy（国内版/国际版）、Trae、Qoder、ZCode、AutoClaw、OpenCode Zen 支持动态拉取**上游可用模型，失败时回退内置默认表：
 
 | 平台 | 动态来源 | 说明 |
 |---|---|---|
@@ -413,6 +414,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8765 --reload
 | Qoder | `GET gateway.qoder.com.cn/algo/api/v2/model/list?Encode=1` | cosy 签名鉴权，取 `assistant` 类目 `enable=true`，透传 `context_config.token_count` 为窗口 |
 | ZCode | 由账号额度快照（`billing/balance` 的 `show_name`）推导 | 上游**无独立模型目录接口**，模型由套餐余额窗口决定；名称大小写敏感（`GLM-5.3`），小写别名由 `MODEL_NAME_MAP` 归一 |
 | OpenCode Zen | `GET opencode.ai/zen/v1/models` | **无需账号**，实时拉取上游全部模型后只保留 `*-free`（免费层仅放行这些）；无 `context_length` 字段，按 `PROXY_ZEN_CONTEXT_LENGTH`（默认 128K 保守值）公告窗口 |
+| AutoClaw | `GET {userapi}/autoclaw-proxy/proxy/autoclaw-model-config` | 签名头 + Bearer；条目可裸字符串或对象，`routeId` 即 `X-Request-Model`，`creditConsumptionLevel` 原样透传（低/中/高）；缓存 5 分钟，失败回上次成功结果或静态表 |
 
 > **OpenCode Zen 是无账号平台**：不走账号池（`pool.VIRTUAL_ACCOUNTS` 虚拟账号）、
 > 不出现在账号树/签到/额度/备份，调用时自行注入免费层指纹（`opencode/latest/<ver>/cli`
