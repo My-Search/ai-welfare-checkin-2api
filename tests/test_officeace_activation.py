@@ -113,6 +113,74 @@ def _ledger(monkeypatch):
     return store
 
 
+def test_agreement_accepts_full_url_and_wrapped_rows():
+    class Client:
+        def __init__(self):
+            self.calls = []
+        def cloud(self, method, path, body=None, version=False):
+            self.calls.append((method, path))
+            return {"_data": [{
+                "type": "officeclaw",
+                "privacy_statement":
+                    "https://www.huaweicloud.com/declaration/officeace.html",
+                "version": "1.0", "agree_declaration": 1,
+            }]}
+
+    client = Client()
+    activation.agreement_confirm(client)
+    assert not any(call[0] == "POST" for call in client.calls)
+
+
+def test_agreement_empty_list_has_nothing_to_confirm():
+    class Client:
+        def __init__(self):
+            self.posts = 0
+        def cloud(self, method, path, body=None, version=False):
+            if method == "POST":
+                self.posts += 1
+            return {"data": []}
+
+    client = Client()
+    activation.agreement_confirm(client)
+    assert client.posts == 0
+
+
+def test_agreement_rejects_changed_statement():
+    class Client:
+        def cloud(self, method, path, body=None, version=False):
+            return {"data": [{
+                "type": "officeclaw",
+                "privacy_statement":"/declaration/changed.html",
+                "version": "1.0",
+            }]}
+
+    with pytest.raises(Exception, match="服务声明已变化"):
+        activation.agreement_confirm(Client())
+
+
+def test_agreement_confirms_pending_and_rechecks():
+    class Client:
+        def __init__(self):
+            self.accepted = False
+            self.posts = []
+        def cloud(self, method, path, body=None, version=False):
+            if method == "POST":
+                self.posts.append(body)
+                self.accepted = True
+                return {}
+            return {"data": [{
+                "type": "officeclaw",
+                "privacy_statement": activation.DECLARATION,
+                "version": "1.0",
+                "agree_declaration": 1 if self.accepted else 0,
+            }]}
+
+    client = Client()
+    activation.agreement_confirm(client)
+    assert client.posts[0]["agreement_list"][0]["agree_declaration"] == 1
+    assert client.accepted is True
+
+
 def test_zero_and_order_helpers():
     assert activation._zero("0.00") and activation._zero(0)
     assert not activation._zero("1.00") and not activation._zero("")

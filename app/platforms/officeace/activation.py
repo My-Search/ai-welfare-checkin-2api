@@ -7,6 +7,8 @@ import hashlib
 import json
 import time
 
+from urllib.parse import urlsplit
+
 from ... import db
 from ..base import PlatformError
 from . import endpoints
@@ -209,31 +211,79 @@ def zero_order(client) -> dict:
 
 
 def _accepted(row: dict) -> bool:
-    value = row.get("agree_flag", row.get("agree_declaration"))
-    return value in (1, "1", True)
+    for key in ("agree_flag", "agree_declaration", "agree_status",
+                "agreed", "is_agreed"):
+        if row.get(key) in (1, "1", True, "true", "True"):
+            return True
+    return False
+
+
+def _statement_rows(value):
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        for key in ("data", "_data", "agreements", "agreement_list",
+                    "statements"):
+            nested = value.get(key)
+            if isinstance(nested, list):
+                return nested
+            if isinstance(nested, dict):
+                found = _statement_rows(nested)
+                if found is not None:
+                    return found
+    return None
+
+
+def _statement_path(row: dict) -> str:
+    text = str(row.get("privacy_statement")
+               or row.get("privacyStatement")
+               or row.get("statement_path") or "").strip()
+    if "://" in text:
+        text = urlsplit(text).path
+    return text.rstrip("/")
+
+
+def _statement_type(row: dict) -> str:
+    return str(row.get("type") or row.get("biz_type")
+               or row.get("agreementType") or "").strip().lower()
+
+
+def _statement_version(row: dict) -> str:
+    value = (row.get("version") or row.get("agreement_version")
+             or row.get("agreementVersion"))
+    return str(value).strip() if value is not None else ""
 
 
 def agreement_confirm(client) -> None:
     value = client.cloud("GET", "/v1/agreement?biz_type=officeclaw")
-    rows = _rows(value.get("data") if isinstance(value, dict) else value,
-                 "官方服务声明清单无效，未自动确认协议")
-    if not rows or any(
-            not isinstance(row, dict)
-            or row.get("type") != "officeclaw"
-            or row.get("privacy_statement") != DECLARATION
-            or not str(row.get("version") or "").strip()
-            for row in rows):
-        raise PlatformError("官方服务声明已变化，请在官方客户端查看并确认后再开通")
+    rows = _statement_rows(value)
+    if rows is None:
+        raise PlatformError("官方服务声明清单格式未知，未自动确认协议")
+    if not rows:
+        return
+    for row in rows:
+        if (not isinstance(row, dict)
+                or _statement_type(row) not in ("officeclaw", "officeace")
+                or _statement_path(row) != DECLARATION
+                or not _statement_version(row)):
+            detail = row if isinstance(row, dict) else {}
+            raise PlatformError(
+                "官方服务声明已变化（type=%s / path=%s / version=%s），"
+                "请在官方客户端查看并确认后再开通"
+                % (_statement_type(detail), _statement_path(detail),
+                   _statement_version(detail)))
     pending = [{"privacy_statement": DECLARATION,
-                "version": row["version"], "agree_declaration": 1}
+                "version": _statement_version(row),
+                "agree_declaration": 1}
                for row in rows if not _accepted(row)]
     if not pending:
         return
     client.cloud("POST", "/v1/agreement", {"agreement_list": pending})
     checked = client.cloud("GET", "/v1/agreement?biz_type=officeclaw")
-    rows = _rows(checked.get("data") if isinstance(checked, dict) else checked,
-                 "官方服务声明清单无效，未自动确认协议")
-    if not rows or not all(_accepted(row) for row in rows if isinstance(row, dict)):
+    rows = _statement_rows(checked)
+    if rows is None:
+        raise PlatformError("官方服务声明清单格式未知，未自动确认协议")
+    if rows and not all(_accepted(row) for row in rows if isinstance(row, dict)):
         raise PlatformError("服务声明尚未确认生效，未提交套餐订单；"
                             "请稍后查询或在官方客户端确认")
 
