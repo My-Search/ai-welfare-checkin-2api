@@ -113,6 +113,29 @@ def _ledger(monkeypatch):
     return store
 
 
+def test_agreement_accepts_real_agentarts_path():
+    class Client:
+        def __init__(self):
+            self.posts = []
+            self.accepted = False
+        def cloud(self, method, path, body=None, version=False):
+            if method == "POST":
+                self.posts.append(body)
+                self.accepted = True
+                return {}
+            return {"data": [{
+                "statement_title": "果办OfficeAce服务声明",
+                "privacy_statement": "/declaration/agentarts.html",
+                "version": "1.0", "type": "officeclaw",
+                "agree_flag": "1" if self.accepted else "0",
+            }]}
+
+    client = Client()
+    activation.agreement_confirm(client)
+    assert client.posts[0]["agreement_list"][0]["privacy_statement"] \
+        == "/declaration/agentarts.html"
+
+
 def test_agreement_accepts_full_url_and_wrapped_rows():
     class Client:
         def __init__(self):

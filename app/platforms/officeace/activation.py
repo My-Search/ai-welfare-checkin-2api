@@ -16,7 +16,9 @@ from .client import ControlError, apply_model, pick_text
 
 SKU = "officeace.personal.package.trial"
 TYPE = "hws.resource.type.agentarts.platform"
-DECLARATION = "/declaration/officeace.html"
+DECLARATION = "/declaration/agentarts.html"
+DECLARATION_PATHS = ("/declaration/agentarts.html",
+                     "/declaration/officeace.html")
 ORDER_DECLARATION = "/declaration/agentarts.html"
 RESOURCES = ("/v1/subscription/resources?type=OfficeAce"
              "&is_count_down_info=true&is_subscribed=true")
@@ -264,7 +266,7 @@ def agreement_confirm(client) -> None:
     for row in rows:
         if (not isinstance(row, dict)
                 or _statement_type(row) not in ("officeclaw", "officeace")
-                or _statement_path(row) != DECLARATION
+                or _statement_path(row) not in DECLARATION_PATHS
                 or not _statement_version(row)):
             detail = row if isinstance(row, dict) else {}
             raise PlatformError(
@@ -272,7 +274,7 @@ def agreement_confirm(client) -> None:
                 "请在官方客户端查看并确认后再开通"
                 % (_statement_type(detail), _statement_path(detail),
                    _statement_version(detail)))
-    pending = [{"privacy_statement": DECLARATION,
+    pending = [{"privacy_statement": _statement_path(row) or DECLARATION,
                 "version": _statement_version(row),
                 "agree_declaration": 1}
                for row in rows if not _accepted(row)]
