@@ -1663,10 +1663,12 @@ const AuthFlow = {
     // 串行轮询：上一次请求返回后才排下一次（不再用 setInterval）。
     // setInterval 在上一次没返回时会继续堆叠新请求，服务端慢/卡时会把
     // 服务端压得更死、页面越来越卡；串行 + 连续失败指数退避可避免堆积。
+    // 服务端还可以用 retry_after_ms 指定下一次间隔（上游 429 时退避）。
     this.stopped = false;
     let fails = 0;
     const tick = async () => {
       if (this.stopped) return;
+      let retry = 0;
       try {
         const res = await api(url);
         fails = 0;
@@ -1683,12 +1685,14 @@ const AuthFlow = {
           this.ctx.onFailed?.("授权已超时，请关闭后重试。");
           return;
         }
+        retry = Number(res.retry_after_ms) || 0;
       } catch (e) {
         fails += 1;   // 网络抖动 / 服务端忙：忽略，但退避后再试
       }
       if (this.stopped) return;
-      const delay = fails ? Math.min(interval * Math.pow(2, fails - 1), 15000)
-                          : interval;
+      const delay = retry > 0 ? retry
+        : (fails ? Math.min(interval * Math.pow(2, fails - 1), 15000)
+                 : interval);
       this.timer = setTimeout(tick, delay);
     };
     this.timer = setTimeout(tick, interval);

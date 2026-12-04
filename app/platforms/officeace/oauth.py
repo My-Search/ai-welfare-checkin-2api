@@ -28,8 +28,8 @@ from . import client, dpop, endpoints
 router = APIRouter(prefix="/api/oauth", dependencies=[Depends(require_user)])
 
 FLOW_TTL = _oc.FLOW_TTL
-_INTERVAL = 2500
-_PENDING_CODES = ("AgentArts.11000009", "AgentArts.1100011")
+_PENDING_CODES = ("AgentArts.11000009", "AgentArts.11000011")
+_RATE_HOST = "agentarts"
 
 
 def _b64url(data: bytes) -> str:
@@ -84,8 +84,15 @@ def _flow_context(flow: dict) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _code_of(state: str) -> tuple[str, str]:
-    """返回 ("pending", "") / ("code", code) / ("failed", 原因)。"""
+def _code_of(state: str) -> tuple[str, str, dict]:
+    """返回 ``(value, kind, meta)``。
+
+    ``kind``：``pending`` / ``code`` / ``failed``。``meta`` 携带给前端的轮询建议：
+    - ``not_ready``：云端尚未收到授权码，5 秒后再试；
+    - ``rate_limited``：同一 state 轮询过密（429），由调用方指数退避；
+    - ``network``：本次请求失败，按短间隔重试；
+    - ``failed``：授权状态已过期/无效，必须重新发起登录，不能继续等。
+    """
     url = (f"{endpoints.CLOUD}/v1/claw/auth/code"
            f"?state={quote(state, safe='')}")
     try:
@@ -93,25 +100,28 @@ def _code_of(state: str) -> tuple[str, str]:
             "GET", url, {"Accept": "application/json"},
             timeout=30, include_status=True)
     except PlatformError:
-        return "pending", ""
+        return "", "pending", {"reason": "network", "retry_after_ms": 5000}
     status = int(response.get("_status") or 200)
     code = client.pick_text(response, ("error_code",))
     detail = client.pick_text(response, ("error_msg", "error_message", "message"))
     lower = detail.lower()
-    if status in (429, 503, 408) or status >= 500 \
-            or code == "AgentArts.1100011" or "too many requests" in lower:
-        return "pending", ""
+    if status == 429 or code == "AgentArts.11000011" \
+            or "too many requests" in lower:
+        return "", "pending", {"reason": "rate_limited"}
+    if status in (503, 408) or status >= 500:
+        return "", "pending", {"reason": "rate_limited"}
     if status == 404:
-        return "failed", "授权状态已失效，请重新网页登录"
+        return "", "failed", {
+            "error": "授权状态已失效或已过期，请重新发起网页登录"}
     if status == 202 or code in _PENDING_CODES or "not ready" in lower:
-        return "pending", ""
+        return "", "pending", {"reason": "not_ready", "retry_after_ms": 5000}
     if status < 200 or status >= 300 or response.get("error") \
             or code not in ("", "0", "200"):
-        return "failed", f"果办云端拒绝授权取码（HTTP {status}）"
+        return "", "failed", {"error": f"果办云端拒绝授权取码（HTTP {status}）"}
     value = client.pick_text(response, ("code", "authorization_code"))
     if not value or len(value) > 8192:
-        return "failed", "云端未返回有效授权码"
-    return "code", value
+        return "", "failed", {"error": "云端未返回有效授权码"}
+    return value, "code", {}
 
 
 def _exchange(flow: dict, code: str) -> dict:
@@ -212,13 +222,28 @@ async def officeace_poll(flow_id: str, user=Depends(require_user)):
     if flow["status"] != "pending":
         return {"status": "pending"}
 
-    code_value, kind = await run_in_threadpool(_code_of, flow["state"])
+    code_value, kind, meta = await run_in_threadpool(_code_of, flow["state"])
+    if kind == "failed":
+        message = meta.get("error") or code_value or "授权失败"
+        db.finish_oauth_flow(flow["state"], "failed",
+                             json.dumps({"error": message}, ensure_ascii=False))
+        return {"status": "failed", "error": message}
     if kind != "code":
-        if kind == "failed":
-            db.finish_oauth_flow(flow["state"], "failed",
-                                 json.dumps({"error": code_value}, ensure_ascii=False))
-            return {"status": "failed", "error": code_value}
-        return {"status": "pending"}
+        context = _flow_context(flow)
+        if meta.get("reason") == "rate_limited":
+            backoff = int(context.get("poll_backoff_ms") or 0)
+            backoff = min(backoff * 2, 60000) if backoff >= 10000 else 10000
+            context["poll_backoff_ms"] = backoff
+            db.update_oauth_flow_context(flow["state"],
+                                         json.dumps(context, ensure_ascii=False))
+            meta["retry_after_ms"] = backoff
+        else:
+            if context.get("poll_backoff_ms"):
+                context.pop("poll_backoff_ms", None)
+                db.update_oauth_flow_context(
+                    flow["state"], json.dumps(context, ensure_ascii=False))
+            meta.setdefault("retry_after_ms", 5000)
+        return {"status": "pending", **meta}
     if not db.claim_oauth_flow(flow["state"]):
         fresh = db.get_oauth_flow_by_flow_id(flow_id, user["id"])
         if fresh and fresh["status"] == "done":

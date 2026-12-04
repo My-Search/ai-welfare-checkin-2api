@@ -1332,6 +1332,15 @@ def finish_oauth_flow(state: str, status: str, result: str) -> None:
         )
 
 
+def update_oauth_flow_context(state: str, context: str) -> None:
+    """更新流程上下文（轮询退避等）；不改变流程状态。"""
+    with db() as conn:
+        conn.execute(
+            "UPDATE oauth_flows SET context=? WHERE state=?",
+            (context or None, state),
+        )
+
+
 def claim_oauth_flow(state: str) -> bool:
     """原子抢占一个 pending 流程（换一次性授权码前调用）。
 

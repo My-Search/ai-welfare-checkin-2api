@@ -213,6 +213,67 @@ def test_run_checkin_uncertain_fails_without_retry(monkeypatch):
     assert "未确认" in result["status"]
 
 
+def test_code_of_classification(monkeypatch):
+    from app.platforms.officeace import oauth
+
+    monkeypatch.setattr(oauth, "http_request", lambda *a, **k: {
+        "_status": 429, "error_code": "AgentArts.11000011",
+        "error_msg": "Too many requests for the same state"})
+    assert oauth._code_of("s") == ("", "pending", {"reason": "rate_limited"})
+
+    monkeypatch.setattr(oauth, "http_request", lambda *a, **k: {
+        "_status": 404, "error_code": "AgentArts.11000009",
+        "error_msg": "Code not found or expired for the given state"})
+    value, kind, meta = oauth._code_of("s")
+    assert kind == "failed" and "过期" in meta["error"]
+
+    monkeypatch.setattr(oauth, "http_request", lambda *a, **k: {
+        "_status": 202, "error_code": "AgentArts.11000009",
+        "error_msg": "Authorization code is not ready"})
+    assert oauth._code_of("s") == (
+        "", "pending", {"reason": "not_ready", "retry_after_ms": 5000})
+
+    monkeypatch.setattr(oauth, "http_request", lambda *a, **k: {
+        "_status": 200, "code": "auth-code"})
+    assert oauth._code_of("s") == ("auth-code", "code", {})
+
+
+def test_poll_backoff_and_expiry(monkeypatch):
+    from app.platforms.officeace import oauth
+
+    flow = {"flow_id": "f1", "platform": "officeace", "status": "pending",
+            "state": "s1", "expires_at": time.time() + 600,
+            "context": json.dumps({"verifier": "v", "pair": {}})}
+    monkeypatch.setattr(oauth.db, "get_oauth_flow_by_flow_id",
+                        lambda fid, uid: flow)
+
+    def save_context(state, context):
+        flow["context"] = context
+
+    def finish(state, status, result):
+        flow["status"] = status
+        flow["result"] = result
+
+    monkeypatch.setattr(oauth.db, "update_oauth_flow_context", save_context)
+    monkeypatch.setattr(oauth.db, "finish_oauth_flow", finish)
+    monkeypatch.setattr(oauth, "_code_of",
+                        lambda state: ("", "pending",
+                                       {"reason": "rate_limited"}))
+    first = asyncio.run(oauth.officeace_poll("f1", {"id": "u"}))
+    second = asyncio.run(oauth.officeace_poll("f1", {"id": "u"}))
+    assert first == {"status": "pending", "reason": "rate_limited",
+                     "retry_after_ms": 10000}
+    assert second["retry_after_ms"] == 20000
+
+    monkeypatch.setattr(oauth, "_code_of",
+                        lambda state: ("", "failed",
+                                       {"error": "授权状态已失效或已过期"}))
+    failed = asyncio.run(oauth.officeace_poll("f1", {"id": "u"}))
+    assert failed["status"] == "failed"
+    assert "过期" in failed["error"]
+    assert flow["status"] == "failed"
+
+
 def test_classify_extra():
     assert oa.classify_extra(401, '{"error_code":"APIG.1009"}') == "plan_limit"
     assert oa.classify_extra(429, "") == "soft_rate"

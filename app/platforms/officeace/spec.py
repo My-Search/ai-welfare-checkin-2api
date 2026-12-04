@@ -28,10 +28,11 @@ SPEC = PlatformSpec(
         type="url-poll",
         start="/api/oauth/officeace/start",
         poll="/api/oauth/officeace/poll",
-        interval=2500,
+        interval=5000,
         url_field="auth_url",
         hint="1. 已在新窗口打开华为云授权页面（若被拦截，点击下方链接）。"
-             "<br>2. 完成授权后本窗口会自动轮询并保存凭据；模型访问需先在官方客户端初始化。",
+             "<br>2. 完成授权后本窗口会自动轮询并保存凭据；模型访问需先在官方客户端初始化。"
+             "<br>3. 华为云授权状态约 2 分钟有效；若提示过期，请重新点「网页登录」发起。",
     ),
     paste=PasteSpec(
         enabled=True,
