@@ -75,8 +75,15 @@ def report(status: str, message: str, auto_renew=None) -> dict:
 def _rows(value, error: str) -> list:
     if isinstance(value, list):
         return value
-    if isinstance(value, dict) and isinstance(value.get("data"), list):
-        return value["data"]
+    if isinstance(value, dict):
+        # http_request(include_status=True) 会把顶层 JSON 数组包成 _data；
+        # 官方订单接口正是顶层数组，不兼容会误报「清单无效」。
+        for key in ("data", "_data", "resources"):
+            nested = value.get(key)
+            if isinstance(nested, list):
+                return nested
+            if isinstance(nested, dict):
+                return _rows(nested, error)
     raise PlatformError(error)
 
 

@@ -123,6 +123,14 @@ def test_zero_and_order_helpers():
     assert activation.no_renew([dict(TRIAL_ROW, is_auto_renew="1")]) is False
 
 
+def test_resources_accepts_http_wrapped_array():
+    class Client:
+        def cloud(self, method, path):
+            return {"_data": [ORDER_ROW], "_status": 200}
+
+    assert activation.resources(Client()) == [ORDER_ROW]
+
+
 def test_preview_inactive_and_active():
     client = FakeClient([UNSUB])
     result = activation.preview(client, "aid")
