@@ -271,6 +271,10 @@ def _read_control(response: dict, method: str) -> dict:
         code == "APIG.0307" or any(part in lower for part in _EXPIRED_PHRASES))
     if not detail:
         detail = "华为云接口拒绝了本次请求"
+    if code:
+        detail = f"{detail}（HTTP {status} / {code}）"
+    elif status >= 400:
+        detail = f"{detail}（HTTP {status}）"
     raise ControlError(status, detail, code=code, expired=expired)
 
 

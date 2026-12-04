@@ -238,6 +238,42 @@ def test_code_of_classification(monkeypatch):
     assert oauth._code_of("s") == ("auth-code", "code", {})
 
 
+def test_authorize_project_lookup_is_best_effort(monkeypatch):
+    from app.platforms.officeace import oauth
+
+    monkeypatch.setattr(oauth, "_exchange", lambda flow, code: {
+        "accessKeyId": "ak", "secretAccessKey": "sk",
+        "securityToken": "st"})
+
+    def no_iam(secret):
+        raise RuntimeError("The API does not exist or has not been published")
+
+    monkeypatch.setattr(oauth.client, "resolve_project", no_iam)
+    monkeypatch.setattr(oauth.client, "permission", lambda secret: {
+        "account": "acct", "principal": "prin", "model": {
+            "model_auth_info": {"model_app_key": "k", "model_app_secret": "s"},
+            "model_api_url_base": BASE,
+        }})
+    result = oauth._authorize({}, "code")
+    assert result["credentials"]["modelAppKey"] == "k"
+    assert "projectId" not in result["credentials"]
+
+
+def test_authorize_permission_error_names_step(monkeypatch):
+    from app.platforms.officeace import oauth
+
+    monkeypatch.setattr(oauth, "_exchange", lambda flow, code: {
+        "accessKeyId": "ak", "secretAccessKey": "sk",
+        "securityToken": "st", "projectId": "p"})
+
+    def boom(secret):
+        raise RuntimeError("The API does not exist or has not been published")
+
+    monkeypatch.setattr(oauth.client, "permission", boom)
+    with pytest.raises(oa.PlatformError, match="权限校验失败"):
+        oauth._authorize({}, "code")
+
+
 def test_poll_backoff_and_expiry(monkeypatch):
     from app.platforms.officeace import oauth
 

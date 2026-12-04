@@ -176,10 +176,24 @@ def _exchange(flow: dict, code: str) -> dict:
 
 
 def _authorize(flow: dict, code: str) -> dict:
-    secret = _exchange(flow, code)
+    try:
+        secret = _exchange(flow, code)
+    except PlatformError:
+        raise
+    except Exception as error:  # noqa: BLE001 - DPoP/JSON 等异常也要可读
+        raise PlatformError(f"换码失败：{error}") from error
+    # 参考实现的登录链不依赖 project_id：IAM `/v3/projects` 查不到时留空即可，
+    # 权限校验不需要它；后续额度/签到时再按需补查。把它当登录硬门槛会把
+    # 一次可用的授权误判成添加失败。
     if not secret.get("projectId"):
-        secret["projectId"] = client.resolve_project(secret)
-    permission = client.permission(secret)
+        try:
+            secret["projectId"] = client.resolve_project(secret)
+        except Exception:  # noqa: BLE001 - 项目查询是 best-effort
+            secret.pop("projectId", None)
+    try:
+        permission = client.permission(secret)
+    except Exception as error:  # noqa: BLE001 - 把失败步骤带进用户错误
+        raise PlatformError(f"权限校验失败：{error}") from error
     claimed = client.pick_text(secret, ("principalId",))
     if claimed and permission["principal"] and claimed != permission["principal"]:
         raise PlatformError("果办授权身份与权限校验身份不一致，未添加账号")
@@ -254,6 +268,7 @@ async def officeace_poll(flow_id: str, user=Depends(require_user)):
         result = await run_in_threadpool(_authorize, flow, code_value)
     except Exception as error:  # noqa: BLE001 - 授权失败要落库成可读错误
         message = str(error) or "授权失败"
+        print(f"[officeace] 授权失败 flow={flow_id}: {message}", flush=True)
         db.finish_oauth_flow(flow["state"], "failed",
                              json.dumps({"error": message}, ensure_ascii=False))
         return {"status": "failed", "error": message}
