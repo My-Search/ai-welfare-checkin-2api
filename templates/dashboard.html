@@ -332,6 +332,29 @@
   </div>
 </div>
 
+<!-- OfficeAce 免费体验套餐：预览只读，勾选协议后才允许开通零元套餐 -->
+<div class="modal-mask" id="modal-officeace-trial" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head">
+      <h3>免费体验套餐 · OfficeAce 果办</h3>
+      <button class="modal-close" onclick="OfficeAceTrial.close()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <div class="oauth-hint" id="oa-trial-message"></div>
+      <label class="muted" style="display:flex;gap:8px;align-items:flex-start;margin:12px 0;line-height:1.5">
+        <input type="checkbox" id="oa-trial-consent" onchange="OfficeAceTrial.toggle()">
+        <span>我已阅读并同意服务声明，仅授权开通 <b>0 元个人体验套餐</b>，不自动续费。</span>
+      </label>
+      <div id="oa-trial-status" class="muted" style="margin:8px 0;font-size:12px"></div>
+      <div class="oauth-manual-actions">
+        <button class="btn btn-ghost btn-sm" type="button" onclick="OfficeAceTrial.close()">取消</button>
+        <button class="btn btn-primary btn-sm" type="button" id="oa-trial-activate"
+          disabled onclick="OfficeAceTrial.activate()">开通免费套餐</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast-box"></div>
 {% endblock %}
 {% block scripts %}<script>window.STATIC_VER = {
@@ -349,6 +372,7 @@
   minimax: "{{ static_ver('logos/minimax.svg') }}",
   "minimax-global": "{{ static_ver('logos/minimax.svg') }}",
   dumate: "{{ static_ver('logos/dumate.svg') }}",
+  officeace: "{{ static_ver('logos/officeace.png') }}",
   zen: "{{ static_ver('logos/opencode.svg') }}",
 };
 /* ZCode token→积分 折算比：唯一真相源在后端 config，注入前端避免两侧漂移 */

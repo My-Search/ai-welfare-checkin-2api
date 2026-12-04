@@ -975,6 +975,7 @@ const Tree = {
         </span>
         <span class="tree-actions">
           ${(platformMeta(a.platform)?.hasCheckin === false) ? "" : `<button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>`}
+          ${a.platform === "officeace" ? `<button class="icon-btn" title="免费体验套餐：查询状态 / 开通（0 元，不自动续费）" data-officeace-trial="${a.id}">${svgIcon("gift")}</button>` : ""}
           ${quotaExpired ? `<button class="icon-btn reauth-quick" title="登录已失效：重新登录（默认手机验证码，也可切换 Cookie / 凭证；名称与分组保持不变）" data-reauth="${a.id}">${svgIcon("key")}</button>` : ""}
           ${platformMeta(a.platform)?.extra?.claimGift ? `<button class="icon-btn claim-btn" title="领取活动套餐（需人机验证）" data-zcode-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
@@ -1169,6 +1170,13 @@ const Tree = {
         }
       };
     });
+    // 果办免费体验套餐：先只读预览，确认协议后才会提交零元订单
+    root.querySelectorAll("[data-officeace-trial]").forEach((el) => {
+      el.onclick = async (ev) => {
+        ev.stopPropagation();
+        await OfficeAceTrial.open(el.dataset.officeaceTrial);
+      };
+    });
     // 拖拽：账号/分组 → 分组或平台根
     let dragId = null, dragType = null;
     root.querySelectorAll("[draggable=true]").forEach((row) => {
@@ -1346,6 +1354,74 @@ function openPlaceholderWindow() {
    **交互式滑块**（服务端无痕求解拿不到串）。这里按参考实现把官方 SDK 搬到页面里：
    初始化 → 预热 2.1s → 模拟鼠标活动 → 点击隐藏按钮弹出滑块 → 用户拖动 →
    captchaVerifyCallback 拿到参数。 */
+const OfficeAceTrial = {
+  accountId: "",
+  canActivate: false,
+  async open(accountId) {
+    this.accountId = accountId;
+    this.canActivate = false;
+    try {
+      const res = await api(`/api/officeace/accounts/${accountId}/subscription`);
+      if (!res || !res.status) { toast("套餐状态未知", "err"); return; }
+      if (res.status !== "inactive" || !res.canActivate) {
+        toast(res.message || "当前不能开通", res.status === "active" ? "ok" : "");
+        return;
+      }
+      this.canActivate = true;
+      document.getElementById("oa-trial-message").textContent = res.message || "";
+      document.getElementById("oa-trial-consent").checked = false;
+      const btn = document.getElementById("oa-trial-activate");
+      btn.disabled = true;
+      btn.textContent = "开通免费套餐";
+      const status = document.getElementById("oa-trial-status");
+      status.className = "muted";
+      status.textContent = "";
+      document.getElementById("modal-officeace-trial").hidden = false;
+    } catch (e) {
+      toast(e.message || "查询套餐失败", "err");
+    }
+  },
+  close() { document.getElementById("modal-officeace-trial").hidden = true; },
+  toggle() {
+    const consent = document.getElementById("oa-trial-consent");
+    document.getElementById("oa-trial-activate").disabled =
+      !(consent.checked && this.canActivate);
+  },
+  async activate() {
+    if (!document.getElementById("oa-trial-consent").checked || !this.canActivate) return;
+    const btn = document.getElementById("oa-trial-activate");
+    const status = document.getElementById("oa-trial-status");
+    btn.disabled = true;
+    btn.textContent = "开通中…";
+    status.className = "muted";
+    status.textContent = "正在校验零元套餐并提交订单…";
+    try {
+      const res = await api(`/api/officeace/accounts/${this.accountId}/subscription`, {
+        method: "POST", body: { confirm_agreements: true },
+      });
+      status.textContent = res.message || "";
+      if (res.status === "activated" || res.status === "already_active") {
+        toast(res.message || "套餐已开通", "ok");
+        this.close();
+        Tree.load();
+        setTimeout(() => {
+          const refresh = document.querySelector(`[data-quota-refresh="${this.accountId}"]`);
+          if (refresh) refresh.click();
+        }, 400);
+      } else {
+        toast(res.message || "开通结果待确认", res.status === "pending" ? "" : "err");
+        btn.textContent = "已提交，请稍后查询";
+        btn.disabled = true;
+      }
+    } catch (e) {
+      status.textContent = e.message || "开通失败";
+      toast(e.message || "开通失败", "err");
+      btn.disabled = false;
+      btn.textContent = "重试";
+    }
+  },
+};
+
 const AutoClawCaptcha = {
   _key: "",
   _loaded: false,

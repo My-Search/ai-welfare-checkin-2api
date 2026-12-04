@@ -23,7 +23,8 @@ SPEC = PlatformSpec(
     uid_extractor="app.platforms.officeace.client:uid_of",
     classify_extra="app.platforms.officeace.client:classify_extra",
     static_models=WHITELIST,
-    routers=("app.platforms.officeace.oauth",),
+    routers=("app.platforms.officeace.oauth",
+             "app.platforms.officeace.router"),
     auth=AuthFlow(
         type="url-poll",
         start="/api/oauth/officeace/start",

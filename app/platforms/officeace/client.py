@@ -552,6 +552,37 @@ class OfficeAceClient(BaseClient):
                     raise PlatformError(again.message) from again
             raise PlatformError(error.message) from error
 
+    def cloud(self, method: str, path: str, body=None, version: bool = False):
+        """云接口调用；保留 ControlError 的状态码/业务码供开通流程判定。"""
+        self.control()
+        try:
+            return cloud_call(self.cred, method, path, body, version)
+        except ControlError as error:
+            if error.expired and self.can_refresh() and self.refresh():
+                self._persist_safely()
+                return cloud_call(self.cred, method, path, body, version)
+            raise
+
+    def gateway(self, method: str, path: str, body=None, version: bool = False):
+        self.control()
+        try:
+            return gateway_call(self.cred, method, path, body, version)
+        except ControlError as error:
+            if error.expired and self.can_refresh() and self.refresh():
+                self._persist_safely()
+                return gateway_call(self.cred, method, path, body, version)
+            raise
+
+    def permission_info(self) -> dict:
+        self.control()
+        try:
+            return permission(self.cred)
+        except ControlError as error:
+            if error.expired and self.can_refresh() and self.refresh():
+                self._persist_safely()
+                return permission(self.cred)
+            raise
+
     def subscription(self) -> dict:
         self.control()
         return self._retry(lambda: gateway_call(
