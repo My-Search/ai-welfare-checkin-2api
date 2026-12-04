@@ -1655,6 +1655,63 @@ def parse_autoclaw(payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# OfficeAce 果办
+# ---------------------------------------------------------------------------
+def parse_officeace(payload) -> dict:
+    """解析果办 ``GET /v1/subscription`` 快照（套餐 + 奖励账本）。"""
+    if not isinstance(payload, dict):
+        return error_result("响应格式异常")
+    status = payload.get("_status")
+    code = str(payload.get("error_code") or payload.get("code") or "")
+    detail = str(payload.get("error_msg") or payload.get("error_message")
+                 or payload.get("message") or "")
+    if status in (401, 403) and code == "APIG.1009":
+        return error_result("果办剩余可用积分为 0 或套餐已失效（APIG.1009）")
+    if status == 401 or code in ("APIG.0307", "APIG.0301", "APIG.1002",
+                                 "APIG.0602"):
+        return error_result("登录已失效，请重新授权", expired=True)
+    if status == 403:
+        return error_result(detail or "果办额度接口拒绝访问（套餐/权限/实名）")
+    if payload.get("error") or code not in ("", "0", "200", None):
+        return error_result(detail or f"额度接口返回 code={code}")
+
+    from ..platforms.officeace.subscription import summarize
+    report = summarize(payload)
+    available = report.get("available")
+    if not isinstance(available, (int, float)):
+        return error_result("额度响应缺少可用积分")
+
+    segments, totals = [], []
+    for row in report.get("credits") or []:
+        if not isinstance(row, dict):
+            continue
+        remaining = _num(row.get("remain"))
+        if remaining is None:
+            continue
+        total = _num(row.get("total"))
+        if total is not None:
+            totals.append(total)
+        segments.append({
+            "remaining": _r2(remaining),
+            "total": _r2(total if total is not None else remaining),
+            "expires_at": parse_ts(row.get("expireAt")) or None,
+            "source": str(row.get("name") or "积分"),
+            "kind": "",
+            "package_code": "",
+        })
+    capacity = sum(totals) if totals else float(available)
+    subscription = report.get("subscription") or {}
+    return _base_result(
+        remaining=_r2(available),
+        capacity=_r2(max(capacity, float(available))),
+        used=_r2(max(0.0, capacity - float(available))),
+        segments=_sort_segments(segments),
+        membership_expire=parse_ts(subscription.get("expireAt")) or None,
+        quota_parsed=True,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 路由分发
 # ---------------------------------------------------------------------------
 def parse(platform: str, payload, enterprise: bool = False) -> dict:
@@ -1681,6 +1738,8 @@ def parse(platform: str, payload, enterprise: bool = False) -> dict:
         return parse_codearts(payload)
     if platform in ("autoclaw", "autoclaw-intl"):
         return parse_autoclaw(payload)
+    if platform == "officeace":
+        return parse_officeace(payload)
     if platform.startswith("custom:"):
         # 自定义提供商统一走 one-api 风格余额解析（客户端已组合 subscription+usage）
         return parse_oneapi(payload)

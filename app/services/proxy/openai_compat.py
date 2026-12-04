@@ -25,6 +25,7 @@ import time
 import uuid
 
 from . import http
+from .sse import is_newline_keepalive
 
 #: AutoClaw 的 ``max_tokens`` 历史口径存档：2026-10-23 Agent2API 的做法是把
 #: 小值**归一到 10000**（实测 8192 拒 / 10000 过）；magpie 0.2.16（2026-11-07）
@@ -626,6 +627,7 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     emitted = False
     saw_done = False
     is_loomy = account.get("platform") == "loomy"
+    strip_newline = account.get("platform") in ("autoclaw", "autoclaw-intl")
     # 回写模型名用**客户端请求的名字**（AutoClaw 的 body.model 是剥过路由前缀的
     # 裸模型名，直接透传会让客户端看到另一个名字）
     echo_model = requested or model
@@ -655,6 +657,8 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                 yield "data: [DONE]\n\n"
                 saw_done = True
                 break
+            if strip_newline and is_newline_keepalive(data):
+                continue
             for choice in data.get("choices") or []:
                 if not isinstance(choice, dict):
                     continue
@@ -678,6 +682,7 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     url, headers, payload, requested = _prepare(account, body, access_token)
     model = payload.get("model") or requested
     is_loomy = account.get("platform") == "loomy"
+    strip_newline = account.get("platform") in ("autoclaw", "autoclaw-intl")
     client = http.get_client()
     content: list[str] = []
     reasoning: list[str] = []
@@ -702,11 +707,12 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                 raise UpstreamError(200, json.dumps(data, ensure_ascii=False))
             if data.get("usage"):
                 usage = data["usage"]
+            newline_only = strip_newline and is_newline_keepalive(data)
             for choice in data.get("choices") or []:
                 if not isinstance(choice, dict):
                     continue
                 delta = choice.get("delta") or {}
-                if delta.get("content"):
+                if delta.get("content") and not newline_only:
                     content.append(delta["content"])
                 if delta.get("reasoning_content"):
                     reasoning.append(delta["reasoning_content"])

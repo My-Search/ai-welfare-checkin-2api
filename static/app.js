@@ -1804,6 +1804,13 @@ function normalizeManualCreds(platform, src) {
     if (base) out.baseUrl = base;
     return out;
   }
+  if (platform === "officeace") {
+    // 果办凭据是模型网关基址 + Basic(appKey:appSecret)，完整登录凭据还带
+    // AK/SK/DPoP。官方 models.json 的嵌套结构交给后端 probe 归一，这里保留
+    // 全部字段（不要落到 accessToken 的单 token 口径）。
+    if (!Object.keys(c || {}).length) throw new Error("缺少 OfficeAce 凭据");
+    return { ...c };
+  }
   // 凭证字段名由平台 manifest 的 tokenField 决定（默认 accessToken）：
   // Cookie 型平台（百度搭子）落 cookie 字段，其余仍是 accessToken。
   // 注意：主凭证校验必须按 tokenField 分派——Cookie 型平台没有 accessToken，

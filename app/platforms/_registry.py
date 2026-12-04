@@ -207,13 +207,13 @@ def _load() -> dict[str, Platform]:
     from . import (
         autoclaw as _autoclaw, autoclaw_intl as _autoclaw_intl,
         codearts as _codearts, dumate as _dumate, loomy as _loomy,
-        minimax as _minimax, qoder as _qoder,
+        minimax as _minimax, officeace as _officeace, qoder as _qoder,
         raccoon as _raccoon, trae as _trae,
         workbuddy as _wb, workbuddy_intl as _wbintl, zen as _zen,
         zcode as _zcode,
     )
     out: dict[str, Platform] = {}
-    for mod in (_wb, _wbintl, _trae, _qoder, _zcode, _raccoon,
+    for mod in (_wb, _wbintl, _officeace, _trae, _qoder, _zcode, _raccoon,
                 _autoclaw, _autoclaw_intl, _loomy, _codearts,
                 _dumate, _minimax, _zen):
         spec = mod.SPEC

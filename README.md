@@ -1,11 +1,11 @@
-# Web Auto Checkin — WorkBuddy（国内版/国际版）/ Trae / Qoder / ZCode / 小浣熊 / AutoClaw / CodeArts / Loomy / MiniMax / DuMate / OpenCode Zen / 自定义提供商 自动签到与 API 反代平台
+# Web Auto Checkin — WorkBuddy（国内版/国际版）/ OfficeAce 果办 / Trae / Qoder / ZCode / 小浣熊 / AutoClaw / CodeArts / Loomy / MiniMax / DuMate / OpenCode Zen / 自定义提供商 自动签到与 API 反代平台
 
 参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**：在网页上完成
 WorkBuddy（腾讯 CodeBuddy 国内版 `codebuddy.cn`、国际版 `workbuddy.ai`）、
 Trae（字节 Trae Work 国内版）、Qoder（qoder.com.cn 国内版）、
 ZCode（zcode.z.ai / z.ai 国际站）、
 商汤小浣熊（xiaohuanxiong.com）、AutoClaw（国内版 `autoglm` / 国际版 `autoglm.ai`）、
-华为云 CodeArts、Loomy、MiniMax Code（国内 / 国际）、DuMate、OpenCode Zen（无账号免费层）
+华为云 CodeArts、华为云 OfficeAce 果办、Loomy、MiniMax Code（国内 / 国际）、DuMate、OpenCode Zen（无账号免费层）
 以及**自定义提供商**（任意 OpenAI 兼容中转/网关，每个 API Key 一个账号）
 的账号添加、树状分组管理、手动/定时自动签到、活动福利领取、额度可视化与 API 反代。
 
@@ -35,6 +35,8 @@ ZCode（zcode.z.ai / z.ai 国际站）、
   - AutoClaw 国内版：上游**没有 OAuth**（`oauth-captcha-config` 返回 `enabled:false`），
     支持**手机验证码登录**（`agent-send-code` → `agent-login`）与直接粘贴凭证
   - 自定义提供商：**无 OAuth**——粘贴 API Key 即添加（保存时自动请求 `{base}/models` 测活）
+  - OfficeAce 果办：**网页登录**（华为云 OAuth + PKCE + DPoP，回调由官方云端接收，
+    无需粘贴回调地址），也支持粘贴官方模型凭据 JSON（含完整 AK/SK 时额度与签到可用）
 - **自定义提供商**：「添加提供商」填**名称 + baseUrl**（OpenAI 兼容中转/one-api/new-api/自建网关），
   每个提供商在树上是一个**动态平台根**，下面挂任意分组的 API Key 账号（一个 Key = 一个账号）。
   **创建时可顺带批量添加初始账号**：每行粘贴一个 API Key，保存时并发请求 `{base}/models`
@@ -52,12 +54,16 @@ ZCode（zcode.z.ai / z.ai 国际站）、
     上传 zip 或填 GitHub 仓库地址即可装入，落盘 `data/plugins/<key>/`（随数据卷持久化，
     装完即用，卸载连目录一起删）。插件结构、PlatformSpec 字段与打包规范见
     [docs/plugins.md](docs/plugins.md)
-- **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / Trae / Qoder / ZCode / 商汤小浣熊 / AutoClaw 国内版 / AutoClaw 国际版 / CodeArts / Loomy / MiniMax 国内 / MiniMax 国际 / DuMate + 各用户的自定义提供商）→ 任意层级分组 → 账号
+- **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / OfficeAce 果办 / Trae / Qoder / ZCode / 商汤小浣熊 / AutoClaw 国内版 / AutoClaw 国际版 / CodeArts / Loomy / MiniMax 国内 / MiniMax 国际 / DuMate + 各用户的自定义提供商）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除。**停用只表示不参与 API 反代**：
     定时/手动签到、token 续期、额度刷新都照常执行
 - **WorkBuddy 双区域独立**：国内版与国际版是**两套独立上游**（凭证、额度、模型都不通用），
   在系统里是两个并列的平台根，各自授权、各自反代，不会互相串号
+- **OfficeAce 果办（华为云）**：模型网关用 Basic(appKey:appSecret)，控制面（额度/签到）
+  用网页登录得到的临时 AK/SK + 华为云 V11/SDK 签名；完整登录凭据含 DPoP 与 refreshToken，
+  可自动续期。只有模型凭据时对话与目录可用，额度/签到会明确提示需网页登录补齐授权；
+  签到=当天奖励结算，套餐需在官方客户端确认，本系统不会自动开通或续费
 - **WorkBuddy 国际版「签到」= 每日活跃对话**：国际版没有每日签到接口，福利是「每日活跃」
   （官方口径 30/50 积分），且**只有真跑完一次网页端云 agent 会话**才计入。本系统按官方链路
   完整驱动：桌面身分轻量对话 → 创建网页会话 → 接上沙箱（ACP over streamable HTTP，

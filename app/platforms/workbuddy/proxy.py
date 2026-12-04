@@ -24,6 +24,7 @@ import time
 import uuid
 
 from ...services.proxy import http
+from ...services.proxy.sse import is_newline_keepalive
 from . import tool_contract
 from .identity import APP_NAME_CN, chat_identity_headers
 
@@ -421,6 +422,8 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                     yield "data: [DONE]\n\n"
                     saw_done = True
                     break
+                if is_newline_keepalive(data):
+                    continue
                 # 仅「有效内容」才阻断重试：role-only 的空 chunk 重发无害
                 for choice in data.get("choices") or []:
                     if not isinstance(choice, dict):
@@ -522,6 +525,8 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
                     continue
                 if _is_error_frame(data):
                     raise UpstreamError(200, json.dumps(data, ensure_ascii=False))
+                if is_newline_keepalive(data):
+                    continue
                 if data.get("usage"):
                     usage = data["usage"]
                 for choice in data.get("choices") or []:

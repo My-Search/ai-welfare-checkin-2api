@@ -706,6 +706,56 @@ def test_growth_input_length_skips_tool_results():
         {"role": "user", "content": [{"type": "tool_result", "content": "r"}]}]) == 0
 
 
+def test_newline_keepalive_judgement():
+    from app.services.proxy.sse import is_newline_keepalive
+
+    assert is_newline_keepalive(
+        {"choices": [{"delta": {"content": "\r\n"}}]}) is True
+    assert is_newline_keepalive(
+        {"choices": [{"delta": {"content": "\n\n",
+                                  "reasoning_content": "think"}}]}) is False
+    assert is_newline_keepalive(
+        {"choices": [{"delta": {"content": "\n",
+                                  "tool_calls": [{"id": "c1"}]}}]}) is False
+    assert is_newline_keepalive(
+        {"choices": [{"delta": {"content": "\n"},
+                      "finish_reason": "stop"}]}) is False
+    assert is_newline_keepalive(
+        {"choices": [{"delta": {"content": "\n"}}], "usage": {}}) is False
+    assert is_newline_keepalive(
+        {"choices": [{"delta": {"content": "正文"}}]}) is False
+
+
+def test_wb_stream_drops_newline_keepalive(monkeypatch):
+    """上游夹在正文间的纯换行分片不下发（magpie/Agent2API 已实测的保活帧）。"""
+    account = {"id": "wb-nl", "user_id": "u", "platform": "workbuddy",
+               "_cred": {"accessToken": "tok", "uid": "u1",
+                         "domain": "codebuddy.cn"}}
+    keepalive = json.dumps({"choices": [{"delta": {"content": "\n\n"}}]})
+    real = json.dumps({"choices": [{"delta": {"content": "hi"}}]})
+    fake = _WBFakeClient([_WBResp(200, lines=[
+        f"data: {keepalive}", "", f"data: {real}", "", "data: [DONE]", ""])])
+    monkeypatch.setattr(wproxy.http, "get_client", lambda: fake)
+
+    async def run():
+        out = []
+        async for chunk in wproxy.stream_chat(
+                account, {"model": "glm-5.3",
+                          "messages": [{"role": "user", "content": "hi"}]}, "tok"):
+            out.append(chunk)
+        return out
+
+    chunks = asyncio.run(run())
+    payloads = [json.loads(line[6:]) for chunk in chunks
+                for line in chunk.splitlines()
+                if line.startswith("data: ") and line[6:] != "[DONE]"]
+    contents = [p["choices"][0]["delta"].get("content", "")
+                for p in payloads if p.get("choices")]
+    assert "hi" in contents
+    assert all(content.strip() != "" or content == "hi" for content in contents)
+    assert "\n\n" not in contents
+
+
 def test_codearts_stop_normalization():
     """0.3.25 normalizeStop：大陆网关**任何非空 stop 都拒收**（字符串也一样），
     一律整条删掉（plugins#1120，2026-11-25 逐模型实测；旧 0.3.15 的「数组取首个
