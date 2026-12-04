@@ -238,6 +238,15 @@ def test_code_of_classification(monkeypatch):
     assert oauth._code_of("s") == ("auth-code", "code", {})
 
 
+def test_ensure_project_best_effort(monkeypatch):
+    client = oa.OfficeAceClient(_creds(projectId=""))
+    monkeypatch.setattr(oa, "resolve_project",
+                        lambda secret: (_ for _ in ()).throw(
+                            RuntimeError("The API does not exist")))
+    client._ensure_project()
+    assert not client.cred.get("projectId")
+
+
 def test_authorize_project_lookup_is_best_effort(monkeypatch):
     from app.platforms.officeace import oauth
 

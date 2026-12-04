@@ -583,8 +583,13 @@ class OfficeAceClient(BaseClient):
     def _ensure_project(self) -> None:
         if pick_text(self.cred, ("projectId",)):
             return
-        self.cred["projectId"] = resolve_project(self.cred)
-        self._persist_safely()
+        try:
+            project = resolve_project(self.cred)
+        except Exception:  # noqa: BLE001 - 与参考一致：项目查询是 best-effort
+            return
+        if project:
+            self.cred["projectId"] = project
+            self._persist_safely()
 
     def fetch_models(self) -> list[dict]:
         base = endpoints.official_base(pick_text(self.cred, _BASE_KEYS))
