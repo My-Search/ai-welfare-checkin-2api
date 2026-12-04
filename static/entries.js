@@ -2151,8 +2151,9 @@ const Entries = {
     const alt = isName ? `ID：${ref}` : (m.name && m.name !== m.id ? `名称：${m.name}` : "");
     const title = [alt, rate ? `消耗倍率 ${rate}` : "", "点击复制模型 ID"]
       .filter(Boolean).join(" · ");
-    // 测试台「调用模型」下拉框的选项值是 平台/模型，与反代页 chip 同款
-    const modelFull = `${esc(g.platform)}/${esc(m.id)}`;
+    // 目录快照里的 m.id 已是「平台/模型」完整调用名，提取测试台模型时
+    // 不能再拼一次 g.platform（会变成 workbuddy/workbuddy/x，上游 11102）。
+    const modelFull = esc(m.id);
     return `<span class="model-chip palette-chip${isName ? " is-name" : ""}"
                   draggable="true" data-ref="${esc(ref)}" data-model-full="${modelFull}"
                   title="${esc(title)}">

@@ -4155,9 +4155,10 @@ const ProxyLogs = {
         const title = [alt, rate ? `消耗倍率 ${rate}` : "", "点击复制模型 ID"]
           .filter(Boolean).join(" · ");
         const cls = isName ? "model-chip is-name" : "model-chip";
-        // 测试台「调用模型」下拉框的选项值是 平台/模型，而 chip 的 data-model
-        // 只有模型 ID，故额外带一份完整值供「测试」按钮预选下拉框。
-        const modelFull = `${esc(g.platform)}/${esc(m.id)}`;
+        // catalog 快照里的 m.id 已是「平台/模型」完整调用名（catalog_snapshot
+        // 统一加了前缀），这里不能再拼一次 g.platform——否则测试台会发出
+        // workbuddy/workbuddy/x，编排层剥掉一层后上游仍收到 workbuddy/x（11102）。
+        const modelFull = esc(m.id);
         return `<div class="${cls}" role="button" tabindex="0"
             data-model="${esc(m.id)}" data-model-full="${modelFull}" title="${esc(title)}">
           <span class="model-chip-label">${esc(text)}${rateHtml}</span>
@@ -4371,7 +4372,11 @@ const ProxyPlayground = {
     const options = [];
     cat.forEach((g) => {
       (g.models || []).forEach((m) => {
-        options.push(`<option value="${esc(g.platform)}/${esc(m.id)}">${esc(g.label)} / ${esc(m.id)}${m.name && m.name !== m.id ? ' (' + esc(m.name) + ')' : ''}</option>`);
+        // 选项值直接用快照里的完整调用名（已带平台前缀）；展示去掉前缀避免
+        // 出现「WorkBuddy / workbuddy/xxx」这种平台名重复。
+        const full = String(m.id || "");
+        const bare = full.includes("/") ? full.slice(full.indexOf("/") + 1) : full;
+        options.push(`<option value="${esc(full)}">${esc(g.label)} / ${esc(bare)}${m.name && m.name !== bare ? ' (' + esc(m.name) + ')' : ''}</option>`);
       });
     });
     if (!options.length) {
