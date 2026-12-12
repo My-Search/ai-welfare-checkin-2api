@@ -26,3 +26,13 @@ logs/
 *.log
 nul
 三方项目参考/
+
+# 桌面安装包构建链（Docker 镜像不使用；排除以保持构建上下文/缓存不变）
+desktop/node_modules/
+desktop/resources/
+desktop/vendor/
+desktop/dist/
+desktop/tauri-ui/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+build/

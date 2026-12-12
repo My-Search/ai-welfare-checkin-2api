@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗口：允许 Tauri 核心 API（加载页轮询后端状态）",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

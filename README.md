@@ -62,7 +62,8 @@ ZCode（zcode.z.ai / z.ai 国际站）、
     已安装的 Magpie / Agent2Providers WASM 插件默认自动更新，设置页可分别关闭。
     执行层仍各自独立（本仓库平台进程内跑，Magpie 包由 Bun/Node sidecar 加载，
     WASM provider 插件由本仓库自研宿主执行，本系统不内嵌、不连接任何外部 Agent2API 进程）。
-    详见 [docs/plugin-market.md](docs/plugin-market.md)
+    详见 [docs/plugin-market.md](docs/plugin-market.md)；
+    上游插件系统发版后本仓库怎么跟进，见 [docs/plugin-system-maintenance.md](docs/plugin-system-maintenance.md)
 - **树状管理**：平台根（WorkBuddy / WorkBuddy 国际版 / OfficeAce 果办 / Trae / Qoder / ZCode / 商汤小浣熊 / AutoClaw 国内版 / AutoClaw 国际版 / CodeArts / Loomy / MiniMax 国内 / MiniMax 国际 / DuMate + 各用户的自定义提供商）→ 任意层级分组 → 账号
   - 分组/账号均可**命名标记**、重命名、拖拽移动（限制：不能跨平台）
   - 账号可启用/停用、单账号签到、删除。**停用只表示不参与 API 反代**：
@@ -153,7 +154,8 @@ web-checkin/
 ├── app/
 │   ├── config.py              # 环境变量配置
 │   ├── runtime_settings.py    # 面板可改的全局运行期设置（存 meta 表；env 只是首次默认值）
-│   ├── db.py                  # SQLite 访问函数 + 版本账本迁移（init_db 执行 update.sql）
+│   ├── db/                    # SQLite 数据层：core（连接/迁移/凭据编解码）+ 按领域分表模块
+│   │                          #   对外仍是 `from app import db`；改表结构只加 update.sql 账本块
 │   ├── update.sql             # 数据库结构变更账本（-- VERSION:x.y.z 分块，改表只加块）
 │   ├── main.py                # FastAPI 装配
 │   ├── core/                  # 密码哈希/会话/SECRET_KEY
@@ -178,9 +180,14 @@ web-checkin/
 │       ├── checkin_service.py # 签到执行
 │       ├── quota_service.py   # 额度刷新与汇总
 │       ├── scheduler.py       # cron 调度线程 + token 保活巡检（含禁用账号）
-│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/codebuddy/trae_solo/trae_work/qoder_chat/zcode_chat/openai_compat）
+│       └── proxy/             # OpenAI 兼容反代（http/catalog/pool/openai_compat + service/dispatch/delivery/accounting 分层）
+│                              #   service=入口模型编排，dispatch=单账号执行，delivery=记账/投递，accounting=输出量估算
+├── desktop/                   # 桌面安装包：Tauri(Rust) + Vue3/TS + 内置 Python/Node
+│   ├── src-tauri/            # Rust 窗口/进程生命周期/打包配置
+│   ├── ui/                   # Vue3 + TypeScript 启动页（Vite）
+│   └── backend.spec          # PyInstaller 冻结后端
 ├── templates/                 # 登录/仪表盘/额度/反代/日志/设置
-├── static/                    # style.css / app.js
+├── static/                    # style.css / app-*.js（按职责拆分，dashboard 按顺序加载）/ entries.js / usage.js
 ├── data/                      # SQLite 数据库 + SECRET_KEY（挂载卷）
 ├── Dockerfile
 ├── docker-compose.yml
@@ -295,6 +302,29 @@ docker exec web-checkin python -c "import socket;print(socket.getaddrinfo('api.t
 - `./data` → `/app/data`：数据库 + SECRET_KEY（**必须挂载**，否则重建容器后用户/账号丢失）
 - `./auths` → `/app/auths`：兼容 auto-checkin-master 凭证目录（预留）
 - `./logs` → `/app/logs`：运行日志
+
+## 桌面安装包（Windows / macOS / Linux）
+
+不想装 Docker/Node/Python 时，可以直接用桌面安装包：
+
+- **技术栈**：Tauri（Rust 窗口/进程）+ Vue3 + TypeScript 启动页 + 内置 Python 3.12
+  后端 + 随包 Node 22（插件运行时/验证码求解器）；业务与 Docker 版是同一套 FastAPI
+  应用与页面。
+- **获取**：GitHub Actions 的 `desktop-installers` 工作流手动触发，下载
+  `desktop-windows-x64` / `desktop-macos-arm64` / `desktop-macos-x64` /
+  `desktop-linux-x64` artifact；推送 `v*` 标签会自动发布到 GitHub Release。
+- **产物**：Windows NSIS `.exe`（当前用户安装，无需管理员）、macOS `.dmg`
+  （Apple Silicon / Intel）、Linux `.AppImage` + `.deb`。
+- **数据位置**：安装目录只读，数据库/密钥/插件都在用户数据目录（菜单「应用 →
+  打开数据目录」）；升级/卸载不删数据。管理面优先 `127.0.0.1:8765`，被占用会顺延并
+  记录在 `DATA_DIR/desktop.json`，反代 Base URL 为 `http://127.0.0.1:<port>/v1`。
+- **未签名说明**：社区构建没有代码签名/公证；Windows 可能提示 SmartScreen，macOS
+  首次需右键打开。正式分发时再配证书即可（见文档）。
+- **Docker 不受影响**：`Dockerfile` / `docker-compose.yml` 不引用桌面文件，服务器
+  部署继续按上面的 Docker 方式。
+
+完整构建、签名、排查与维护说明见
+[docs/desktop.md](docs/desktop.md)。
 
 ## 本地开发（不用 Docker）
 

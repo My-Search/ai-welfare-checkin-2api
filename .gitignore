@@ -58,3 +58,14 @@ _tmp_mobtest/
 
 # Windows 设备名空文件（误生成的 "nul"）
 nul
+
+# 桌面安装包构建产物（Tauri/Vite/PyInstaller 源码与配置入库，产物不入库）
+desktop/node_modules/
+desktop/resources/
+desktop/vendor/
+desktop/dist/
+desktop/tauri-ui/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+build/pyinstaller/
+desktop/.dev-data/

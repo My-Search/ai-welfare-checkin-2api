@@ -1,0 +1,29 @@
+{
+  "name": "ai-welfare-checkin-desktop",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "AI福利自动签到桌面版（Tauri + Vue3 + TypeScript）",
+  "license": "UNLICENSED",
+  "scripts": {
+    "ui:build": "vite build --config ui/vite.config.ts",
+    "ui:typecheck": "vue-tsc -p ui/tsconfig.json --noEmit",
+    "icons": "tauri icon build/icon.png -o src-tauri/icons",
+    "build:win": "tauri build --bundles nsis",
+    "build:mac:arm64": "tauri build --target aarch64-apple-darwin --bundles dmg",
+    "build:mac:x64": "tauri build --target x86_64-apple-darwin --bundles dmg",
+    "build:linux": "tauri build --bundles appimage deb"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "vue": "3.5.47"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "@vitejs/plugin-vue": "6.1.1",
+    "typescript": "5.9.3",
+    "vite": "8.4.2",
+    "vue-tsc": "3.4.1",
+    "@types/node": "22.20.8"
+  }
+}

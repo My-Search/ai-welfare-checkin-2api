@@ -1,0 +1,21 @@
+[package]
+name = "ai-welfare-checkin-desktop"
+version = "1.0.0"
+description = "AI福利自动签到桌面壳"
+authors = ["zhuangjie"]
+edition = "2021"
+rust-version = "1.90"
+
+[[bin]]
+name = "ai-welfare-checkin-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+open = "5"
