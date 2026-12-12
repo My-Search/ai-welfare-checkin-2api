@@ -109,6 +109,7 @@ def test_workflow_covers_three_platforms_and_artifacts():
     assert "desktop/smoke_backend.py" in flow
     assert "architecture: ${{ matrix.pyarch }}" in flow
     assert flow.count("pyarch:") == 4
+    assert "os: macos-15" in flow and "os: macos-14" not in flow
     assert "feat/plugin-system" not in flow
     assert "macOS 预签名嵌套二进制" in flow
     assert "codesign" in flow

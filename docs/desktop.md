@@ -201,7 +201,7 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
   | Job | Runner | 产物 |
   |---|---|---|
   | `windows-x64` | `windows-latest` | NSIS `.exe` |
-  | `macos-arm64` | `macos-14` | `.dmg`（Apple Silicon） |
+  | `macos-arm64` | `macos-15` | `.dmg`（Apple Silicon；macOS 14 runner 已于 2026-11 退役） |
   | `macos-x64` | `macos-15-intel` | `.dmg`（Intel，该 runner 可用至 2027-08） |
   | `linux-x64` | `ubuntu-22.04` | `.AppImage` + `.deb` |
 - 每个 Job 都先跑：PyInstaller 冻结 → `smoke_backend.py` → Vue 类型检查 →
