@@ -1,7 +1,8 @@
-"""Magpie / GitHub 插件安装器：分发包 → 本地插件目录 + 登记表。
+"""Magpie / GitHub / npm 插件安装器：分发包 → 本地插件目录 + 登记表。
 
 安装期不执行代码：只校验包结构、包名/版本与完整性；代码在 sidecar 加载时才执行。
-Magpie 分发包必须带 sha512；GitHub 包没有完整性值时如实登记为未校验。
+Magpie 分发包与 npm 包必须带 sha512（npm 包没有签名，完整性值是唯一的来源
+保证）；GitHub 包没有完整性值时如实登记为未校验。
 """
 import json
 import os
@@ -10,10 +11,12 @@ import shutil
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
-from ..core import archive
+from .. import config
 from .. import plugin_paths
+from ..core import archive
+from ..core.download import DownloadError, check_url
 from . import model, security, store
 from .errors import MarketError
 
@@ -29,6 +32,50 @@ def _download(url: str) -> bytes:
     return security.download_package(url)
 
 
+def _npm_url(ref: dict) -> str:
+    """npm 渠道：tarball 只认配置的 registry 主机（指向镜像时才不是官方源）。"""
+    url = check_url(str(ref.get("file") or "").strip())
+    registry = (urlsplit(config.PLUGIN_MARKET_NPM_REGISTRY).hostname or "").lower()
+    if (urlsplit(url).hostname or "").lower() != registry:
+        raise MarketError("npm 包地址不在配置的 registry 主机上，拒绝安装")
+    return url
+
+
+def _npm_release(ref: dict) -> dict:
+    """分发索引里的包在 npm 上的同版本发布 → ``{file, integrity}``。
+
+    完整性值必须与分发索引一致才认：换的只是下载源，校验的锚不变——npm 上
+    同名包哪怕是另一次构建，也与索引描述的不是同一份东西。
+    """
+    name = str(ref.get("package") or "").strip()
+    version = str(ref.get("version") or "").strip()
+    integrity = str(ref.get("integrity") or "").strip()
+    if not name or not version or not integrity:
+        raise MarketError("缺少包名 / 版本 / 完整性值，无法改用 npm 源")
+    from . import sources
+
+    docs, _warnings = sources.npm_metadata([name])
+    dist = (((docs.get(name) or {}).get("versions") or {}).get(version)
+            or {}).get("dist") or {}
+    if str(dist.get("integrity") or "") != integrity or not dist.get("tarball"):
+        raise MarketError("npm 上没有与分发索引完整性一致的同一个包")
+    return {"file": str(dist["tarball"]), "integrity": integrity}
+
+
+def _fetch(entry: model.MarketEntry, url: str) -> bytes:
+    """下载包体。分发索引的包下不来（如 GitHub 不可达）时改从 npm 取同一个包。"""
+    try:
+        return _download(url)
+    except DownloadError as dist_error:
+        if (entry.source_ref or {}).get("kind") != "magpie":
+            raise
+        try:
+            return _download(_npm_url(_npm_release(entry.source_ref)))
+        except (MarketError, DownloadError):
+            # npm 上没有同一个包：如实报告原始的下载失败，不混淆视听。
+            raise dist_error
+
+
 def download_url(entry: model.MarketEntry) -> str:
     ref = entry.source_ref or {}
     kind = ref.get("kind")
@@ -38,8 +85,9 @@ def download_url(entry: model.MarketEntry) -> str:
             return _check_url(file)
         if not file or file.startswith("/") or ".." in file.split("/"):
             raise MarketError("Magpie 索引里的下载文件名无效")
-        from .. import config
         return _check_url(f"{config.PLUGIN_MARKET_MAGPIE_DIST_BASE}/{file}")
+    if kind == "npm":
+        return _npm_url(ref)
     if kind == "github":
         repository = str(ref.get("repository") or "").strip()
         branch = str(ref.get("ref") or "main").strip()
@@ -152,16 +200,21 @@ def install(entry: model.MarketEntry, expected_version: str = "") -> dict:
     existing = registry.get_installed(entry.id)
     keep_enabled = bool(existing.get("enabled", True)) if existing else True
     url = download_url(entry)
-    data = _download(url)
+    data = _fetch(entry, url)
     ref = entry.source_ref or {}
+    kind = str(ref.get("kind") or "")
     integrity = str(ref.get("integrity") or "").strip()
+    # 分发索引 / npm 的包没有签名，sha512 是唯一的来源保证：缺失或不符都拒绝。
+    # GitHub 包没有完整性值可用，如实登记为未校验。
+    if kind in ("magpie", "npm") and not integrity:
+        raise MarketError("该插件包缺少完整性校验值，拒绝安装")
     if integrity:
         archive.verify_sha512(data, integrity)
 
     staging = plugin_paths.root_dir() / "_staging" / uuid.uuid4().hex
     staging.mkdir(parents=True, exist_ok=True)
     try:
-        if url.endswith((".tgz", ".tar.gz")) or ref.get("kind") == "magpie":
+        if kind in ("magpie", "npm") or url.endswith((".tgz", ".tar.gz")):
             archive.extract_tar_gz(data, staging)
         else:
             archive.extract_zip(data, staging)
@@ -176,7 +229,9 @@ def install(entry: model.MarketEntry, expected_version: str = "") -> dict:
         if expected_name and name != expected_name:
             raise MarketError(
                 f"包身份不一致：索引为 {expected_name}，包内为 {name}")
-        if not expected_version and ref.get("kind") == "magpie":
+        # 分发索引 / npm 的版本号是选包时的依据，包内版本必须与之一致；
+        # GitHub 包没有这个基准，按包内版本登记。
+        if not expected_version and kind in ("magpie", "npm"):
             expected_version = str(ref.get("version") or "").strip()
         if expected_version and version != expected_version:
             raise MarketError(

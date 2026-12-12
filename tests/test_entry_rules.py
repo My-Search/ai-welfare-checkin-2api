@@ -15,10 +15,7 @@ from app.services.proxy import catalog, entry_sync
 
 def _reset_db(monkeypatch, tmp_path: Path) -> str:
     """把库指到临时目录并建一个用户；返回 uid。"""
-    conn = getattr(db._local, "conn", None)
-    if conn is not None:
-        conn.close()
-        db._local.conn = None
+    db.reset_connections()
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "t.db")
     db.init_db()

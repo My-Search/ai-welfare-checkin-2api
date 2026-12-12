@@ -14,6 +14,15 @@ def _text(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
+APP_JS_ORDER = ("app-core.js", "app-plugins.js", "app-tree.js", "app-auth.js",
+                "app-accounts.js", "app-settings.js", "app-data.js", "app-proxy.js")
+
+
+def _app_js() -> str:
+    """前端逻辑按职责拆成多个经典脚本；静态断言按加载顺序拼接后统一检查。"""
+    return chr(10).join(_text(f"static/{name}") for name in APP_JS_ORDER)
+
+
 def test_reauth_modal_has_sms_block():
     html = _text("templates/dashboard.html")
     for el in ('id="reauth-sms"', 'id="reauth-sms-phone"', 'id="reauth-sms-code"',
@@ -24,14 +33,14 @@ def test_reauth_modal_has_sms_block():
 def test_add_modal_sms_tip_is_platform_driven():
     """添加弹窗的验证码提示不能再写死 AutoClaw（Loomy 也走这个区块）。"""
     html = _text("templates/dashboard.html")
-    js = _text("static/app.js")
+    js = _app_js()
     assert 'id="add-sms-tip"' in html
     assert "AutoClaw 国内版上游没有 OAuth" not in html
     assert 'document.getElementById("add-sms-tip")' in js
 
 
 def test_reauth_js_reuses_manifest_sms_flow():
-    js = _text("static/app.js")
+    js = _app_js()
     assert "async sendSmsCode()" in js
     assert "async loginSms()" in js
     # 端点必须来自 manifest（auth.sms），不能把 Loomy/AutoClaw 的路径写死在前端
@@ -44,7 +53,7 @@ def test_reauth_js_reuses_manifest_sms_flow():
 def test_sms_login_is_default_and_cookie_is_switchable():
     """两种方式都要在：默认手机验证码，可切换为 Cookie/凭证（添加与重新登录一致）。"""
     html = _text("templates/dashboard.html")
-    js = _text("static/app.js")
+    js = _app_js()
     # 两个弹窗都有「手机验证码 / Cookie·凭证」切换，默认高亮手机验证码
     for prefix, cls in (("add", "AddModal"), ("reauth", "ReauthModal")):
         assert f'id="{prefix}-method-switch"' in html
@@ -72,7 +81,7 @@ def test_sms_login_is_default_and_cookie_is_switchable():
 
 def test_expired_account_row_has_quick_reauth_entry():
     """失效账号行内直接给重新登录入口，而不是只能进账号设置再找。"""
-    js = _text("static/app.js")
+    js = _app_js()
     assert "const quotaExpired = !!a.quota?.expired;" in js
     assert 'data-reauth="${a.id}"' in js
     assert "ReauthModal.open(el.dataset.reauth)" in js
@@ -80,7 +89,7 @@ def test_expired_account_row_has_quick_reauth_entry():
 
 def test_duplicate_add_recovers_existing_account():
     """「添加」撞上已有账号时，用这次登录恢复它（保持名称/分组/启用状态）。"""
-    js = _text("static/app.js")
+    js = _app_js()
     assert "async recoverExisting(platform, uid, credentials, fallbackMsg)" in js
     assert "findTreeAccount(platform, uid)" in js
     assert "await ReauthModal.apply(platform, uid, credentials)" in js

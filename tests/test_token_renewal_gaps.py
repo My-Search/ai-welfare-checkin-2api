@@ -116,7 +116,7 @@ def test_persist_safely_retries_transient_failure():
 
 
 def test_proxy_prepare_maps_stale_token_to_soft_error(monkeypatch):
-    from app.services.proxy import service as svc
+    from app.services.proxy import dispatch as svc
 
     class C:
         access_expired = True
@@ -135,7 +135,7 @@ def test_proxy_prepare_maps_stale_token_to_soft_error(monkeypatch):
 
 
 def test_proxy_prepare_still_hard_fails_when_credential_rejected(monkeypatch):
-    from app.services.proxy import service as svc
+    from app.services.proxy import dispatch as svc
 
     class C:
         access_expired = True

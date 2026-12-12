@@ -352,7 +352,7 @@ def _refresh_if_needed(client) -> bool:
     if expires > 1e11:
         expires /= 1000.0
     if expires > 0 and expires <= time.time():
-        return bool(client.can_refresh() and client.refresh())
+        return bool(client.can_refresh() and client.refresh_now())
     return True
 
 

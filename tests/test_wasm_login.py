@@ -1,4 +1,4 @@
-"""WASM 插件的登录链路（真实 zcode / trae 包 + 真实上游）。
+"""WASM 插件的登录链路（固定版本的真实 zcode / trae 包 + 真实上游）。
 
 这组测试锁死几个曾经的真 bug：
 
@@ -13,41 +13,16 @@
    一个字段，插件只会回一句 ``trae_managed_login_invalid``。
 """
 import json
-import shutil
 import socket
 import uuid
-from pathlib import Path
 
 import pytest
 
 from app import config
 from app.plugin_runtime.wasm.runtime import runtime as wasm_runtime
 
-_LOCAL = Path.home() / ".agent2api" / "plugins"
 
-_NODE = shutil.which("node") is not None
-
-
-def _pack_of(provider: str) -> Path | None:
-    """在官方插件库里找 ``provider`` 的最新 wasm 包（兼容目录命名差异）。"""
-    if not _LOCAL.is_dir():
-        return None
-    for child in sorted(_LOCAL.iterdir()):
-        if not child.is_dir() or provider not in child.name:
-            continue
-        candidates = [child] + [p for p in child.iterdir() if p.is_dir()]
-        for candidate in sorted(candidates, reverse=True):
-            if ((candidate / "pack.json").is_file()
-                    and list(candidate.glob("*.wasm"))):
-                return candidate
-    return None
-
-
-ZCODE = _pack_of("zcode")
-TRAE = _pack_of("trae")
-
-
-def _fixture(root, monkeypatch, pack: Path):
+def _fixture(root, monkeypatch, pack):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -70,10 +45,8 @@ def _fixture(root, monkeypatch, pack: Path):
 
 
 @pytest.fixture
-def zcode_env(tmp_path, monkeypatch):
-    if not _NODE or ZCODE is None:
-        pytest.skip("需要 Node 与本机已装的官方 zcode wasm 插件")
-    _fixture(tmp_path, monkeypatch, ZCODE)
+def zcode_env(tmp_path, monkeypatch, zcode_pack):
+    _fixture(tmp_path, monkeypatch, zcode_pack)
     try:
         yield tmp_path
     finally:
@@ -81,10 +54,8 @@ def zcode_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def trae_env(tmp_path, monkeypatch):
-    if not _NODE or TRAE is None:
-        pytest.skip("需要 Node 与本机已装的官方 trae wasm 插件")
-    _fixture(tmp_path, monkeypatch, TRAE)
+def trae_env(tmp_path, monkeypatch, trae_pack):
+    _fixture(tmp_path, monkeypatch, trae_pack)
     try:
         yield tmp_path
     finally:

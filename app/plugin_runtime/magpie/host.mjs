@@ -3,9 +3,11 @@
 //
 // 它不是 OpenCode 的完整实现，而是一个**明确边界的适配器**：
 //   - 支持 config / auth.methods / auth.loader / provider.models /
-//     chat.headers / auth.usage / auth.checkin；
+//     chat.headers / auth.usage / auth.checkin / auth.options；
+//   - ``input.magpie``（option / options / account / load / usage）与官方宿主的
+//     pluginEnvironment 同语义：开关取「用户设过的值，否则插件声明的默认值」；
 //   - 不提供浏览器控制、本地进程、WebSocket、tool/event 钩子的宿主能力；
-//   - 鉴权每个 provider 保存一份（API Key 或 OAuth 回调结果），由管理页写入。
+//   - 鉴权按 (provider, account) 各存一份（API Key 或 OAuth 回调结果），由管理页写入。
 //
 // 进程内 HTTP：
 //   GET  /health
@@ -27,6 +29,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
+import { hasSecretKey, readStore, writeStore } from "../secret-store.mjs"
 
 const HOST_VERSION = "1.0.0"
 const BODY_LIMIT = 16 * 1024 * 1024
@@ -64,8 +67,11 @@ if (!config) {
   process.exit(2)
 }
 
-let authStore = readJSON(config.authPath, {})
+// 凭据缓存的落盘形态由 secret-store.mjs 决定（与 Python 侧同一格式）：
+// 有密钥时一律写密文；文件是历史明文时照常读，下次写入自动转密文。
+let authStore = readStore(config.authPath, {})
 if (!authStore || typeof authStore !== "object" || Array.isArray(authStore)) authStore = {}
+if (!hasSecretKey()) log("未注入凭据密钥：provider 鉴权将以明文保存（仅测试环境应如此）")
 
 // provider 级开关（free_first 等）。与鉴权分开存：它们是「怎么用这个 provider」，
 // 不是凭证；网关重启后仍要保留，落 gateway.json 的 providerOptions。
@@ -104,7 +110,7 @@ for (const [provider, value] of Object.entries(authStore)) {
 
 function saveAuth() {
   try {
-    writeJSON(config.authPath, authStore)
+    writeStore(config.authPath, authStore)
   } catch (e) {
     log("保存 provider 鉴权失败", e?.message ?? String(e))
   }
@@ -285,6 +291,118 @@ function clientStub(packageId) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// provider 级开关（auth.options）与插件环境（input.magpie）
+// ---------------------------------------------------------------------------
+const OPTION_KEY = /^[a-z0-9_-]{1,40}$/
+// 插件上报的模型负载只在这段时间内有效，过期不再附在模型清单上。
+const LOAD_TTL_MS = 5 * 60 * 1000
+
+function textOf(value, size) {
+  return typeof value === "string" ? value.trim().slice(0, size) : ""
+}
+
+/** 多语言文案表：语言码 ≤16 字符、值为字符串，最多 16 条。 */
+function wordsOf(value, size) {
+  return Object.fromEntries(Object.entries(value ?? {})
+    .filter(([key, text]) => key.length <= 16 && typeof text === "string")
+    .slice(0, 16)
+    .map(([key, text]) => [key, textOf(text, size)]))
+}
+
+/** 插件声明的 provider 级开关 → 规范化定义；不合法的项丢弃。 */
+function optionDefinitions(hooks) {
+  const found = new Set()
+  return (Array.isArray(hooks?.auth?.options) ? hooks.auth.options : [])
+    .filter((option) => {
+      if (!option || !OPTION_KEY.test(option.key ?? "") || !textOf(option.label, 60)
+          || found.has(option.key)) {
+        return false
+      }
+      found.add(option.key)
+      return true
+    })
+    .slice(0, 16)
+    .map((option) => ({
+      key: option.key,
+      label: textOf(option.label, 60),
+      description: textOf(option.description, 300),
+      // 默认开必须是插件明确写出来的：没写 default 的开关默认是关。
+      default: option.default === true,
+      labels: wordsOf(option.labels, 60),
+      descriptions: wordsOf(option.descriptions, 300),
+    }))
+}
+
+/** 一个 provider 全部开关的**生效值**：用户设过的用用户的，否则用声明的默认值。 */
+function effectiveOptions(provider) {
+  const values = providerOptions[provider.id] ?? {}
+  return Object.fromEntries(provider.authOptions.map((option) => [option.key,
+    typeof values[option.key] === "boolean" ? values[option.key] : option.default]))
+}
+
+/** 给前端 / Python 侧看的开关定义，附带当前生效值（on）。 */
+function optionViews(provider) {
+  const effective = effectiveOptions(provider)
+  return provider.authOptions.map((option) => ({ ...option, on: effective[option.key] }))
+}
+
+/** 插件在 ``input.magpie`` 里拿到的环境：都惰性读当前状态，改完开关即生效。 */
+function magpieEnv() {
+  const providerOf = (id) => state.providers.get(String(id ?? ""))
+  const options = (id) => {
+    const provider = providerOf(id)
+    return provider ? effectiveOptions(provider) : {}
+  }
+  return {
+    option: (id, key) => options(id)[key] === true,
+    options,
+    // 当前上下文正在处理的账号；不在这个 provider 的上下文里时，用 provider
+    // 自己的 id 当账号名（与官方宿主同口径）。
+    account: (id) => {
+      const provider = providerOf(id)
+      const scope = currentScope()
+      return provider && scope.provider === provider.id
+        ? scope.account : provider?.id || String(id ?? "")
+    },
+    // 插件上报各模型的负载（0–10000，null = 未知），宿主附在模型清单上。
+    load: (id, loads) => {
+      const provider = providerOf(id)
+      if (!provider || !loads || typeof loads !== "object" || Array.isArray(loads)) {
+        throw new TypeError("Invalid provider load report")
+      }
+      const at = Date.now()
+      for (const [key, value] of Object.entries(loads).slice(0, 1000)) {
+        if (key.length > 200 || (value !== null && !Number.isFinite(value))) continue
+        provider.loads.set(key, {
+          value: value === null ? null : Math.max(0, Math.min(value, 10000)), at })
+      }
+      return provider.loads.size
+    },
+    // 插件上报一次调用的用量；本宿主只记日志（用量统计走各自的平台层）。
+    usage: (id, value) => {
+      const provider = providerOf(id)
+      if (!provider || !value || typeof value !== "object"
+          || !OPTION_KEY.test(value.kind ?? "") || !textOf(value.model, 200)) {
+        throw new TypeError("Invalid provider usage report")
+      }
+      const count = (n) => (Number.isFinite(n)
+        ? Math.max(0, Math.min(1e12, Math.floor(n))) : 0)
+      const scope = currentScope()
+      const account = value.account || (scope.provider === provider.id ? scope.account : "")
+      log("usage", JSON.stringify({
+        provider: provider.id, account, kind: value.kind, model: textOf(value.model, 200),
+        input: count(value.input), output: count(value.output),
+        cacheRead: count(value.cacheRead), cacheWrite: count(value.cacheWrite),
+        status: Math.min(999, count(value.status)), ms: count(value.ms),
+        error: textOf(value.error, 500),
+      }))
+      return true
+    },
+    maxConcurrency: 0,
+  }
+}
+
 function inputFor(plugin) {
   const directory = plugin.directory
   return {
@@ -303,13 +421,7 @@ function inputFor(plugin) {
     $: () => {
       throw new Error("Magpie 宿主未提供本地 shell 能力")
     },
-    magpie: {
-      // 插件在**每次请求**里读这个函数（zcode 的 free_first 等），所以它必须
-      // 反映当前开关值而不是启动时的快照：从可变的 providerOptions 读，
-      // 改完立即生效，不必重启 sidecar。
-      options: (provider) => providerOptions[provider] ?? config.options?.[provider] ?? {},
-      maxConcurrency: 0,
-    },
+    magpie: magpieEnv(),
   }
 }
 
@@ -341,23 +453,6 @@ function authMethodsOf(hooks) {
     // 前端据此隐藏 Key 输入框。
     keyless: m?.keyless === true,
   }))
-}
-
-/** 插件的 provider 级开关（auth.options）→ 前端可渲染的描述。 */
-function authOptionsOf(hooks) {
-  const options = hooks?.auth?.options
-  if (!Array.isArray(options)) return []
-  return options
-    .filter((o) => o && typeof o === "object" && o.key)
-    .map((o) => ({
-      key: String(o.key),
-      label: String(o.label ?? o.key),
-      description: String(o.description ?? ""),
-      default: o.default !== false,
-      // 插件可能只给部分语言；中文优先，其次原样。
-      labels: o.labels && typeof o.labels === "object" ? o.labels : null,
-      descriptions: o.descriptions && typeof o.descriptions === "object" ? o.descriptions : null,
-    }))
 }
 
 /** 插件声明的 provider 图标（auth.icon，可为 URL / data URI / 文件名）。 */
@@ -430,9 +525,10 @@ async function loadProviders() {
         config: providerConfig,
         capabilities: capabilitiesOf(hooks, providerConfig),
         authMethods: authMethodsOf(hooks),
-        authOptions: authOptionsOf(hooks),
+        authOptions: optionDefinitions(hooks),
         icon: iconOf(hooks, providerConfig),
         modelsCache: { at: 0, key: "", rows: [] },
+        loads: new Map(),
       }
       state.providers.set(id, provider)
     }
@@ -444,11 +540,12 @@ async function loadProviders() {
 // ---------------------------------------------------------------------------
 // provider / auth 视图
 // ---------------------------------------------------------------------------
-/** 插件模型条目 → 统一形状 ``{id, name, rate?}``。
+/** 插件模型条目 → 统一形状 ``{id, name, rate?, load?}``。
     插件 config / provider.models 钩子返回的对象值形如 ``{name, rate}``，
     只取 id 会把显示名与消耗倍率整个丢掉；这里提取 name 与数值 rate，
-    缺失的字段不写（与原生平台口径一致：无倍率不显示）。 */
-function modelMeta(id, meta) {
+    缺失的字段不写（与原生平台口径一致：无倍率不显示）。
+    ``load`` 是插件近期（5 分钟内）上报的模型负载，过期或没报过就不写。 */
+function modelMeta(id, meta, loads) {
   const entry = { id: String(id) }
   if (meta && typeof meta === "object") {
     if (typeof meta.name === "string" && meta.name.trim()) {
@@ -459,6 +556,8 @@ function modelMeta(id, meta) {
       entry.rate = rate
     }
   }
+  const load = loads?.get(entry.id)
+  if (load && Date.now() - load.at < LOAD_TTL_MS) entry.load = load.value
   return entry
 }
 
@@ -467,7 +566,7 @@ function staticModels(provider) {
   if (!models || typeof models !== "object") return []
   return Object.entries(models)
     .filter(([id]) => id && !id.startsWith("Symbol("))
-    .map(([id, meta]) => modelMeta(id, meta))
+    .map(([id, meta]) => modelMeta(id, meta, provider.loads))
 }
 
 async function providerModels(provider, force = false, account = "default") {
@@ -486,7 +585,7 @@ async function providerModels(provider, force = false, account = "default") {
       if (out && typeof out === "object") {
         const dynamic = Object.entries(out)
           .filter(([id]) => id && !id.startsWith("Symbol("))
-          .map(([id, meta]) => modelMeta(id, meta))
+          .map(([id, meta]) => modelMeta(id, meta, provider.loads))
         if (dynamic.length) rows = dynamic
       }
     } catch (e) {
@@ -524,8 +623,8 @@ function providerView(provider, account = "default") {
       configured: Boolean(auth),
       current: publicAuth(auth),
       methods: provider.authMethods,
-      // 插件声明的开关（free_first 等）；前端按它渲染 provider 设置。
-      options: provider.authOptions ?? [],
+      // 插件声明的开关（free_first 等）+ 当前生效值；前端按它渲染 provider 设置。
+      options: optionViews(provider),
     },
     models: staticModels(provider),
     options: provider.config?.options ?? null,
@@ -1044,22 +1143,21 @@ async function handle(req, res) {
       if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
         return json(res, 400, { error: { message: "options 必须是对象" } })
       }
-      // 只接受插件声明过的 key：避免前端把任意字段塞进插件配置。
-      const declared = new Set((provider.authOptions ?? []).map((o) => o.key))
+      // 只接受插件声明过的 key，且只认布尔值（开关只有开 / 关两态）：
+      // 避免前端把任意字段塞进插件配置。
+      const declared = new Set(provider.authOptions.map((o) => o.key))
       const merged = { ...(providerOptions[provider.id] ?? {}) }
       for (const [key, value] of Object.entries(incoming)) {
-        if (declared.size && !declared.has(key)) continue
-        if (typeof value === "boolean" || typeof value === "string"
-            || typeof value === "number") {
-          merged[key] = value
-        }
+        if (declared.has(key) && typeof value === "boolean") merged[key] = value
       }
       providerOptions = { ...providerOptions, [provider.id]: merged }
       saveProviderOptions()
+      // 开关可能改变插件给出的模型目录（如「免费额度优先」）：换开关后重新取。
+      provider.modelsCache = { at: 0, key: "", rows: [] }
     }
     return json(res, 200, {
       provider: provider.id,
-      declared: provider.authOptions ?? [],
+      declared: optionViews(provider),
       options: providerOptions[provider.id] ?? {},
     })
   }

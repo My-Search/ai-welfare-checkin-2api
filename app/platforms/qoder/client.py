@@ -237,7 +237,7 @@ class QoderClient(BaseClient):
         listing = self.check_status()
         # 鉴权失效：先尝试用 refreshToken 换新 device token 后重试一次
         if self._is_auth_error(listing):
-            if self._refresh_token() and self.refresh():
+            if self._refresh_token() and self.refresh_now():
                 listing = self.check_status()
             if self._is_auth_error(listing):
                 return {"ok": False, "auth_failed": True,
@@ -412,7 +412,7 @@ class QoderClient(BaseClient):
         # 临期主动续期（有 refreshToken 且已进入 REFRESH_MARGIN 窗口时才发请求）。
         # 刷新失败且凭据被明确拒绝 → 直接提示重新授权，不再空打签到接口。
         if self._refresh_token() and self.needs_refresh():
-            if not self.refresh() and self.token_dead():
+            if not self.refresh_now() and self.token_dead():
                 result["ok"] = False
                 result["status"] = "登录已失效，请重新授权"
                 return result

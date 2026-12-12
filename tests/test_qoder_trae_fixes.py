@@ -433,6 +433,36 @@ def test_qoder_stream_401_relogin_then_resend(monkeypatch):
     assert account["_cred"]["deviceToken"] == "dt-new"
 
 
+def test_qoder_401_relogin_offloads_blocking_refresh(monkeypatch):
+    """续期是同步 HTTP + 落库，必须在工作线程跑，不能冻住事件循环。"""
+    import threading
+
+    _register()
+    account = {"id": "a1", "uid": "u1", "user_id": "u1", "platform": "qoder",
+               "_cred": {"deviceToken": "dt-old", "refreshToken": "drt-old",
+                         "uid": "u1"}}
+    seen = {}
+
+    def fake_relogin(acc):
+        seen["thread"] = threading.current_thread()
+        acc["_cred"]["deviceToken"] = "dt-new"
+        return True
+
+    monkeypatch.setattr(qproxy, "_relogin", fake_relogin)
+    monkeypatch.setattr(qproxy.http, "get_client",
+                        lambda: _QFakeClient([
+                            _QResp(401, text='{"code":401,"message":"token expired"}'),
+                            _QResp(200, lines=[*_sse_chunk("hi"), "data: [DONE]", ""]),
+                        ]))
+
+    async def run():
+        async for _ in qproxy.stream_chat(account, _chat_body(), "dt-old"):
+            pass
+
+    asyncio.run(run())
+    assert seen["thread"] is not threading.main_thread()
+
+
 def test_qoder_stream_401_with_business_code_not_relogin(monkeypatch):
     _register()
     account = {"id": "a1", "uid": "u1", "user_id": "u1", "platform": "qoder",

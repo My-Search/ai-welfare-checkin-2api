@@ -53,7 +53,7 @@ def backup_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", root / "t.db")
     monkeypatch.setattr(config, "PLUGIN_MARKET_DIR", root / "plugin_market")
     monkeypatch.setattr(config, "WASM_RUNTIME_AUTOSTART", False)
-    db._local = type(db._local)()
+    db.reset_connections()
     db.init_db()
     _seed_plugins(root)
 

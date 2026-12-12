@@ -39,14 +39,10 @@ def tmp_env(monkeypatch):
                         __import__("pathlib").Path(os.path.join(data, "checkin.db")))
     monkeypatch.setattr(config, "SECRET_KEY", "test-secret-key-for-at-rest")
     # 每线程一个连接：测试同线程复用，换库前先清掉
-    if hasattr(db._local, "conn") and db._local.conn is not None:
-        db._local.conn.close()
-    db._local.conn = None
+    db.reset_connections()
     db.init_db()
     yield root
-    if hasattr(db._local, "conn") and db._local.conn is not None:
-        db._local.conn.close()
-    db._local.conn = None
+    db.reset_connections()
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -249,9 +245,7 @@ class TwoDeployments:
         """切换到一个独立库并返回其中的用户 id（用户名固定 alice）。"""
         import pathlib
         path = os.path.join(self.root, f"{name}.db")
-        if getattr(db._local, "conn", None):
-            db._local.conn.close()
-        db._local.conn = None
+        db.reset_connections()
         config.DB_PATH = pathlib.Path(path)
         db.init_db()
         if db.get_user_by_name("alice") is None:

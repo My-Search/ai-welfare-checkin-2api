@@ -1,6 +1,6 @@
 """MiniMax Code 设备码登录端点（AuthFlow.type=device-poll 的平台自有路由）。
 
-前端契约（static/app.js，端点取自平台 manifest 的 ``auth``）：
+前端契约（static/app-*.js，端点取自平台 manifest 的 ``auth``）：
 ``POST {start}`` → ``{flow_id, auth_url, user_code}``；
 ``GET  {poll}?flow_id=`` → ``{status: pending|done|expired|failed, uid, name, credentials}``。
 

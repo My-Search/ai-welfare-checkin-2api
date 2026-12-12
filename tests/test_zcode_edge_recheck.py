@@ -161,6 +161,7 @@ def test_checkin_run_blocked_page_reports_hold(monkeypatch):
 def test_proxy_run_once_plan_channel_fast_fails_during_hold(monkeypatch):
     """反代发送前的 hold 检查：Plan 通道账号本地快速失败（405 + 可读文案）。"""
     from app.platforms import installed
+    from app.services.proxy import dispatch
     from app.services.proxy import service as proxy_service
 
     monkeypatch.setattr(installed, "load_installed", lambda: ["zcode"])
@@ -174,7 +175,7 @@ def test_proxy_run_once_plan_channel_fast_fails_during_hold(monkeypatch):
     def forbidden_prepare(account):
         return _FakeClient(), "jwt-x"
 
-    monkeypatch.setattr(proxy_service, "_prepare_account", forbidden_prepare)
+    monkeypatch.setattr(dispatch, "_prepare_account", forbidden_prepare)
     _hold(120)
     outcome = asyncio.run(proxy_service._run_once("zcode", account, {}, False))
     assert outcome["ok"] is False
@@ -189,6 +190,7 @@ def test_proxy_run_once_apikey_channel_bypasses_hold(monkeypatch):
     """API Key 通道（api.z.ai）不受 hold 影响（上游：api.z.ai is never held）。"""
     from app.platforms import installed
     from app.platforms.zcode import proxy as zcode_proxy
+    from app.services.proxy import dispatch
     from app.services.proxy import service as proxy_service
 
     monkeypatch.setattr(installed, "load_installed", lambda: ["zcode"])
@@ -199,7 +201,7 @@ def test_proxy_run_once_apikey_channel_bypasses_hold(monkeypatch):
         jwt = ""            # 无 JWT：走 API Key 通道
         cred = {"apiKey": "k"}
 
-    monkeypatch.setattr(proxy_service, "_prepare_account",
+    monkeypatch.setattr(dispatch, "_prepare_account",
                         lambda account: (_FakeClient(), "k"))
 
     async def fake_collect(account, body, token, **kwargs):

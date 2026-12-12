@@ -9,7 +9,7 @@
    做测活——Cookie 拼错、已过期、缺关键键都能立刻得到明确报错，而不是等到
    第一次签到才失败。
 
-前端契约（static/app.js）：``GET {login_url}`` → ``{login_url}``；
+前端契约（static/app-*.js）：``GET {login_url}`` → ``{login_url}``；
 ``POST {check}`` → ``{ok, uid, name, credentials, error?}``。
 """
 from fastapi import APIRouter, Depends, HTTPException

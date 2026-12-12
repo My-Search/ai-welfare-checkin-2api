@@ -444,20 +444,23 @@ def test_install_wasm_entry_downloads_and_registers(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "PLUGIN_MARKET_DIR", root / "pm")
     monkeypatch.setattr(config, "WASM_RUNTIME_PORT", 0)
     monkeypatch.setattr(config, "WASM_RUNTIME_AUTOSTART", False)
-    db._local = type(db._local)()
+    db.reset_connections()
     db.init_db()
     wasm_runtime.reset_for_tests()
 
-    # 造一个最小合法 wasm 包（真正执行需要 node，这里只验证落盘与登记）
+    # 造一个最小**合法** wasm 包（真正执行需要 node，这里只验证落盘与登记）：
+    # 协议版本、唯一入口/提供商、abi 与资源声明都是清单校验的硬要求。
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("pack.json", json.dumps({
             "id": "agent2api-wasm-fake", "name": "Fake", "version": "0.1.0",
+            "protocol": 1,
             "providers": [{"id": "fake", "label": "Fake Provider"}],
             "entry": {"wasm32-unknown-unknown": "fake.wasm"},
         }))
         zf.writestr("wasm.json", json.dumps({
-            "abi": 1, "origins": ["https://example.com"]}))
+            "abi": 1, "requires": [], "origins": ["https://example.com"],
+            "memory_mib": 64, "concurrency": 8}))
         zf.writestr("fake.wasm", b"\x00asm\x01\x00\x00\x00")
     payload = buf.getvalue()
 
@@ -501,3 +504,119 @@ def test_install_wasm_entry_downloads_and_registers(monkeypatch, tmp_path):
     assert p.spec.extra["pluginId"] == "agent2api-wasm-fake"
 
     wasm_runtime.stop()
+
+
+# ---------------------------------------------------------------------------
+# 目录分类与兼容性实算
+# ---------------------------------------------------------------------------
+def _catalog_item(plugin_id, category, *, signed=True, tag="v1.0.0",
+                  asset=None, enabled=True):
+    return {
+        "id": plugin_id, "name": plugin_id, "category": category,
+        "enabled": enabled, "requireSigned": signed, "description": "d",
+        "releases": [{
+            "tag_name": f"{plugin_id}-{tag}", "prerelease": False,
+            "published_at": "2026-12-01T00:00:00Z",
+            "assets": asset if asset is not None else [{
+                "name": f"{plugin_id}-wasm32-unknown-unknown.zip",
+                "browser_download_url": f"https://agent2api.dev/dl/{plugin_id}.zip",
+                "digest": "sha256:" + "a" * 64,
+            }],
+        }],
+    }
+
+
+def test_collector_and_task_entries_explain_themselves():
+    """采集 / 定时任务插件不是「坏包」：如实标不支持并说清是哪一类。"""
+    from app.plugin_market import sources
+
+    payload = {"schema": 1, "plugins": [
+        _catalog_item("agent2api-wasm-collector", "local_collector"),
+        _catalog_item("agent2api-wasm-task", "scheduled_task"),
+        _catalog_item("agent2api-wasm-theme", "theme"),
+    ]}
+    entries = {e.id: e for e in sources.parse_agent2providers(payload)}
+    collector = entries["agent2api-wasm:agent2api-wasm-collector"]
+    assert collector.installable is False
+    assert collector.compatibility == model.COMPAT_UNSUPPORTED
+    assert "本机采集插件" in collector.compatibility_note
+    task = entries["agent2api-wasm:agent2api-wasm-task"]
+    assert task.installable is False
+    assert "定时任务脚本插件" in task.compatibility_note
+    # 未知类别整条丢弃（官方同口径，不做猜测）
+    assert "agent2api-wasm:agent2api-wasm-theme" not in entries
+
+
+def test_compatibility_is_computed_from_declared_capabilities():
+    """兼容性看插件声明的能力：全实现 = 完整，含未知能力 = 不兼容且不可装。"""
+    from app.plugin_market import sources
+    from app.plugin_runtime.wasm import capabilities
+
+    full = [cap for cap in capabilities.official()
+            if capabilities.capability_status(cap) == "full"]
+    zcode_url = "https://agent2api.dev/dl/agent2api-wasm-zcode.zip"
+    payload = {"schema": 1, "plugins": [
+        _catalog_item("agent2api-wasm-zcode", "agent")]}
+
+    entry = sources.parse_agent2providers(payload, {zcode_url: full})[0]
+    assert entry.compatibility == model.COMPAT_FULL
+    assert entry.installable is True
+    assert entry.meta["capabilityAnalyzed"] is True
+    assert entry.source_ref["requireSigned"] is True
+    assert entry.source_ref["sha256"] == "a" * 64      # 目录自带摘要直接用
+
+    unknown = sources.parse_agent2providers(
+        payload, {zcode_url: full + ["future.capability.v1"]})[0]
+    assert unknown.compatibility == model.COMPAT_UNSUPPORTED
+    assert unknown.installable is False
+    assert "不支持能力 future.capability.v1" in unknown.compatibility_note
+
+    # 读不到清单：仍可装，但明确说「兼容性待分析」，不冒充完整支持
+    missing = sources.parse_agent2providers(payload, {})[0]
+    assert missing.compatibility == model.COMPAT_PARTIAL
+    assert missing.installable is True
+    assert "待分析" in missing.compatibility_note
+
+
+def test_registry_map_accepts_both_shapes():
+    from app.plugin_market import sources
+
+    listed = sources._registry_map({"plugins": [{"package": "a", "name": "A"}]})
+    assert listed["a"]["name"] == "A"
+    keyed = sources._registry_map({"packages": {"b": {"name": "B"}}})
+    assert keyed["b"]["name"] == "B"
+    assert sources._registry_map(None) == {}
+
+
+def test_npm_only_provider_entries_use_npm_versions():
+    """只在 npm 发布、没进分发索引的提供商包：从 npm 元数据取版本与完整性。"""
+    from app.plugin_market import sources
+
+    dist = {"version": 1, "packages": {}}
+    registry = {"version": 1, "plugins": [
+        {"package": "@scope/npm-only", "name": "NpmOnly",
+         "providers": ["npm-only"], "summary": {"zh": "只发在 npm"}},
+    ]}
+    npm = {"@scope/npm-only": {
+        "dist-tags": {"latest": "2.1.0"},
+        "versions": {
+            "2.1.0": {"dist": {"tarball":
+                               "https://registry.npmjs.org/@scope/npm-only/-/npm-only-2.1.0.tgz",
+                               "integrity": "sha512-real"}},
+            "2.0.0": {"dist": {"tarball": "https://registry.npmjs.org/x.tgz",
+                               "integrity": "sha512-old"}},
+        },
+    }}
+    entries = {e.id: e for e in sources.parse_magpie(dist, registry, npm)}
+    entry = entries["magpie:@scope/npm-only"]
+    assert entry.version == "2.1.0"
+    assert entry.title == "NpmOnly"
+    assert entry.providers == ["npm-only"]
+    assert entry.source_ref["kind"] == "npm"
+    assert entry.source_ref["integrity"] == "sha512-real"
+    assert entry.installable is True
+
+    # npm 元数据缺失：条目仍在（能看见），但标不可安装而不是假装能装
+    bare = {e.id: e for e in sources.parse_magpie(dist, registry, {})}
+    assert bare["magpie:@scope/npm-only"].installable is False
+    assert "暂不可安装" in bare["magpie:@scope/npm-only"].compatibility_note

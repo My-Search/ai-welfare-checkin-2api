@@ -52,22 +52,13 @@ def install(key: str) -> bool:
     from . import installed
     if available(key) is None:
         return False
-    current = installed.load_installed()
-    keys = set(current or [])
-    if key in keys:
-        return True
-    keys.add(key)
-    installed.save_installed(sorted(keys))
+    installed.add(key)
     return True
 
 
 def uninstall(key: str) -> bool:
     from . import installed
-    current = installed.load_installed()
-    if current is None or key not in current:
-        return False
-    installed.save_installed([k for k in current if k != key])
-    return True
+    return installed.remove(key)
 
 
 def require(key: str) -> Platform:

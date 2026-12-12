@@ -450,4 +450,11 @@
 };
 /* ZCode token→积分 折算比：唯一真相源在后端 config，注入前端避免两侧漂移 */
 window.ZCODE_TOKENS_PER_CREDIT = {{ zcode_tokens_per_credit() }};</script>
-<script src="/static/app.js?v={{ static_ver('app.js') }}"></script>{% endblock %}
+<script src="/static/app-core.js?v={{ static_ver('app-core.js') }}"></script>
+<script src="/static/app-plugins.js?v={{ static_ver('app-plugins.js') }}"></script>
+<script src="/static/app-tree.js?v={{ static_ver('app-tree.js') }}"></script>
+<script src="/static/app-auth.js?v={{ static_ver('app-auth.js') }}"></script>
+<script src="/static/app-accounts.js?v={{ static_ver('app-accounts.js') }}"></script>
+<script src="/static/app-settings.js?v={{ static_ver('app-settings.js') }}"></script>
+<script src="/static/app-data.js?v={{ static_ver('app-data.js') }}"></script>
+<script src="/static/app-proxy.js?v={{ static_ver('app-proxy.js') }}"></script>{% endblock %}

@@ -222,7 +222,7 @@ class DuMateClient(BaseClient):
             self.reload_credentials()
             if self.token and not self.needs_refresh():
                 return True
-            if self.refresh():
+            if self.refresh_with_cache():
                 self._persist_safely()
                 return True
             return not self.token_dead()

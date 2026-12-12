@@ -166,9 +166,31 @@ def apply_password_reset_request() -> None:
     print(f"[密码重置] 已用 data/need-reset-pwd.req 中的密码重置管理员账号「{username}」的密码，文件已删除。")
 
 
+def _encrypt_secrets_at_rest() -> None:
+    """启动期把存量明文凭据转成密文：数据库账号、反代 API Key、两个运行时的凭据缓存文件。
+
+    幂等：已加密的不动。密钥在这里先落实（首次启动生成 ``DATA_DIR/secret.key``），
+    密钥不可用就直接失败——带着坏密钥继续跑，只会把「解不开」写成「没有凭据」。
+    """
+    from .core import secrets as secret_store
+    from . import plugin_paths
+
+    secret_store.master_key()
+    changed = db.migrate_credentials()
+    if changed:
+        print(f"[凭据加密] 已加密 {changed} 条账号凭据")
+    changed_keys = db.migrate_api_keys()
+    if changed_keys:
+        print(f"[凭据加密] 已加密 {changed_keys} 个反代 API Key")
+    for path in (plugin_paths.magpie_auth_path(), plugin_paths.wasm_accounts_path()):
+        if secret_store.migrate_json_file(path):
+            print(f"[凭据加密] 已加密 {path.name}（{path.parent.name}）")
+
+
 @app.on_event("startup")
 async def on_startup():
     db.init_db()
+    _encrypt_secrets_at_rest()
     from .platforms import installed as platform_installed
     platform_installed.ensure_baseline()
     # 已启用的 Magpie / WASM 插件 → 平台启用清单

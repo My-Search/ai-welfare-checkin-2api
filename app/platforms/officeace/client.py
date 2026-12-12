@@ -578,8 +578,7 @@ class OfficeAceClient(BaseClient):
         try:
             return call()
         except ControlError as error:
-            if error.expired and self.can_refresh() and self.refresh():
-                self._persist_safely()
+            if error.expired and self.can_refresh() and self.refresh_now():
                 try:
                     return call()
                 except ControlError as again:
@@ -592,8 +591,7 @@ class OfficeAceClient(BaseClient):
         try:
             return cloud_call(self.cred, method, path, body, version)
         except ControlError as error:
-            if error.expired and self.can_refresh() and self.refresh():
-                self._persist_safely()
+            if error.expired and self.can_refresh() and self.refresh_now():
                 return cloud_call(self.cred, method, path, body, version)
             raise
 
@@ -602,8 +600,7 @@ class OfficeAceClient(BaseClient):
         try:
             return gateway_call(self.cred, method, path, body, version)
         except ControlError as error:
-            if error.expired and self.can_refresh() and self.refresh():
-                self._persist_safely()
+            if error.expired and self.can_refresh() and self.refresh_now():
                 return gateway_call(self.cred, method, path, body, version)
             raise
 
@@ -612,8 +609,7 @@ class OfficeAceClient(BaseClient):
         try:
             return permission(self.cred)
         except ControlError as error:
-            if error.expired and self.can_refresh() and self.refresh():
-                self._persist_safely()
+            if error.expired and self.can_refresh() and self.refresh_now():
                 return permission(self.cred)
             raise
 
@@ -711,8 +707,7 @@ class OfficeAceClient(BaseClient):
         result = {"platform": self.platform, "uid": self.uid}
         try:
             if self.needs_refresh() and self.can_refresh():
-                if self.refresh():
-                    self._persist_safely()
+                self.refresh_now()
             before = self.subscription()
         except (PlatformError, ControlError) as error:
             result["ok"] = False

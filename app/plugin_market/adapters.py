@@ -2,7 +2,12 @@
 
 市场服务只按 ``MarketEntry.runtime`` 查表分派，不再按 ``source`` 写 if/elif，
 也不在新运行时进来时改三处安装函数。
+
+卸载/停用只有这一套实现（``ensure_no_accounts`` + 各适配器的 ``uninstall``）：
+插件中心、插件市场、WASM 面板、一键清理都经 ``service`` 走到这里，账号守卫
+与级联删除的规则不会因入口不同而不同。
 """
+import re
 from abc import ABC, abstractmethod
 
 from .. import db
@@ -19,17 +24,28 @@ from ..plugin_runtime.wasm.runtime import runtime as wasm_runtime
 from . import installer, model, security, store
 from .errors import MarketError
 
+_SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 
-def ensure_no_accounts(keys: list[str], action: str) -> None:
-    """插件会从所有用户的树里消失：任一用户仍有账号就拒绝。"""
+
+def ensure_no_accounts(keys: list[str], action: str, *,
+                       force: bool = False) -> int:
+    """卸载/停用前的账号守卫：插件会从**所有用户**的树里消失。
+
+    任一用户仍有账号就拒绝；``force=True`` 则级联删除这些平台上全部用户的
+    账号、签到日志与分组（不可恢复），返回删除的账号数。安装状态是全局的，
+    所以这里数的是全部用户，而不是当前操作者自己名下的。
+    """
     if not keys:
-        return
+        return 0
     count = 0
     for user in db.list_users():
         count += sum(1 for a in db.list_accounts(user["id"])
                      if a.get("platform") in keys)
-    if count:
+    if not count:
+        return 0
+    if not force:
         raise MarketError(f"该插件下仍有 {count} 个账号，请先删除账号再{action}")
+    return sum(db.delete_platform_data(key) for key in keys)
 
 
 class RuntimeAdapter(ABC):
@@ -72,8 +88,30 @@ class RuntimeAdapter(ABC):
     def plugin_id_of(self, entry: model.MarketEntry) -> str:
         raise NotImplementedError
 
+    def entry_id_of(self, plugin_id: str) -> str:
+        """插件 id → 市场条目 id（与 ``plugin_id_of`` 互逆）。"""
+        raise NotImplementedError
+
     def platform_keys_for(self, entry: model.MarketEntry) -> list[str]:
         return self.platform_keys(self.plugin_id_of(entry))
+
+    def base_key(self, provider: str) -> str:
+        """provider → 平台 key 的推算值；本仓库平台没有 provider，返回空。"""
+        return ""
+
+    def owned_keys(self, entry: model.MarketEntry) -> list[str]:
+        """插件名下的平台 key，**不论当前是否启用**。
+
+        平台映射只列已启用的插件；已停用的插件映射不出来，账号守卫若只看
+        映射就会拿到空清单直接放行。所以映射之外再按 provider 推算一遍——
+        账号落在哪个平台上才是守卫真正要数的。
+        """
+        keys = list(self.platform_keys_for(entry))
+        for provider in entry.providers:
+            key = self.base_key(str(provider))
+            if key and key not in keys:
+                keys.append(key)
+        return keys
 
     # ---- 目录叠加 ---------------------------------------------------------
     def annotate(self, entries: list[model.MarketEntry]) -> None:
@@ -89,7 +127,9 @@ class RuntimeAdapter(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def uninstall(self, entry: model.MarketEntry, user_id: str) -> dict:
+    def uninstall(self, entry: model.MarketEntry, user_id: str,
+                  *, force: bool = False) -> dict:
+        """卸载；``force=True`` 时连同全部用户的账号一起删（见 ``ensure_no_accounts``）。"""
         raise NotImplementedError
 
     @abstractmethod
@@ -114,6 +154,9 @@ class NativeAdapter(RuntimeAdapter):
     def plugin_id_of(self, entry: model.MarketEntry) -> str:
         return str(entry.source_ref.get("key") or "")
 
+    def entry_id_of(self, plugin_id: str) -> str:
+        return f"native:{plugin_id}"
+
     def platform_keys_for(self, entry: model.MarketEntry) -> list[str]:
         return [self.plugin_id_of(entry)]
 
@@ -126,14 +169,15 @@ class NativeAdapter(RuntimeAdapter):
         return {"ok": True, "id": entry.id, "installed": True,
                 "platforms": [key], "mount": [key]}
 
-    def uninstall(self, entry: model.MarketEntry, user_id: str) -> dict:
+    def uninstall(self, entry: model.MarketEntry, user_id: str,
+                  *, force: bool = False) -> dict:
         key = self.plugin_id_of(entry)
         p = platform_registry.available(key)
         if p is None:
             raise MarketError("平台插件不存在")
         if platform_registry.get(key) is None:
             return {"ok": True, "id": entry.id, "installed": False}
-        ensure_no_accounts([key], "卸载")
+        ensure_no_accounts([key], "卸载", force=force)
         external = bool(getattr(p, "external", False))
         platform_registry.uninstall(key)
         if external:
@@ -155,6 +199,14 @@ class MagpieAdapter(RuntimeAdapter):
 
     def plugin_id_of(self, entry: model.MarketEntry) -> str:
         return entry.id
+
+    def entry_id_of(self, plugin_id: str) -> str:
+        return plugin_id
+
+    def base_key(self, provider: str) -> str:
+        from ..plugin_runtime.magpie.dynamic import platform_key
+
+        return platform_key(provider)
 
     def annotate(self, entries: list[model.MarketEntry]) -> None:
         records = {str(r.get("id")): r for r in magpie_registry.list_installed()}
@@ -197,11 +249,11 @@ class MagpieAdapter(RuntimeAdapter):
                 "providers": record.get("providers"),
                 "platforms": keys}
 
-    def uninstall(self, entry: model.MarketEntry, user_id: str) -> dict:
-        keys = self.platform_keys(entry.id)
+    def uninstall(self, entry: model.MarketEntry, user_id: str,
+                  *, force: bool = False) -> dict:
         if not magpie_registry.get_installed(entry.id):
             return {"ok": True, "id": entry.id, "installed": False}
-        ensure_no_accounts(keys, "卸载")
+        ensure_no_accounts(self.owned_keys(entry), "卸载", force=force)
         installer.uninstall(entry.id)
         if magpie_runtime.status().get("running"):
             magpie_runtime.reload()
@@ -210,9 +262,9 @@ class MagpieAdapter(RuntimeAdapter):
 
     def set_enabled(self, entry: model.MarketEntry, enabled: bool,
                     user_id: str) -> dict:
-        keys = self.platform_keys(entry.id)
         if not enabled:
-            ensure_no_accounts(keys, "停用")
+            # 与卸载同一套守卫：按 provider 推算名下平台，不看当前映射。
+            ensure_no_accounts(self.owned_keys(entry), "停用")
         record = installer.set_enabled(entry.id, enabled)
         if enabled:
             keys = self.platform_keys(entry.id, fresh=True)
@@ -238,6 +290,14 @@ class WasmAdapter(RuntimeAdapter):
     def plugin_id_of(self, entry: model.MarketEntry) -> str:
         return str(entry.source_ref.get("plugin") or "")
 
+    def entry_id_of(self, plugin_id: str) -> str:
+        return f"agent2api-wasm:{plugin_id}"
+
+    def base_key(self, provider: str) -> str:
+        from ..plugin_runtime.wasm.dynamic import platform_key
+
+        return platform_key(provider)
+
     def annotate(self, entries: list[model.MarketEntry]) -> None:
         records = {str(r.get("id")): r for r in wasm_registry.list_installed()}
         for entry in entries:
@@ -262,7 +322,7 @@ class WasmAdapter(RuntimeAdapter):
             pid = str(record.get("id") or "")
             provider = str(record.get("provider") or "")
             entry = model.MarketEntry(
-                id=f"agent2api-wasm:{pid}",
+                id=self.entry_id_of(pid),
                 name=pid,
                 title=str(record.get("label") or record.get("name") or provider),
                 version=str(record.get("version") or ""),
@@ -290,17 +350,16 @@ class WasmAdapter(RuntimeAdapter):
         return out
 
     def _sha256_of(self, ref: str) -> str:
-        import re
-
+        """目录给的摘要是十六进制串，或是旁挂 ``.sha256`` 校验文件的地址。"""
         ref = str(ref or "").strip()
-        if re.fullmatch(r"[0-9a-fA-F]{64}", ref):
+        if _SHA256_RE.fullmatch(ref):
             return ref.lower()
         raw = security.download_package(
             ref, label="插件校验值", max_bytes=64 * 1024)
         text = raw.decode("utf-8", errors="replace").strip()
         token = text.split()[0] if text else ""
         token = token.removeprefix("sha256:").removeprefix("sha256-").lower()
-        if not re.fullmatch(r"[0-9a-f]{64}", token):
+        if not _SHA256_RE.fullmatch(token):
             raise MarketError("插件 sha256 校验文件格式无效")
         return token
 
@@ -319,7 +378,10 @@ class WasmAdapter(RuntimeAdapter):
             archive.verify_sha256(
                 data, self._sha256_of(digest_ref), label="Agent2Providers 插件")
             verified = True
-        record = wasm_runtime.install_from_zip(data)
+        # 官方目录标了 requireSigned 的包必须带官方签名：更新时新版本签名
+        # 无效就整次失败，旧版本原样保留。
+        record = wasm_runtime.install_from_zip(
+            data, require_signed=bool(entry.source_ref.get("requireSigned")))
         record = dict(record)
         record["integrityVerified"] = verified
         # 记下安装时的来源（含 sha256）：将来版本号没变但发行内容变了，
@@ -339,10 +401,10 @@ class WasmAdapter(RuntimeAdapter):
                 "providers": [record.get("provider")],
                 "platforms": keys}
 
-    def uninstall(self, entry: model.MarketEntry, user_id: str) -> dict:
+    def uninstall(self, entry: model.MarketEntry, user_id: str,
+                  *, force: bool = False) -> dict:
         pid = self.plugin_id_of(entry)
-        keys = self.platform_keys(pid)
-        ensure_no_accounts(keys, "卸载")
+        ensure_no_accounts(self.owned_keys(entry), "卸载", force=force)
         removed = wasm_runtime.uninstall(pid) if pid else False
         if wasm_runtime.status().get("running"):
             wasm_runtime.reload()
@@ -354,9 +416,8 @@ class WasmAdapter(RuntimeAdapter):
         pid = self.plugin_id_of(entry)
         if not pid:
             raise MarketError("插件 id 缺失")
-        keys = self.platform_keys(pid)
         if not enabled:
-            ensure_no_accounts(keys, "停用")
+            ensure_no_accounts(self.owned_keys(entry), "停用")
         record = wasm_registry.set_enabled(pid, enabled)
         if record is None:
             raise MarketError("插件未安装")

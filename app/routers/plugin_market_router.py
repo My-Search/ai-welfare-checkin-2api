@@ -93,7 +93,7 @@ async def uninstall_plugin(body: dict, user=Depends(require_admin)):
         raise HTTPException(400, "缺少插件 id")
     try:
         return await run_in_threadpool(
-            service.uninstall, entry_id, user["id"])
+            service.uninstall, entry_id, user["id"], bool(body.get("force")))
     except Exception as exc:
         raise _market_error(exc) from exc
 
@@ -105,12 +105,8 @@ async def enable_plugin(body: dict, user=Depends(require_admin)):
     if not entry_id or not isinstance(enabled, bool):
         raise HTTPException(400, "缺少插件 id / enabled")
     try:
-        result = await run_in_threadpool(
+        return await run_in_threadpool(
             service.set_enabled, entry_id, enabled, user["id"])
-        # 重新启用平台同样视为「新平台加入」：后台按规则补齐成员。
-        for platform in result.get("platforms") or []:
-            entry_sync.platform_installed(platform)
-        return result
     except Exception as exc:
         raise _market_error(exc) from exc
 
@@ -325,7 +321,10 @@ _KNOWN_PLATFORMS_READY = False
 
 
 def _after_host_change() -> None:
+    # 宿主重载 / 插件上传 / 导入都会改变「已装、已启用」的集合：市场的条目
+    # 对象缓存随之作废，否则「已安装」页要等缓存过期才看得到新插件。
     service.reconcile_plugin_platforms()
+    service.invalidate_cache()
     reset_cache()
     # WASM 宿主重载/插件上传/启停也会新增平台：对比平台集合，把新加入的平台
     # 交给规则同步（后台线程）。首次调用只建立基线，不把存量平台当新平台。
@@ -401,10 +400,14 @@ async def wasm_providers(user=Depends(require_admin)):
         view = live.get(provider) or {}
         rows.append({
             "id": record.get("id"),
+            # 启停/卸载走市场条目的接口（与 Magpie / 本仓库平台同一条路径）。
+            "entryId": adapters.get(RUNTIME_WASM).entry_id_of(
+                str(record.get("id") or "")),
             "provider": provider,
             "label": record.get("label") or view.get("label") or provider,
             "version": record.get("version") or "",
             "enabled": bool(record.get("enabled", True)),
+            "signature": record.get("signature") or "",
             "platform": key,
             "logo": brand_logo(record, provider),
             "icon": resolve_icon(str(record.get("icon") or "")),
@@ -453,43 +456,6 @@ async def wasm_plugin_discover(body: dict | None = None,
         return {"ok": True, **result}
     except Exception as exc:
         raise _market_error(exc) from exc
-
-
-@router.post("/wasm/plugins/toggle")
-async def wasm_plugin_toggle(body: dict):
-    from ..plugin_runtime.wasm import registry as wasm_registry
-
-    plugin_id = str((body or {}).get("id") or "").strip()
-    if not plugin_id:
-        raise HTTPException(400, "缺少插件 id")
-    enabled = bool((body or {}).get("enabled", True))
-    record = await run_in_threadpool(
-        wasm_registry.set_enabled, plugin_id, enabled)
-    if record is None:
-        raise HTTPException(404, "插件不存在")
-    await run_in_threadpool(wasm_runtime.reload)
-    await run_in_threadpool(_after_host_change)
-    return {"ok": True, "plugin": record}
-
-
-@router.post("/wasm/plugins/uninstall")
-async def wasm_plugin_uninstall(body: dict):
-    from ..plugin_runtime.wasm import registry as wasm_registry
-
-    plugin_id = str((body or {}).get("id") or "").strip()
-    if not plugin_id:
-        raise HTTPException(400, "缺少插件 id")
-    record = wasm_registry.get_installed(plugin_id)
-    ok = await run_in_threadpool(wasm_runtime.uninstall, plugin_id)
-    await run_in_threadpool(wasm_runtime.reload)
-    await run_in_threadpool(_after_host_change)
-    # 插件没了，平台映射随之消失：摘掉聚合路由里指向它的成员。
-    if ok and record is not None:
-        provider = str(record.get("provider") or "")
-        key = adapters.get(RUNTIME_WASM).provider_map().get(provider, "")
-        if key:
-            entry_sync.platform_removed([key])
-    return {"ok": bool(ok)}
 
 
 @router.get("/wasm/providers/{provider}/models")

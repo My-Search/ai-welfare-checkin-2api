@@ -231,7 +231,9 @@ def test_refresh_if_needed_reads_millisecond_expiry(monkeypatch):
         def can_refresh(self):
             return True
 
-        def refresh(self):
+        def refresh_now(self):
+            # BaseClient 的刷新入口（单飞锁 + 继任者缓存 + 落库）；
+            # 这里只验证「毫秒时间戳被判成已过期」后确实触发了刷新。
             self.refreshed += 1
             return True
 

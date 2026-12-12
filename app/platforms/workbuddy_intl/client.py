@@ -623,7 +623,7 @@ class WorkBuddyIntlClient(BaseClient):
         result = {"platform": self.platform, "uid": self.cred.get("uid", "")}
 
         if self.needs_refresh():
-            if not self.refresh():
+            if not self.refresh_now():
                 if self.token_dead():
                     result["ok"] = False
                     result["status"] = "token 失效，请重新登录"

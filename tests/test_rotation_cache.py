@@ -195,3 +195,99 @@ def test_loomy_marks_refresh_rejected():
     c = LoomyClient({"accessToken": "sess", "expiresAt": 0})
     assert c.refresh() is False
     assert c.cred.get("_refresh_rejected") is True
+
+
+# ── refresh_now：401 后的强制刷新（与 ensure_token 同一套保护） ──────────────
+class _ReloadingClient(_DummyClient):
+    """第一次 reload 时拿到「别的线程刚换好的」token，之后没有新值。"""
+
+    def __init__(self, creds, fresh=None, on_change=None):
+        super().__init__(creds, on_change)
+        self._fresh = fresh
+
+    def reload_credentials(self) -> bool:
+        if self._fresh is None:
+            return False
+        self.cred.update(self._fresh)
+        self._fresh = None
+        return True
+
+
+def test_refresh_now_forces_even_when_not_expiring():
+    """上游 401 拒绝时 token 可能还没到 expiresAt：强制刷新必须真的去刷。"""
+    c = _DummyClient({"accessToken": "A0", "refreshToken": "R0",
+                      "expiresAt": time.time() + 3600})
+    c.account_id = "acc-now-1"
+    assert c.ensure_token() is True
+    assert c.calls == 0                    # 未临期，ensure_token 不动
+    assert c.refresh_now() is True
+    assert c.calls == 1
+    assert c.cred["accessToken"] == "A1"
+
+
+def test_refresh_now_adopts_token_rotated_by_other_thread():
+    """401 时别的线程/进程刚换过 token：直接接班，不再消费一次 refreshToken。"""
+    c = _ReloadingClient({"accessToken": "A0", "refreshToken": "R0",
+                          "expiresAt": 0},
+                         fresh={"accessToken": "A9",
+                                "expiresAt": time.time() + 3600})
+    c.account_id = "acc-now-2"
+    assert c.refresh_now() is True
+    assert c.cred["accessToken"] == "A9"
+    assert c.calls == 0
+
+
+def test_refresh_now_persists_and_feeds_rotation_cache():
+    """强制刷新同样落库、同样进继任者缓存：后续读到的旧凭证直接接班。"""
+    written = []
+    c = _DummyClient(_old_creds(), written.append)
+    c.account_id = "acc-now-3"
+    assert c.refresh_now() is True
+    assert written and written[-1]["accessToken"] == "A1"
+
+    c2 = _DummyClient(_old_creds(), written.append)
+    c2.account_id = "acc-now-3"
+    assert c2.refresh_now() is True
+    assert c2.cred["accessToken"] == "A1"
+    assert c2.calls == 0
+
+
+def test_workbuddy_retry_uses_shared_forced_refresh(monkeypatch):
+    """workbuddy 的 401 重发走 refresh_now（不再直接调 refresh 绕开保护）。"""
+    from app.platforms.workbuddy import proxy as wb_proxy
+
+    class FakeClient:
+        def __init__(self):
+            self.cred = {"accessToken": "A0", "refreshToken": "R0"}
+            self.calls = 0
+
+        def refresh_now(self) -> bool:
+            self.calls += 1
+            self.cred = {"accessToken": "A1", "refreshToken": "R1"}
+            return True
+
+    fake = FakeClient()
+    monkeypatch.setattr("app.services.checkin_service.make_client",
+                        lambda account: fake)
+    account = {"platform": "workbuddy",
+               "_cred": {"accessToken": "A0", "refreshToken": "R0"}}
+    assert wb_proxy._refresh_for_retry(account) == "A1"
+    assert fake.calls == 1
+    assert account["_cred"]["accessToken"] == "A1"
+
+
+def test_workbuddy_retry_failure_keeps_credentials(monkeypatch):
+    from app.platforms.workbuddy import proxy as wb_proxy
+
+    class FakeClient:
+        cred = {"accessToken": "A0", "refreshToken": "R0"}
+
+        def refresh_now(self) -> bool:
+            return False
+
+    monkeypatch.setattr("app.services.checkin_service.make_client",
+                        lambda account: FakeClient())
+    account = {"platform": "workbuddy",
+               "_cred": {"accessToken": "A0", "refreshToken": "R0"}}
+    assert wb_proxy._refresh_for_retry(account) == ""
+    assert account["_cred"]["accessToken"] == "A0"

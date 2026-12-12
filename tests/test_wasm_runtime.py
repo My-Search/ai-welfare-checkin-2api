@@ -1,13 +1,13 @@
 """Agent2API WASM 插件宿主（自研）端到端测试。
 
-用真实 ``zcode.wasm`` 验证 ABI 与宿主实现：装载、握手、模型、账号视图、
-签到、能力边界。没有 Node 或没有本机插件时整组跳过。
+用**固定版本的真实官方包**（zcode / trae / officeace，见 ``plugin_fixtures.py``）
+验证 ABI 与宿主实现：装载、握手、模型、账号视图、签到、能力边界。没有 Node，
+或三个包都取不到（离线且无缓存）时，用到的用例跳过。
 
 这组测试**不依赖 Agent2API 进程**——它验证的是我们自己写的
 ``plugin_runtime/wasm/host.mjs``：插件由我们加载、宿主方法由我们实现。
 """
 import json
-import shutil
 import time
 from pathlib import Path
 
@@ -18,56 +18,11 @@ from app import plugin_paths
 from app.plugin_runtime.wasm import registry as wasm_registry
 from app.plugin_runtime.wasm.runtime import runtime as wasm_runtime
 
-# 本机 Agent2API 安装的官方插件（只读使用，不修改）
-_LOCAL_PLUGINS = Path.home() / ".agent2api" / "plugins"
 
-
-def _is_pack(path: Path) -> bool:
-    return path.is_dir() and (path / "pack.json").is_file() and bool(
-        list(path.glob("*.wasm")))
-
-
-def _find_real_plugin() -> Path | None:
-    """找一个真实的官方 wasm 插件目录（含 pack.json + *.wasm）。
-
-    跳过 ``.staging`` 之类的点目录（安装中间态，可能被清理），并优先
-    正式版而非 ``-beta``：测试用的凭证形态要能对上插件声明。
-    """
-    if not _LOCAL_PLUGINS.is_dir():
-        return None
-    for child in sorted(_LOCAL_PLUGINS.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
-            continue
-        versions = sorted((p for p in child.iterdir() if p.is_dir()),
-                          reverse=True)
-        stable = [v for v in versions if "-" not in v.name]
-        for candidate in stable + versions:
-            if _is_pack(candidate):
-                return candidate
-    return None
-
-
-def _find_plugin_for(provider: str) -> Path | None:
-    """按 provider 关键字找一个真实的 wasm 插件目录（用于针对性回归）。"""
-    if not _LOCAL_PLUGINS.is_dir():
-        return None
-    for child in sorted(_LOCAL_PLUGINS.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
-            continue
-        if provider not in child.name:
-            continue
-        versions = sorted((p for p in child.iterdir() if p.is_dir()),
-                          reverse=True)
-        for candidate in versions:
-            if _is_pack(candidate):
-                return candidate
-    return None
-
-
-REAL_PLUGIN = _find_real_plugin()
-pytestmark = pytest.mark.skipif(
-    shutil.which("node") is None or REAL_PLUGIN is None,
-    reason="需要 Node 与本机已装的 Agent2API wasm 插件")
+@pytest.fixture
+def real_pack(zcode_pack) -> Path:
+    """通用用例用的真实官方包：固定版本的 zcode（签名、清单、登录方式都齐全）。"""
+    return zcode_pack
 
 
 @pytest.fixture
@@ -81,7 +36,7 @@ def wasm_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WASM_RUNTIME_AUTOSTART", False)
     # hostcall 诊断通道只在调试模式开放，自检要用它
     monkeypatch.setattr(config, "WASM_RUNTIME_DEBUG", True)
-    db._local = type(db._local)()
+    db.reset_connections()
     db.init_db()
     wasm_runtime.reset_for_tests()
     try:
@@ -90,9 +45,9 @@ def wasm_env(tmp_path, monkeypatch):
         wasm_runtime.stop()
 
 
-def test_read_pack_parses_real_manifest(wasm_env):
+def test_read_pack_parses_real_manifest(wasm_env, real_pack):
     """真实 pack.json / wasm.json 应被解析成可用记录。"""
-    pack = wasm_runtime.read_pack(REAL_PLUGIN)
+    pack = wasm_runtime.read_pack(real_pack)
     assert pack is not None
     assert pack["provider"]
     assert pack["abi"] == 1
@@ -102,16 +57,13 @@ def test_read_pack_parses_real_manifest(wasm_env):
     assert all(o.startswith("https://") for o in pack["origins"])
 
 
-def test_officeace_account_origin_reaches_host_config(wasm_env):
+def test_officeace_account_origin_reaches_host_config(wasm_env, officeace_pack):
     """账号委托来源（http.account-origin.v1）必须从 wasm.json 送到宿主。
 
     OfficeAce 的额度/签到走 ``http.open_account``，目标基址按账号下发；
     声明没送到宿主时插件只能报「账号网关请求未完成」，两个按钮一起坏。
     """
-    plugin = _find_plugin_for("officeace")
-    if plugin is None:
-        pytest.skip("需要本机已装的 officeace wasm 插件")
-    record = wasm_runtime.install_from_dir(plugin)
+    record = wasm_runtime.install_from_dir(officeace_pack)
     origin = record.get("accountOrigin")
     assert isinstance(origin, dict), record
     assert origin["secret_field"] == "baseUrl"
@@ -125,16 +77,14 @@ def test_officeace_account_origin_reaches_host_config(wasm_env):
     assert entry["accountOrigin"] == origin
 
 
-def test_http_open_account_is_host_side_and_validates_origin(wasm_env):
+def test_http_open_account_is_host_side_and_validates_origin(wasm_env,
+                                                             officeace_pack):
     """``http.open_account`` 必须由宿主生成 URL，不能继续回 unsupported。
 
     这里不访问网络：缺凭据与来源域名不符都应该在出站前被宿主拒绝，
     证明方法已经落地且账号来源校验生效。
     """
-    plugin = _find_plugin_for("officeace")
-    if plugin is None:
-        pytest.skip("需要本机已装的 officeace wasm 插件")
-    record = wasm_runtime.install_from_dir(plugin)
+    record = wasm_runtime.install_from_dir(officeace_pack)
     assert wasm_runtime.start()["running"] is True
     provider = record["provider"]
     wasm_runtime.invoke(provider, "ping", {"account": "default"})
@@ -153,16 +103,16 @@ def test_http_open_account_is_host_side_and_validates_origin(wasm_env):
     assert (forbidden.get("error") or {}).get("code") == "origin_forbidden"
 
 
-def test_install_and_registry(wasm_env):
+def test_install_and_registry(wasm_env, real_pack):
     """安装 → 登记表 → 可再次读出；卸载后目录消失。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert Path(record["wasmPath"]).is_file()
     installed = wasm_registry.get_installed(record["id"])
     assert installed is not None
     assert installed["provider"] == record["provider"]
 
     # 重复安装是幂等的
-    again = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    again = wasm_runtime.install_from_dir(real_pack)
     assert again["id"] == record["id"]
     assert len(wasm_registry.list_installed()) == 1
 
@@ -170,9 +120,9 @@ def test_install_and_registry(wasm_env):
     assert wasm_registry.list_installed() == []
 
 
-def test_host_boots_and_handshakes(wasm_env):
+def test_host_boots_and_handshakes(wasm_env, real_pack):
     """自研宿主能加载真实 wasm 并完成 init 握手。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     status = wasm_runtime.start()
     assert status["running"] is True, status
     assert status["providers"] == 1
@@ -193,9 +143,9 @@ def test_host_boots_and_handshakes(wasm_env):
         assert isinstance(method["index"], int)
 
 
-def test_models_list_returns_real_catalog(wasm_env):
+def test_models_list_returns_real_catalog(wasm_env, real_pack):
     """models.list 走插件静态表，返回真实模型清单。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     secret = {"type": "oauth", "access": "probe-access", "refresh": "probe-refresh",
               "expires": int(time.time() * 1000) + 3_600_000,
@@ -209,9 +159,9 @@ def test_models_list_returns_real_catalog(wasm_env):
     assert all(ids)
 
 
-def test_account_view_accepts_secret(wasm_env):
+def test_account_view_accepts_secret(wasm_env, real_pack):
     """account.view 是纯函数：给 secret 就能算出公开视图。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     secret = {"type": "oauth", "access": "probe-access", "refresh": "probe-refresh",
               "expires": int(time.time() * 1000) + 3_600_000,
@@ -226,9 +176,9 @@ def test_account_view_accepts_secret(wasm_env):
     assert "probe-access" not in dumped
 
 
-def test_checkin_claim_reaches_plugin(wasm_env):
+def test_checkin_claim_reaches_plugin(wasm_env, real_pack):
     """checkin.claim 会被插件真实执行（返回它自己的业务结论）。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     secret = {"type": "oauth", "access": "probe-access", "refresh": "probe-refresh",
               "expires": int(time.time() * 1000) + 3_600_000,
@@ -244,26 +194,66 @@ def test_checkin_claim_reaches_plugin(wasm_env):
         assert reply["error"].get("code") != "no_method"
 
 
-def test_unsupported_capability_is_refused(wasm_env):
-    """高危能力一律拒绝：读本机凭据、拉进程、协议互转。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+def test_host_gate_refuses_undeclared_and_unsupported(wasm_env, real_pack):
+    """高危能力一律在宿主侧拦下，分两种：
+
+    - 插件没声明的 → ``forbidden``（插件未获此能力授权）；
+    - 声明了、但本宿主不提供的 → ``unsupported``。
+
+    读本机凭据、拉进程、协议互转、校验租赁都属于这两类；拦在宿主里，
+    不依赖插件自觉。zcode 0.1.8 声明了后三项、没声明读桌面凭据。
+    """
+    from app.plugin_runtime.wasm import capabilities
+
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
-    for method in ("desktop.credentials.read", "desktop.launch.context",
-                   "protocol.request", "verification.lease.open"):
-        reply = wasm_runtime.invoke(record["provider"], method, {})
-        assert isinstance(reply, dict)
-        if "error" in reply:
-            code = (reply["error"] or {}).get("code")
-            assert code in ("unsupported", "no_method"), (method, reply)
+    provider = record["provider"]
+    declared = set(record["requires"])
+    assert {"desktop.launch.v1", "protocol.convert.v1",
+            "verification.account.v1"} <= declared
+    assert "desktop.credentials.v1" not in declared
+
+    def refusal(method, params=None):
+        reply = wasm_runtime.hostcall(provider, method, params or {})
+        return (reply.get("error") or {}).get("code"), reply
+
+    code, reply = refusal("desktop.credentials.read")
+    assert code == "forbidden", reply
+    for method in ("desktop.launch.context", "protocol.request",
+                   "verification.lease.open"):
+        code, reply = refusal(method)
+        assert code == "unsupported", (method, reply)
 
 
-def test_protocol_stream_host_methods_are_wired(wasm_env):
+def test_host_gate_counts_capability_bearing_params(wasm_env, trae_pack):
+    """参数本身是一项能力：``http.open`` 带 ``timeout_ms`` 要有 ``http.timeout.v1``。
+
+    trae 0.1.7 声明了 ``http.v1`` 但没有 ``http.timeout.v1``：不带超时能过权限闸
+    （随后因为缺地址被拒，不碰网络），带了超时就该在权限闸被拒。
+    """
+    record = wasm_runtime.install_from_dir(trae_pack)
+    assert wasm_runtime.start()["running"] is True
+    provider = record["provider"]
+    assert "http.timeout.v1" not in set(record["requires"])
+
+    def refusal(params):
+        reply = wasm_runtime.hostcall(provider, "http.open", params)
+        return (reply.get("error") or {}).get("code"), reply
+
+    code, reply = refusal({"method": "GET"})
+    assert code == "bad_params", reply
+    code, reply = refusal({"method": "GET", "timeout_ms": 5000})
+    assert code == "forbidden", reply
+    assert "授权" in reply["error"]["message"], reply
+
+
+def test_protocol_stream_host_methods_are_wired(wasm_env, officeace_pack):
     """conversation 插件用 protocol.open/push/close 做 SSE 透传。
 
     这些不是 unsupported：没有活动调用时也应返回调用上下文错误，而不是
     ``unsupported``，否则 OfficeAce 会在发上游请求前直接失败。
     """
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(officeace_pack)
     assert wasm_runtime.start()["running"] is True
     provider = record["provider"]
     for method in ("protocol.open", "protocol.push", "protocol.close"):
@@ -274,9 +264,9 @@ def test_protocol_stream_host_methods_are_wired(wasm_env):
             (method, reply)
 
 
-def test_account_storage_roundtrip(wasm_env):
+def test_account_storage_roundtrip(wasm_env, real_pack):
     """账号落宿主存储，插件可通过 account.get 读到。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     secret = {"type": "oauth", "access": "stored-access",
               "expires": int(time.time() * 1000) + 3_600_000}
@@ -286,18 +276,22 @@ def test_account_storage_roundtrip(wasm_env):
     assert len(rows) == 1
     assert rows[0]["id"] == "default"
     assert rows[0]["hasCredentials"] is True
-    # 落盘
-    raw = json.loads(plugin_paths.wasm_accounts_path().read_text(encoding="utf-8"))
+    # 落盘是密文；读回来是明文（core/secrets.py）
+    from app.core import secrets
+    sealed = plugin_paths.wasm_accounts_path().read_text(encoding="utf-8")
+    assert sealed.startswith(secrets.PREFIX)
+    assert "stored-access" not in sealed
+    raw = secrets.read_json(plugin_paths.wasm_accounts_path(), {})
     assert raw[record["provider"]]["default"]["access"] == "stored-access"
 
 
-def test_state_envelope_matches_official_shape(wasm_env):
+def test_state_envelope_matches_official_shape(wasm_env, real_pack):
     """``state.*`` 必须回官方信封，插件按 serde 解析这个形状。
 
     缺了 ``revision``/``compatible`` 会被插件判成「状态快照格式无效」，
     所以这里锁死信封字段而不是裸值。
     """
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     provider = record["provider"]
 
@@ -333,9 +327,9 @@ def test_state_envelope_matches_official_shape(wasm_env):
     assert (stale.get("result") or {}).get("updated") is False
 
 
-def test_catalog_get_returns_null_before_first_refresh(wasm_env):
+def test_catalog_get_returns_null_before_first_refresh(wasm_env, real_pack):
     """``catalog.get`` 没有快照时回 null，插件据此走远程刷新。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     reply = wasm_runtime.hostcall(record["provider"], "catalog.get",
                                   {"account": "default"})
@@ -343,9 +337,9 @@ def test_catalog_get_returns_null_before_first_refresh(wasm_env):
     assert reply.get("result") is None
 
 
-def test_ledger_and_lock_are_wired(wasm_env):
+def test_ledger_and_lock_are_wired(wasm_env, real_pack):
     """台账与账号锁：插件里这两种能力都有真实调用。"""
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     provider = record["provider"]
 
@@ -379,14 +373,14 @@ def test_ledger_and_lock_are_wired(wasm_env):
                           {"account": "default", "id": again_id})
 
 
-def test_platform_maps_from_installed_plugin(wasm_env):
+def test_platform_maps_from_installed_plugin(wasm_env, real_pack):
     """装好的 wasm provider 变成一等平台（与本仓库平台同源）。"""
     from app import platforms as registry
     from app.platforms import installed as platform_installed
     from app.platforms._registry import reset_cache
     from app.plugin_market import service
 
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     service.reconcile_plugin_platforms()
     reset_cache()
 
@@ -408,7 +402,7 @@ def test_platform_maps_from_installed_plugin(wasm_env):
         assert p.spec.glyph, "无 logo 时必须回退到 glyph"
 
 
-def test_install_from_zip_finds_pack_json(wasm_env):
+def test_install_from_zip_finds_pack_json(wasm_env, real_pack):
     """zip 安装按 ``pack.json`` 定位包根，不要求 Magpie 的 package.json。
 
     wasm provider 包与 Magpie 包是两套格式：用 Magpie 的定位规则会把
@@ -419,23 +413,23 @@ def test_install_from_zip_finds_pack_json(wasm_env):
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        for path in REAL_PLUGIN.rglob("*"):
+        for path in real_pack.rglob("*"):
             if path.is_file():
-                zf.write(path, path.relative_to(REAL_PLUGIN))
+                zf.write(path, path.relative_to(real_pack))
     record = wasm_runtime.install_from_zip(buf.getvalue())
     assert Path(record["wasmPath"]).is_file()
     assert record["provider"]
     assert wasm_registry.get_installed(record["id"]) is not None
 
 
-def test_platform_checkin_capability_follows_plugin(wasm_env):
+def test_platform_checkin_capability_follows_plugin(wasm_env, real_pack):
     """``hasCheckin`` 取自插件握手申报的能力位，不是硬编码。
 
     zcode 已停掉每日签到、autoclaw 仍有：两者装在一起时，能力位必须分开。
     """
     from app.plugin_runtime.wasm import dynamic as wasm_dynamic
 
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     caps = wasm_runtime.runtime_capabilities()
     assert record["provider"] in caps
@@ -450,17 +444,14 @@ def test_platform_checkin_capability_follows_plugin(wasm_env):
     assert specs[key].has_checkin is expected
 
 
-def test_internal_account_lookup_uses_invocation_account(wasm_env):
+def test_internal_account_lookup_uses_invocation_account(wasm_env, zcode_pack):
     """插件内部发 ``account.get {}``（不带 account）时按本次调用的账号解析。
 
     多账号下插件查额度 / 签到都走这条无参调用；宿主若永远回 ``default``，
     所有账号会读到同一份凭证，额度和签到结果全错。用 zcode 实测：只给
     ``account``、不给 ``secret`` 时它会去宿主存储按当前账号取凭证。
     """
-    plugin = _find_plugin_for("zcode")
-    if plugin is None or shutil.which("node") is None:
-        pytest.skip("需要本机已装的 zcode wasm 插件")
-    record = wasm_runtime.install_from_dir(plugin)
+    record = wasm_runtime.install_from_dir(zcode_pack)
     assert wasm_runtime.start()["running"] is True
     provider = record["provider"]
     wasm_runtime.set_account(provider, "accA", {"accessToken": "AT-A"},
@@ -477,11 +468,11 @@ def test_internal_account_lookup_uses_invocation_account(wasm_env):
     assert any('"id":"accB"' in l for l in lines), lines[-5:]
 
 
-def test_claims_capability_maps_to_platform(wasm_env):
+def test_claims_capability_maps_to_platform(wasm_env, real_pack):
     """插件的 ``claims`` 能力位要映射到平台 extra，前端据此显示领取入口。"""
     from app.plugin_runtime.wasm import dynamic as wasm_dynamic
 
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     caps = wasm_runtime.runtime_capabilities()
     specs = {s.key: s for s in wasm_dynamic.build_specs([])}
@@ -491,11 +482,11 @@ def test_claims_capability_maps_to_platform(wasm_env):
     assert bool(specs[key].extra.get("claims")) is expected
 
 
-def test_wasm_platform_uses_dedicated_auth_type(wasm_env):
+def test_wasm_platform_uses_dedicated_auth_type(wasm_env, real_pack):
     """WASM 平台鉴权类型固定为 ``wasm``，前端走专用粘贴+校验面板。"""
     from app.plugin_runtime.wasm import dynamic as wasm_dynamic
 
-    record = wasm_runtime.install_from_dir(REAL_PLUGIN)
+    record = wasm_runtime.install_from_dir(real_pack)
     assert wasm_runtime.start()["running"] is True
     specs = {s.key: s for s in wasm_dynamic.build_specs([])}
     spec = specs[f"wasm-{record['provider']}"]

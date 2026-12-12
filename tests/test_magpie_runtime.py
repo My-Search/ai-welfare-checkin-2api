@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from app import config, db, plugin_paths
+from app.core import secrets
 from app.core.jsonfile import read_json
 from app.plugin_market import service
 from app.plugin_runtime.errors import PluginRuntimeError
@@ -107,7 +108,7 @@ def magpie_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", root / "t.db")
     monkeypatch.setattr(config, "PLUGIN_MARKET_DIR", root / "plugin_market")
     monkeypatch.setattr(config, "MAGPIE_RUNTIME_PORT", 0)
-    db._local = type(db._local)()
+    db.reset_connections()
     db.init_db()
 
     pkg = plugin_paths.magpie_plugins_dir() / "fixture"
@@ -421,7 +422,7 @@ def refresh_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", root / "t.db")
     monkeypatch.setattr(config, "PLUGIN_MARKET_DIR", root / "plugin_market")
     monkeypatch.setattr(config, "MAGPIE_RUNTIME_PORT", 0)
-    db._local = type(db._local)()
+    db.reset_connections()
     db.init_db()
     pkg = plugin_paths.magpie_plugins_dir() / "refresher"
     pkg.mkdir(parents=True)
@@ -455,7 +456,7 @@ def test_magpie_refreshes_expiring_oauth_before_use(refresh_env):
     })
     # 触发一次模型读取（内部先 ensureFreshAuth）
     runtime.models("refresher")
-    stored = read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["default"]
+    stored = secrets.read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["default"]
     assert stored["access"] == "renewed-access"
     assert stored["expires"] > time.time() * 1000
 
@@ -478,7 +479,7 @@ def test_magpie_does_not_refresh_fresh_token(refresh_env):
         "expires": int(time.time() * 1000) + 3600_000,
     })
     runtime.models("refresher")
-    stored = read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["default"]
+    stored = secrets.read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["default"]
     assert stored["access"] == "still-good"
 
 
@@ -501,7 +502,7 @@ def test_magpie_code_method_accepts_submission(refresh_env):
     fresh = runtime.auth_method("refresher", 0, {}, account="acc2")
     ok = runtime.oauth_code(fresh["flowId"], "654321")
     assert ok["status"] == "success"
-    stored = read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["acc2"]
+    stored = secrets.read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["acc2"]
     assert stored["access"] == "code-access"
 
 
@@ -519,3 +520,208 @@ def test_magpie_provider_options_roundtrip(refresh_env):
     # 落独立文件，sidecar 重启后仍在
     persisted = read_json(plugin_paths.magpie_provider_options_path(), {})
     assert persisted == {"refresher": {"free_first": False}}
+
+
+# ---------------------------------------------------------------------------
+# input.magpie 环境（option / options / account / load / usage）
+# ---------------------------------------------------------------------------
+ENV_PLUGIN_JS = r'''
+export async function EnvPlugin({ magpie } = {}) {
+  return {
+    config(cfg) {
+      cfg.provider ??= {}
+      cfg.provider.envprobe = {
+        name: "Env", npm: "@ai-sdk/openai-compatible",
+        api: "https://fixture.invalid/v1",
+        models: { "m1": { name: "M1" } },
+      }
+    },
+    provider: { id: "envprobe" },
+    auth: {
+      provider: "envprobe",
+      // 合法声明：显式默认开 / 无默认（关）；后面几条应当被过滤掉
+      options: [
+        { key: "on_by_default", label: "On by default", default: true },
+        { key: "off_by_default", label: "Off by default" },
+        { key: "Bad Key", label: "invalid key" },
+        { key: "no_label" },
+      ],
+      async usage() {
+        let usageError = ""
+        try {
+          magpie.usage("envprobe", { kind: "text", model: "" })
+        } catch (e) {
+          usageError = String(e.message)
+        }
+        return {
+          optionOn: magpie.option("envprobe", "on_by_default"),
+          optionOff: magpie.option("envprobe", "off_by_default"),
+          options: magpie.options("envprobe"),
+          account: magpie.account("envprobe"),
+          loads: magpie.load("envprobe", { "m1": 42, "neg": -5, "bad": "x" }),
+          usageError,
+          usage: magpie.usage("envprobe", { kind: "text", model: "m1", input: 7 }),
+        }
+      },
+    },
+  }
+}
+'''
+
+
+@pytest.fixture
+def env_env(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(config, "DB_PATH", root / "t.db")
+    monkeypatch.setattr(config, "PLUGIN_MARKET_DIR", root / "plugin_market")
+    monkeypatch.setattr(config, "MAGPIE_RUNTIME_PORT", 0)
+    db.reset_connections()
+    db.init_db()
+    pkg = plugin_paths.magpie_plugins_dir() / "envprobe"
+    pkg.mkdir(parents=True)
+    (pkg / "package.json").write_text(json.dumps({
+        "name": "env-plugin", "version": "1.0.0",
+        "type": "module", "main": "./index.mjs",
+    }), encoding="utf-8")
+    (pkg / "index.mjs").write_text(ENV_PLUGIN_JS, encoding="utf-8")
+    magpie_registry.put_installed("magpie:env-plugin", {
+        "id": "magpie:env-plugin", "name": "env-plugin", "title": "Env",
+        "version": "1.0.0", "runtime": "magpie", "source": "magpie",
+        "providers": ["envprobe"], "capabilities": ["auth", "models", "usage"],
+        "permissions": ["network"], "enabled": True,
+        "path": "magpie/plugins/envprobe",
+        "manifest": {"entries": ["index.mjs"], "main": "./index.mjs"},
+    })
+    try:
+        yield root
+    finally:
+        runtime.stop()
+
+
+def test_magpie_environment_matches_official_semantics(env_env):
+    """``input.magpie`` 与官方 pluginEnvironment 同语义。
+
+    - ``option`` / ``options``：用户设过的用设过的，否则用插件声明的默认值；
+      没写 ``default: true`` 的开关默认是关（不是「只要不是 false 就算开」）。
+    - 声明的开关先规范化：非法 key / 没 label / 重复的都过滤掉。
+    - ``account``：在某个 provider 的调用上下文里返回当前账号。
+    - ``load``：上报模型负载，非数值项丢弃、数值夹到 0–10000，返回条目数；
+      负载随后附在该 provider 的模型清单上（5 分钟内有效）。
+    - ``usage``：校验字段，合法时返回 true 并记一条日志。
+    """
+    assert runtime.start()["running"] is True
+    view = runtime.provider("envprobe")
+    declared = view["auth"]["options"]
+    assert [o["key"] for o in declared] == ["on_by_default", "off_by_default"]
+    assert declared[0]["default"] is True and declared[0]["on"] is True
+    assert declared[1]["default"] is False and declared[1]["on"] is False
+
+    result = runtime.usage("envprobe", account="acc7")["result"]
+    assert result["optionOn"] is True          # 声明默认开
+    assert result["optionOff"] is False        # 没声明默认 → 关
+    assert result["options"] == {"on_by_default": True, "off_by_default": False}
+    assert result["account"] == "acc7"         # 调用上下文里的账号
+    assert result["loads"] == 2                # m1 与 neg 收下，字符串值被丢弃
+    assert result["usage"] is True
+    assert result["usageError"]                 # 缺 model 的用量上报被拒
+    # 负载挂在模型清单上（官方也是 5 分钟内有效）
+    rows = {row["id"]: row for row in runtime.models("envprobe")["models"]}
+    assert rows["m1"]["load"] == 42
+
+    # 用户设过之后以用户值为准；非布尔值不收（开关只有开 / 关两态）
+    saved = runtime.set_provider_options(
+        "envprobe", {"on_by_default": False, "off_by_default": "yes"})
+    assert saved["options"] == {"on_by_default": False}
+    result = runtime.usage("envprobe", account="acc7")["result"]
+    assert result["optionOn"] is False
+    assert result["optionOff"] is False
+
+    # 日志里能看到插件上报的用量（宿主只记日志，统计归平台层）
+    log = runtime.log_path().read_text(encoding="utf-8", errors="replace")
+    assert '"provider":"envprobe"' in log and '"kind":"text"' in log
+
+
+# ---------------------------------------------------------------------------
+# 真实官方包（zcode 0.1.80）：开关默认值必须与插件读到的一致
+# ---------------------------------------------------------------------------
+def test_real_zcode_package_treats_free_first_as_on_by_default(
+        tmp_path, monkeypatch, real_zcode_magpie):
+    """真实 zcode 包：``free_first`` 声明 ``default: true``，用户没动过就该是开。
+
+    插件在每次请求里读 ``magpie.options(...).free_first !== false``；宿主若只回
+    用户手动设过的值（不带默认），这个开关在界面上是开、插件那边却是关——
+    用户以为在用免费额度，实际一直在花付费套餐。
+    """
+    from app.plugin_market import installer, model
+
+    root = tmp_path / "data"
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(config, "DB_PATH", root / "t.db")
+    monkeypatch.setattr(config, "PLUGIN_MARKET_DIR", root / "plugin_market")
+    monkeypatch.setattr(config, "MAGPIE_RUNTIME_PORT", 0)
+    db.reset_connections()
+    db.init_db()
+    try:
+        entry = model.MarketEntry(
+            id="magpie:@magpie-community/opencode-zcode-auth",
+            name="@magpie-community/opencode-zcode-auth", title="ZCode",
+            version="0.1.80", source="magpie", runtime=model.RUNTIME_MAGPIE,
+            providers=["zcode"], capabilities=["auth", "models"],
+            permissions=["network"], compatibility=model.COMPAT_PARTIAL,
+            installable=True,
+            source_ref={
+                "kind": "magpie",
+                "package": "@magpie-community/opencode-zcode-auth",
+                "version": "0.1.80", "file": "tgz/x.tgz",
+                "integrity": "sha512-placeholder",
+            })
+        # 包是真包，完整性值换成它的真值（安装器会逐字节校验）
+        from plugin_fixtures import MAGPIE_PINS
+
+        entry.source_ref["integrity"] = MAGPIE_PINS[
+            "@magpie-community/opencode-zcode-auth"]["integrity"]
+        monkeypatch.setattr(installer, "_download", lambda url: real_zcode_magpie)
+        record = installer.install(entry)
+        assert record["version"] == "0.1.80"
+
+        assert runtime.start()["running"] is True
+        view = runtime.provider("zcode")
+        assert view is not None
+        options = {o["key"]: o for o in view["auth"]["options"]}
+        assert options["free_first"]["default"] is True
+        assert options["free_first"]["on"] is True
+
+        # 关掉之后：宿主与插件读到的一致，且落盘（重启仍在）
+        saved = runtime.set_provider_options("zcode", {"free_first": False})
+        assert saved["declared"][0]["on"] is False
+        persisted = read_json(plugin_paths.magpie_provider_options_path(), {})
+        assert persisted["zcode"]["free_first"] is False
+    finally:
+        runtime.stop()
+
+def test_magpie_auth_cache_is_encrypted_at_rest(refresh_env):
+    """provider 鉴权（OAuth token）落盘是密文，重启后宿主仍能解密恢复。
+
+    加密只在「存盘」这一层：宿主按进程环境里的密钥解密到内存，插件拿到的
+    行为与之前完全一致；数据卷被拷走时看不到可直接冒用的 token。
+    """
+    assert runtime.start()["running"] is True
+    runtime.set_auth("refresher", {
+        "type": "oauth", "access": "SECRET-TOKEN", "refresh": "r",
+        "expires": int(time.time() * 1000) + 3600_000,
+    })
+    path = plugin_paths.magpie_auth_path()
+    sealed = path.read_text(encoding="utf-8")
+    assert sealed.startswith(secrets.PREFIX)
+    assert "SECRET-TOKEN" not in sealed
+    assert secrets.read_json(path)["refresher"]["default"]["access"] == "SECRET-TOKEN"
+
+    # 重启（新进程）后仍能解密出同一份鉴权
+    runtime.stop()
+    assert runtime.start()["running"] is True
+    view = runtime.provider("refresher")
+    assert view["auth"]["configured"] is True
+    assert view["auth"]["current"]["hasKey"] is True

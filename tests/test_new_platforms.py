@@ -861,7 +861,7 @@ def test_custom_provider_slug_and_crud(tmp_path, monkeypatch):
     from app.services import providers
 
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "t.db")
-    db._local = type(db._local)()          # 重置线程级连接缓存
+    db.reset_connections()          # 重置线程级连接缓存
     db.init_db()
 
     uid = "u1"
@@ -910,7 +910,7 @@ def test_custom_provider_restore_and_backup_roundtrip(tmp_path, monkeypatch):
     from app.services import providers
 
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "t.db")
-    db._local = type(db._local)()
+    db.reset_connections()
     db.init_db()
 
     uid = "u1"
@@ -1124,7 +1124,7 @@ def test_platform_installed_baseline_migration(monkeypatch, tmp_path):
 
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "t.db")
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    db._local = type(db._local)()
+    db.reset_connections()
     db.init_db()
     db.create_user("admin", "x", 1)
     uid = db.get_user_by_name("admin")["id"]
@@ -1139,7 +1139,7 @@ def test_platform_installed_baseline_migration(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "fresh")
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "fresh" / "fresh.db")
     (tmp_path / "fresh").mkdir()
-    db._local = type(db._local)()
+    db.reset_connections()
     db.init_db()
     assert installed.ensure_baseline() == []
 

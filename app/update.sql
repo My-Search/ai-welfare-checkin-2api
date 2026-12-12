@@ -1,11 +1,11 @@
 -- ============================================================================
 -- 数据库结构变更账本（app/update.sql）
 --
--- 启动时由 app/db.py 的 init_db() 解析本文件：每个 `-- VERSION:x.y.z` 开启
+-- 启动时由 app/db/core.py 的 init_db() 解析本文件：每个 `-- VERSION:x.y.z` 开启
 -- 一个版本块，按版本号升序应用；已应用的块记录在 db_schema_version 表，
 -- 自动跳过。每块在一个事务里执行，失败整体回滚且不记版本，下次启动重试。
 --
--- 追加新迁移的规则（改表结构只动这个文件，不动 db.py）：
+-- 追加新迁移的规则（改表结构只动这个文件，不动 app/db/ 下的建表逻辑）：
 --   * 新增表/索引：写 CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS。
 --   * 已有表加列：写 ALTER TABLE ... ADD COLUMN；执行器只容忍
 --     duplicate column / already exists 两类错误（重放旧库时命中已存在结构
@@ -535,3 +535,14 @@ ALTER TABLE entry_models ADD COLUMN member_mode TEXT NOT NULL DEFAULT 'manual';
 ALTER TABLE entry_models ADD COLUMN member_rules TEXT NOT NULL DEFAULT '';
 ALTER TABLE entry_models ADD COLUMN last_synced_at REAL;
 ALTER TABLE entry_models ADD COLUMN last_sync_summary TEXT NOT NULL DEFAULT '';
+
+-- ========================================
+-- VERSION:v1.5.1
+-- API Key 落盘加密：key 列存密文（at_rest 的 api-key 用途），另加 key_hash
+-- 列（sha256，唯一索引）供反代按值反查。反代热路径只做一次哈希即可命中，
+-- 不必解密全表；界面仍能显示/复制原始 Key（服务端可解密），而只拿到数据库
+-- 文件的人得不到任何可直接使用的 Key。
+-- ========================================
+
+ALTER TABLE api_keys ADD COLUMN key_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);

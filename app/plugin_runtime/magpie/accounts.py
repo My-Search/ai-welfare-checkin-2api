@@ -5,7 +5,8 @@
 不再后台全量扫描，也不再用墓碑状态决定账号生死。
 """
 from ... import db, plugin_paths
-from ...core.jsonfile import read_json
+# auth.json 落盘是密文（core/secrets.py）；secrets.read_json 兼容历史明文。
+from ...core import secrets
 from ..kinds import RUNTIME_MAGPIE
 from . import credentials as cred_hooks
 
@@ -25,7 +26,7 @@ def credentials(provider: str, slot: str, auth: dict) -> dict:
 
 
 def auth_slots(provider: str) -> dict:
-    raw = read_json(plugin_paths.magpie_auth_path(), {})
+    raw = secrets.read_json(plugin_paths.magpie_auth_path(), {})
     slots = raw.get(provider) if isinstance(raw, dict) else None
     return slots if isinstance(slots, dict) else {}
 

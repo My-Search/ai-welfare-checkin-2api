@@ -436,10 +436,9 @@ class TraeClient(BaseClient):
         result = {"platform": "trae", "userId": self.user_id}
 
         if self.needs_refresh():
-            if self.refresh():
+            if self.refresh_now():
                 if not self.user_id:
                     self.user_id = user_id_from_jwt(self.cred["accessToken"])
-                self._persist()
             elif self.refresh_rejected and self.cred.get("expiresAt", 0) <= time.time():
                 result["ok"] = False
                 result["status"] = "token 失效，请重新登录"
@@ -602,10 +601,9 @@ class TraeClient(BaseClient):
         """1001 时刷新一次。返回 None 表示刷新成功可重试；返回字符串表示应结束。"""
         if self.refresh_rejected:
             return "token 失效，请重新登录"
-        if self.refresh():
+        if self.refresh_now():
             if not self.user_id:
                 self.user_id = user_id_from_jwt(self.cred["accessToken"])
-            self._persist()
             return None
         if self.refresh_rejected:
             return "token 失效，请重新登录"

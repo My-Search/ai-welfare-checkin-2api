@@ -9,6 +9,7 @@ Magpie（ESM 插件）与 WASM（wasm32 provider）各有自己的宿主脚本�
 - ``host_config()``（插件清单与宿主参数）和 ``status_extra()``（运行时特有指标）。
 """
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -20,6 +21,7 @@ from pathlib import Path
 import httpx
 
 from ..core.jsonfile import read_json, write_json
+from ..core import secrets as secret_store
 from .errors import PluginRuntimeError
 
 
@@ -227,6 +229,7 @@ class Sidecar:
                     cwd=str(self.work_dir()),
                     stdout=log, stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL, creationflags=flags,
+                    env=self._spawn_env(),
                 )
             except Exception as exc:
                 log.close()
@@ -313,6 +316,15 @@ class Sidecar:
 
     def reload(self) -> dict:
         return self.start(force=True)
+
+    def _spawn_env(self) -> dict:
+        """子进程环境：把本机主密钥注入，宿主据此解密/加密凭据缓存。
+
+        密钥只走进程环境，不写进 gateway.json 之类的配置文件——配置文件跟数据
+        卷放在一起，密钥不能跟着一起去。取不到密钥时直接报错（不静默以明文
+        启动）：那意味着密钥文件损坏或被换掉了，继续跑只会写坏数据。
+        """
+        return {**os.environ, secret_store.ENV_KEY: secret_store.master_key()}
 
     # ---- 管理请求 -----------------------------------------------------------
     def request(self, method: str, path: str, body=None, timeout: float = 60.0):

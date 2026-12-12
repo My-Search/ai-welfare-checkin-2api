@@ -396,6 +396,27 @@ class BaseClient:
             return True
         return False
 
+    def refresh_now(self) -> bool:
+        """强制刷新一次，不等到期——上游已经用 401 拒绝过当前 token 时用。
+
+        ``needs_refresh()`` 只看 ``expiresAt``（可能为 0 = 未知，或与上游有时钟
+        偏差），所以「被拒」不等于「临期」。这条路径必须与 ``ensure_token`` 共用
+        同一套保护，否则会绕开单飞锁与继任者缓存，重复消费一次性 refreshToken：
+
+        - 先持账号刷新锁，再重读库里的最新凭证：别的线程/进程刚换过 token 时
+          直接接班，不再花一次；
+        - 没换过才真刷，刷新结果进继任者缓存并落库（落库失败只记日志）。
+        """
+        with refresh_lock(self.account_id or f"client:{id(self)}"):
+            before = self.primary_token()
+            self.reload_credentials()
+            if self.primary_token() and self.primary_token() != before:
+                return True
+            if self.refresh_with_cache():
+                self._persist_safely()
+                return True
+            return False
+
     def rotation_key(self) -> str:
         """当前凭证（即将被花掉的那份）的继任者缓存键。"""
         return (f"{self.platform}:{self.account_id or 'anon'}:"

@@ -300,6 +300,12 @@ PLUGIN_MARKET_GITHUB_ENABLED = _env_bool("PLUGIN_MARKET_GITHUB_ENABLED", True)
 PLUGIN_MARKET_GITHUB_TOPIC = os.environ.get(
     "PLUGIN_MARKET_GITHUB_TOPIC", "magpie-plugin").strip() or "magpie-plugin"
 
+# npm registry：只用于「仅在 npm 发布、没进 Magpie 分发索引」的提供商包。
+# 可指向自建镜像；安装时只认该主机的 tarball，且必须带完整性值（sha512）。
+PLUGIN_MARKET_NPM_REGISTRY = (
+    os.environ.get("PLUGIN_MARKET_NPM_REGISTRY", "").strip().rstrip("/")
+    or "https://registry.npmjs.org")
+
 # 单包/解压/下载上限（三类插件共用；见 app/core/archive.py、download.py）。
 PLUGIN_PACKAGE_MAX = int(
     os.environ.get("PLUGIN_PACKAGE_MAX", str(20 * 1024 * 1024)))

@@ -3,6 +3,9 @@
 插件是 ``wasm32-unknown-unknown`` 模块，宿主只实现核心 ABI 子集（账号 / 模型 /
 额度 / 签到 / HTTP / 存储），不提供读本机凭据、拉进程、协议互转等高危能力。
 这里负责插件包落盘、宿主进程生命周期与管理接口；Python 不执行 wasm。
+
+安装期按官方规则把关：清单不合法、签名验不过的包直接拒绝，不让问题拖到
+运行期才以「未知宿主方法」暴露。
 """
 import os
 import re
@@ -14,10 +17,67 @@ from pathlib import Path
 from ... import config, plugin_paths
 from ...core.archive import atomic_replace_dir, extract_zip, package_root
 from ...core.jsonfile import read_json
+from ...core.version import version_key
 from ..sidecar import Sidecar
-from . import registry
+from . import capabilities, registry, signature
 
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
+_TARGET = capabilities.TARGET
+_TASK_MARKER = b"@agent2api-task-plugin"
+
+
+class PluginPackError(ValueError):
+    """插件包不可安装（类型不支持 / 清单不合法 / 签名验不过），信息直接展示。"""
+
+
+#: 官方目录里与提供商并列、但本系统不执行的包类型 → 用户可读的原因。
+_UNSUPPORTED_PACKS = {
+    "collector": "这是本机采集插件（local_collector）：它读取本机 IDE / CLI 的用量"
+                 "数据库，不是提供商插件，本系统不支持安装。",
+    "task": "这是定时任务脚本插件（scheduled_task）：它运行在官方的脚本沙箱里，"
+            "本系统不支持安装。",
+    "native": "这是旧版原生提供商插件（平台二进制）：官方已停止支持，本系统只执行"
+              " WASM 插件，请安装对应的 WASM 版本。",
+}
+
+
+def inspect_pack(package_root: Path) -> str | None:
+    """识别一个已解包目录是哪类 Agent2API 插件；不是它的包返回 None。
+
+    与官方上传分流同口径：先看 ``pack.json`` 的 ``category`` / ``target``，再按
+    入口平台区分 WASM 与原生；没有 ``pack.json`` 的单脚本包看头部标记。
+    """
+    manifest = read_json(Path(package_root) / "pack.json", None)
+    if not isinstance(manifest, dict):
+        return "task" if _is_task_script(Path(package_root)) else None
+    category = str(manifest.get("category") or "")
+    if category == "local_collector":
+        return "collector"
+    if category == "scheduled_task" or manifest.get("target") == "task-script":
+        return "task"
+    entry = manifest.get("entry")
+    if isinstance(entry, dict) and _TARGET in entry:
+        return "provider"
+    return "native"
+
+
+def _is_task_script(package_root: Path) -> bool:
+    for name in ("script.js", "plugin.js"):
+        try:
+            head = (package_root / name).read_bytes()[:16 * 1024]
+        except OSError:
+            continue
+        if _TASK_MARKER in head:
+            return True
+    return False
+
+
+def _only_directory(staging: Path) -> Path:
+    """解压后只含一个目录时返回它，否则返回暂存根（给无清单的包定位入口）。"""
+    entries = [p for p in staging.iterdir() if not p.name.startswith("__MACOSX")]
+    if len(entries) == 1 and entries[0].is_dir():
+        return entries[0]
+    return staging
 
 
 class WasmRuntime(Sidecar):
@@ -75,6 +135,8 @@ class WasmRuntime(Sidecar):
                 "label": record.get("label"),
                 "wasmPath": str(wasm_path),
                 "origins": list(record.get("origins") or []),
+                # 宿主权限闸的依据：插件声明了什么，才允许它调什么。
+                "requires": self._requires(record),
                 # 账号委托来源（http.account-origin.v1）按包内 wasm.json 实时
                 # 读取：老登记记录里没有这个字段，不能因为装得早就不给宿主声明。
                 "accountOrigin": self._account_origin(record),
@@ -104,6 +166,16 @@ class WasmRuntime(Sidecar):
             return None
         return self._declared_account_origin(spec)
 
+    @staticmethod
+    def _requires(record: dict) -> list[str]:
+        """插件声明的能力；旧登记记录没存这个字段，从包内 wasm.json 补齐。"""
+        requires = record.get("requires")
+        if not isinstance(requires, list):
+            spec = read_json(Path(str(record.get("directory") or ""))
+                             / "wasm.json", {})
+            requires = spec.get("requires") if isinstance(spec, dict) else None
+        return [str(item) for item in (requires or []) if isinstance(item, str)]
+
     def host_config(self) -> dict:
         meta = self.gateway_meta()
         return {
@@ -126,84 +198,117 @@ class WasmRuntime(Sidecar):
     # 插件包解析 / 安装
     # ------------------------------------------------------------------
     def read_pack(self, package_root: Path) -> dict | None:
-        manifest = read_json(package_root / "pack.json", None)
-        if not isinstance(manifest, dict):
+        """WASM 提供商包 → 登记记录；不是这类包返回 None。
+
+        清单不合法或签名验不过直接抛 ``PluginPackError``。只有 sha256 只能证明
+        「下载没坏」，证不了「是谁发的」，所以签名要单独验：带了签名但验不过
+        的包一律拒绝，没带签名的如实登记为未签名。
+        """
+        package_root = Path(package_root)
+        if inspect_pack(package_root) != "provider":
             return None
-        entry = manifest.get("entry")
-        if not isinstance(entry, dict):
-            return None
-        wasm_name = str(entry.get("wasm32-unknown-unknown") or "").strip()
-        if not wasm_name:
-            return None
+        manifest = read_json(package_root / "pack.json", {})
+        spec_path = package_root / "wasm.json"
+        spec = read_json(spec_path, None)
+        if not isinstance(spec, dict):
+            raise PluginPackError("WASM 插件缺少 wasm.json 权限清单")
+        if (package_root / "ui").exists():
+            raise PluginPackError("WASM 插件不能携带可执行网页（ui/ 目录）")
+        try:
+            capabilities.check_manifest_size(spec_path.stat().st_size)
+            requires = capabilities.validate_manifest(manifest, spec)
+        except (capabilities.ManifestError, OSError) as exc:
+            raise PluginPackError(f"插件清单无效：{exc}") from exc
+
+        wasm_name = str(manifest["entry"][_TARGET] or "").strip()
         wasm_path = (package_root / wasm_name).resolve()
         try:
             wasm_path.relative_to(package_root.resolve())
-        except ValueError:
-            return None
+        except ValueError as exc:
+            raise PluginPackError("WASM 入口必须是包内的普通文件") from exc
         if not wasm_path.is_file():
-            return None
-        providers = manifest.get("providers")
-        if not isinstance(providers, list) or not providers:
-            return None
-        first = providers[0] if isinstance(providers[0], dict) else {}
-        provider = str(first.get("id") or "").strip()
-        if not provider:
-            return None
-        spec = read_json(package_root / "wasm.json", {})
-        spec = spec if isinstance(spec, dict) else {}
-        origins = [str(o).strip() for o in (spec.get("origins") or [])
-                   if isinstance(o, str) and o.strip()]
-        requires = [str(r) for r in (spec.get("requires") or [])
-                    if isinstance(r, str)]
+            raise PluginPackError(f"WASM 入口文件不存在：{wasm_name}")
+
+        state, reason = signature.verify_signature(package_root, manifest)
+        if state == signature.INVALID:
+            raise PluginPackError(f"插件签名校验失败：{reason}")
+        provider = manifest["providers"][0]
         return {
-            "id": str(manifest.get("id") or provider),
-            "provider": provider,
-            "label": str(first.get("label") or manifest.get("name") or provider),
-            "name": str(manifest.get("name") or provider),
+            "id": str(manifest.get("id") or provider["id"]),
+            "provider": str(provider["id"]),
+            "label": str(provider.get("label") or manifest.get("name")
+                         or provider["id"]),
+            "name": str(manifest.get("name") or provider["id"]),
             "version": str(manifest.get("version") or ""),
             "description": str(manifest.get("description") or ""),
             "homepage": str(manifest.get("homepage") or ""),
-            "order": int(first.get("order") or 100),
+            "order": int(provider.get("order") or 0),
             "wasmPath": str(wasm_path),
-            "origins": origins,
+            "origins": [str(o).strip() for o in (spec.get("origins") or [])
+                        if isinstance(o, str) and o.strip()],
             "accountOrigin": self._declared_account_origin(spec, requires),
             "requires": requires,
             "memoryMiB": int(spec.get("memory_mib") or 128),
             "abi": int(spec.get("abi") or 1),
+            "signature": state,
             "directory": str(package_root),
         }
 
-    def discover_packages(self, root: Path | None = None) -> list[dict]:
-        base = Path(root) if root else plugin_paths.wasm_plugins_dir()
+    def _scan(self, root: Path) -> list[dict]:
+        """扫描插件库目录，每项 ``{"id", "directory", "pack", "reason", "unsupported"}``。
+
+        官方布局是 ``<id>/<版本>/pack.json``（取版本号最大的那个），也兼容包
+        直接放在一层目录下。``pack`` 只在是可安装的 WASM 提供商包时有值；
+        ``reason`` 是不装的原因，``unsupported`` 区分「这一类插件本系统不执行」
+        与「清单不合法」——前者是设计如此，后者是包有问题。
+        """
         out: list[dict] = []
-        if not base.is_dir():
+        if not root.is_dir():
             return out
-        for child in sorted(base.iterdir()):
+        for child in sorted(root.iterdir()):
             if not child.is_dir() or child.name.startswith("."):
                 continue
-            if (child / "pack.json").is_file():
-                pack = self.read_pack(child)
-                if pack:
-                    out.append(pack)
-                continue
-            for version_dir in sorted(child.iterdir(), reverse=True):
-                if (version_dir.is_dir() and not version_dir.name.startswith(".")
-                        and (version_dir / "pack.json").is_file()):
-                    pack = self.read_pack(version_dir)
-                    if pack:
-                        out.append(pack)
-                    break
+            candidates = [child] if (child / "pack.json").is_file() else []
+            if not candidates:
+                versions = [v for v in child.iterdir()
+                            if v.is_dir() and not v.name.startswith(".")
+                            and (v / "pack.json").is_file()]
+                # 按版本号比，不按目录名的字典序（0.1.10 < 0.1.9 是字典序的坑）。
+                candidates = [max(versions, key=lambda v: version_key(v.name))] \
+                    if versions else []
+            for directory in candidates:
+                row = {"id": child.name, "directory": str(directory)}
+                kind = inspect_pack(directory)
+                if kind != "provider":
+                    row["reason"] = _UNSUPPORTED_PACKS.get(
+                        kind, _UNSUPPORTED_PACKS["native"])
+                    row["unsupported"] = True
+                else:
+                    try:
+                        row["pack"] = self.read_pack(directory)
+                    except PluginPackError as exc:
+                        row["reason"] = str(exc)
+                out.append(row)
         return out
 
-    def install_from_dir(self, source: Path) -> dict:
+    def discover_packages(self, root: Path | None = None) -> list[dict]:
+        base = Path(root) if root else plugin_paths.wasm_plugins_dir()
+        return [row["pack"] for row in self._scan(base) if row.get("pack")]
+
+    def install_from_dir(self, source: Path, *,
+                         require_signed: bool = False) -> dict:
         source = Path(source).resolve()
+        kind = inspect_pack(source)
+        if kind != "provider":
+            raise PluginPackError(_UNSUPPORTED_PACKS.get(
+                kind, "不是 WASM 提供商插件包（需要 pack.json、wasm.json 与 "
+                      "wasm32-unknown-unknown 入口）"))
         pack = self.read_pack(source)
-        if pack is None:
-            raise ValueError(
-                "不是可用的 wasm provider 插件包（缺 pack.json/wasm.json/入口）")
+        if require_signed and pack["signature"] != signature.VERIFIED:
+            raise PluginPackError("该插件没有可验证的官方签名，拒绝安装")
         plugin_id = pack["id"]
         if not _SAFE_ID.match(plugin_id):
-            raise ValueError(f"插件 id 非法：{plugin_id!r}")
+            raise PluginPackError(f"插件 id 非法：{plugin_id!r}")
         target = plugin_paths.wasm_plugins_dir() / plugin_id
         # 源目录可能跨盘（用户从 ~/.agent2api 导入）；先复制到同盘 staging。
         staging = plugin_paths.wasm_dir() / "_staging" / uuid.uuid4().hex
@@ -220,13 +325,21 @@ class WasmRuntime(Sidecar):
         registry.put_installed(record)
         return record
 
-    def install_from_zip(self, data: bytes) -> dict:
+    def install_from_zip(self, data: bytes, *,
+                         require_signed: bool = False) -> dict:
         staging = plugin_paths.wasm_dir() / "_staging" / f"z-{uuid.uuid4().hex}"
         staging.mkdir(parents=True, exist_ok=True)
         try:
             extract_zip(data, staging)
             root = package_root(staging, "pack.json")
-            return self.install_from_dir(root)
+            return self.install_from_dir(root, require_signed=require_signed)
+        except ValueError as exc:
+            if isinstance(exc, PluginPackError):
+                raise
+            # 压缩包里连 pack.json 都没有：可能是不带清单的定时任务脚本包。
+            if _is_task_script(_only_directory(staging)):
+                raise PluginPackError(_UNSUPPORTED_PACKS["task"]) from exc
+            raise
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
@@ -243,16 +356,27 @@ class WasmRuntime(Sidecar):
         return registry.remove_installed(plugin_id)
 
     def import_library(self, source: Path) -> dict:
+        """把一个官方布局的插件库目录导入进来；不装的包逐个说明原因。"""
         installed = {str(r.get("id") or "") for r in registry.list_installed()}
         added: list[str] = []
         skipped: list[str] = []
+        unsupported: list[dict] = []
         failed: list[dict] = []
-        for pack in self.discover_packages(Path(source)):
-            pid = str(pack.get("id") or "")
+        for row in self._scan(Path(source)):
+            pack = row.get("pack")
+            # 可装的包以清单里的 id 为准；不装的只能用目录名报。
+            pid = str((pack or {}).get("id") or row.get("id") or "")
             if not pid:
                 continue
             if pid in installed:
                 skipped.append(pid)
+                continue
+            if row.get("unsupported"):
+                unsupported.append({"id": pid, "reason": row.get("reason")})
+                continue
+            if not pack:
+                failed.append({"id": pid,
+                               "error": row.get("reason") or "插件清单无效"})
                 continue
             try:
                 self.install_from_dir(Path(pack["directory"]))
@@ -260,17 +384,18 @@ class WasmRuntime(Sidecar):
                 added.append(pid)
             except Exception as exc:  # noqa: BLE001 - 单个坏包不拖垮启动
                 failed.append({"id": pid, "error": str(exc)})
-        return {"added": added, "skipped": skipped, "failed": failed}
+        return {"added": added, "skipped": skipped,
+                "unsupported": unsupported, "failed": failed}
 
     def adopt_local_library(self, force: bool = False) -> dict:
         """首次启动把本机官方插件库复制进数据卷；卸载后不复活。"""
         source = Path(config.WASM_LOCAL_PLUGIN_DIR)
         if not source.is_dir():
             return {"source": str(source), "added": [], "skipped": [],
-                    "failed": [], "reason": "missing"}
+                    "unsupported": [], "failed": [], "reason": "missing"}
         if registry.adopted() and not force:
             return {"source": str(source), "added": [], "skipped": [],
-                    "failed": [], "reason": "adopted"}
+                    "unsupported": [], "failed": [], "reason": "adopted"}
         result = self.import_library(source)
         registry.mark_adopted()
         return {"source": str(source), **result}

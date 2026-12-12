@@ -16,6 +16,7 @@ business / chat_context，见 ``prepare_body``。
 本地副本 ``三方项目参考/qoder2api/``）``internal/bridge/{bridge,chat,messages,delta}.go``；反代只暴露
 OpenAI 兼容（本项目约定），故只做 chat/completions。
 """
+import asyncio
 import json
 import re
 import time
@@ -652,25 +653,28 @@ def _relogin(account: dict) -> bool:
     cred = account.get("_cred") if isinstance(account.get("_cred"), dict) else {}
     if not str(cred.get("refreshToken") or ""):
         return False
+    client = None
     try:
         from ...services.checkin_service import make_client
         client = make_client(account)
-        if not client.refresh():
-            return False
-        account["_cred"] = client.cred
-        return True
     except Exception:
-        pass
-    # 数据库/服务不可用（离线场景、测试）：退化为内存内刷新，不落库
-    try:
-        from .client import QoderClient
-        client = QoderClient(dict(cred))
-        if not client.refresh():
+        client = None
+    if client is None:
+        # 数据库/服务不可用（离线场景、测试）：退化为内存内刷新，不落库
+        try:
+            from .client import QoderClient
+            client = QoderClient(dict(cred))
+        except Exception:
             return False
-        account["_cred"] = client.cred
-        return True
+    # refresh_now：401 可能发生在 expiresAt 之前，必须强制刷新；同时走单飞锁
+    # 与继任者缓存，避免把一次性 refreshToken 重复消费掉。
+    try:
+        if not client.refresh_now():
+            return False
     except Exception:
         return False
+    account["_cred"] = client.cred
+    return True
 
 
 def _renewed_token(account: dict, fallback: str) -> str:
@@ -756,8 +760,10 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                         and _reclamp_from_error(payload, msg, model):
                     continue
                 # 无业务码的 401（登录失效）：先续期一次原样重发，重发仍 401
-                # 才上抛（translate_http_failure 只把无业务码的 401/403 归 401）
-                if st == 401 and not relogged and _relogin(account):
+                # 才上抛（translate_http_failure 只把无业务码的 401/403 归 401）。
+                # 续期是同步 HTTP + 落库（最长可达上游超时），放线程池，
+                # 否则刷新期间整个事件循环被冻住，其它用户的流也一起卡。
+                if st == 401 and not relogged                         and await asyncio.to_thread(_relogin, account):
                     access_token = _renewed_token(account, access_token)
                     session = _build_session(account, access_token)
                     relogged = True
@@ -786,7 +792,7 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                         # 200 业务码，可能落 ERR_NONE 而既不冷却也不复检。
                         err_status = int(chunk.get("_status") or 200)
                         if not emitted:
-                            if err_status == 401 and not relogged and _relogin(account):
+                            if err_status == 401 and not relogged                                     and await asyncio.to_thread(_relogin, account):
                                 access_token = _renewed_token(account, access_token)
                                 session = _build_session(account, access_token)
                                 relogged = True
@@ -1143,8 +1149,8 @@ async def collect_chat(account: dict, body: dict, access_token: str,
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
                 st, msg = translate_http_failure(resp.status_code, raw)
                 # 无业务码的 401（登录失效）：先续期一次原样重发，重发仍 401
-                # 才上抛（与 stream_chat 同语义）
-                if st == 401 and not relogged and _relogin(account):
+                # 才上抛（与 stream_chat 同语义）。刷新同步，放线程池。
+                if st == 401 and not relogged                         and await asyncio.to_thread(_relogin, account):
                     access_token = _renewed_token(account, access_token)
                     session = _build_session(account, access_token)
                     relogged = True
@@ -1164,7 +1170,7 @@ async def collect_chat(account: dict, body: dict, access_token: str,
                         break
                     if chunk.get("_error") is not None:
                         err_status = int(chunk.get("_status") or 200)
-                        if err_status == 401 and not relogged and _relogin(account):
+                        if err_status == 401 and not relogged                                 and await asyncio.to_thread(_relogin, account):
                             access_token = _renewed_token(account, access_token)
                             session = _build_session(account, access_token)
                             relogged = True

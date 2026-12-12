@@ -480,6 +480,34 @@ def test_w7_upstream_error_carries_auth_kept_flag():
     assert wproxy.UpstreamError(401, "x", auth_kept=True).auth_kept is True
 
 
+def test_w7_stream_401_refresh_offloads_blocking_refresh(monkeypatch):
+    """401 的强制刷新是同步 HTTP + 落库：放线程池，不阻塞事件循环。"""
+    import threading
+
+    account = {"id": "wb-w7t", "user_id": "u", "platform": "workbuddy",
+               "_cred": {"accessToken": "old", "refreshToken": "rt",
+                         "uid": "u1", "domain": "codebuddy.cn"}}
+    seen = {}
+
+    def fake_refresh(acc):
+        seen["thread"] = threading.current_thread()
+        return "new-tok"
+
+    monkeypatch.setattr(wproxy, "_refresh_for_retry", fake_refresh)
+    monkeypatch.setattr(wproxy.http, "get_client", lambda: _WBFakeClient([
+        _WBResp(401, text='{"msg":"expired"}'),
+        _WBResp(200, lines=_wb_sse("hi"))]))
+
+    async def run():
+        async for _ in wproxy.stream_chat(
+                account, {"model": "glm-5.3",
+                          "messages": [{"role": "user", "content": "hi"}]}, "old"):
+            pass
+
+    asyncio.run(run())
+    assert seen["thread"] is not threading.main_thread()
+
+
 def test_w7_stream_401_refresh_then_resend(monkeypatch):
     account = {"id": "wb-w7a", "user_id": "u", "platform": "workbuddy",
                "_cred": {"accessToken": "old", "refreshToken": "rt",

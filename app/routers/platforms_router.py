@@ -26,17 +26,29 @@ def _activate(request: Request, key: str) -> None:
         registry.mount_routers(request.app, p)
 
 
+def _own_account_counts(user_id: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for a in db.list_accounts(user_id):
+        counts[a["platform"]] = counts.get(a["platform"], 0) + 1
+    return counts
+
+
 @router.get("/center")
 async def plugin_center(user=Depends(require_user)):
-    """插件中心：全部可用平台包 + 安装状态 + 账号占用（卸载守卫用）。"""
+    """插件中心：全部可用平台包 + 安装状态 + 账号占用（卸载守卫用）。
+
+    卸载守卫数的是**全部用户**的账号：管理员看到的占用数也按全部用户合计，
+    才和守卫拒绝时说的数字对得上；普通用户只读展示，仍只看自己名下的。
+    """
     from .. import platforms as registry
     from ..platforms import installed as installed_store
+    from ..plugin_market import service
 
     chosen = set(installed_store.load_installed() or [])
+    counts = (await run_in_threadpool(service.account_counts)
+              if user["is_admin"] else _own_account_counts(user["id"]))
     items = []
     for p in registry.available_platforms():
-        count = sum(1 for a in db.list_accounts(user["id"])
-                    if a.get("platform") == p.key)
         items.append({
             "key": p.key,
             "label": p.label,
@@ -44,7 +56,7 @@ async def plugin_center(user=Depends(require_user)):
             "glyph": p.spec.glyph,
             "installed": p.key in chosen,
             "hasCheckin": p.spec.has_checkin,
-            "accounts": count,
+            "accounts": counts.get(p.key, 0),
             "authType": (p.spec.auth.type if p.spec.auth else "paste-only"),
             "external": p.external,
             # 第三方插件市场映射出来的平台：安装/启停/卸载只能在插件市场做，
@@ -100,40 +112,30 @@ async def install_plugin(key: str, request: Request,
 
 
 @router.post("/center/{key}/uninstall")
-async def uninstall_plugin(key: str, request: Request, body: dict | None = None,
+async def uninstall_plugin(key: str, body: dict | None = None,
                            user=Depends(auth.require_admin)):
-    """卸载平台插件。
+    """卸载平台插件——与插件市场的卸载是同一条路径（同一套账号守卫）。
 
-    平台下仍有账号时默认 409 拒绝；``force: true`` 由管理员确认后**级联删除**
-    全部用户的该平台数据（账号 + 签到日志 + 分组）再卸载——删除不可恢复。
-    外部插件（DATA_DIR/plugins）额外删除其插件目录与文件。
+    平台下仍有账号（**全部用户**合计）时默认 409 拒绝；``force: true`` 由管理员
+    确认后**级联删除**全部用户的该平台数据（账号 + 签到日志 + 分组）再卸载——
+    删除不可恢复。外部插件（DATA_DIR/plugins）额外删除其插件目录与文件。
     """
     from .. import platforms as registry
+    from ..plugin_market import service
+    from ..plugin_market.errors import MarketError
 
     p = registry.available(key)
     if p is None:
         raise HTTPException(404, f"没有名为 {key} 的平台插件")
     if (p.spec.extra or {}).get("pluginRuntime"):
         raise HTTPException(400, "该平台由插件市场管理，请在「插件市场」里停用/卸载")
-    if registry.get(key) is None:
-        return {"ok": True, "installed": registry.keys()}
-    count = sum(1 for a in db.list_accounts(user["id"])
-                if a.get("platform") == key)
-    if count and not (body or {}).get("force"):
-        raise HTTPException(409, f"该平台下仍有 {count} 个账号，请先删除账号再卸载")
-    if count:
-        db.delete_platform_data(key)
-    external = p.external
-    registry.uninstall(key)
-    if external:
-        from ..platforms import ext_install
-
-        ext_install.remove_external(key)
-    # 平台没了：摘掉所有用户聚合路由里指向它的成员。
-    from ..services.proxy import entry_sync
-
-    entry_sync.platform_removed([key])
-    return {"ok": True, "installed": registry.keys()}
+    try:
+        result = await run_in_threadpool(
+            service.uninstall_native, key, user["id"],
+            bool((body or {}).get("force")))
+    except MarketError as exc:
+        raise HTTPException(409 if "账号" in str(exc) else 400, str(exc))
+    return {"ok": True, "installed": result["installed"]}
 
 
 @router.get("/meta")

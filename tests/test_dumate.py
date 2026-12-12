@@ -184,6 +184,34 @@ def test_refresh_failure_keeps_old_credentials(monkeypatch):
     assert client.cred.get("gatewayToken") is None
 
 
+def test_ensure_token_adopts_rotation_without_spending_cookie_twice(monkeypatch):
+    """ensure_token 走继任者缓存：上次刷新没落库时不再重复换 token。
+
+    Cookie 换 gateway token 不是一次性票据，但重复换取会白打一次上游、
+    且两次并发可能拿到互相覆盖的 token；统一走 refresh_with_cache 后，
+    同一份 Cookie 的第二个客户端直接接替上一次的结果。
+    """
+    spent = []
+
+    def fake(method, url, headers, body=None, timeout=None, include_status=False):
+        spent.append(url)
+        return {"code": 0, "result": {"token": f"gt-{len(spent)}", "expired_at": ""},
+                "_status": 200}
+
+    monkeypatch.setattr("app.platforms.dumate.client.http_request", fake)
+
+    first = _client(monkeypatch)
+    assert first.ensure_token() is True
+    assert first.token == "gt-1"
+
+    # 第二个客户端读到的仍是没有 token 的旧凭证（模拟落库失败）：
+    # 缓存命中 → 直接接班，不花第二次。
+    second = _client(monkeypatch)
+    assert second.ensure_token() is True
+    assert second.token == "gt-1"
+    assert len(spent) == 1
+
+
 # ---------------------------------------------------------------------------
 # 每日签到（四态）
 # ---------------------------------------------------------------------------

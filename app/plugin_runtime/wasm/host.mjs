@@ -28,14 +28,12 @@
 //
 // ── 能力边界（刻意）─────────────────────────────────────────────
 // 实现核心子集：账号 / 模型 / 对话（conversation + 流式分片）/ 额度 / 签到 /
-// 登录 / HTTP / 存储 / 设置 / 状态 / 时钟 / 随机数 / 日志。以下能力**不实现**，
-// 调用即返回 unsupported：
-//   desktop.credentials.*  读本机客户端凭据
-//   desktop.launch.*       拉起桌面程序
-//   verification.lease.*   验证码租约
-//   protocol.request       一次性协议转换（流式走 protocol.open/push/close）
-//   images.* / resources.* / tasks.* / websocket.*
-// 这是安全边界：插件不能读本机凭据、不能起进程。
+// 登录 / HTTP / 存储 / 设置 / 状态 / 时钟 / 随机数 / 日志。读本机客户端凭据、
+// 拉起桌面程序、验证码租约、资源读写、WebSocket、各提供商专属能力**不实现**，
+// 调用即返回 unsupported。
+// 哪个宿主方法归哪项能力、本宿主实现没实现，全部记在 capabilities.json：
+// dispatch 每次调用前先过这张表做权限闸（插件没声明的能力一律 forbidden）。
+// 这是安全边界：插件只能做它声明过、且本宿主愿意给的事。
 
 import http from "node:http"
 import https from "node:https"
@@ -45,6 +43,7 @@ import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:c
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs"
 import { dirname, join, resolve, sep } from "node:path"
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads"
+import { hasSecretKey, readStore, writeStore } from "../secret-store.mjs"
 
 const HOST_VERSION = "1.0.0"
 const BODY_LIMIT = 32 * 1024 * 1024
@@ -82,6 +81,11 @@ function writeJSON(path, payload) {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, JSON.stringify(payload, null, 1), "utf8")
 }
+
+// 宿主能力表：与 Python 侧共用的单一数据源（安装期清单校验、市场兼容性分析
+// 也读它）。每个宿主方法需要插件声明哪些能力、本宿主是否实现，都在这张表里。
+const CAPABILITIES = JSON.parse(
+  readFileSync(new URL("./capabilities.json", import.meta.url), "utf8"))
 
 // ===========================================================================
 // Worker 侧：跑 wasm，把 import 阻塞成同步等待
@@ -243,13 +247,18 @@ const state = {
 // ---------------------------------------------------------------------------
 // 账号存储（与 magpie 的 auth.json 同构：provider -> account -> secret）
 // ---------------------------------------------------------------------------
-let accountStore = readJSON(config.accountsPath, {})
+// 凭据缓存落盘加密：与 Python 侧同一格式（见 ../secret-store.mjs）。
+let accountStore = readStore(config.accountsPath, {})
 if (!accountStore || typeof accountStore !== "object" || Array.isArray(accountStore)) {
   accountStore = {}
 }
 
+if (!hasSecretKey()) {
+  log("未注入凭据密钥：插件账号将以明文保存（仅测试环境应如此）")
+}
+
 function saveAccounts() {
-  try { writeJSON(config.accountsPath, accountStore) } catch (e) {
+  try { writeStore(config.accountsPath, accountStore) } catch (e) {
     log("保存账号失败", e?.message ?? String(e))
   }
 }
@@ -887,6 +896,26 @@ class WireError extends Error {
 
 function unsupported(what) {
   return new WireError(`宿主未实现该能力：${what}`, "unsupported")
+}
+
+/**
+ * 权限闸（官方语义）：插件只能调它在 wasm.json 里声明过的能力对应的宿主方法，
+ * 没声明一律 forbidden；声明了但本宿主没实现的方法回 unsupported。
+ * 不在能力表里的方法（log / notify / http.read 这类不归属任何能力的）不设闸。
+ */
+function authorize(plugin, method, params) {
+  const rule = CAPABILITIES.methods[method]
+  if (!rule) return
+  const declared = plugin.requires ?? []
+  const needs = [...rule.requires]
+  // 个别参数本身是一项能力：http.open 带 timeout_ms 要有 http.timeout.v1。
+  for (const [param, capability] of Object.entries(rule.param_requires ?? {})) {
+    if (params?.[param] !== undefined && params?.[param] !== null) needs.push(capability)
+  }
+  if (needs.some((capability) => !declared.includes(capability))) {
+    throw new WireError("插件未获此能力授权", "forbidden")
+  }
+  if (rule.unsupported) throw unsupported(method)
 }
 
 // ---------------------------------------------------------------------------
@@ -1824,6 +1853,7 @@ async function handleConversation(req, res, rt, account, body, providerName) {
 // 每个方法：async (plugin, params) => Value（直接返回值，由调用方包 result）
 async function dispatch(plugin, method, params) {
   const provider = plugin.provider
+  authorize(plugin, method, params)
   switch (method) {
     // ── 生命周期 ──────────────────────────────────────────────
     case "init": {
@@ -1926,11 +1956,6 @@ async function dispatch(plugin, method, params) {
       if (record) record.input = null
       return input
     }
-    case "login.loopback.open":
-    case "login.loopback.close":
-      // 仅 trae 的托管流程需要回调租约，且由宿主在 prepare 时自带回环；
-      // 其它 provider 的 loopback 语义未落地，明确拒绝而不是假装成功。
-      throw unsupported(method)
     // provider 适配层：trae 把 PKCE/设备密钥/一次换码全部委托给宿主
     case "login.trae.context.prepare":
       return prepareTrae(plugin, params)
@@ -2034,7 +2059,8 @@ async function dispatch(plugin, method, params) {
       }
       return entry.value
     }
-    case "session.delete": {
+    // 官方方法名是 session.remove（SDK 按这个名字调）；值过期视为不存在。
+    case "session.remove": {
       const id = String(params?.id ?? "").trim()
       if (!id || !sessionStore[id]) return false
       delete sessionStore[id]
@@ -2144,69 +2170,9 @@ async function dispatch(plugin, method, params) {
       log(`[plugin:${provider}] notify`, JSON.stringify(params ?? {}).slice(0, 400))
       return null
 
-    // ── 任务声明（只读，供页面展示）───────────────────────────
-    case "tasks.list":
-      return []
-    case "tasks.categories":
-      return ["checkin", "growth", "rewards", "maintenance", "other"]
-
-    // ── 明确不支持 ────────────────────────────────────────────
-    case "claim.doubao.tasks":
-      // 官方只允许「本次豆包原任务领奖调用」进入，宿主侧没有该来源
-      throw new WireError("当前调用没有豆包原任务领奖来源", "forbidden")
-    case "desktop.credentials.read":
-    case "desktop.launch.context":
-    case "desktop.launch.read":
-    case "verification.lease.open":
-    case "verification.lease.check":
-    case "verification.lease.close":
-    case "protocol.request":
-    case "images.generate":
-    case "resources.fetch":
-    case "resource.fetch_public":
-    case "resource.create":
-    case "resource.append":
-    case "resource.seal":
-    case "resource.read":
-    case "resource.remove":
-    case "websocket.open":
-    case "ws.open":
-    case "ws.send":
-    case "ws.read":
-    case "ws.close":
-    case "login.sms.send":
-    case "login.sms.verify":
-    case "login.context":
-    case "login.input.take":
-    case "login.step.publish":
-    case "login.loopback.open":
-    case "login.loopback.close":
-    case "login.desktop.credentials.take":
-    case "native.call":
-    case "managed_task.create":
-    case "managed_task.observe":
-    case "managed_task.read":
-    case "managed_task.status":
-    case "managed_task.close":
-    case "catpaw.turn.prepare":
-    case "catpaw.turn.start":
-    case "catpaw.turn.read":
-    case "catpaw.turn.settle":
-    case "catpaw.turn.close":
-    case "codearts.login.start":
-    case "codearts.login.poll":
-    case "codearts.login.callback":
-    case "codearts.login.cancel":
-    case "codearts.session.open":
-    case "codearts.session.close":
-    case "doubao.image.upload":
-    case "doubao.turn.receipt":
-    case "doubao.turn.finish":
-    case "crypto.deepseek.pow.solve":
-    case "crypto.monkeycode.cap.solve":
-    case "credential.kiro.external.refresh":
-      throw unsupported(method)
-
+    // 其余宿主方法（读本机凭据、拉进程、协议互转、资源、WebSocket、各提供商
+    // 专属能力）都记在 capabilities.json 里并标了 unsupported，authorize 已经
+    // 回了明确的不支持原因；走到这里的是能力表里也没有的方法。
     default:
       throw new WireError(`未知宿主方法：${method}`, "no_method")
   }
@@ -2222,6 +2188,8 @@ class PluginRuntime {
     this.label = record.label || record.provider
     this.wasmPath = record.wasmPath
     this.origins = Array.isArray(record.origins) ? record.origins : []
+    // 插件在 wasm.json 里声明的能力，是 authorize() 权限闸的依据。
+    this.requires = Array.isArray(record.requires) ? record.requires : []
     // 包内 wasm.json 声明的账号委托来源规则（http.account-origin.v1）。
     // 只有 Python 侧解析出的结构会到这里，插件无法在运行时改写它。
     this.accountOrigin = record.accountOrigin ?? null

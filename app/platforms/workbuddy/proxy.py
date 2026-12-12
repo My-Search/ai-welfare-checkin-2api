@@ -18,6 +18,7 @@ DeepSeek 统一网关），因此只需：
 
 参考：9router open-sse/executors/codebuddy-cn.js；magpie workbuddy 0.2.24。
 """
+import asyncio
 import json
 import re
 import time
@@ -319,34 +320,38 @@ def _invalid_token_challenge(headers) -> bool:
 
 
 def _refresh_for_retry(account: dict) -> str:
-    """401 后的一次刷新（qoder proxy ``_relogin`` 同形态，仅此一次）。
+    """401 后的一次强制刷新（仅此一次），返回新 accessToken。
 
-    经 ``checkin_service.make_client`` 走账号自己的刷新链路（国内外两 build 各自
-    的客户端）并落库；数据库/服务不可用（离线、测试）退化为内存内刷新。
-    返回新 accessToken；刷新失败（含刷新被拒）返回 ""。
+    必须走 ``BaseClient.refresh_now()``：401 时 token 可能还没到 ``expiresAt``
+    （未知或时钟偏差），直接调 ``client.refresh()`` 会绕开单飞锁与「继任者缓存」，
+    把一次性 refreshToken 重复消费掉（第二次直接 invalid_grant，账号被登出）。
+
+    优先经 ``checkin_service.make_client``（走账号自己的刷新链路并落库）；数据库/
+    服务不可用（离线、测试）时退化为内存内刷新。
     """
     cred = account.get("_cred") if isinstance(account.get("_cred"), dict) else {}
     if not str(cred.get("refreshToken") or ""):
         return ""
+    client = None
     try:
         from ...services.checkin_service import make_client
         client = make_client(account)
-        if client.refresh():
-            account["_cred"] = client.cred
-            return str(client.cred.get("accessToken") or "")
-        return ""
     except Exception:
-        pass
-    try:
-        from ... import platforms as _platforms
-        p = _platforms.get(account.get("platform") or "")
-        client = p.client_cls(dict(cred))
-        if not client.refresh():
+        client = None
+    if client is None:
+        try:
+            from ... import platforms as _platforms
+            p = _platforms.get(account.get("platform") or "")
+            client = p.client_cls(dict(cred))
+        except Exception:
             return ""
-        account["_cred"] = client.cred
-        return str(client.cred.get("accessToken") or "")
+    try:
+        if not client.refresh_now():
+            return ""
     except Exception:
         return ""
+    account["_cred"] = client.cred
+    return str(client.cred.get("accessToken") or "")
 
 
 async def stream_chat(account: dict, body: dict, access_token: str):
@@ -380,7 +385,8 @@ async def stream_chat(account: dict, body: dict, access_token: str):
             if resp.status_code == 401 and not refreshed:
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
                 refreshed = True
-                new_token = _refresh_for_retry(account)
+                # _refresh_for_retry 是同步 HTTP + 落库：放线程池，别冻住事件循环
+                new_token = await asyncio.to_thread(_refresh_for_retry, account)
                 if new_token:
                     headers["Authorization"] = f"Bearer {new_token}"
                     req = (dict(content=encoded, headers=headers)
@@ -506,7 +512,8 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
             if resp.status_code == 401 and not refreshed:
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
                 refreshed = True
-                new_token = _refresh_for_retry(account)
+                # _refresh_for_retry 是同步 HTTP + 落库：放线程池，别冻住事件循环
+                new_token = await asyncio.to_thread(_refresh_for_retry, account)
                 if new_token:
                     headers["Authorization"] = f"Bearer {new_token}"
                     req = (dict(content=encoded, headers=headers)

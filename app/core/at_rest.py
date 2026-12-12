@@ -1,18 +1,23 @@
-"""服务端密钥加密存储：WebDAV 密码 / 同步口令在本地库里不以明文落盘。
+"""服务端密钥的落盘加密：所有「拿到就能直接冒用」的值都以密文存盘。
 
-为什么需要：WebDAV 密码与同步口令一旦明文存进 SQLite，任何能读 ``data/``
-目录的东西（误传的备份、容器快照、只读挂载的运维账号、SQL 注入）都直接拿到
-「可解密全部账号凭证」的钥匙——而这份库本身就含全部 accessToken。落盘加密把
-「读到库文件」与「拿到钥匙」拆成两件事。
+用途包括 WebDAV 密码 / 同步口令（本模块最早的用处），以及账号凭证、反代
+API Key、插件运行时的凭据缓存（经 ``core/secrets.py`` 以各自的用途标签调用）。
+不同用途由 HKDF 派生隔离，一份密文解不出另一种用途的内容。
+
+为什么需要：这些值一旦明文存进磁盘，任何能读 ``data/`` 目录的东西（误传的
+备份、容器快照、只读挂载的运维账号）都直接拿到可用凭据。落盘加密把「读到
+数据」与「拿到密钥」拆成两件事——默认密钥在 ``data/secret.key``（与数据库
+分开的两个文件），也可以由 ``SECRET_KEY`` 环境变量提供、完全不进数据卷。
 
 密钥从哪来：``SECRET_KEY``（``core.secrets_store``，环境变量优先，否则首启
-生成并持久化在 meta 表）→ HKDF-SHA256 派生 32 字节数据密钥。派生带用途标签
+生成 ``data/secret.key``）→ HKDF-SHA256 派生 32 字节数据密钥。派生带用途标签
 （``purpose``），使不同用途的密文互不可解，也让以后换用途不必换主密钥。
 
 ⚠️ 边界要说清楚：这是**同一台机器上的静态加密**，不是「攻击者拿到整机也解不开」
-——能读到 ``data/checkin.db`` 的人通常也能读到同一目录的 SECRET_KEY 记录。
-它挡的是「库被单独复制走」这一类最常见的泄露路径（备份、日志上报、误提交）。
-真正保护凭证的是 WebDAV 链路上的 TLS + 同步文件的端到端 AES-GCM 加密。
+——能读到整个 ``data/`` 目录的人通常也能读到同目录的 ``secret.key``。它挡的是
+「数据库 / 某个文件被单独复制走」这一类最常见的泄露路径（备份脚本、SQL 导出、
+日志上报、误提交）；要更强的隔离就把 ``SECRET_KEY`` 放进环境变量或密钥管理服务。
+真正保护同步链路的是 WebDAV 上的 TLS + 同步文件的端到端 AES-GCM 加密。
 """
 import base64
 import os
@@ -22,6 +27,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 _PREFIX = "atrest:v1:"
+#: 密文前缀（调用方据此判断「这个值是否已加密」，不必自己解密）。
+PREFIX = _PREFIX
 _NONCE_BYTES = 12
 _KEY_BYTES = 32
 

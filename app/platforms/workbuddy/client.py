@@ -488,13 +488,11 @@ class WorkBuddyClient(BaseClient):
         result = {"platform": "workbuddy", "uid": self.cred.get("uid", "")}
 
         if self.needs_refresh():
-            if not self.refresh():
+            if not self.refresh_now():
                 if self.token_dead():
                     result["ok"] = False
                     result["status"] = "token 失效，请重新登录"
                     return result
-            else:
-                self._persist()
 
         # --- 活动状态（checkinOf L2143-2159） --------------------------------
         try:

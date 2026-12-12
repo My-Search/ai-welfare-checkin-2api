@@ -150,6 +150,26 @@ def _find_entry(entry_id: str) -> model.MarketEntry:
     raise MarketError(f"目录里没有插件 {entry_id}")
 
 
+def _installed_entry(entry_id: str) -> model.MarketEntry:
+    """启停/卸载用的条目：只读本地登记表，不碰远程目录。
+
+    卸载是「收拾现场」的动作：离线、目录源故障、插件已从官方目录下架时都
+    必须做得了，所以这里不走 ``_find_entry``。
+    """
+    if entry_id.startswith("native:"):
+        key = entry_id[len("native:"):]
+        if key:
+            return model.MarketEntry(
+                id=entry_id, name=key, title=key, source="native",
+                runtime=model.RUNTIME_NATIVE,
+                source_ref={"kind": "native", "key": key})
+    for runtime in SIDECAR_RUNTIMES:
+        for entry in adapters.get(runtime).local_entries():
+            if entry.id == entry_id:
+                return entry
+    raise MarketError(f"插件 {entry_id} 未安装")
+
+
 def _adapter_for(entry: model.MarketEntry):
     adapter = adapters.get(entry.runtime)
     if adapter is None:
@@ -169,26 +189,45 @@ def install(entry_id: str, version: str = "", user_id: str = "") -> dict:
     return result
 
 
-def uninstall(entry_id: str, user_id: str) -> dict:
-    entry = _find_entry(entry_id)
-    with _ACTION_LOCK:
-        # 先取卸载前的平台映射：卸载后 key 已从注册表消失，查不回来。
-        keys = _adapter_for(entry).platform_keys_for(entry)
-        result = _adapter_for(entry).uninstall(entry, user_id)
-        reconcile_plugin_platforms()
-        invalidate_cache()
-        if keys:
-            entry_sync.platform_removed(keys)
+def _uninstall(entry: model.MarketEntry, user_id: str, force: bool) -> dict:
+    """卸载的唯一实现：账号守卫 → 适配器卸载 → 平台映射对齐 → 摘掉反代入口。
+
+    调用方须持有 ``_ACTION_LOCK``。
+    """
+    adapter = _adapter_for(entry)
+    # 先取卸载前的平台映射：卸载后 key 已从注册表消失，查不回来。
+    keys = adapter.owned_keys(entry)
+    result = adapter.uninstall(entry, user_id, force=force)
+    reconcile_plugin_platforms()
+    invalidate_cache()
+    if keys:
+        entry_sync.platform_removed(keys)
     return result
+
+
+def uninstall(entry_id: str, user_id: str, force: bool = False) -> dict:
+    """按市场条目卸载；``force=True`` 连同全部用户在该插件下的账号一起删。"""
+    with _ACTION_LOCK:
+        return _uninstall(_installed_entry(entry_id), user_id, force)
+
+
+def uninstall_native(key: str, user_id: str, force: bool = False) -> dict:
+    """插件中心卸载本仓库平台：与市场卸载同一条路径（同一套账号守卫与级联规则）。"""
+    with _ACTION_LOCK:
+        result = _uninstall(_installed_entry(f"native:{key}"), user_id, force)
+        return {**result, "installed": platform_registry.keys()}
 
 
 def set_enabled(entry_id: str, enabled: bool, user_id: str = "") -> dict:
-    entry = _find_entry(entry_id)
     with _ACTION_LOCK:
+        entry = _installed_entry(entry_id)
         result = _adapter_for(entry).set_enabled(entry, enabled, user_id)
         reconcile_plugin_platforms()
         invalidate_cache()
-    return result
+        # 重新启用也是「新平台加入」：后台按规则补齐各用户的入口成员。
+        for platform in result.get("platforms") or []:
+            entry_sync.platform_installed(platform)
+        return result
 
 
 def detect_updates(runtimes) -> dict:
@@ -276,8 +315,8 @@ def auto_update(runtimes, user_id: str = "") -> list[dict]:
     return results
 
 
-def _account_counts() -> dict[str, int]:
-    """全用户账号按平台计数：清理动作的「在用」判定基准。"""
+def account_counts() -> dict[str, int]:
+    """全用户账号按平台计数：卸载守卫与清理动作的「在用」判定基准。"""
     counts: dict[str, int] = {}
     for user in db.list_users():
         for account in db.list_accounts(user["id"]):
@@ -326,8 +365,10 @@ def _plugin_idle(adapter, entry: model.MarketEntry,
 
     virtual 平台（如 zen）设计上无账号运行，恒豁免；已停用的动态插件映射
     不出平台，由调用方先行跳过（停用是刻意行为，不当垃圾清）。
+    与卸载守卫用同一份平台清单（``owned_keys``）：这里判定的「没有账号」
+    才是 ``ensure_no_accounts`` 复核时看到的那个「没有账号」。
     """
-    for key in adapter.platform_keys_for(entry):
+    for key in adapter.owned_keys(entry):
         if counts.get(key):
             return False
         p = platform_registry.available(key)
@@ -340,42 +381,30 @@ def cleanup_unused(dry_run: bool = False) -> dict:
     """卸载所有没有任何账号的已安装插件（native / Magpie / WASM 统一处理）。
 
     ``dry_run=True`` 只返回候选清单不落盘；执行时重新计算候选，预览与执行
-    之间账号/插件的变化自动被吸收。单个失败保留现场并继续下一个；卸载前
-    适配器还会按 ``ensure_no_accounts`` 复核一次，账号数据不受影响。
+    之间账号/插件的变化自动被吸收。单个失败保留现场并继续下一个；卸载走
+    与手动卸载同一条路径，卸载前还会按 ``ensure_no_accounts`` 复核一次。
     """
     with _ACTION_LOCK:
-        counts = _account_counts()
+        counts = account_counts()
         installed = _installed_entries()
-        targets = []
-        for entry in installed:
-            if entry.enabled is False:
-                continue  # 刻意停用的插件不算闲置垃圾
-            adapter = _adapter_for(entry)
-            if _plugin_idle(adapter, entry, counts):
-                targets.append((adapter, entry))
+        targets = [entry for entry in installed
+                   if entry.enabled is not False   # 刻意停用的插件不算闲置垃圾
+                   and _plugin_idle(_adapter_for(entry), entry, counts)]
         candidates = [{"id": e.id, "title": e.title, "runtime": e.runtime}
-                      for _, e in targets]
+                      for e in targets]
         if dry_run:
             return {"candidates": candidates,
                     "kept": len(installed) - len(candidates)}
         removed: list[dict] = []
         failed: list[dict] = []
-        removed_keys: set[str] = set()
-        for adapter, entry in targets:
+        for entry in targets:
             info = {"id": entry.id, "title": entry.title,
                     "runtime": entry.runtime}
             try:
-                removed_keys.update(adapter.platform_keys_for(entry))
-                adapter.uninstall(entry, "")
+                _uninstall(entry, "", force=False)
                 removed.append(info)
             except Exception as exc:  # noqa: BLE001 - 单个失败不打断整批
                 failed.append({**info, "error": str(exc)})
-        if removed:
-            reconcile_plugin_platforms()
-            invalidate_cache()
-            # 被清理插件的平台映射已消失：同步摘掉聚合路由里的对应成员
-            # （它们指向已不存在的平台，留着只会是死条目）。
-            entry_sync.platform_removed(removed_keys)
         return {"removed": removed, "failed": failed,
                 "kept": len(installed) - len(removed)}
 
@@ -391,12 +420,11 @@ def reconcile_plugin_platforms() -> None:
         platform_registry.reset_cache()
         prefixes = tuple(a.platform_prefix for a in adapters.all_adapters().values()
                          if a.platform_prefix)
-        current = set(installed_store.load_installed() or [])
-        desired = {k for k in current if not k.startswith(prefixes)}
-        desired.update(adapters.reconcile_keys())
-        if desired != current:
-            installed_store.save_installed(sorted(desired))
-            platform_registry.reset_cache()
+        # 插件平台的 key 只由「已启用的插件」决定：旧的先清掉再按现状并回去。
+        # 与并发的安装/卸载在同一把锁里完成，谁的结果都不会被对方覆盖。
+        installed_store.sync(lambda key: not key.startswith(prefixes),
+                             adapters.reconcile_keys())
+        platform_registry.reset_cache()
 
 
 # ---------------------------------------------------------------------------
