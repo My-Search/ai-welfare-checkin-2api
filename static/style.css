@@ -456,6 +456,8 @@ html.theme-changing .rt-lane-mem {
 
 /* ---- tree ---- */
 .tree { min-height: 60px; }
+.tree-hint { font-size: 12px; line-height: 1.5; padding: 0 10px 6px; }
+@media (hover: none) { .tree-hint { display: none; } }
 .empty-tree { text-align: center; color: var(--muted); padding: 34px 0 26px; }
 .empty-tree-icon { width: 34px; height: 34px; opacity: .45; display: block; margin: 0 auto 10px; }
 .empty-tree p { margin: 0; font-size: 13px; }
@@ -469,6 +471,22 @@ html.theme-changing .rt-lane-mem {
 /* 账号行与平台行整行可点击（展开/收起），鼠标显示为手型 */
 .tree-row[data-row-account], .tree-row.platform-row { cursor: pointer; }
 .tree-row.drop-target { background: var(--drop-bg); outline: 1.5px dashed var(--primary); }
+/* 平台优先级拖拽：插入线（与「拖进分组」的高亮区分），拖动平台根时收起
+   全部子节点，只留平台行便于换序；松手移除类即恢复展开。 */
+.tree-row.drop-before { box-shadow: 0 -2px 0 0 var(--primary); }
+.tree-row.drop-after { box-shadow: 0 2px 0 0 var(--primary); }
+.tree.platform-dragging .tree-node[data-type="group"],
+.tree.platform-dragging .tree-node[data-type="account"] { display: none; }
+.tree.platform-dragging .tree-row.platform-row { cursor: grabbing; }
+/* 平台拖拽抓手：桌面端提示整行可拖；触屏没有 HTML5 拖拽，直接收起 */
+.tree-grip {
+  color: var(--text-4); cursor: grab; user-select: none; font-size: 13px;
+  line-height: 1; width: 12px; text-align: center; flex-shrink: 0; opacity: .55;
+}
+.platform-row:hover .tree-grip { opacity: 1; }
+@media (hover: none) {
+  .tree-grip { display: none; }
+}
 .tree-row > .tree-actions { flex-shrink: 0; }
 .tree-caret {
   width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center;
@@ -484,8 +502,6 @@ html.theme-changing .rt-lane-mem {
 .tree-label { display: flex; align-items: center; gap: 8px; flex: 1 100 auto; min-width: 76px; }
 /* 名称内部优先压缩（999），下限 48px 兜底（约 4 字符+省略号），把空间让给右侧额度 */
 .tree-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 999 auto; min-width: 48px; }
-/* UID 在名称之后压缩；下限 56px 保证省略号下还能辨认，避免只剩一两位数字的残骸 */
-.tree-uid { font-size: 12px; color: var(--muted); flex: 0 4 auto; min-width: 56px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-name.name-editable { cursor: pointer; }
 .tree-name.name-editable:hover { color: var(--primary); }
 .platform-icon {
@@ -902,6 +918,25 @@ img.platform-icon { display: block; object-fit: cover; }
   resize: vertical; min-height: 52px;
 }
 .oauth-manual-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+/* class 里给了 display:flex 的元素，hidden 属性会被作者样式覆盖——必须显式让位 */
+.oauth-manual-actions[hidden] { display: none; }
+/* 插件声明的登录方式：「选择入口」的 tab 分段控件，不是提交动作。
+   必须和下方「开始网页登录」的动作按钮在视觉上区分开，否则两个同色按钮
+   会让人误以为都要点。 */
+.wasm-method-list {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 3px; margin: 6px 0 2px;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--surface-5);
+}
+.wasm-method-tab {
+  flex: 0 0 auto; padding: 6px 12px; border: 0; border-radius: 7px;
+  background: transparent; font: inherit; font-size: 12.5px;
+  color: var(--muted); cursor: pointer; transition: background .15s, color .15s;
+}
+.wasm-method-tab:hover { color: var(--text); }
+.wasm-method-tab.is-active {
+  background: var(--card); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .06);
+}
 /* 登录方式切换：手机验证码 / Cookie·凭证 二选一（默认验证码） */
 .login-method-switch {
   display: flex; gap: 4px; padding: 3px; margin: 10px 0 2px;
@@ -996,6 +1031,7 @@ img.platform-icon { display: block; object-fit: cover; }
 .notice-info { background: var(--tint-blue-bg); color: var(--notice-info-fg); }
 .notice-info .notice-icon { color: var(--primary); }
 .notice-error { background: var(--tint-red-bg); color: var(--err); }
+.notice-warn { background: var(--tint-amber-bg); color: var(--warn); }
 .notice[hidden] { display: none; }
 
 /* ===== 响应式 — 平板 ≤720px ===== */
@@ -1256,12 +1292,12 @@ img.platform-icon { display: block; object-fit: cover; }
 }
 
 /* ===== 触屏/窄屏：反代状态保留行内（"这个账号能否拿来反代"是移动端最关心的信息），
-   签到状态与 UID 收纳进展开面板；行内反代徽章的完整原因/冷却剩余在悬浮提示与展开面板。 */
-.account-meta-status, .account-meta-uid { display: none; }   /* 桌面端行内已展示，避免重复 */
+   签到状态收纳进展开面板；行内反代徽章的完整原因/冷却剩余在悬浮提示与展开面板。
+   UID 只在展开面板展示（行内不再重复显示账号名里已带的数字）。 */
+.account-meta-status { display: none; }   /* 桌面端行内已展示，避免重复 */
 @media (max-width: 720px), (hover: none) {
   .account-status { display: none; }
-  .tree-uid { display: none; }
-  .account-meta-status, .account-meta-uid { display: flex; }
+  .account-meta-status { display: flex; }
 }
 .meta-status { font-weight: 500; word-break: break-all; }
 .meta-status.ok { color: var(--ok); }
@@ -1721,6 +1757,8 @@ img.platform-icon { display: block; object-fit: cover; }
 .member-main { display: flex; align-items: center; gap: 8px; flex: 1 1 14em; min-width: 0; }
 .member-row.off { opacity: .6; }
 .member-row.dragging { opacity: .5; }
+/* 平台徽章不被模型名挤成两行；空间不足时收窄模型名的省略号即可 */
+.member-row .tag { white-space: nowrap; flex-shrink: 0; }
 .member-row.drop-before { box-shadow: 0 -2px 0 0 var(--primary); }
 .member-row.drop-after { box-shadow: 0 2px 0 0 var(--primary); }
 .member-grip { color: var(--text-4); cursor: grab; user-select: none; font-size: 13px; line-height: 1; }
@@ -1766,6 +1804,31 @@ img.platform-icon { display: block; object-fit: cover; }
 .member-one-test .icon { width: 13px; height: 13px; }
 .member-one-test.is-testing { cursor: wait; }
 .member-one-test .spinner-sm { width: 12px; height: 12px; }
+/* 规则方式成员：顺序由平台优先级与规则决定，行内标一枚只读徽章 */
+.member-rule {
+  font-size: 11px; line-height: 1.6; padding: 0 7px; border-radius: 999px;
+  background: var(--tint-blue-bg); color: var(--primary); white-space: nowrap;
+  flex-shrink: 0;
+}
+/* 规则编辑区：与路由方式 / 思考强度同版式，说明不占版面 */
+.rule-row {
+  margin: 0 0 12px; padding: 9px 10px;
+  background: var(--surface-4); border: 1px solid var(--border); border-radius: 9px;
+}
+.rule-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rule-meta {
+  margin-left: auto; font-size: 11.5px; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.entry-rule-text {
+  margin-top: 8px; width: 100%; resize: vertical;
+  font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; line-height: 1.6;
+}
+.rule-actions {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; margin-top: 8px; flex-wrap: wrap;
+}
+.rule-actions .muted { font-size: 11.5px; line-height: 1.5; }
 .member-ops { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
 .member-ops .icon-btn { margin-left: auto; }
 .checkbox-inline { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text); cursor: pointer; }
@@ -1931,14 +1994,76 @@ img.platform-icon { display: block; object-fit: cover; }
 /* 分支行左移 18px：短横线正好从竖干出发，胶囊仍与上方文字左对齐 */
 .rt-lane.stacked .rt-fan { margin-left: -18px; }
 
-/* 插件中心：平台行布局 */
-.plugin-logo { width: 24px; height: 24px; border-radius: 5px; object-fit: contain; display: block; flex-shrink: 0; background: rgba(128,128,128,.08); }
-.plugin-glyph { display: flex; align-items: center; justify-content: center; color: var(--muted, #8a93a6); }
-.plugin-glyph svg { width: 18px; height: 18px; }
-.plugin-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--border, rgba(128,128,128,.15)); }
-.plugin-row:last-child { border-bottom: none; }
-.plugin-name { display: inline-flex; align-items: center; gap: 8px; flex: 1; }
-.plugin-row .tag { margin-left: 4px; }
+/* 插件中心：平台行布局被「已安装」市场行复用，旧的平铺行样式已移除 */
+
+/* 插件中心：Tab 分区（复用设置页的 tab 交互样式）
+ * 三个分区在窄屏允许换行，避免把「插件市场 / 已安装 / 运行环境」截成省略号。 */
+.plugin-tabs-bar {
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+  overflow-x: visible;
+  row-gap: 8px;
+}
+.plugin-tabs-bar .settings-tab-btn { padding: 8px 12px; }
+@media (max-width: 1080px) {
+  .settings-tabs-bar.plugin-tabs-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .plugin-tabs-bar .settings-tab-btn {
+    width: 100%;
+    min-width: 0;
+    justify-content: flex-start;
+  }
+}
+.plugin-tab-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 6px; margin-left: 1px;
+  border-radius: 999px; background: var(--surface-2);
+  color: var(--muted); font-size: 10.5px; font-weight: 600; line-height: 1;
+}
+.plugin-tab-count:empty { display: none; }
+.plugin-tab-count.is-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.plugin-tab-count.is-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.plugin-tab-pane .settings-card { margin-bottom: 0; }
+
+/* 插件中心二级 Tab：运行环境 / 已安装来源共用 */
+.sub-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.sub-tabs::-webkit-scrollbar { display: none; }
+.sub-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all .15s ease;
+}
+.sub-tab-btn .icon { width: 14px; height: 14px; }
+.sub-tab-btn:hover { background: var(--hover); color: var(--text); }
+.sub-tab-btn.active {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--border);
+  font-weight: 600;
+}
+.runtime-subpane { gap: 0; }
+.runtime-subtabs { margin-bottom: 0; }
 
 
 /* ---------- 模型用量统计（/usage-view） ---------- */
@@ -2043,4 +2168,141 @@ img.platform-icon { display: block; object-fit: cover; }
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* ---------- 插件市场 ---------- */
+.market-card { overflow: visible; }
+/* 插件中心「插件市场管理」跳转时的高亮 */
+.market-card.is-flash { animation: market-flash 1.6s ease; }
+@keyframes market-flash {
+  0%, 100% { box-shadow: none; }
+  30% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 38%, transparent); }
+}
+/* 插件声明的鉴权参数（Magpie / Agent2API） */
+#add-magpie-prompts .field-label,
+#reauth-magpie-prompts .field-label { margin-top: 10px; }
+#add-magpie-prompts .input,
+#reauth-magpie-prompts .input { width: 100%; }
+.market-head { display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 16px; flex-wrap: wrap; margin-bottom: 8px; }
+.market-head-text { min-width: 0; flex: 1 1 260px; }
+.market-head-text h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; }
+.market-head-text p { margin: 0; font-size: 12.5px; line-height: 1.6; max-width: 760px; }
+.market-head .icon { width: 17px; height: 17px; }
+.market-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  flex: 1 1 360px; justify-content: flex-end; }
+.market-search { width: 240px; }
+.market-source { width: 132px; }
+.market-summary { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 12px 0 6px; font-size: 12.5px; color: var(--muted); }
+.market-summary .tag { margin: 0; }
+.market-warnings { border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border-radius: 10px; padding: 9px 12px; margin: 8px 0; font-size: 12.5px; }
+.market-warnings ul { margin: 6px 0 0; padding-left: 18px; }
+.market-warnings li { word-break: break-all; }
+.market-list { display: flex; flex-direction: column; }
+.market-row { display: flex; align-items: flex-start; gap: 12px; padding: 13px 0;
+  border-bottom: 1px solid var(--border); }
+.market-row:last-child { border-bottom: none; }
+.market-row.installed { background: linear-gradient(90deg,
+  color-mix(in srgb, var(--ok) 7%, transparent), transparent 60%); }
+.market-icon { width: 38px; height: 38px; flex: 0 0 38px; border-radius: 10px;
+  background: var(--surface-2); display: flex; align-items: center;
+  justify-content: center; overflow: hidden; }
+.market-icon-img { width: 26px; height: 26px; object-fit: contain; }
+.market-icon-glyph { display: inline-flex; color: var(--text-2); }
+.market-icon-glyph .icon { width: 21px; height: 21px; }
+/* 单色插件图标：mask 上色，跟随主题文字色（img 会把 currentColor 固定成黑色） */
+.mono-icon {
+  display: inline-block;
+  background-color: currentColor;
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  -webkit-mask-size: contain;
+  mask-repeat: no-repeat;
+  mask-position: center;
+  mask-size: contain;
+}
+.market-main { flex: 1; min-width: 0; }
+.market-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  font-weight: 600; margin-bottom: 3px; }
+.market-name .tag { margin: 0; }
+.link-btn { background: none; border: 0; padding: 0; font: inherit;
+  color: var(--primary); cursor: pointer; text-align: left; }
+.link-btn:hover { text-decoration: underline; }
+.market-desc { font-size: 12.5px; color: var(--muted); line-height: 1.55;
+  margin: 2px 0 6px; word-break: break-word; }
+.market-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  font-size: 11.5px; color: var(--muted); }
+.market-caps { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.chip { display: inline-flex; align-items: center; padding: 1px 7px;
+  border-radius: 999px; background: var(--surface-2); color: var(--muted);
+  font-size: 10.5px; line-height: 1.7; white-space: nowrap; }
+.market-perms { display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  font-size: 11px; color: var(--muted); margin-top: 5px; }
+.market-perms.warn { color: var(--warn); }
+.market-perms .icon { width: 12px; height: 12px; }
+.market-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  justify-content: flex-end; flex: 0 0 auto; }
+.market-actions .btn { white-space: nowrap; }
+.market-more { display: flex; justify-content: center; margin-top: 12px; }
+.market-loading, .empty-market { padding: 14px 0; font-size: 12.5px; }
+.runtime-panel { padding: 4px 0 8px; }
+.runtime-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  font-size: 12.5px; }
+.runtime-line .tag { margin: 0; }
+.runtime-hint { margin-top: 8px; font-size: 12px; line-height: 1.6; }
+.err-text { color: var(--err); font-size: 12px; word-break: break-word; }
+.provider-list { display: flex; flex-direction: column; margin-top: 6px; }
+.wasm-pack-row .provider-meta code { font-size: 11px; padding: 1px 5px;
+  border-radius: 4px; background: var(--code-block-bg); color: var(--code-block-fg); }
+.provider-row { display: flex; align-items: flex-start; gap: 12px;
+  padding: 12px 0; border-bottom: 1px dashed var(--border); flex-wrap: wrap; }
+.provider-row:last-child { border-bottom: none; }
+.provider-main { flex: 1; min-width: 220px; }
+.provider-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  font-weight: 600; margin-bottom: 4px; }
+.provider-name .tag { margin: 0; }
+.provider-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  font-size: 11.5px; }
+.provider-icon { width: 18px; height: 18px; border-radius: 4px; object-fit: contain;
+  flex: 0 0 auto; }
+.provider-options { display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  margin-top: 6px; }
+.provider-switch { display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; color: var(--muted); cursor: pointer; user-select: none; }
+.provider-switch input { margin: 0; cursor: pointer; }
+.provider-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.provider-output { flex: 1 0 100%; margin: 6px 0 0; padding: 10px 12px;
+  background: var(--code-block-bg); color: var(--code-block-fg);
+  border: 1px solid var(--border); border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px; line-height: 1.5; max-height: 260px; overflow: auto;
+  white-space: pre-wrap; word-break: break-word; }
+.auth-prompts .input { margin-top: 4px; }
+.auth-oauth { margin-top: 12px; }
+.auth-flow { margin-top: 8px; font-size: 12px; }
+.market-detail-head { display: flex; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; margin-bottom: 8px; }
+.market-detail-tags { font-size: 12px; color: var(--muted); }
+.market-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px; margin: 12px 0; font-size: 12.5px; }
+.market-detail-note { border-left: 3px solid var(--warn); padding: 8px 10px;
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+  border-radius: 0 8px 8px 0; font-size: 12.5px; margin: 10px 0; }
+.market-detail-line { display: flex; align-items: center; gap: 8px;
+  flex-wrap: wrap; margin: 8px 0; font-size: 12.5px; }
+.market-readme { max-height: 240px; overflow: auto; margin: 12px 0;
+  padding: 10px 12px; background: var(--code-block-bg); color: var(--code-block-fg);
+  border-radius: 8px; font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
+.market-detail-footer { display: flex; justify-content: flex-end; gap: 8px;
+  margin-top: 14px; }
+@media (max-width: 720px) {
+  .market-search { width: 100%; }
+  .market-source { width: 100%; }
+  .market-toolbar { width: 100%; }
+  .market-row { flex-wrap: wrap; }
+  .market-actions { width: 100%; justify-content: flex-start; }
+  .market-detail-grid { grid-template-columns: 1fr; }
 }

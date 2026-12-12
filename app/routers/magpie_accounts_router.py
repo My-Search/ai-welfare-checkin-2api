@@ -1,0 +1,240 @@
+"""Magpie 动态平台的账号鉴权桥（普通用户，按账号归属）。
+
+动态平台 ``magpie-<provider>`` 与内置平台走同一套账号/树/反代/签到/额度，
+但鉴权方式由**插件自己声明**（API Key 或 OAuth），不能套内置平台的固定
+AuthFlow。本路由把插件的鉴权方法翻译成前端可用的两个动作：
+
+- ``POST /platforms/<platform>/auth``：API 方式直接返回可入库 credentials；
+  OAuth 方式返回登录 URL + flowId，由前端轮询；
+- ``GET /flows/<flowId>``：轮询 OAuth；成功后返回 credentials，交给现有
+  ``POST /api/accounts``（添加）或 ``/api/accounts/<aid>/reauth``（覆盖）。
+
+运行时的鉴权按 ``(provider, account)`` 分层；``magpieAccount`` 是本系统生成
+的账号槽位 id（不是 vendor 的账号 id），同一 provider 可添加多个账号。
+"""
+import threading
+import time
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
+
+from .. import db
+from .. import platforms as platform_registry
+from ..core.auth import require_user
+from ..plugin_runtime.kinds import RUNTIME_MAGPIE
+from ..plugin_runtime.magpie import accounts
+from ..plugin_runtime.magpie.runtime import runtime
+
+router = APIRouter(prefix="/api/magpie", dependencies=[Depends(require_user)])
+
+_FLOWS: dict[str, dict] = {}
+_FLOWS_LOCK = threading.Lock()
+_FLOW_TTL = 15 * 60
+
+
+def _platform(platform: str, user_id: str):
+    p = platform_registry.get(platform)
+    if p is None:
+        raise HTTPException(404, "该 Magpie 平台未安装/未启用")
+    extra = p.spec.extra or {}
+    if extra.get("pluginRuntime") != RUNTIME_MAGPIE:
+        raise HTTPException(400, "该平台不是 Magpie 插件平台")
+    provider = str(extra.get("pluginProvider") or "").strip()
+    if not provider:
+        raise HTTPException(500, "平台缺少 provider 声明")
+    return p, provider
+
+
+def _runtime_ready():
+    status = runtime.ensure_started()
+    if not status.get("running"):
+        raise HTTPException(503, status.get("error") or "Magpie 运行时未启动")
+    return status
+
+
+def _credentials(provider: str, account: str, auth: dict) -> dict:
+    return accounts.credentials(provider, account, auth)
+
+
+def _clean_flows() -> None:
+    now = time.time()
+    with _FLOWS_LOCK:
+        for flow_id in [k for k, v in _FLOWS.items()
+                        if now - float(v.get("at") or 0) > _FLOW_TTL]:
+            _FLOWS.pop(flow_id, None)
+
+
+def _flow_owned(flow_id: str, user_id: str) -> dict:
+    _clean_flows()
+    with _FLOWS_LOCK:
+        record = _FLOWS.get(flow_id)
+    if not record or record.get("user_id") != user_id:
+        raise HTTPException(404, "OAuth 流程不存在或已过期")
+    return record
+
+
+@router.get("/platforms/{platform}")
+async def platform_auth_info(platform: str, user=Depends(require_user)):
+    """前端添加账号时读取：provider、鉴权方式、静态模型。"""
+    p, provider = _platform(platform, user["id"])
+    status = _runtime_ready()
+    item = await run_in_threadpool(runtime.provider, provider)
+    if item is None:
+        raise HTTPException(503, f"运行时不健康或没有 provider {provider}")
+    return {
+        "platform": platform,
+        "provider": item,
+        "methods": (item.get("auth") or {}).get("methods") or [],
+        "models": item.get("models") or [],
+        "runtime": status,
+    }
+
+
+@router.post("/platforms/{platform}/import-current")
+async def import_current_auth(platform: str, body: dict, user=Depends(require_user)):
+    """把插件市场里已经鉴权好的 provider 凭证直接落成一个账号。
+
+    插件市场的「鉴权」按钮只写 ``magpie/auth.json``，过去不会出现在账号树里；
+    这里补上最后一公里：已授权 → 账号（同一 uid 幂等更新，不重复创建）。
+    """
+    p, provider = _platform(platform, user["id"])
+    _runtime_ready()
+    slots = accounts.auth_slots(provider)
+    slot = str((body or {}).get("account_id") or "").strip()
+    if slot not in slots:
+        slot = "default" if "default" in slots else (next(iter(slots), ""))
+    auth = slots.get(slot) if slot else None
+    if not isinstance(auth, dict) or not auth:
+        raise HTTPException(400, "该 provider 还没有鉴权，请先完成鉴权")
+
+    result = accounts.import_slot(
+        provider, slot, auth, user["id"],
+        name=str((body or {}).get("name") or "").strip(),
+        group_id=str((body or {}).get("group_id") or f"root:{platform}"),
+        platform=platform, checkin=True, enable_existing=True)
+    if result is None:
+        raise HTTPException(400, "该平台不是可用的 Magpie 平台")
+    return result
+
+
+@router.post("/platforms/{platform}/auth")
+async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
+    """按插件鉴权方式发起/保存。API 直接返回 credentials；OAuth 返回 flow。"""
+    p, provider = _platform(platform, user["id"])
+    _runtime_ready()
+    try:
+        index = int(body.get("index"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "index 必须是整数") from None
+    inputs = body.get("inputs") if isinstance(body.get("inputs"), dict) else {}
+    account = str(body.get("account_id") or "").strip() or uuid.uuid4().hex
+
+    info = await run_in_threadpool(runtime.provider, provider, account)
+    if info is None:
+        raise HTTPException(503, f"运行时不健康或没有 provider {provider}")
+    methods = (info.get("auth") or {}).get("methods") or []
+    method = next((m for m in methods if int(m.get("index", -1)) == index), None)
+    if method is None:
+        raise HTTPException(400, "鉴权方式不存在")
+    if str(method.get("type") or "").lower() == "api":
+        key = str(inputs.get("key") or inputs.get("apiKey") or "").strip()
+        if not key:
+            raise HTTPException(400, "缺少 API Key")
+        metadata = {k: v for k, v in inputs.items() if k not in ("key", "apiKey")}
+        auth = {"type": "api", "key": key, "metadata": metadata}
+        try:
+            await run_in_threadpool(
+                runtime.set_auth, provider, auth, account, True)
+            models = await run_in_threadpool(runtime.models, provider, account)
+        except Exception as exc:  # noqa: BLE001 - 上游/运行时错误直接展示
+            raise HTTPException(400, f"鉴权未通过：{exc}") from exc
+        return {
+            "ok": True,
+            "oauth": False,
+            "platform": platform,
+            "provider": provider,
+            "accountId": account,
+            "credentials": _credentials(provider, account, auth),
+            "models": models.get("models") or [],
+        }
+
+    result = await run_in_threadpool(
+        runtime.auth_method, provider, index, inputs, account)
+    flow_id = str(result.get("flowId") or "").strip()
+    if not flow_id:
+        raise HTTPException(502, "插件没有返回 OAuth flow")
+    with _FLOWS_LOCK:
+        _FLOWS[flow_id] = {
+            "user_id": user["id"],
+            "platform": platform,
+            "provider": provider,
+            "account": account,
+            "at": time.time(),
+        }
+    return {
+        "ok": True,
+        "oauth": True,
+        "platform": platform,
+        "provider": provider,
+        "accountId": account,
+        "flowId": flow_id,
+        "url": result.get("url") or "",
+        "instructions": result.get("instructions") or "",
+        "status": result.get("status") or "pending",
+    }
+
+
+@router.get("/flows/{flow_id}")
+async def platform_flow(flow_id: str, user=Depends(require_user)):
+    record = _flow_owned(flow_id, user["id"])
+    runtime_status = _runtime_ready()
+    data = await run_in_threadpool(runtime.flow, flow_id, True)
+    status = str(data.get("status") or "pending")
+    if status == "pending":
+        return {"status": "pending", "runtime": runtime_status}
+    if status != "success":
+        with _FLOWS_LOCK:
+            _FLOWS.pop(flow_id, None)
+        return {"status": "failed", "error": data.get("error") or "OAuth 未完成"}
+    auth = data.get("authFull")
+    if not isinstance(auth, dict) or not auth:
+        auth = data.get("auth") if isinstance(data.get("auth"), dict) else {}
+    creds = _credentials(record["provider"], record["account"], auth)
+    with _FLOWS_LOCK:
+        _FLOWS.pop(flow_id, None)
+    return {
+        "status": "done",
+        "credentials": creds,
+        "uid": creds.get("magpieUid") or "",
+        "platform": record["platform"],
+        "provider": record["provider"],
+        "accountId": record["account"],
+    }
+
+
+@router.get("/accounts/{aid}/context")
+async def account_context(aid: str, user=Depends(require_user)):
+    """重新鉴权时读取该账号的 provider/account 槽位。"""
+    a = db.get_account(aid, user["id"])
+    if not a:
+        raise HTTPException(404, "账号不存在")
+    p, provider = _platform(a["platform"], user["id"])
+    try:
+        import json
+        cred = json.loads(a.get("credentials") or "{}")
+    except (ValueError, TypeError):
+        cred = {}
+    if not isinstance(cred, dict):
+        cred = {}
+    account = str(cred.get("magpieAccount") or "").strip()
+    if not account:
+        raise HTTPException(400, "该账号不是 Magpie 插件账号")
+    info = await run_in_threadpool(runtime.provider, provider, account)
+    return {
+        "platform": a["platform"],
+        "provider": provider,
+        "accountId": account,
+        "methods": (info or {}).get("auth", {}).get("methods") or [],
+        "configured": bool((info or {}).get("auth", {}).get("configured")),
+    }

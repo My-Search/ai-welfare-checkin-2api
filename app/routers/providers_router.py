@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from ..core.auth import require_user
 from ..services import providers
+from ..services.proxy import entry_sync
 
 router = APIRouter(prefix="/api/providers", dependencies=[Depends(require_user)])
 
@@ -37,6 +38,8 @@ async def create_provider(body: dict, user=Depends(require_user)):
                 user["id"], provider, keys, bool(body.get("checkKeys", True)))
     except ValueError as e:
         raise HTTPException(400, str(e))
+    # 新平台加入：后台同步命中该平台的规则方式入口（新 provider 可能带初始 Key）。
+    entry_sync.platform_joined(user["id"], provider["platform"])
     return {"provider": provider, "accounts": accounts, "ok": True}
 
 
@@ -54,6 +57,9 @@ async def update_provider(pid: str, body: dict, user=Depends(require_user)):
         raise HTTPException(400, str(e))
     if not provider:
         raise HTTPException(404, "提供商不存在")
+    if "static_models" in kwargs or "base_url" in kwargs:
+        # 模型清单来源变化 = 可同步清单变化：后台按规则对齐一次。
+        entry_sync.platform_joined(user["id"], provider["platform"])
     return {"provider": provider, "ok": True}
 
 

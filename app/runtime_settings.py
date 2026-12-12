@@ -16,6 +16,7 @@ import re
 import threading
 
 from . import config, db
+from .plugin_runtime.kinds import RUNTIME_MAGPIE, RUNTIME_WASM
 
 # meta 键：加前缀避免与其它全局 KV 撞名
 K_DAILY_MODEL = "wbintl_daily_model"
@@ -26,7 +27,18 @@ K_COOLDOWN_CLEAR_MODES = "cooldown_clear_modes"   # {平台: off|any|balance}
 # 「全部重置为关闭」处理（新键缺省即全关），只在保存/复位时顺手清掉，
 # 避免库里留着一个看起来还生效、实际已被废弃的值。
 K_COOLDOWN_CLEAR_LEGACY = "cooldown_clear_platforms"
-K_ZCODE_ZERO_TOKENS = "zcode_zero_tokens"
+
+# 插件自动更新：按外部插件系统分别开关（默认开启）
+K_PLUGIN_AUTOUPDATE_MAGPIE = "plugin_autoupdate_magpie"
+K_PLUGIN_AUTOUPDATE_WASM = "plugin_autoupdate_wasm"
+_PLUGIN_AUTOUPDATE_KEYS = {
+    RUNTIME_MAGPIE: K_PLUGIN_AUTOUPDATE_MAGPIE,
+    RUNTIME_WASM: K_PLUGIN_AUTOUPDATE_WASM,
+}
+_PLUGIN_AUTOUPDATE_LABELS = {
+    RUNTIME_MAGPIE: "Magpie 插件",
+    RUNTIME_WASM: "Agent2Providers WASM 插件",
+}
 
 def _cooldown_clear_choices() -> tuple[str, ...]:
     """可配「全冷却自动消除」的平台 = 有真实账号且未关闭该能力的固定平台。
@@ -220,65 +232,6 @@ def save_cooldown_clear(modes) -> None:
         _store(K_COOLDOWN_CLEAR_LEGACY, "[]")
 
 
-# ---------------------------------------------------------------------------
-# ZCode「额度为 0」判定阈值（token 量纲）
-# ---------------------------------------------------------------------------
-def zcode_zero_tokens() -> float:
-    """剩余 token **≤ 该值**即视为确凿耗尽（反代据此推长冷却）。
-
-    面板未设置时用环境变量/内置默认（``config.ZCODE_ZERO_TOKENS``，0.01）。
-    非法/负值一律回退默认：阈值是「是否冻结账号 6h」的判据，宁保守勿激进。
-    读取路径带进程内缓存，反代热路径可直接调用。
-    """
-    raw = _raw(K_ZCODE_ZERO_TOKENS)
-    if raw == "":
-        return config.ZCODE_ZERO_TOKENS
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return config.ZCODE_ZERO_TOKENS
-    return val if val >= 0 else config.ZCODE_ZERO_TOKENS
-
-
-def zcode_zero_snapshot() -> dict:
-    """供设置页展示：当前生效值 + 是否被面板显式覆盖过。"""
-    raw = _raw(K_ZCODE_ZERO_TOKENS)
-    return {
-        "zero_tokens": zcode_zero_tokens(),
-        "default": config.ZCODE_ZERO_TOKENS,
-        "overridden": raw != "",
-    }
-
-
-def save_zcode_zero_tokens(value) -> str:
-    """写入阈值；返回错误文案，空串表示通过。
-
-    允许留空 = 恢复默认（存空串，读取时回退环境变量/内置值），与
-    「留空并保存 = 回到默认」的说明一致。
-    """
-    if value is None:
-        return ""
-    raw = str(value).strip()
-    if not raw:
-        _store(K_ZCODE_ZERO_TOKENS, "")
-        return ""
-    try:
-        val = float(raw)
-    except ValueError:
-        return "阈值应为数字（token）"
-    if val != val or val in (float("inf"), float("-inf")):
-        return "阈值应为有限数字（token）"
-    if val < 0:
-        return "阈值不能为负"
-    _store(K_ZCODE_ZERO_TOKENS, repr(val))
-    return ""
-
-
-def reset_zcode_zero_tokens() -> None:
-    """恢复默认（清掉 meta 覆盖，回到环境变量/内置值）。"""
-    _store(K_ZCODE_ZERO_TOKENS, "")
-
-
 def validate_wbintl(payload: dict) -> str:
     """校验面板提交；返回错误文案，空串表示通过。
 
@@ -327,3 +280,56 @@ def reset_cooldown_clear() -> None:
     _store(K_COOLDOWN_CLEAR_MODES, "{}")
     if db.meta_get(K_COOLDOWN_CLEAR_LEGACY, ""):
         _store(K_COOLDOWN_CLEAR_LEGACY, "[]")
+
+
+# ---------------------------------------------------------------------------
+# 插件自动更新：两套外部插件系统各自开关（默认开启）
+# ---------------------------------------------------------------------------
+def plugin_autoupdate(runtime: str) -> bool:
+    """该外部插件系统是否自动更新。未设置时默认 **开启**。"""
+    key = _PLUGIN_AUTOUPDATE_KEYS.get(str(runtime or ""))
+    if not key:
+        return False
+    return _as_bool(_raw(key), True)
+
+
+def plugin_autoupdate_snapshot() -> dict:
+    """设置页展示：两套系统当前值、哪些被面板显式覆盖、后台检查间隔。"""
+    return {
+        "autoupdate": {
+            runtime: plugin_autoupdate(runtime)
+            for runtime in _PLUGIN_AUTOUPDATE_KEYS
+        },
+        "overridden": {
+            runtime: _raw(key) != ""
+            for runtime, key in _PLUGIN_AUTOUPDATE_KEYS.items()
+        },
+        "labels": dict(_PLUGIN_AUTOUPDATE_LABELS),
+        "interval_hours": config.PLUGIN_AUTOUPDATE_INTERVAL_HOURS,
+    }
+
+
+def save_plugin_autoupdate(payload: dict) -> str:
+    """写入两套自动更新开关；返回错误文案，空串表示通过。
+
+    兼容 ``{"autoupdate": {"magpie": true, ...}}`` 与扁平
+    ``{"magpie": true, ...}`` 两种请求体。缺省的运行时保持原值。
+    """
+    if not isinstance(payload, dict):
+        return "请求体应为 JSON 对象"
+    data = payload.get("autoupdate")
+    if not isinstance(data, dict):
+        data = payload
+    for runtime in _PLUGIN_AUTOUPDATE_KEYS:
+        if runtime in data and not isinstance(data[runtime], bool):
+            return f"{_PLUGIN_AUTOUPDATE_LABELS[runtime]}开关应为布尔值"
+    for runtime, key in _PLUGIN_AUTOUPDATE_KEYS.items():
+        if runtime in data:
+            _store(key, "1" if data[runtime] else "0")
+    return ""
+
+
+def reset_plugin_autoupdate() -> None:
+    """恢复默认：两套外部插件系统都自动更新。"""
+    for key in _PLUGIN_AUTOUPDATE_KEYS.values():
+        _store(key, "")

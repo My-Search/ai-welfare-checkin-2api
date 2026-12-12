@@ -130,6 +130,24 @@ def platform_from_provider(name: str) -> str | None:
     return None
 
 
+def credential_fingerprint(platform: str, credentials) -> str:
+    """凭证指纹：平台声明了 ``credential_fingerprint`` 钩子就用它。
+
+    插件运行时（Magpie / WASM）的凭证是私有结构，标准 ``accessToken`` /
+    ``refreshToken`` 槽位装不下真正的登录态；只按这两个字段哈希会让「换了
+    凭证」看起来没变（额度失效重试、WebDAV 同步的凭证合并都会误判）。
+    """
+    from .base import credential_fingerprint as default
+    p = available(platform)
+    hook = getattr(p, "credential_fingerprint", None) if p is not None else None
+    if hook is not None:
+        try:
+            return str(hook(credentials))
+        except Exception:  # noqa: BLE001 - 钩子异常回退默认指纹
+            pass
+    return default(credentials)
+
+
 def addable_keys() -> list[str]:
     return [p.key for p in addable()]
 
@@ -228,7 +246,8 @@ def validate() -> list[str]:
                        s.account_view_hook, s.uid_extractor,
                        s.post_process_models, s.context_hook,
                        s.backup_export, s.backup_import, s.backup_bare,
-                       s.backup_guess):
+                       s.backup_guess, s.credential_normalizer,
+                       s.credential_validator, s.credential_fingerprint):
             if dotted and ":" not in dotted:
                 problems.append(f"{s.key}: 钩子 {dotted} 必须是 'pkg.mod:attr' 点路径")
         # proxy_module / routers 是模块路径（无 attr），单独校验可导入

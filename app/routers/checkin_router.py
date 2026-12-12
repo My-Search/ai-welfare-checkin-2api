@@ -192,35 +192,40 @@ async def save_cooldown_settings(body: dict, user=Depends(auth.require_admin)):
     return {"ok": True, **runtime_settings.cooldown_clear_snapshot()}
 
 
-# ---------------------------------------------------------------------------
-# ZCode「额度为 0」判定阈值（**仅管理员**，全局）
-# ---------------------------------------------------------------------------
-@router.get("/settings/zcode-zero")
-async def get_zcode_zero_settings(user=Depends(auth.require_admin)):
-    """当前生效阈值 + 是否被面板覆盖（供设置页展示「当前来自环境变量」）。"""
-    return runtime_settings.zcode_zero_snapshot()
+@router.get("/settings/plugins")
+async def get_plugin_settings(user=Depends(auth.require_admin)):
+    """插件自动更新开关（管理员）：两套外部插件系统各自默认开启。"""
+    return {"ok": True, **runtime_settings.plugin_autoupdate_snapshot()}
 
 
-@router.post("/settings/zcode-zero")
-async def save_zcode_zero_settings(body: dict, user=Depends(auth.require_admin)):
-    """保存阈值（token 量纲）。
-
-    ``body.zero_tokens`` 可为数字或**留空**（留空 = 恢复默认），与其它全局设置
-    「留空并保存 = 回到默认」的语义一致。
-    """
-    if not isinstance(body, dict) or "zero_tokens" not in body:
-        raise HTTPException(400, "缺少 zero_tokens 字段")
-    err = runtime_settings.save_zcode_zero_tokens(body.get("zero_tokens"))
+@router.post("/settings/plugins")
+async def save_plugin_settings(body: dict, user=Depends(auth.require_admin)):
+    err = runtime_settings.save_plugin_autoupdate(body)
     if err:
         raise HTTPException(400, err)
-    return {"ok": True, **runtime_settings.zcode_zero_snapshot()}
+    return {"ok": True, **runtime_settings.plugin_autoupdate_snapshot()}
 
 
-@router.post("/settings/zcode-zero/reset")
-async def reset_zcode_zero_settings(user=Depends(auth.require_admin)):
-    """恢复默认阈值（回到环境变量/内置值）。"""
-    runtime_settings.reset_zcode_zero_tokens()
-    return {"ok": True, **runtime_settings.zcode_zero_snapshot()}
+@router.post("/settings/plugins/reset")
+async def reset_plugin_settings(user=Depends(auth.require_admin)):
+    """恢复默认：两套外部插件系统都自动更新。"""
+    runtime_settings.reset_plugin_autoupdate()
+    return {"ok": True, **runtime_settings.plugin_autoupdate_snapshot()}
+
+
+@router.post("/settings/plugins/check")
+async def run_plugin_autoupdate_check(user=Depends(auth.require_admin)):
+    """立即执行一轮插件自动更新（管理员）：返回完整检测与执行报告。"""
+    from ..plugin_market import autoupdate as plugin_autoupdate
+    report = await run_in_threadpool(plugin_autoupdate.trigger_now)
+    return {"ok": True, "report": report}
+
+
+@router.get("/settings/plugins/report")
+async def get_plugin_autoupdate_report(user=Depends(auth.require_admin)):
+    """最近一轮插件自动更新报告（管理员）：逐插件结果与目录告警。"""
+    from ..plugin_market import store
+    return {"ok": True, "report": store.load_report()}
 
 
 @router.post("/settings")

@@ -25,7 +25,8 @@ from datetime import date, datetime, timedelta
 
 from .. import config, db
 from ..clients import credit_parse
-from ..platforms.base import credential_fingerprint, refresh_lock
+from .. import platforms as platform_registry
+from ..platforms.base import refresh_lock
 from . import checkin_service
 from .proxy import pool
 
@@ -580,7 +581,8 @@ _expired_retry_lock = threading.Lock()
 def _expired_retry_due(account: dict, now: float) -> bool:
     snapshot = _snapshot(account)
     rejected = str(snapshot.get("cred_fingerprint") or "")
-    current = credential_fingerprint(account.get("credentials"))
+    current = platform_registry.credential_fingerprint(
+        account.get("platform"), account.get("credentials"))
     if rejected and rejected != current:
         return True  # 凭证已更新：之前的失效判定不再代表当前状态
     with _expired_retry_lock:
@@ -615,7 +617,8 @@ def _mark_account_expired(account: dict) -> None:
     """
     try:
         result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
-        fingerprint = credential_fingerprint(account.get("credentials"))
+        fingerprint = platform_registry.credential_fingerprint(
+            account.get("platform"), account.get("credentials"))
         if fingerprint:
             result["cred_fingerprint"] = fingerprint
         result["updated_at"] = db.now_ts()
@@ -786,14 +789,13 @@ def scheduler_loop() -> None:
                     print(f"[scheduler] ZCode 当日复读 {rechecked} 个账号", flush=True)
             except Exception as e:
                 print(f"[scheduler] ZCode 当日复读异常: {e}", flush=True)
-            # 冷却到期复核：刷新额度确认账号是否真的恢复，仍为 0 且平台冷却
-            # 消除非「无差别消除」则继续长冷却（见 pool.recheck_expired_cooldowns）
+            # 过期冷却清理（纯内存，不再刷新额度/不再因快照 0 回溯冻结）
             try:
                 delivered = pool.recheck_expired_cooldowns()
                 if delivered:
-                    print(f"[scheduler] 冷却到期复核 {delivered} 个账号", flush=True)
+                    print(f"[scheduler] 清理过期冷却 {delivered} 条", flush=True)
             except Exception as e:
-                print(f"[scheduler] 冷却到期复核异常: {e}", flush=True)
+                print(f"[scheduler] 清理过期冷却异常: {e}", flush=True)
             # 每半小时清理一次过期会话、OAuth 流程、过期日志（按各用户保留期）
             # 与模型用量统计（固定 7 天，issue #2 口径）
             if time.time() - last_purge >= 1800:
@@ -822,6 +824,10 @@ def start_scheduler() -> None:
                          name="token-keepalive").start()
     threading.Thread(target=webdav_sync_loop, daemon=True,
                      name="webdav-sync").start()
+    # 外部插件自动更新（Magpie / Agent2Providers WASM）：开关在设置页，
+    # 默认全开。线程自己等应用就绪后再首检，失败只记录、不影响主服务。
+    from ..plugin_market import autoupdate as plugin_autoupdate
+    plugin_autoupdate.start()
 
 
 # ---------------------------------------------------------------------------

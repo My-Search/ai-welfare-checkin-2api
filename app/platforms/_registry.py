@@ -101,6 +101,14 @@ class PlatformSpec:
     backup_import: str = ""          # (conn, access, refresh, exp) -> (cred, uid)
     backup_bare: str = ""            # (cred) -> (normalized, uid)（裸凭证归一）
     backup_guess: str = ""           # (cred, hint) -> platform|None（裸凭证平台识别）
+    # 凭证方言（插件运行时私有结构）：装饰/校验/重新授权时沿用哪些身份键。
+    credential_normalizer: str = ""  # (spec, credentials) -> dict
+    credential_validator: str = ""   # (spec, credentials) -> bool
+    credential_identity_keys: tuple[str, ...] = ()
+    # 凭证指纹钩子：默认只哈希 accessToken|refreshToken；插件私有结构
+    # （Magpie / WASM）由平台自己生成稳定指纹，否则同步/失效重试会把
+    # 「换了凭证」误判成没变。
+    credential_fingerprint: str = ""  # (credentials) -> str
     callback_route: CallbackRoute | None = None
     routers: tuple[str, ...] = ()    # 平台自有 APIRouter 所在模块（main 启动时 include）
     classify_extra: str = ""         # (status, body) -> kind|None；平台私有业务码判定钩子
@@ -180,6 +188,18 @@ class Platform:
         return self.resolve(self.spec.context_hook)
 
     @property
+    def credential_normalizer(self):
+        return self.resolve(self.spec.credential_normalizer)
+
+    @property
+    def credential_validator(self):
+        return self.resolve(self.spec.credential_validator)
+
+    @property
+    def credential_fingerprint(self):
+        return self.resolve(self.spec.credential_fingerprint)
+
+    @property
     def backup_hooks(self) -> dict:
         return {
             "export": self.resolve(self.spec.backup_export),
@@ -224,7 +244,31 @@ def _load() -> dict[str, Platform]:
             out[extra.key] = Platform(extra)
     _builtin_keys = frozenset(out)
     _load_external(out)
+    _load_dynamic(out)
     return out
+
+
+#: 把 provider 映射成平台包的动态运行时模块（顺序即同 key 冲突时的优先级）。
+_DYNAMIC_MODULES = (
+    ("app.plugin_runtime.magpie.dynamic", "magpie"),
+    ("app.plugin_runtime.wasm.dynamic", "wasm"),
+)
+
+
+def _load_dynamic(out: dict[str, Platform]) -> None:
+    """把已启用插件的 provider 注册成平台。
+
+    失败只告警：动态插件是可选能力，运行时不可用或插件目录损坏都不应拖垮
+    整个平台注册表。
+    """
+    for mod_path, label in _DYNAMIC_MODULES:
+        try:
+            build_specs = import_module(mod_path).build_specs
+            for spec in build_specs(frozenset(out)):
+                if spec.key not in out:
+                    out[spec.key] = Platform(spec)
+        except Exception as e:  # noqa: BLE001 - 动态插件是可选能力
+            print(f"[{label}] 动态平台加载失败: {e}")
 
 
 def _ensure_plugin_path() -> None:

@@ -110,6 +110,40 @@ def num_or_none(value) -> float | None:
         return None
 
 
+def _model_error_text(resp: dict) -> str:
+    """抽模型接口错误文本（短串；非 JSON 响应只取开头，避免整段 HTML 入提示）。"""
+    for key in ("error_msg", "message", "msg", "error"):
+        value = resp.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:160]
+    return str(resp.get("_raw") or "").strip()[:160]
+
+
+def ensure_model_response(resp: dict, label: str) -> dict:
+    """模型清单响应统一错误判定。
+
+    WorkBuddy 的 accessToken 可能 ``expiresAt`` 仍写着未来、但会话已被上游
+    判死。此时模型接口回 401，若直接去解析 ``data`` 就会误报成「响应缺少
+    data」；先按 HTTP 状态判登录失效，才能给出可操作的提示。
+    """
+    try:
+        status = int(resp.get("_status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    if status in (401, 403):
+        raise PlatformError(f"{label} 登录已失效，请重新登录")
+    if status >= 400:
+        detail = _model_error_text(resp)
+        raise PlatformError(f"{label} 模型接口返回 HTTP {status}"
+                            + (f"：{detail}" if detail else ""))
+    code = resp.get("code")
+    if code not in (0, None, "0"):
+        detail = _model_error_text(resp)
+        raise PlatformError(f"{label} 模型接口业务错误 code={code}"
+                            + (f"：{detail}" if detail else ""))
+    return resp
+
+
 def normalize_model_list(raw_models: list) -> list[dict]:
     """把上游模型数组归一成 ``[{"id","name","supports_images",...}, ...]``。
 
@@ -338,13 +372,12 @@ class WorkBuddyClient(BaseClient):
         """
         resp = http_request("GET", f"{endpoint_of(AUTH_BASE, self.cred)}{MODELS_PATH}",
                             self._models_headers())
-        code = resp.get("code")
-        if code not in (0, None):
-            raise PlatformError(f"模型接口业务错误 code={code}: "
-                                f"{str(resp.get('msg') or '')[:120]}")
+        resp = ensure_model_response(resp, "WorkBuddy")
         data = resp.get("data")
         if not isinstance(data, dict):
-            raise PlatformError("模型接口响应缺少 data")
+            detail = _model_error_text(resp)
+            raise PlatformError("模型接口响应缺少 data"
+                                + (f"：{detail}" if detail else ""))
         raw_models = data.get("models")
         if not isinstance(raw_models, list):
             raise PlatformError("模型接口响应缺少 data.models")

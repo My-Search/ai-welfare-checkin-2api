@@ -13,7 +13,7 @@ from ..platforms.base import PlatformError
 from ..platforms.trae.device import device_id_of, mask_device_id, reset_trae_device
 from ..core.auth import require_user
 from ..services import checkin_service, providers, quota_service
-from ..services.proxy import pool
+from ..services.proxy import entry_sync, pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
@@ -38,7 +38,22 @@ def _token_field(platform: str) -> str:
 
 
 def _has_primary_token(platform: str, credentials: dict) -> bool:
+    """凭证是否具备该平台可用的主凭据（插件平台走 PlatformSpec 钩子）。"""
+    p = platform_registry.get(platform)
+    validator = getattr(p, "credential_validator", None) if p is not None else None
+    if validator is not None:
+        return bool(validator(p.spec, credentials or {}))
     return bool((credentials or {}).get(_token_field(platform)))
+
+
+def _decorate_platform_credentials(platform: str, credentials: dict) -> dict:
+    """把平台声明的连接信息补进凭证（插件平台走 PlatformSpec 钩子）。
+
+    这是连接信息注入的唯一后端入口；内置平台没有钩子时原样返回。
+    """
+    p = platform_registry.get(platform)
+    normalizer = getattr(p, "credential_normalizer", None) if p is not None else None
+    return normalizer(p.spec, credentials or {}) if normalizer else credentials
 
 
 def _uid_from_credentials(platform: str, credentials: dict) -> str:
@@ -90,14 +105,15 @@ async def create_account(body: dict, user=Depends(require_user)):
     if len(name) > 64:
         raise HTTPException(400, "账号名称过长")
     credentials = body.get("credentials") or {}
-    if not _has_primary_token(platform, credentials):
-        raise HTTPException(400, f"凭证缺少{_token_field(platform)}")
     if providers.is_custom(platform):
         # baseUrl 从提供商记录注入（冗余进凭证，反代热路径免查库）；
         # 客户端传什么都不采纳，以提供商当前配置为准。
         provider = providers.get_provider(uid, providers.provider_id_of(platform))
         credentials = dict(credentials)
         credentials["baseUrl"] = provider["baseUrl"]
+    credentials = _decorate_platform_credentials(platform, credentials)
+    if not _has_primary_token(platform, credentials):
+        raise HTTPException(400, f"凭证缺少{_token_field(platform)}")
 
     acc_uid = _pick_uid(credentials, str(body.get("uid") or ""), platform)
 
@@ -132,6 +148,9 @@ async def create_account(body: dict, user=Depends(require_user)):
     else:
         checkin_service.run_account_async(aid, uid)
 
+    # 新账号 = 该平台开始可用：后台同步命中该平台的规则方式入口（不阻塞添加）。
+    entry_sync.platform_joined(uid, platform)
+
     return {"id": aid, "ok": True}
 
 
@@ -160,6 +179,7 @@ async def probe_pasted_credentials(body: dict, user=Depends(require_user)):
         if not raw:
             raise HTTPException(400, "缺少凭证")
         credentials = {field: raw}
+    credentials = _decorate_platform_credentials(platform, credentials)
 
     client = p.client_cls(credentials, None)
     # 与真实账号同一把刷新锁：测活若触发 refresh，按「平台 + 用户」串行，
@@ -195,7 +215,22 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
     if not a:
         raise HTTPException(404, "账号不存在")
 
-    credentials = body.get("credentials") or {}
+    try:
+        old_cred = json.loads(a.get("credentials") or "{}")
+        if not isinstance(old_cred, dict):
+            old_cred = {}
+    except (ValueError, TypeError):
+        old_cred = {}
+
+    # 重新授权只带「本次鉴权结果」的新凭证；插件平台声明的身份键
+    # 必须从旧凭证续上，否则会生成新槽位、丢掉原账号在插件侧的状态。
+    supplied = dict(body.get("credentials") or {})
+    p = platform_registry.get(a["platform"])
+    identity_keys = getattr(p.spec, "credential_identity_keys", ()) if p is not None else ()
+    for key in identity_keys:
+        if key not in supplied and key in old_cred:
+            supplied[key] = old_cred[key]
+    credentials = _decorate_platform_credentials(a["platform"], supplied)
     if not _has_primary_token(a["platform"], credentials):
         raise HTTPException(400, f"凭证缺少{_token_field(a['platform'])}")
 
@@ -212,12 +247,6 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
                      f"如确需添加请到「添加账号」新建")
 
     # 用新凭证覆盖共享字段，保留企业 ID / 设备指纹等历史字段
-    try:
-        old_cred = json.loads(a.get("credentials") or "{}")
-        if not isinstance(old_cred, dict):
-            old_cred = {}
-    except (ValueError, TypeError):
-        old_cred = {}
     merged = dict(old_cred)
     for k, v in credentials.items():
         if v is None:
@@ -270,6 +299,29 @@ async def reauth_check(aid: str, user=Depends(require_user)):
         "unlimited": bool(result.get("unlimited")),
         "error": result.get("error", ""),
     }
+
+
+@router.post("/accounts/{aid}/claim")
+async def claim_account(aid: str, user=Depends(require_user)):
+    """手动领取该账号的活动福利（插件平台的 ``claim`` 钩子）。
+
+    与每日签到是两条通道：某些 provider（zcode）每日签到已下架，但活动套餐
+    仍可领。平台能力位 ``claims`` 控制前端是否显示入口；这里对所有账号开放，
+    但只有声明了对应钩子的客户端才真的会向外发请求。
+    """
+    a = db.get_account(aid, user["id"])
+    if not a:
+        raise HTTPException(404, "账号不存在")
+    if providers.is_custom(a["platform"]):
+        raise HTTPException(400, "该平台没有可领取的福利")
+    try:
+        client = await run_in_threadpool(checkin_service.make_client, a)
+        result = await run_in_threadpool(client.run_claim)
+    except PlatformError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001 - 上游千奇百怪，统一转成可读失败
+        raise HTTPException(502, f"领取失败：{type(e).__name__}: {e}")
+    return result or {"ok": False, "status": "没有可领取的福利", "credits": ""}
 
 
 @router.post("/accounts/{aid}/reset-device")

@@ -70,6 +70,10 @@ def thaw(uid: str) -> None:
                 e["err"] = 0
                 e["kind"] = ""
                 e["reason"] = ""
+            # 模型级冷却也要清：用例间隔离必须与新状态机同粒度
+            for store in pool._model_entries.values():
+                for key in [k for k in store if k[0] == a["id"]]:
+                    store.pop(key, None)
 
 
 def chunk(content: str) -> str:
@@ -116,7 +120,8 @@ async def main():
         """
         state = {"i": 0}
 
-        async def fake(platform, account, body, stream, model_meta=None, user_id=""):
+        async def fake(platform, account, body, stream, model_meta=None, user_id="",
+                       model=""):
             i = state["i"]
             state["i"] += 1
             calls.append({"platform": platform, "model": body.get("model"),
@@ -242,14 +247,14 @@ async def main():
     restricted_ids: set[str] = set()
 
     async def restricted_then_ok(platform, account, body, stream,
-                                 model_meta=None, user_id=""):
+                                 model_meta=None, user_id="", model=""):
         calls.append({"platform": platform, "model": body.get("model")})
         if not restricted_ids:
             restricted_ids.add(account["id"])
             # 对齐真实 _run_once：风控只冷却这一个账号，平台其它账号不受影响
             pool.note_error(account["id"], pool.ERR_RESTRICTED,
                             channel=pool.CH_SOLO, platform=platform,
-                            user_id=user_id)
+                            user_id=user_id, model=model)
             return {"ok": False, "kind": pool.ERR_RESTRICTED,
                     "error": "unusual activity", "status": 403, "attempts": 1}
         return {"ok": True, "result": {"usage": {"completion_tokens": 3}},
@@ -285,17 +290,18 @@ async def main():
     routing.invalidate(uid)
 
     async def cooling_fail_once(platform, account, body, stream,
-                                model_meta=None, user_id=""):
+                                model_meta=None, user_id="", model=""):
         calls.append({"platform": platform, "model": body.get("model")})
         if platform == "trae":
             return {"ok": True, "result": {"usage": {"completion_tokens": 3}},
                     "ttfb_ms": 5.0}
-        # 对齐真实 _run_once：失败把账号打进冷却（ERR_SERVER → 30s），
-        # 平台的最后一个健康账号消失 → 平台熔断
-        pool.note_error(account["id"], pool.ERR_SERVER, channel=pool.CH_SOLO,
-                        platform=platform, user_id=user_id)
-        return {"ok": False, "kind": pool.ERR_SERVER, "error": "上游 5xx",
-                "status": 502}
+        # 对齐真实 _run_once：账号级风控把唯一账号打进 2h 冷却，平台熔断
+        # （模型级 5xx 只冷却单个模型，不应误伤同平台其它模型）。
+        pool.note_error(account["id"], pool.ERR_RESTRICTED,
+                        channel=pool.CH_SOLO, platform=platform,
+                        user_id=user_id, model=model)
+        return {"ok": False, "kind": pool.ERR_RESTRICTED,
+                "error": "unusual activity", "status": 403}
 
     service._run_once = cooling_fail_once
     calls.clear()
@@ -322,13 +328,13 @@ async def main():
     routing.invalidate(uid)
 
     async def plan_limit_once(platform, account, body, stream,
-                              model_meta=None, user_id=""):
+                              model_meta=None, user_id="", model=""):
         calls.append({"platform": platform, "model": body.get("model")})
         if platform == "workbuddy":
             # 对齐真实 _run_once：额度不足让该账号进冷却，下一次选号自然换号
             pool.note_error(account["id"], pool.ERR_PLAN_LIMIT,
                             channel=pool.CH_SOLO, platform=platform,
-                            user_id=user_id)
+                            user_id=user_id, model=model)
             return {"ok": False, "kind": pool.ERR_PLAN_LIMIT,
                     "error": "额度不足", "status": 429}
         return {"ok": True, "result": {"usage": {"completion_tokens": 3}},
@@ -339,8 +345,10 @@ async def main():
     out = await call(model="agg4")
     check(out.get("result") is not None,
           "无账号上限：第一个成员全败后仍继续后面的成员")
-    check([c["platform"] for c in calls] == ["workbuddy"] * 8 + ["trae"],
-          f"无账号上限：8 个账号全试 + 第二成员无号可试 + trae 成功"
+    # 模型级冷却：两个 workbuddy 成员模型不同（glm-1 / glm-2），各自试完 8 个
+    # 账号（一个成员的失败不影响另一个成员的模型），再继续到 trae。
+    check([c["platform"] for c in calls] == ["workbuddy"] * 16 + ["trae"],
+          f"无账号上限：每个成员各试完 8 个账号 + trae 成功"
           f"（实际 {[c['platform'] for c in calls]}）")
 
     # ---- 9. _run_once 真实路径：零 chunk 流映射为失败（空响应契约）----

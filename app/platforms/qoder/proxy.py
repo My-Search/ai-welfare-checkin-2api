@@ -799,7 +799,8 @@ async def stream_chat(account: dict, body: dict, access_token: str,
                             _pool.note_error(account["id"],
                                              _pool.classify(err_status, err, platform="qoder"),
                                              platform=account.get("platform", ""),
-                                             user_id=account.get("user_id", ""))
+                                             user_id=account.get("user_id", ""),
+                                             model=str(body.get("model") or ""))
                         except Exception:
                             pass
                         yield ('event: error\ndata: '

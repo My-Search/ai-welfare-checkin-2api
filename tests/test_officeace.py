@@ -13,6 +13,7 @@ import pytest
 
 from app.clients import credit_parse
 from app.platforms import available
+from app.platforms.base import PlatformError
 from app.platforms.officeace import client as oa
 from app.platforms.officeace import dpop, proxy, signer
 
@@ -155,6 +156,42 @@ def test_parse_officeace_quota():
     assert parsed["capacity"] == 150.0
     assert len(parsed["segments"]) == 2
     assert parsed["membership_expire"] is not None
+
+
+def test_officeace_fetch_models_apig_1009_falls_back_to_control_plane(monkeypatch):
+    """模型密钥被停用时，目录仍由控制面倍率接口提供（列表与积分无关）。"""
+    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
+        assert "/models" in url
+        return {"_status": 401, "error_code": "APIG.1009",
+                "error_msg": "AppKey or AppSecret is invalid"}
+
+    def fake_gateway(secret, method, path, body=None, version=False):
+        assert path == "/v1/model-token-rates"
+        return {"models": [
+            {"model_name": "glm-5.3", "cost_coefficient": 0.79},
+            {"model_name": "not-in-official-whitelist", "cost_coefficient": 1.0},
+        ]}
+
+    monkeypatch.setattr(oa, "http_request", fake_http)
+    monkeypatch.setattr(oa, "gateway_call", fake_gateway)
+
+    models = oa.OfficeAceClient(_creds()).fetch_models()
+    assert models == [{"id": "glm-5.3", "name": "glm-5.3", "rate": 0.79}]
+
+
+def test_officeace_fetch_models_apig_1009_without_control_plane_keeps_error(monkeypatch):
+    def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
+        return {"_status": 401, "error_code": "APIG.1009",
+                "error_msg": "AppKey or AppSecret is invalid"}
+
+    def boom(*args, **kwargs):
+        raise oa.ControlError(503, "control plane down")
+
+    monkeypatch.setattr(oa, "http_request", fake_http)
+    monkeypatch.setattr(oa, "gateway_call", boom)
+
+    with pytest.raises(PlatformError, match="APIG.1009"):
+        oa.OfficeAceClient(_creds()).fetch_models()
 
 
 def test_parse_officeace_apig_1009_is_plan_not_login():

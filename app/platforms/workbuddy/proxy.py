@@ -414,7 +414,8 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                         from ...services.proxy import pool as _pool
                         _pool.note_error(account["id"], _pool.classify(200, raw),
                                          platform=account.get("platform", ""),
-                                         user_id=account.get("user_id", ""))
+                                         user_id=account.get("user_id", ""),
+                                         model=str(body.get("model") or ""))
                     except Exception:
                         pass
                     account["_stream_error"] = raw[:300]

@@ -1158,7 +1158,8 @@ async def _stream_once(account: dict, payload: dict, access_token: str):
                                                           ensure_ascii=False))
                     _pool.note_error(account["id"], kind,
                                      platform=account.get("platform", ""),
-                                     user_id=account.get("user_id", ""))
+                                     user_id=account.get("user_id", ""),
+                                     model=str(body.get("model") or ""))
                 except Exception:
                     pass
                 account["_stream_error"] = msg

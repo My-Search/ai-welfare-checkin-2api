@@ -8,6 +8,7 @@
   <button class="settings-tab-btn active" type="button" data-tab="personal" onclick="SettingsTabs.switch('personal')">{{ icon('clock') }} 个人偏好</button>
   {% if user['is_admin'] %}
   <button class="settings-tab-btn" type="button" data-tab="admin" onclick="SettingsTabs.switch('admin')">{{ icon('server') }} 系统全局 (管理)</button>
+  <button class="settings-tab-btn" type="button" data-tab="users" onclick="SettingsTabs.switch('users')">{{ icon('users') }} 用户管理</button>
   {% endif %}
   <button class="settings-tab-btn" type="button" data-tab="backup" onclick="SettingsTabs.switch('backup')">{{ icon('database') }} 数据与备份</button>
   <button class="settings-tab-btn" type="button" data-tab="about" onclick="SettingsTabs.switch('about')">{{ icon('shield') }} 关于系统</button>
@@ -81,7 +82,7 @@
 </div><!-- end tab-pane-personal -->
 
 {% if user['is_admin'] %}
-<div class="settings-tab-pane" id="tab-pane-admin" hidden>
+<div class="settings-tab-pane" id="tab-pane-users" hidden>
 <div class="card settings-card">
   <div class="users-head">
     <h3>{{ icon('users') }} 用户管理</h3>
@@ -97,9 +98,11 @@
   </table>
   </div>
 </div>
+</div><!-- end tab-pane-users -->
 {% endif %}
 
 {% if user['is_admin'] %}
+<div class="settings-tab-pane" id="tab-pane-admin" hidden>
 <div class="card settings-card">
   <h3>{{ icon('server') }} WorkBuddy 国际版（全局设置）</h3>
   <p class="muted">
@@ -131,9 +134,7 @@
     <span class="muted" id="wbintl-status"></span>
   </div>
 </div>
-{% endif %}
 
-{% if user['is_admin'] %}
 <div class="card settings-card">
   <h3>{{ icon('refresh') }} 反代冷却消除（全局设置）</h3>
   <p class="muted">
@@ -154,6 +155,35 @@
   <div class="settings-row">
     <button class="btn btn-primary" id="cooldown-save" onclick="CooldownClear.save()">{{ icon('check-circle') }} 保存冷却消除设置</button>
     <span class="muted" id="cooldown-status"></span>
+  </div>
+</div>
+
+<div class="card settings-card">
+  <h3>{{ icon('refresh') }} 插件自动更新（全局设置）</h3>
+  <p class="muted">
+    两套外部插件系统<strong>默认自动更新</strong>，可分别关闭。后台在启动约 1 分钟后首检，
+    之后按固定间隔检查（默认 6 小时）：只更新已安装且目录里
+    检测到新版本的 <strong>Magpie</strong>（含 GitHub 来源的三方包）与
+    <strong>Agent2Providers WASM</strong> 插件；本仓库平台随应用升级，不参与市场自动更新。<br>
+    更新失败或目录抓取异常时，下轮检查间隔自动缩短（30 分钟起退避），恢复正常后回到默认周期；
+    已停用的插件更新后仍保持停用，账号数据不受影响。
+  </p>
+  <div class="settings-row" style="flex-wrap:wrap;gap:18px">
+    <label class="checkbox-inline">
+      <input type="checkbox" id="plugin-autoupdate-magpie"> Magpie 插件自动更新
+    </label>
+    <label class="checkbox-inline">
+      <input type="checkbox" id="plugin-autoupdate-wasm"> Agent2Providers WASM 插件自动更新
+    </label>
+  </div>
+  <div class="settings-row">
+    <button class="btn btn-primary" id="plugin-autoupdate-save" onclick="PluginAutoUpdate.save()">{{ icon('check-circle') }} 保存自动更新设置</button>
+    <button class="btn btn-ghost" id="plugin-autoupdate-check" onclick="PluginAutoUpdate.checkNow()">{{ icon('refresh') }} 立即检查更新</button>
+    <button class="btn btn-ghost" onclick="PluginAutoUpdate.reset()">{{ icon('refresh') }} 恢复默认（全开）</button>
+    <span class="muted" id="plugin-autoupdate-status"></span>
+  </div>
+  <div class="settings-row">
+    <span class="muted" id="plugin-autoupdate-report"></span>
   </div>
 </div>
 </div><!-- end tab-pane-admin -->

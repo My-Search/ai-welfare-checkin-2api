@@ -86,6 +86,10 @@ def checkin_account(account: dict) -> dict:
         # 自定义提供商无签到概念：静默返回，不写状态/日志（批量入口已过滤，
         # 这里兜底直连调用）。
         return {"ok": True, "status": "自定义提供商无需签到", "credits": ""}
+    p = platforms.get(account["platform"])
+    if p is not None and not p.spec.has_checkin:
+        # 三方网关 / 无签到能力的插件平台：不写状态与日志，避免每日刷「签到成功」
+        return {"ok": True, "status": "该平台无签到能力", "credits": ""}
     with _state_lock:
         _account_states[account["id"]] = {"checking": True, "ts": time.time()}
     try:
@@ -111,20 +115,16 @@ def checkin_account(account: dict) -> dict:
         db.set_account_result(account["id"], ok, status, credits)
         db.add_log(account["user_id"], account["id"], account["name"],
                    account["platform"], status, credits, ok, detail="")
-        # 签到**完成即刷新额度**（无论成败）：一是让「签到中」状态覆盖到快照落库、
-        # 前端轮询到 checking=false 时额度已是最新；二是签到是反代冷却的提前解冻入口
-        # ——只要刷出积分（该通道余额 > 0）就解除该账号冷却、恢复可用。刷新失败/仍为 0
-        # 则保持原冷却（`unfreeze_on_refill` 内部按 `_channel_remaining` 逐通道判定）。
+        # 签到**完成即刷新额度**（无论成败）：让「签到中」状态覆盖到快照落库、
+        # 前端轮询到 checking=false 时额度已是最新。反代冷却只来自真实调用失败、
+        # 且是模型级；签到/额度刷新不会提前解除任何模型的冷却。
         try:
             from . import quota_service  # 延迟导入避免循环依赖
-            from .proxy import pool as proxy_pool
             # 签到过程中可能已刷新并落库新凭证；必须重读，不能把调用方手里
             # 的旧 account 传给额度刷新（否则会拿被取代的旧 accessToken 再打
             # 一次，401 被误判成「登录已失效」）。
             latest = db.get_account(account["id"], account["user_id"]) or account
             result = quota_service.refresh_account_quota(latest)
-            proxy_pool.unfreeze_on_refill(account["id"],
-                                          account.get("platform") or "", result)
             _recheck_pending_quota(account["id"], account["user_id"], result)
         except Exception:
             pass

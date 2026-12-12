@@ -22,3 +22,16 @@ def _clear_rotation_cache():
     yield
     with base._ROTATIONS_LOCK:
         base._ROTATIONS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_local_wasm_library(monkeypatch, tmp_path):
+    """测试绝不能去读开发者本机 ``~/.agent2api/plugins``。
+
+    首次启动会从那里采纳官方 wasm 插件；若指向真实目录，跑一次测试就会把
+    十几套插件复制进测试数据卷、并真的把宿主拉起来。
+    """
+    from app import config
+
+    monkeypatch.setattr(config, "WASM_LOCAL_PLUGIN_DIR",
+                        tmp_path / "no-local-wasm-library")

@@ -344,6 +344,7 @@ def delete_user(uid: str) -> None:
         conn.execute("DELETE FROM checkin_logs WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM proxy_logs WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM accounts WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM user_platform_order WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM groups_ WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM api_keys WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM oauth_flows WHERE user_id=?", (uid,))
@@ -355,6 +356,27 @@ def delete_user(uid: str) -> None:
         conn.execute("DELETE FROM sync_settings WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM sync_state WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM users WHERE id=? AND is_admin=0", (uid,))
+
+
+# ---------------------------------------------------------------------------
+# 平台优先级（账号管理页拖拽平台根重排；越靠上优先级越高）
+# ---------------------------------------------------------------------------
+def list_user_platform_order(user_id: str) -> list[str]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT platform FROM user_platform_order WHERE user_id=? "
+            "ORDER BY sort_order", (user_id,)).fetchall()
+        return [r["platform"] for r in rows]
+
+
+def reorder_user_platforms(user_id: str, platforms: list[str]) -> None:
+    """整份替换该用户的平台优先级；未列出的平台在读取侧自然排到末尾。"""
+    with db() as conn:
+        conn.execute("DELETE FROM user_platform_order WHERE user_id=?", (user_id,))
+        for idx, platform in enumerate(platforms):
+            conn.execute(
+                "INSERT INTO user_platform_order(user_id, platform, sort_order) "
+                "VALUES(?,?,?)", (user_id, platform, idx))
 
 
 # ---------------------------------------------------------------------------
@@ -1087,7 +1109,9 @@ def update_entry_model(eid: str, user_id: str, **fields) -> None:
     if not fields:
         return
     allowed = {"name", "description", "strategy", "sticky", "enabled",
-               "sort_order", "reasoning_effort", "effort_mode", "routing_mode"}
+               "sort_order", "reasoning_effort", "effort_mode", "routing_mode",
+               "member_mode", "member_rules", "last_synced_at",
+               "last_sync_summary"}
     sets, vals = [], []
     for k, v in fields.items():
         if k not in allowed:

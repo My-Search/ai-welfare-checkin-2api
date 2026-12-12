@@ -42,7 +42,8 @@ def seed() -> str:
 
 def fake_run_once(ok_platforms, *, delay=0.0, usage=True):
     """替换 _run_once：只有 ok_platforms 里的平台成功。"""
-    async def _fake(platform, account, body, stream, model_meta=None, user_id=""):
+    async def _fake(platform, account, body, stream, model_meta=None, user_id="",
+                    model=""):
         if delay:
             await asyncio.sleep(delay)
         if platform in ok_platforms:
@@ -174,7 +175,8 @@ async def main():
     # 超时：失败 + 0 速度负样本
     member_stats.reset(eid2, uid)
 
-    async def timeout_once(platform, account, b, stream, model_meta=None, user_id=""):
+    async def timeout_once(platform, account, b, stream, model_meta=None,
+                           user_id="", model=""):
         return {"ok": False, "kind": pool.ERR_SERVER,
                 "error": "ReadTimeout('timed out')", "status": 502,
                 "elapsed_ms": 5000}
@@ -204,7 +206,8 @@ async def main():
     entry3 = routing.find_entry(uid, "probe")
     state = {"active": 0, "peak": 0}
 
-    async def probe_run(platform, account, b, stream, model_meta=None, user_id=""):
+    async def probe_run(platform, account, b, stream, model_meta=None,
+                        user_id="", model=""):
         state["active"] += 1
         state["peak"] = max(state["peak"], state["active"])
         await asyncio.sleep(0.05)
@@ -257,7 +260,8 @@ async def main():
     upstream_calls: list[str] = []
     fake_upstream = fake_run_once({"trae"})
 
-    async def recording(platform, account, b, stream, model_meta=None, user_id=""):
+    async def recording(platform, account, b, stream, model_meta=None,
+                        user_id="", model=""):
         upstream_calls.append(platform)
         return await fake_upstream(platform, account, b, stream, model_meta, user_id)
 

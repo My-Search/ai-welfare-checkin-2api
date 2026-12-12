@@ -49,8 +49,8 @@ import time
 from datetime import datetime
 
 from .. import db
+from .. import platforms as platform_registry
 from ..core import at_rest, backup_crypto, sync_keys
-from ..platforms.base import credential_fingerprint
 from . import providers
 from .webdav_client import WebDAVClient, WebDAVError
 
@@ -189,7 +189,8 @@ def _digest(record: dict) -> str:
 # ---------------------------------------------------------------------------
 # 合并
 # ---------------------------------------------------------------------------
-def _pick_credentials(local: dict, remote: dict, base: dict | None) -> dict:
+def _pick_credentials(local: dict, remote: dict, base: dict | None,
+                      platform: str = "") -> dict:
     """凭证冲突：取 expiresAt 更晚的；都没有过期信息时按「谁相对 base 变过」判。
 
     refreshToken 轮换是单向的：一旦对方用旧 token 换过新 token，旧的那份就
@@ -205,8 +206,12 @@ def _pick_credentials(local: dict, remote: dict, base: dict | None) -> dict:
         return local if le > re_ else remote
     base_cred = (base or {}).get("credentials") or {}
     if base_cred:
-        l_same = credential_fingerprint(local) == credential_fingerprint(base_cred)
-        r_same = credential_fingerprint(remote) == credential_fingerprint(base_cred)
+        l_same = platform_registry.credential_fingerprint(
+            platform, local) == platform_registry.credential_fingerprint(
+                platform, base_cred)
+        r_same = platform_registry.credential_fingerprint(
+            platform, remote) == platform_registry.credential_fingerprint(
+                platform, base_cred)
         if l_same and not r_same:
             return remote
         if r_same and not l_same:
@@ -247,7 +252,8 @@ def _merge_account(local: dict, remote: dict, base: dict | None) -> dict:
     """合并同一条账号记录（两端都非 None 且都不带墓碑）。"""
     merged = _merge_fields(local, remote, base, _ACCOUNT_SCALARS)
     merged["credentials"] = _pick_credentials(
-        local.get("credentials") or {}, remote.get("credentials") or {}, base)
+        local.get("credentials") or {}, remote.get("credentials") or {}, base,
+        platform=str(local.get("platform") or remote.get("platform") or ""))
     # 分组归属：本地为空时用远端（一端刚导入可能还没归位）
     merged["group"] = merged.get("group") or remote.get("group") or ""
     merged["changed_at"] = max(float(local.get("changed_at") or 0),
@@ -278,7 +284,8 @@ def _tombstone(record: dict) -> dict:
 
 
 def merge_states(local: dict, remote: dict, base: dict, *,
-                 journal: set[str] | None = None) -> tuple[dict, dict]:
+                 journal: set[str] | None = None,
+                 opaque: set[str] | None = None) -> tuple[dict, dict]:
     """三方合并，返回 ``(合并结果, 统计)``。
 
     统计口径（``*_local`` = 改动落到本地库；``*_remote`` = 改动推给远端文件）：
@@ -302,19 +309,33 @@ def merge_states(local: dict, remote: dict, base: dict, *,
       （那走墓碑分支）；这里连 key 都没有 → 远端文件被回退/覆盖，把本地记录
       推回远端修复（``healed_remote``），绝不删本地数据。
 
+    ``opaque``（本机没装插件的平台的记录键）：不参与合并，远端/本地/快照里
+    哪份存在就原样保留，绝不判删除——否则两台机器插件安装不同步会互相清号。
+
     对每条自然键：只本地有 / 只远端有 / 两边都有 / 都没有（剔除）。
     """
     stats = {"added_local": 0, "added_remote": 0, "updated_local": 0,
              "updated_remote": 0, "deleted_local": 0, "deleted_remote": 0,
-             "restored_local": 0, "healed_remote": 0, "unchanged": 0}
+             "restored_local": 0, "healed_remote": 0, "unchanged": 0,
+             "opaque": 0}
     merged: dict[str, dict] = {}
     keys = set(local) | set(remote) | set(base)
+    opaque = opaque or set()
     for key in keys:
         l = local.get(key)
         r = remote.get(key)
         b = base.get(key)
         l_del = bool(l and l.get("deleted_at"))
         r_del = bool(r and r.get("deleted_at"))
+
+        if key in opaque:
+            # 本机没有该平台（插件未安装/未启用）：不参与合并，原样保留远端记录；
+            # 远端也没有则保留本地，绝不把本机不认识的记录判成删除。
+            keep = r if r is not None else (l if l is not None else b)
+            if keep is not None:
+                merged[key] = keep
+                stats["opaque"] += 1
+            continue
 
         if l is None and r is None:
             continue
@@ -534,8 +555,9 @@ def apply_to_local(user_id: str, merged: dict, local: dict) -> dict:
                 fields["proxy_enabled"] = int(rec.get("proxy_enabled", 1))
             if int(rec.get("use_first") or 0) != int(acct.get("use_first") or 0):
                 fields["use_first"] = int(rec.get("use_first") or 0)
-            if cred and credential_fingerprint(cred) != \
-                    credential_fingerprint(acct.get("credentials")):
+            if cred and platform_registry.credential_fingerprint(
+                    platform, cred) != platform_registry.credential_fingerprint(
+                    platform, acct.get("credentials")):
                 fields["credentials"] = cred
             if group_id != acct.get("group_id"):
                 fields["group_id"] = group_id
@@ -706,6 +728,11 @@ def run_sync(user_id: str, *, manual: bool = False) -> dict:
 
     local_records = collect_local(user_id)
 
+    # 本机没有该平台的插件：不参与合并（远端记录原样保留，不被清空/覆盖）。
+    supported = set(_supported_platforms(user_id))
+    opaque = {k for k, r in list(local_records.items()) + list(remote_records.items()) + list(base_records.items())
+              if r and str(r.get("platform") or "") not in supported}
+
     # 首次同步（远端文件不存在）：以本地为种子，不判任何删除
     if not remote_exists:
         merged = local_records
@@ -713,10 +740,11 @@ def run_sync(user_id: str, *, manual: bool = False) -> dict:
         stats = {"added_local": len(local_records), "added_remote": 0,
                  "updated_local": 0, "updated_remote": 0, "deleted_local": 0,
                  "deleted_remote": 0, "restored_local": 0, "healed_remote": 0,
-                 "unchanged": 0}
+                 "unchanged": 0, "opaque": 0}
     else:
         merged, stats = merge_states(local_records, remote_records,
-                                     base_records, journal=journal)
+                                     base_records, journal=journal,
+                                     opaque=opaque)
 
     # 本轮新判定的删除 = base 里原本活着、合并后成墓碑的记录。
     # - base 已经是墓碑：几天前就删过，只是随文件保留，不算这一轮删的；

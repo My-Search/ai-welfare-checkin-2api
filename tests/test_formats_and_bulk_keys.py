@@ -459,15 +459,22 @@ def test_embeddings_passthrough(monkeypatch):
     monkeypatch.setattr(proxy_service.config, "PROXY_ENABLED", True)
     monkeypatch.setattr(proxy_service.catalog, "resolve_model",
                         lambda m, u="": ("custom:p1", "text-emb"))
-    monkeypatch.setattr(proxy_service.pool, "pick",
-                        lambda platform, session_key="", user_id="", **kw:
-                        {"id": "a1", "platform": "custom:p1", "name": "账号1",
-                         "credentials": '{"apiKey": "sk-live", "baseUrl": "https://x/v1"}'})
+    model_calls = {}
+
+    def fake_pick(platform, session_key="", user_id="", **kw):
+        model_calls["pick"] = kw.get("model")
+        return {"id": "a1", "platform": "custom:p1", "name": "账号1",
+                "credentials": '{"apiKey": "sk-live", "baseUrl": "https://x/v1"}'}
+
+    def fake_success(aid, channel=None, model=""):
+        model_calls["success"] = model
+
+    monkeypatch.setattr(proxy_service.pool, "pick", fake_pick)
     monkeypatch.setattr(proxy_service.pool, "acquire",
                         lambda aid, channel=None, platform="": None)
     monkeypatch.setattr(proxy_service.pool, "release",
                         lambda aid, channel=None, platform="": None)
-    monkeypatch.setattr(proxy_service.pool, "note_success", lambda aid, channel=None: None)
+    monkeypatch.setattr(proxy_service.pool, "note_success", fake_success)
     monkeypatch.setattr(proxy_service.pool, "note_error", lambda aid, kind, **kw: None)
     monkeypatch.setattr(proxy_http, "get_client", lambda: FakeClient())
     monkeypatch.setattr(proxy_service, "_log", lambda *a, **kw: None)
@@ -484,6 +491,8 @@ def test_embeddings_passthrough(monkeypatch):
     assert captured["json"]["input"] == "你好"
     assert captured["json"]["encoding_format"] == "float"
     assert captured["auth"] == "Bearer sk-live"
+    # 选号/记账必须带模型名（模型级冷却才不会被写回账号级）
+    assert model_calls == {"pick": "text-emb", "success": "text-emb"}
 
 
 # ---------------------------------------------------------------------------

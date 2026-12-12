@@ -90,12 +90,18 @@ def platform_label(user_id: str, platform: str) -> str:
 
 
 def user_platforms(user_id: str) -> tuple[str, ...]:
-    """该用户可见的全部平台：固定平台 + 其自定义提供商平台（custom:<id>）。"""
+    """该用户可见的全部平台：固定平台 + 其自定义提供商平台（custom:<id>）。
+
+    顺序按账号管理页拖拽保存的平台优先级（越靠上越优先）；未显式排序的平台
+    保持注册表自然顺序排在后面。
+    """
     fixed = _all_platform_keys()
     if not user_id:
         return fixed
+    from .. import platform_order
     from ..providers import list_providers
-    return fixed + tuple(f"custom:{p['id']}" for p in list_providers(user_id))
+    platforms = fixed + tuple(f"custom:{p['id']}" for p in list_providers(user_id))
+    return tuple(platform_order.ordered(user_id, platforms))
 
 
 def _model_prefix(user_id: str, platform: str) -> str:
@@ -110,6 +116,11 @@ def _model_prefix(user_id: str, platform: str) -> str:
         if provider:
             return str(provider["slug"] or platform)
     return platform
+
+
+def model_prefix(user_id: str, platform: str) -> str:
+    """``_model_prefix`` 的公开入口（规则同步匹配自定义提供商前缀用）。"""
+    return _model_prefix(user_id, platform)
 
 
 def resolve_model(model: str, user_id: str = "") -> tuple[str, str]:
@@ -211,8 +222,9 @@ def _fetch_dynamic(platform: str, user_id: str) -> tuple[list[dict], str]:
     tried: set[str] = set()
     last_error = ""
     for _ in range(3):
-        # 模型列表接口不吃额度：额度用尽而冷却中的账号也能返回真实清单，
-        # 故 ignore_cooldown=True（登录失效 disabled 的账号仍会被排除）。
+        # 模型列表接口不吃额度、也不是一次模型调用：账号即使因其它模型真实失败
+        # 在冷却也能返回真实清单，故 ignore_cooldown=True（登录失效 disabled /
+        # 账号级风控仍会被排除）。
         account = pool.pick(platform, user_id=user_id, exclude=tried,
                             ignore_cooldown=True)
         if not account:
@@ -428,6 +440,16 @@ def catalog_snapshot(user_id: str) -> list[dict]:
             "models": models,
         })
     return out
+
+
+def refresh_platforms(user_id: str, platforms) -> dict:
+    """强制刷新指定平台的动态模型（规则同步用；平台间并发拉取）。"""
+    platforms = list(platforms)
+    if not platforms:
+        return {}
+    dynamic = _fetch_dynamic_many(user_id, platforms, force=True)
+    return {pf: len(dynamic.get(pf) or []) or len(_static_models(pf, user_id))
+            for pf in platforms}
 
 
 def refresh_all(user_id: str) -> dict:

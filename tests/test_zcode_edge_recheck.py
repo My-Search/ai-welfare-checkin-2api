@@ -392,10 +392,17 @@ def test_note_zcode_recheck_schedule_and_clear():
     scheduler.note_zcode_recheck(acct, {"ok": True, "status": "当前无可领活动套餐",
                                         "recheck": True})
     entry = scheduler._zcode_recheck["zc-1"]
-    now = time.time()
     assert entry["day"] == datetime.datetime.now().date().isoformat()
     assert entry["count"] == 1
-    assert now + scheduler.ZCODE_RECHECK_SECONDS - 5 <= entry["at"]
+    # 复读时刻 = now + 30 分钟，但当日 23:50 封顶（过线当天不再排）。
+    # 写死 now+30min 会在 23:20–23:50 之间必挂，所以按封顶算期望值。
+    today = datetime.datetime.now()
+    cap = today.replace(hour=scheduler.ZCODE_RECHECK_DAY_END[0],
+                        minute=scheduler.ZCODE_RECHECK_DAY_END[1],
+                        second=0, microsecond=0)
+    expected = min(today + datetime.timedelta(
+        seconds=scheduler.ZCODE_RECHECK_SECONDS), cap)
+    assert abs(entry["at"] - expected.timestamp()) <= 5
 
     # 失败（无标记）：计划保持不动（不打断当天的复读链）
     scheduler.note_zcode_recheck(acct, {"ok": False, "status": "上游限流"})
@@ -516,10 +523,8 @@ def test_checkin_account_feeds_note_zcode_recheck(monkeypatch):
     monkeypatch.setattr(scheduler.db, "get_account", lambda *a, **k: None)
     monkeypatch.setattr(checkin_service.db, "get_account", lambda *a, **k: None)
     from app.services import quota_service
-    from app.services.proxy import pool as proxy_pool
     monkeypatch.setattr(quota_service, "refresh_account_quota",
                         lambda account: {"ok": False})
-    monkeypatch.setattr(proxy_pool, "unfreeze_on_refill", lambda *a, **k: [])
 
     checkin_service.checkin_account(acct)
     assert recorded and recorded[0][0] == "zc-1"

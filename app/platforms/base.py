@@ -135,7 +135,14 @@ def credential_fingerprint(credentials) -> str:
         data = credentials
     else:
         data = {}
-    raw = f"{data.get('accessToken') or ''}|{data.get('refreshToken') or ''}"
+    # 没有标准 token 字段的凭证（自定义提供商 apiKey、插件私有结构）：
+    # 只哈希两个空串会得到所有账号相同的常量，等于指纹失效。改按整份
+    # 凭证的规范化 JSON 哈希；插件平台另有更精确的钩子（见 PlatformSpec）。
+    if not data.get("accessToken") and not data.get("refreshToken"):
+        raw = json.dumps(data, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"))
+    else:
+        raw = f"{data.get('accessToken') or ''}|{data.get('refreshToken') or ''}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -260,6 +267,10 @@ class BaseClient:
 
     def run_checkin(self) -> dict:  # pragma: no cover - 抽象
         raise NotImplementedError
+
+    def run_claim(self) -> dict:
+        """领取活动福利。默认等同签到；插件平台覆盖成自己的 claim 钩子。"""
+        return self.run_checkin()
 
     def query_credits_only(self) -> str:
         return ""

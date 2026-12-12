@@ -37,7 +37,8 @@ def fake_run_once(ok_platforms, seen=None):
 
     ``seen`` 若给出列表，会追加每次真正发往上游的请求体，供断言改写结果。
     """
-    async def _fake(platform, account, body, stream, model_meta=None, user_id=""):
+    async def _fake(platform, account, body, stream, model_meta=None, user_id="",
+                    model=""):
         if seen is not None:
             seen.append(dict(body))
         if platform in ok_platforms:

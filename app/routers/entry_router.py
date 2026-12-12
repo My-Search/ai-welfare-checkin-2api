@@ -17,8 +17,8 @@ from .. import db
 from ..core.auth import require_user
 from .. import platforms as platform_registry
 from ..services import providers
-from ..services.proxy import (catalog, flow as flow_bus, member_stats, pool,
-                              routing, service)
+from ..services.proxy import (catalog, entry_sync, flow as flow_bus,
+                              member_stats, pool, routing, service)
 
 router = APIRouter(prefix="/api/entries", dependencies=[Depends(require_user)])
 
@@ -159,6 +159,10 @@ def _entry_view(e: dict, stats: dict | None = None,
         "sort_order": e.get("sort_order") or 0,
         "reasoning_effort": e.get("reasoning_effort") or "",
         "effort_mode": e.get("effort_mode") or routing.EFFORT_OFF,
+        "member_mode": e.get("member_mode") or entry_sync.MEMBER_MANUAL,
+        "member_rules": e.get("member_rules") or "",
+        "last_synced_at": e.get("last_synced_at"),
+        "last_sync_summary": e.get("last_sync_summary") or "",
         "created_at": e.get("created_at"),
         "members": [
             _member_view(m,
@@ -245,6 +249,19 @@ async def update_entry(eid: str, body: dict, user=Depends(require_user)):
         effort, effort_mode = _validate_effort(body)
         fields["reasoning_effort"] = effort or None
         fields["effort_mode"] = effort_mode
+    if "member_mode" in body:
+        mode = str(body["member_mode"] or "").strip().lower()
+        if mode not in entry_sync.MEMBER_MODES:
+            raise HTTPException(
+                400, f"不支持的成员方式：{mode}"
+                     f"（可选 {' / '.join(entry_sync.MEMBER_MODES)}）")
+        fields["member_mode"] = mode
+    if "member_rules" in body:
+        try:
+            fields["member_rules"] = entry_sync.validate_rules(
+                str(body["member_rules"] or ""))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
     db.update_entry_model(eid, uid, **fields)
     routing.invalidate(uid)
     return {"entry": await _entry_with_stats(eid, uid)}
@@ -280,12 +297,21 @@ async def _entry_with_stats(eid: str, uid: str) -> dict:
     return _entry_view(db.get_entry_model(eid, uid), stats)
 
 
+def _assert_manual_member_mode(entry: dict) -> None:
+    """规则方式下成员由同步接管，手动增删/排序一律拒绝。"""
+    if (entry.get("member_mode") or entry_sync.MEMBER_MANUAL) == entry_sync.MEMBER_RULE:
+        raise HTTPException(
+            409, "当前为规则方式，成员由同步自动维护；如需手动调整请先切换到手动方式")
+
+
 @router.post("/{eid}/members")
 async def add_members(eid: str, body: dict, user=Depends(require_user)):
     """批量添加成员（一次可拖入多个模型）。"""
     uid = user["id"]
-    if not db.get_entry_model(eid, uid):
+    entry = db.get_entry_model(eid, uid)
+    if not entry:
         raise HTTPException(404, "入口模型不存在")
+    _assert_manual_member_mode(entry)
     raw_items = body.get("members")
     if raw_items is None:
         raw_items = [body]           # 也接受单个 {"platform","model"}
@@ -345,8 +371,10 @@ async def update_member(eid: str, mid: str, body: dict,
 @router.delete("/{eid}/members/{mid}")
 async def delete_member(eid: str, mid: str, user=Depends(require_user)):
     uid = user["id"]
-    if not db.get_entry_model(eid, uid):
+    entry = db.get_entry_model(eid, uid)
+    if not entry:
         raise HTTPException(404, "入口模型不存在")
+    _assert_manual_member_mode(entry)
     db.delete_entry_member(mid, uid)
     member_stats.forget(eid, mid)
     routing.invalidate(uid)
@@ -356,14 +384,39 @@ async def delete_member(eid: str, mid: str, user=Depends(require_user)):
 @router.post("/{eid}/members/reorder")
 async def reorder_members(eid: str, body: dict, user=Depends(require_user)):
     uid = user["id"]
-    if not db.get_entry_model(eid, uid):
+    entry = db.get_entry_model(eid, uid)
+    if not entry:
         raise HTTPException(404, "入口模型不存在")
+    _assert_manual_member_mode(entry)
     ids = body.get("ids") or []
     if not isinstance(ids, list):
         raise HTTPException(400, "ids 应为数组")
     db.reorder_entry_members(eid, uid, [str(x) for x in ids])
     routing.invalidate(uid)
     return {"entry": await _entry_with_stats(eid, uid)}
+
+
+@router.post("/{eid}/sync")
+async def sync_members(eid: str, body: dict | None = None,
+                       user=Depends(require_user)):
+    """按规则立即同步成员（手动触发；``refresh`` 默认先拉一次模型清单）。
+
+    同步是同步阻塞的目录拉取 + 成员重排，放线程池执行；同一入口的并发同步
+    在 ``entry_sync`` 内串行。
+    """
+    uid = user["id"]
+    entry = db.get_entry_model(eid, uid)
+    if not entry:
+        raise HTTPException(404, "入口模型不存在")
+    if (entry.get("member_mode") or entry_sync.MEMBER_MANUAL) != entry_sync.MEMBER_RULE:
+        raise HTTPException(409, "当前为手动方式，不需要规则同步")
+    refresh = True if body is None else bool(body.get("refresh", True))
+    try:
+        result = await run_in_threadpool(
+            entry_sync.sync_entry, uid, eid, refresh=refresh)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return {"sync": result, "entry": await _entry_with_stats(eid, uid)}
 
 
 @router.get("/{eid}/stats")

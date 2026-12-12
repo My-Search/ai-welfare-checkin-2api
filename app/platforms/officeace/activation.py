@@ -347,6 +347,10 @@ def _refresh_if_needed(client) -> bool:
         expires = float(client.cred.get("expiresAt") or 0)
     except (TypeError, ValueError):
         expires = 0.0
+    # expiresAt 与 BaseClient.parse_ms 同口径（毫秒）；这里直接读 cred 时
+    # 不能拿秒级 time.time() 去比，否则已过期会被误判成「未到期」。
+    if expires > 1e11:
+        expires /= 1000.0
     if expires > 0 and expires <= time.time():
         return bool(client.can_refresh() and client.refresh())
     return True

@@ -11,7 +11,7 @@ import time
 from .. import config, db, platforms as platform_registry
 from ..clients import credit_parse
 from .checkin_service import make_client
-from ..platforms.base import PlatformError, credential_fingerprint
+from ..platforms.base import PlatformError
 
 # 账号刷新进度：account_id -> {"refreshing": bool, "ts": float}
 _states: dict[str, dict] = {}
@@ -140,7 +140,12 @@ def _query_quota(account: dict) -> tuple[dict, bool]:
         return credit_parse.error_result("登录已失效，请重新授权", expired=True), True
     enterprise = (account["platform"] == "workbuddy"
                   and bool(creds.get("enterpriseId")))
-    result = credit_parse.parse(account["platform"], raw, enterprise=enterprise)
+    # 平台 spec 声明了 credit_parser 就用它（外部 Python 插件、Magpie 动态平台）；
+    # 内置平台未声明时仍回退按平台名的历史分派表。
+    p = platform_registry.get(account["platform"])
+    parser = p.credit_parser if p is not None else None
+    result = parser(raw) if parser is not None else \
+        credit_parse.parse(account["platform"], raw, enterprise=enterprise)
     if not result.get("ok") and _is_auth_error(raw):
         return credit_parse.error_result("登录已失效，请重新授权", expired=True), True
     return result, False
@@ -162,8 +167,8 @@ def refresh_account_quota(account: dict) -> dict:
                     account = latest
                     result, auth_failed = _query_quota(account)
             if auth_failed:
-                result["cred_fingerprint"] = credential_fingerprint(
-                    account.get("credentials"))
+                result["cred_fingerprint"] = platform_registry.credential_fingerprint(
+                    account.get("platform"), account.get("credentials"))
         except PlatformError as e:
             # 鉴权失败直接抛错的平台（Loomy 401/403 在 _token_request 里 raise）
             # 同样要落成「登录已失效」，否则账号不会被提示重新登录。
@@ -181,15 +186,7 @@ def refresh_account_quota(account: dict) -> dict:
                              result["updated_at"])
     except Exception:
         pass
-    # 额度刷新后置：检查到该账号额度为 0、且该平台冷却消除不是「无差别消除」时，
-    # 直接推进 6h 长冷却（不再等一次空打上游的失败）。放在落库之后，任何刷新
-    # 路径（页面手动/自动、导入补齐、失败复检、到期复核）都自动生效。模式分流
-    # 的语义见 pool.note_quota。
-    try:
-        from .proxy import pool as proxy_pool   # 延迟导入，避免循环依赖
-        proxy_pool.note_quota(aid, account.get("platform") or "", result)
-    except Exception:
-        pass
+    # 额度快照不再驱动冷却：冷却只来自真实调用失败，且是模型级（见 pool）。
     return result
 
 

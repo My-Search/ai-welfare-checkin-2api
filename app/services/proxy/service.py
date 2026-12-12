@@ -10,10 +10,10 @@
 **调用端无失败感知**：只要下面还有可用成员，前面的失败一律无视、继续往下——
 
 - **平台下所有账号都不可用才跳过**：请求前按平台可用性整平台剔除
-  （``order_members``：冷却 / 登录失效 / 风控 / 额度耗尽 / 全部停用）；请求中
-  前面成员的失败把平台打进熔断的，同平台后续成员开跑前重查可用性、即时跳过
-  （``_gate_member``），不再空跑。平台只要还有一个可用账号，成员就照常参与，
-  ``pick`` 只在可用账号里轮转。
+  （``order_members``：登录失效 / 账号级风控或冷却 / 全部停用；额度快照与
+  并发满载不算不可用）；请求中前面成员的失败把平台打进熔断的，同平台后续
+  成员开跑前按**该成员的模型**重查可用性、即时跳过（``_gate_member``），不再
+  空跑。平台只要还有一个可用账号，成员就照常参与，``pick`` 只在可用账号里轮转。
 - 任何一类成员失败——包括请求级错误（4xx）与**流式中途失败**——都跳过该
   成员继续下一个：流中已输出的正文会拼进上下文（追加一条 assistant 消息）
   交给后续成员「接着写」，客户端拿到的是一条连续的 SSE 流，不会因为某个
@@ -129,16 +129,19 @@ def _prepare_account(account: dict):
 
 
 async def _run_once(platform: str, account: dict, body: dict, stream: bool,
-                    model_meta: dict | None = None, user_id: str = ""):
+                    model_meta: dict | None = None, user_id: str = "",
+                    model: str = ""):
     """对单个账号执行一次请求。返回 (成功?, 结果或上游异常信息)。
 
-    流式时返回异步生成器；非流式返回 dict。失败时按账号所在通道写入冷却。
+    流式时返回异步生成器；非流式返回 dict。失败时按 **(账号, 通道, 模型)**
+    写入冷却；某模型失败不影响该账号的其它模型。
     ``model_meta`` 为该模型在目录缓存里的元信息（Trae MAX 模式判定用）。
     ``user_id`` 透传给 ``pool.note_error``：平台冷却消除模式非关闭时，
     需要在冷却发生的那一刻知道是哪个用户的账号池。
     """
     module = _module_for(account)
     channel = _channel_of(account)
+    model = str(model or body.get("model") or "").strip()
     if account.get("_virtual"):
         # 无账号平台（OpenCode Zen）：无凭证可备，zen_chat 自行注入指纹，
         # 跳过 _prepare_account（make_client 会因 CLIENTS 无该平台而炸）。
@@ -151,7 +154,7 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         client, token = None, account_api_key(account.get("credentials"))
         if not token:
             pool.note_error(account["id"], pool.ERR_SESSION_DEAD, channel=channel,
-                            platform=platform, user_id=user_id)
+                            platform=platform, user_id=user_id, model=model)
             return {"ok": False, "kind": pool.ERR_SESSION_DEAD,
                     "error": "账号缺少 API Key", "status": 401}
     else:
@@ -165,7 +168,7 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
             stale = e.code == "token_stale"
             kind = pool.ERR_SERVER if stale else pool.ERR_SESSION_DEAD
             pool.note_error(account["id"], kind, channel=channel,
-                            platform=platform, user_id=user_id)
+                            platform=platform, user_id=user_id, model=model)
             return {"ok": False, "kind": kind, "error": e.message,
                     "status": e.status if stale else 401}
         # ZCode Edge WAF 封锁 hold（标记见 zcode.spec.classify_extra）：封锁期内
@@ -211,7 +214,7 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         # 上游 200 却一个 chunk 都没有：与参考实现（emptyResponseTimeout）一致
         # 按失败处理，换号/换成员重试，而不是把只含 [DONE] 的空回复发给客户端。
         pool.note_error(account["id"], pool.ERR_SERVER, channel=channel,
-                        platform=platform, user_id=user_id)
+                        platform=platform, user_id=user_id, model=model)
         return {"ok": False, "kind": pool.ERR_SERVER, "error": "上游返回空响应",
                 "status": 502, "elapsed_ms": elapsed_ms()}
     except module.UpstreamError as e:
@@ -232,7 +235,7 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
             # 按限流短冷却重试；对客户端报 429 而非 account_expired。
             kind = pool.ERR_SOFT_RATE
         pool.note_error(account["id"], kind, channel=channel,
-                        platform=platform, user_id=user_id)
+                        platform=platform, user_id=user_id, model=model)
         error = _short(e.body)
         if platform == "zcode" and _zcode_edge_held():
             # Edge WAF 封锁页（本请求可能正是标记 hold 的那一发）：拦截页正文
@@ -243,12 +246,12 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
                 "elapsed_ms": elapsed_ms()}
     except PlatformError as e:
         pool.note_error(account["id"], pool.ERR_SERVER, channel=channel,
-                        platform=platform, user_id=user_id)
+                        platform=platform, user_id=user_id, model=model)
         return {"ok": False, "kind": pool.ERR_SERVER, "error": str(e),
                 "status": 502, "elapsed_ms": elapsed_ms()}
     except Exception as e:  # 防御
         pool.note_error(account["id"], pool.ERR_SERVER, channel=channel,
-                        platform=platform, user_id=user_id)
+                        platform=platform, user_id=user_id, model=model)
         return {"ok": False, "kind": pool.ERR_SERVER, "error": str(e),
                 "status": 502, "elapsed_ms": elapsed_ms()}
 
@@ -618,7 +621,7 @@ def _member_running(flow_rec: dict, user_id: str, idx: int, platform: str,
 
 
 def _gate_member(flow_rec: dict, user_id: str, idx: int, member: dict,
-                 dirty_platforms: set[str]) -> bool:
+                 dirty_platforms: set[str], model: str = "") -> bool:
     """成员开跑前的即时门禁，返回 True 表示**跳过该成员**（槽位已标注并广播）。
 
     只有一种跳过：**熔断即时跳过**——请求内前面成员的失败可能已把该平台打进
@@ -634,7 +637,7 @@ def _gate_member(flow_rec: dict, user_id: str, idx: int, member: dict,
     platform = member["platform"]
     slot = flow_rec["members"][idx]
     if platform in dirty_platforms:
-        fresh = (pool.platform_availability_map(user_id, {platform})
+        fresh = (pool.platform_availability_map(user_id, {platform}, model=model)
                  .get(platform) or {})
         if fresh.get("state") == pool.PLATFORM_CIRCUIT_OPEN:
             slot["state"] = "circuit_open"
@@ -752,7 +755,7 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
     for member, source in ordered:
         idx, model, prefer = _member_ctx(flow_rec, member, body)
         member_id = member.get("id") or ""
-        if _gate_member(flow_rec, user_id, idx, member, dirty_platforms):
+        if _gate_member(flow_rec, user_id, idx, member, dirty_platforms, model):
             continue
         member_body = dict(body)
         member_body["model"] = model
@@ -814,7 +817,7 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
             idx, model, prefer = _member_ctx(flow_rec, member, body)
             platform = member["platform"]
             member_id = member.get("id") or ""
-            if _gate_member(flow_rec, user_id, idx, member, dirty_platforms):
+            if _gate_member(flow_rec, user_id, idx, member, dirty_platforms, model):
                 continue
             member_body = dict(body)
             member_body["model"] = model
@@ -884,7 +887,8 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
                 # 的异常处理同口径）；业务错误模块已自行冷却。
                 pool.note_error(account["id"], pool.ERR_SERVER,
                                 channel=_channel_of(account),
-                                platform=platform, user_id=user_id)
+                                platform=platform, user_id=user_id,
+                                model=model)
             if member_id:
                 member_stats.note_result(user_id, entry_id, member_id, ok=False,
                                          error=_short(error, 200))
@@ -986,14 +990,15 @@ def _failure_verdict(last: dict | None, user_id: str) -> tuple[str, str, int]:
                   "请勿换号或高频重试，按官方渠道申诉或等待解除；其它账号不受影响。")
     if not last_kind and not last_account and platform:
         # 一个账号都没选到（都在冷却/未启用）：用池状态解释原因
-        last_kind = pool.blocking_reason(platform, user_id)
+        last_kind = pool.blocking_reason(
+            platform, user_id, model=str(last.get("model") or ""))
         if last_kind == pool.ERR_RESTRICTED:
             reason = ("所有账号都被上游风控限制（unusual activity / 账号存在异常行为）。"
                       "请停止高频重试，等待解除或按官方渠道申诉。")
         elif last_kind == pool.ERR_PLAN_LIMIT:
-            reason = "所有账号额度/权益不足，请稍后再试"
+            reason = "所有账号在该模型上额度/权益不足，请稍后再试"
         elif last_kind == pool.ERR_SOFT_RATE:
-            reason = "所有账号触发限流，请稍后再试"
+            reason = "所有账号在该模型上触发限流，请稍后再试"
         elif last_kind == pool.ERR_SESSION_DEAD:
             reason = "所有账号登录已失效，请重新授权"
 
@@ -1045,8 +1050,8 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
     ``stop``（请求级错误标记：成员内换号也不会好，故不再轮转账号，由上层
     跳过该成员继续重路由——换平台/换模型可能就好了）。
 
-    循环终止条件只有两个：``pool.pick`` 再也选不出**当前可用**账号（全部
-    冷却 / 失效 / 停用 / 额度耗尽），或命中了请求级错误。``tried`` 保证同一
+    循环终止条件只有两个：``pool.pick`` 再也选不出**当前可用**账号（该模型
+    全部冷却 / 登录失效 / 停用），或命中了请求级错误。``tried`` 保证同一
     ``(账号, 通道)`` 只试一次，不会因并发满载回落而重复打同一个账号。
 
     ``entry_id``/``member_id`` 非空时，把账号级失败计入该成员的统计（请求级
@@ -1058,12 +1063,12 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
     tried: set = set()
     last: dict = {"ok": False, "platform": platform, "kind": "",
                   "error": "", "account": None, "status": 502,
-                  "elapsed_ms": 0.0}
+                  "elapsed_ms": 0.0, "model": model}
 
     n = 0
     while True:
         account = pool.pick(platform, session_key, user_id=user_id,
-                            exclude=tried, prefer_channel=prefer)
+                            exclude=tried, prefer_channel=prefer, model=model)
         if not account:
             break
         attempt_key = _attempt_key(platform, account)
@@ -1086,12 +1091,12 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
         pool.acquire(account["id"], channel, platform)
         try:
             outcome = await _run_once(platform, account, body, stream, model_meta,
-                                      user_id)
+                                      user_id, model=model)
         finally:
             pool.release(account["id"], channel, platform)
 
         if outcome.get("ok"):
-            pool.note_success(account["id"], channel)
+            pool.note_success(account["id"], channel, model=model)
             return {"ok": True, "attempts": n, "account": account,
                     "platform": platform, "model": model,
                     "stream": outcome.get("stream"),
@@ -1102,7 +1107,8 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
                      "kind": outcome.get("kind") or "",
                      "error": outcome.get("error") or "",
                      "status": outcome.get("status") or 502,
-                     "elapsed_ms": outcome.get("elapsed_ms") or 0.0})
+                     "elapsed_ms": outcome.get("elapsed_ms") or 0.0,
+                     "model": model})
         if flow_rec is not None and flow_rec.get("members"):
             flow_rec["members"][member_index]["note"] = _short(
                 outcome.get("error") or "", 80)
@@ -1158,17 +1164,20 @@ async def test_entry_member(member: dict, user_id: str) -> dict:
     """
     platform = member["platform"]
     mid = member.get("id") or ""
-    availability = pool.platform_availability_map(user_id, {platform})
-    if (availability.get(platform) or {}).get("state") == pool.PLATFORM_CIRCUIT_OPEN:
-        reason = (availability.get(platform) or {}).get("reason") or "平台账号均不可用"
-        return {"member_id": mid, "platform": platform, "model": member["model"],
-                "ok": False, "status": "circuit_open", "latency_ms": None,
-                "account": "", "error": reason}
     body = {"model": member["model"],
             "messages": [{"role": "user", "content": "Reply with OK"}],
             "max_tokens": TEST_MAX_TOKENS, "stream": False}
     model, prefer = _apply_work_model_policy(body, platform, member["model"])
     body["model"] = model
+    # 平台熔断按**成员自己的模型**判定：同平台可能有多个模型，只有本模型在
+    # 所有账号上都被真实失败冷却时才算不可测。
+    availability = pool.platform_availability_map(user_id, {platform},
+                                                  model=model)
+    if (availability.get(platform) or {}).get("state") == pool.PLATFORM_CIRCUIT_OPEN:
+        reason = (availability.get(platform) or {}).get("reason") or "平台账号均不可用"
+        return {"member_id": mid, "platform": platform, "model": model,
+                "ok": False, "status": "circuit_open", "latency_ms": None,
+                "account": "", "error": reason}
     model_meta = (catalog.cached_model_meta(user_id, platform, model)
                   if platform == "trae" else {})
     started = time.monotonic()
@@ -1177,7 +1186,7 @@ async def test_entry_member(member: dict, user_id: str) -> dict:
     last_account = ""
     for _ in range(TEST_MAX_ACCOUNTS):
         account = pool.pick(platform, "", user_id=user_id,
-                            exclude=tried, prefer_channel=prefer)
+                            exclude=tried, prefer_channel=prefer, model=model)
         if not account:
             break
         channel = _channel_of(account)
@@ -1186,18 +1195,19 @@ async def test_entry_member(member: dict, user_id: str) -> dict:
         pool.acquire(account["id"], channel, platform)
         try:
             outcome = await asyncio.wait_for(
-                _run_once(platform, account, body, False, model_meta, user_id),
+                _run_once(platform, account, body, False, model_meta, user_id,
+                          model=model),
                 timeout=TEST_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             pool.note_error(account["id"], pool.ERR_SERVER, channel=channel,
-                            platform=platform, user_id=user_id)
+                            platform=platform, user_id=user_id, model=model)
             outcome = {"ok": False, "kind": "timeout",
                        "error": f"测试超时（{TEST_TIMEOUT_SECONDS:.0f}s）",
                        "status": 504}
         finally:
             pool.release(account["id"], channel, platform)
         if outcome.get("ok"):
-            pool.note_success(account["id"], channel)
+            pool.note_success(account["id"], channel, model=model)
             latency = outcome.get("ttfb_ms")
             if latency is None:
                 latency = (time.monotonic() - started) * 1000
@@ -1302,9 +1312,10 @@ async def embeddings(raw_body: dict, api_key: dict | None = None):
     body["model"] = model
     tried: set = set()
     last: dict = {"ok": False, "platform": platform, "kind": "", "error": "",
-                  "account": None, "status": 502}
+                  "account": None, "status": 502, "model": model}
     while True:
-        account = pool.pick(platform, "", user_id=user_id, exclude=tried)
+        account = pool.pick(platform, "", user_id=user_id, exclude=tried,
+                            model=model)
         if not account:
             break
         if account["id"] in tried:
@@ -1314,7 +1325,7 @@ async def embeddings(raw_body: dict, api_key: dict | None = None):
         token = account_api_key(account.get("credentials"))
         if not token:
             pool.note_error(account["id"], pool.ERR_SESSION_DEAD,
-                            platform=platform, user_id=user_id)
+                            platform=platform, user_id=user_id, model=model)
             last.update(kind=pool.ERR_SESSION_DEAD, error="账号缺少 API Key",
                         status=401)
             continue
@@ -1322,7 +1333,7 @@ async def embeddings(raw_body: dict, api_key: dict | None = None):
                                   or _safe_cred(account)).get("baseUrl") or ""))
         if not base:
             pool.note_error(account["id"], pool.ERR_SESSION_DEAD,
-                            platform=platform, user_id=user_id)
+                            platform=platform, user_id=user_id, model=model)
             last.update(kind=pool.ERR_SESSION_DEAD, error="账号缺少 baseUrl",
                         status=401)
             continue
@@ -1336,19 +1347,20 @@ async def embeddings(raw_body: dict, api_key: dict | None = None):
                 timeout=SHORT_TIMEOUT)
         except Exception as e:
             pool.note_error(account["id"], pool.ERR_SERVER,
-                            platform=platform, user_id=user_id)
+                            platform=platform, user_id=user_id, model=model)
             last.update(kind=pool.ERR_SERVER, error=f"{type(e).__name__}: {e}",
                         status=502)
             continue
         finally:
             pool.release(account["id"], pool.CH_SOLO, platform)
         if resp.status_code == 200:
-            pool.note_success(account["id"])
+            pool.note_success(account["id"], model=model)
             try:
                 data = resp.json()
             except ValueError as e:
                 pool.note_error(account["id"], pool.ERR_SERVER,
-                                platform=platform, user_id=user_id)
+                                platform=platform, user_id=user_id,
+                                model=model)
                 last.update(kind=pool.ERR_SERVER,
                             error=f"上游响应无法解析：{e}", status=502)
                 continue
@@ -1359,7 +1371,8 @@ async def embeddings(raw_body: dict, api_key: dict | None = None):
             return {"result": data}
         raw = resp.text
         kind = pool.classify(resp.status_code, raw, platform=platform)
-        pool.note_error(account["id"], kind, platform=platform, user_id=user_id)
+        pool.note_error(account["id"], kind, platform=platform, user_id=user_id,
+                        model=model)
         last.update(kind=kind, error=_short(raw), status=resp.status_code)
 
     return _raise_all_failed(user_id, key_id, key_name, last, False, requested,

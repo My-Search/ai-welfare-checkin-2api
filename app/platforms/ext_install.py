@@ -22,16 +22,12 @@ import sys
 import uuid
 import zipfile
 from importlib import import_module, invalidate_caches
-
-import httpx
+from pathlib import Path
 
 from .. import config
+from ..core import archive, download
 from ._registry import PlatformSpec, reset_cache
 
-ZIP_MAX_BYTES = 20 * 1024 * 1024      # 压缩包本体上限
-UNPACK_MAX_BYTES = 100 * 1024 * 1024  # 解压后总量上限（zip 炸弹防护）
-MAX_ENTRIES = 2000                    # 条目数上限
-DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024  # GitHub / 直链下载上限
 KEY_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 
@@ -42,23 +38,14 @@ class PluginInstallError(ValueError):
 # ---------------------------------------------------------------------------
 # zip 解析与安全检查
 # ---------------------------------------------------------------------------
-def _check_entries(zf: zipfile.ZipFile) -> None:
-    """逐条校验路径安全与体积/条目上限（zip 炸弹 / zip-slip 防护）。"""
-    total = 0
-    count = 0
-    for info in zf.infolist():
-        if info.is_dir():
-            continue
-        name = info.filename
-        count += 1
-        if count > MAX_ENTRIES:
-            raise PluginInstallError(f"压缩包条目超过 {MAX_ENTRIES} 个，拒绝安装")
-        if (name.startswith("/") or "\\" in name or ":" in name
-                or ".." in name.split("/")):
-            raise PluginInstallError(f"压缩包含不安全路径，拒绝安装: {name}")
-        total += info.file_size
-        if total > UNPACK_MAX_BYTES:
-            raise PluginInstallError(f"解压后总量超过 {UNPACK_MAX_BYTES // 1024 // 1024}MB，拒绝安装")
+def _open_zip(data: bytes) -> zipfile.ZipFile:
+    if len(data) > config.PLUGIN_PACKAGE_MAX:
+        raise PluginInstallError(
+            f"压缩包超过 {config.PLUGIN_PACKAGE_MAX // 1024 // 1024}MB 上限")
+    try:
+        return zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise PluginInstallError("不是有效的 zip 压缩包") from exc
 
 
 def _choose_root(zf: zipfile.ZipFile, subdir_hint: list[str] | None) -> str:
@@ -97,32 +84,14 @@ def _choose_root(zf: zipfile.ZipFile, subdir_hint: list[str] | None) -> str:
     return "/".join(shallowest[0]) + "/" if shallowest[0] else ""
 
 
-def _extract(zf: zipfile.ZipFile, prefix: str, staging: "os.PathLike",
+def _extract(data: bytes, prefix: str, staging: "os.PathLike",
              pkg_name: str):
-    """解压到 ``staging/plugins/<pkg_name>/``，返回该包目录。
-
-    staging 本身作为 sys.path 条目：``plugins`` 命名空间包按
-    ``<sys.path 条目>/plugins/`` 收集 portion，故包必须放在 plugins/ 下
-    才能在暂存区被导入。
-    """
+    """解压到 ``staging/plugins/<pkg_name>/``，返回该包目录。"""
     pkg_dir = os.path.join(staging, "plugins", pkg_name)
-    os.makedirs(pkg_dir, exist_ok=True)
-    for info in zf.infolist():
-        if info.is_dir():
-            continue
-        name = info.filename
-        if name.endswith(".DS_Store") or "/.DS_Store" in name \
-                or name.startswith("__MACOSX/") or "/__MACOSX/" in name:
-            continue
-        if prefix and not name.startswith(prefix):
-            continue
-        rel = name[len(prefix):] if prefix else name
-        if not rel:
-            continue
-        dest = os.path.join(pkg_dir, *rel.split("/"))
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with zf.open(info) as src, open(dest, "wb") as out:
-            shutil.copyfileobj(src, out)
+    try:
+        archive.extract_zip(bytes(data), Path(pkg_dir), prefix=prefix)
+    except archive.ArchiveError as exc:
+        raise PluginInstallError(str(exc)) from exc
     return pkg_dir
 
 
@@ -147,7 +116,8 @@ def _validate_spec(spec, pkg_name: str) -> None:
     for dotted in (spec.client_class, spec.credit_parser, spec.account_view_hook,
                    spec.uid_extractor, spec.post_process_models, spec.context_hook,
                    spec.backup_export, spec.backup_import, spec.backup_bare,
-                   spec.backup_guess):
+                   spec.backup_guess, spec.credential_normalizer,
+                   spec.credential_validator, spec.credential_fingerprint):
         if dotted and ":" not in dotted:
             raise PluginInstallError(f"钩子 {dotted} 必须是 'pkg.mod:attr' 点路径")
     # proxy / routers 是模块路径，直接试导入（暂存区已在 sys.path）
@@ -184,14 +154,7 @@ def _load_spec_from(pkg_root: str, pkg_name: str):
 # ---------------------------------------------------------------------------
 def install_from_zip(data: bytes, subdir_hint: list[str] | None = None):
     """zip 字节 → 校验 → 落位 → 注册表可见。返回新 Platform。"""
-    if len(data) > ZIP_MAX_BYTES:
-        raise PluginInstallError(
-            f"压缩包超过 {ZIP_MAX_BYTES // 1024 // 1024}MB 上限")
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(data))
-    except zipfile.BadZipFile as e:
-        raise PluginInstallError("不是有效的 zip 压缩包") from e
-    _check_entries(zf)
+    zf = _open_zip(data)
     # 先加载一次注册表：_builtin_keys / 已有外部插件要在校验前就绪
     from ._registry import _all
     _all()
@@ -202,7 +165,7 @@ def install_from_zip(data: bytes, subdir_hint: list[str] | None = None):
     staging = os.path.join(str(ext), "_staging", uuid.uuid4().hex)
     os.makedirs(staging, exist_ok=True)
     try:
-        pkg_dir = _extract(zf, prefix, staging, pkg_name)
+        pkg_dir = _extract(data, prefix, staging, pkg_name)
         from ._registry import _ensure_plugin_path
         _ensure_plugin_path()
         spec = _load_spec_from(staging, pkg_name)
@@ -219,10 +182,8 @@ def install_from_zip(data: bytes, subdir_hint: list[str] | None = None):
             pkg_dir, pkg_name = renamed, spec.key
         _validate_spec(spec, pkg_name)
         target = os.path.join(str(ext), spec.key)
-        if os.path.exists(target):
-            shutil.rmtree(target)   # 同 key 重装 = 升级覆盖
         _purge_modules(f"plugins.{spec.key}")
-        os.replace(pkg_dir, target)
+        archive.atomic_replace_dir(Path(pkg_dir), Path(target))
         invalidate_caches()
         reset_cache()
         from . import available
@@ -244,26 +205,13 @@ _GH_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 def _download(url: str) -> bytes:
-    headers = {"User-Agent": "ai-welfare-checkin-plugin-installer"}
-    host = httpx.URL(url).host or ""
-    if "github" in host and config.GITHUB_TOKEN:
-        headers["Authorization"] = f"Bearer {config.GITHUB_TOKEN}"
-    with httpx.Client(follow_redirects=True, timeout=60.0) as client:
-        try:
-            with client.stream("GET", url, headers=headers) as resp:
-                if resp.status_code == 404:
-                    raise PluginInstallError(f"下载失败 404：{url}")
-                if resp.status_code >= 400:
-                    raise PluginInstallError(
-                        f"下载失败 HTTP {resp.status_code}：{url}")
-                buf = bytearray()
-                for chunk in resp.iter_bytes():
-                    buf += chunk
-                    if len(buf) > DOWNLOAD_MAX_BYTES:
-                        raise PluginInstallError("下载文件超过 50MB 上限")
-                return bytes(buf)
-        except httpx.HTTPError as e:
-            raise PluginInstallError(f"下载失败：{e}") from e
+    try:
+        return download.download(
+            url, label="插件包",
+            user_agent="ai-welfare-checkin-plugin-installer",
+            max_bytes=config.PLUGIN_DOWNLOAD_MAX, timeout=60.0)
+    except download.DownloadError as exc:
+        raise PluginInstallError(str(exc)) from exc
 
 
 def install_from_github(url: str):

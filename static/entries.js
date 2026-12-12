@@ -28,6 +28,15 @@ const ROUTING_NOTES = {
   ordered: "从第一个成员开始依次尝试，某个成员全部账号失败才换下一个；权重不影响顺序。",
   sticky: "同一会话优先固定命中同一成员（加权一致性哈希，权重越大越容易命中），失败仍会回退。",
 };
+/** 成员方式（与后端 entry_sync.MEMBER_MODES 对齐）。 */
+const MEMBER_MODES = {
+  manual: "手动（拖拽添加与排序）",
+  rule: "规则（按规则自动同步）",
+};
+const MEMBER_MODE_NOTE = "手动：像现在一样从右侧清单拖入、拖拽或按 ↑↓ 排序。"
+  + "规则：成员由规则决定——命中的模型自动加入、不再命中的自动移除；"
+  + "成员顺序按「账号管理」里拖拽保存的平台顺序排列。"
+  + "规则方式下点「保存并同步」手动触发，新平台 / 新账号加入时也会自动同步。";
 /** 并发测活按钮的说明；按钮只显示图标，完整语义放在 title / aria-label。 */
 const MEMBER_TEST_TIP = "并发测活：对全部成员（含已停用）发起最小请求，快速检查是否可用；会消耗少量上游额度";
 /** 单成员测活：只测这一行，不碰其它成员；同样会消耗少量上游额度。 */
@@ -63,6 +72,7 @@ const Entries = {
   _dragMember: "",
   _dragEntry: "",
   _dragRef: "",
+  _ruleDrafts: new Map(),   // 入口 id -> 尚未保存的规则草稿（重绘/切页不丢）
   _dragY: null,
   _scrollRaf: 0,
   _tokens: new Map(),         // flow id -> 请求点（一条请求一颗点）
@@ -70,6 +80,10 @@ const Entries = {
 
   // ---------------------------------------------------------------- 数据加载
   async load(forceSources = false) {
+    // 重绘详情面板会重建规则输入框：先把未保存草稿按入口收好，避免
+    // 点「刷新模型」/ 切成员开关时把正在编辑的规则弄丢。
+    const ruleBox = document.getElementById("entry-rule-text");
+    if (ruleBox && this.selectedId) this._ruleDrafts.set(this.selectedId, ruleBox.value);
     try {
       const res = await api(`/api/entries${forceSources ? "?refresh=1" : ""}`);
       this.entries = res.entries || [];
@@ -108,6 +122,8 @@ const Entries = {
 
   select(id) {
     if (this.selectedId === id) return;
+    const box = document.getElementById("entry-rule-text");
+    if (box && this.selectedId) this._ruleDrafts.set(this.selectedId, box.value);
     this.selectedId = id;
     this.renderLanes();
     this.renderDetail();
@@ -1338,26 +1354,154 @@ const Entries = {
       <input id="entry-edit-desc" class="input entry-desc" maxlength="200" placeholder="说明（可选）"
              value="${esc(e.description || "")}">
       ${this.routingRow(e)}
+      ${this.memberModeRow(e)}
       ${this.effortRow(e)}
       <div class="member-head">
         <span>成员</span>
-        <span class="muted rt-add-hint">用 ↑↓ 调整顺序</span>
+        <span class="muted rt-add-hint">${this.ruleMode(e) ? "规则同步自动维护成员与顺序" : "用 ↑↓ 调整顺序"}</span>
         <button type="button" class="btn btn-ghost btn-sm member-test-btn"
                 onclick="Entries.testMembers()"
                 title="${esc(MEMBER_TEST_TIP)}"
                 aria-label="${esc(MEMBER_TEST_TIP)}">${svgIcon("pulse")}</button>
       </div>
-      ${this.addMemberBar(e)}
+      ${this.ruleMode(e) ? this.rulesRow(e) : this.addMemberBar(e)}
       <div id="member-list" class="member-list">
         ${e.members.length ? e.members.map((m, i) => this.memberRow(e, m, i)).join("")
-          : `<div class="rt-idle muted">还没有成员：从右侧清单拖入，或在上方下拉选择添加。</div>`}
+          : `<div class="rt-idle muted">${this.ruleMode(e)
+              ? "规则还没有同步出成员：填写规则后点「保存并同步」。"
+              : "还没有成员：从右侧清单拖入，或在上方下拉选择添加。"}</div>`}
       </div>`;
     this.bindMembers(e);
     this.bindAddBar(e);
     this.bindRouting(e);
+    this.bindMemberMode(e);
+    this.bindRules(e);
     this.bindEffort(e);
     this.bindAutosave(e);
     this.refreshAvailabilitySoon(e.id);
+    // 右栏说明随模式切换：规则方式下拖拽不再添加成员，避免误操作
+    const hint = document.getElementById("palette-hint");
+    if (hint) {
+      hint.textContent = this.ruleMode(e)
+        ? "规则方式：成员由左侧规则自动同步；这里可点标签复制模型 ID 写进规则。"
+          + "清单与「API 反代」页同源，并按账号管理里拖拽保存的平台顺序排列。"
+        : "手动方式：把模型标签拖到左侧成员列表即可加入。"
+          + "清单与「API 反代」页同源，并按账号管理里拖拽保存的平台顺序排列。";
+    }
+  },
+
+  ruleMode(e) {
+    return (e.member_mode || "manual") === "rule";
+  },
+
+  /** 成员方式：手动（当前交互）/ 规则（自动同步）。切换后重绘详情面板，
+      让添加栏、拖拽抓手、删除按钮等随模式一起收起或恢复。 */
+  memberModeRow(e) {
+    const mode = e.member_mode || "manual";
+    const opts = Object.entries(MEMBER_MODES).map(([v, label]) =>
+      `<option value="${v}" ${mode === v ? "selected" : ""}>${label}</option>`).join("");
+    return `<div class="routing-row member-mode-row">
+      <span class="routing-label">${svgIcon("list")} 成员方式${helpTip(MEMBER_MODE_NOTE)}</span>
+      <select id="entry-edit-member-mode" class="input input-select">${opts}</select>
+    </div>`;
+  },
+
+  bindMemberMode(e) {
+    const sel = document.getElementById("entry-edit-member-mode");
+    if (!sel) return;
+    sel.onchange = async () => {
+      const next = sel.value;
+      const box = document.getElementById("entry-rule-text");
+      if (box) this._ruleDrafts.set(e.id, box.value);   // 切回手动也保住草稿
+      // 手动转规则且还没配规则：先把现有成员转成精确规则放输入框，供用户
+      // 改成通配后再保存；不直接落库，避免一上来就按空规则清空成员。
+      if (next === "rule" && !(e.member_rules || "").trim()
+          && this._ruleDrafts.get(e.id) === undefined && e.members.length) {
+        this._ruleDrafts.set(e.id,
+          e.members.map((m) => `${m.platform}/${m.model}`).join("\n"));
+      }
+      try {
+        await this.submitDetail(e, { member_mode: next });
+        this.renderDetail();
+      } catch (err) {
+        sel.value = e.member_mode || "manual";
+        toast(err.message, "err");
+      }
+    };
+  },
+
+  /** 规则编辑区（仅规则方式显示）：手写平台/模型通配或关键字，保存后立即同步。 */
+  rulesRow(e) {
+    const draft = this._ruleDrafts.get(e.id);
+    const text = draft !== undefined ? draft : (e.member_rules || "");
+    const last = e.last_synced_at
+      ? `上次同步 ${fmtDateTime(e.last_synced_at)}`
+        + (e.last_sync_summary ? ` · ${e.last_sync_summary}` : "")
+      : "尚未同步";
+    const note = "每行一条；平台/模型两侧支持 * 通配（如 workbuddy/*、*/glm-*）；"
+      + "不写 / 时按关键字匹配平台名或模型名（如 kimi 命中所有 kimi 模型，"
+      + "workbuddy 命中该平台全部模型）；# 开头为注释。"
+      + "规则是成员的唯一来源：保存并同步会加入命中的模型、移除不再命中的成员；"
+      + "规则为空会清空全部成员。"
+      + "成员顺序按「账号管理」里拖拽保存的平台顺序排列，同平台按规则行序与模型清单顺序。"
+      + "目录拉取失败只影响新增，不会留下不符合规则的成员。";
+    return `<div class="rule-row">
+      <div class="rule-head">
+        <span class="routing-label">${svgIcon("sparkle")} 匹配规则${helpTip(note)}</span>
+        <span class="rule-meta muted" title="${esc(last)}">${esc(last)}</span>
+      </div>
+      <textarea id="entry-rule-text" class="input entry-rule-text" rows="5"
+        spellcheck="false" placeholder="workbuddy/*&#10;*/glm-*&#10;kimi">${esc(text)}</textarea>
+      <div class="rule-actions">
+        <span class="muted">规则自动维护成员；要手动增删 / 排序请先切回「手动」。</span>
+        <button type="button" class="btn btn-primary btn-sm" id="entry-rule-sync"
+                onclick="Entries.saveRulesAndSync(this)">${svgIcon("refresh")} 保存并同步</button>
+      </div>
+    </div>`;
+  },
+
+  bindRules(e) {
+    const box = document.getElementById("entry-rule-text");
+    if (!box) return;
+    // 只在输入时提示「待保存」；真正落库与同步由「保存并同步」一次完成。
+    box.addEventListener("input", () => this.setAutosaveState("dirty"));
+  },
+
+  async saveRulesAndSync(btn) {
+    const e = this.current();
+    const box = document.getElementById("entry-rule-text");
+    if (!e || !box) return;
+    const text = box.value;
+    // 规则为空 = 清空全部成员：二次确认，避免误删。只有注释/空行也算空。
+    const hasRule = text.split("\n").some(
+      (line) => line.trim() && !line.trim().startsWith("#"));
+    if (!hasRule
+        && !confirm("规则为空：保存并同步会移除该入口的全部成员。继续？")) {
+      return;
+    }
+    const old = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner spinner-sm" aria-hidden="true"></span> 同步中…`;
+    try {
+      const res = await api(`/api/entries/${e.id}`, {
+        method: "PATCH", body: { member_rules: text },
+      });
+      Object.assign(e, res.entry);
+      const synced = await api(`/api/entries/${e.id}/sync`, {
+        method: "POST", body: { refresh: true },
+      });
+      this._ruleDrafts.delete(e.id);
+      Object.assign(e, synced.entry);
+      const s = synced.sync || {};
+      toast(s.summary || "同步完成", s.added || s.removed ? "ok" : "");
+      await this.load();
+      this._ruleDrafts.delete(e.id);   // 已落库，之后以服务端规则为准
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = old;
+    }
   },
 
   /** 路由方式：一个下拉（顺序 / 粘性），默认顺序；切换立即生效（自动保存）。
@@ -1677,17 +1821,19 @@ const Entries = {
 
   memberRow(e, m, index) {
     const last = e.members.length - 1;
-    return `<div class="member-row ${m.enabled ? "" : "off"}" data-member="${m.id}" draggable="true">
+    const rule = this.ruleMode(e);
+    return `<div class="member-row ${m.enabled ? "" : "off"}" data-member="${m.id}" draggable="${rule ? "false" : "true"}">
       <span class="member-main">
-        <span class="member-grip" title="拖动排序">≡</span>
+        ${rule ? "" : `<span class="member-grip" title="拖动排序">≡</span>`}
         <span class="member-index">${index + 1}</span>
-        <span class="member-move">
+        ${rule ? "" : `<span class="member-move">
           <button class="icon-btn" title="上移" data-member-up="${m.id}" ${index === 0 ? "disabled" : ""}>${svgIcon("chevron-down", "flip")}</button>
           <button class="icon-btn" title="下移" data-member-down="${m.id}" ${index === last ? "disabled" : ""}>${svgIcon("chevron-down")}</button>
-        </span>
+        </span>`}
         ${platformIcon(m.platform)}
         <span class="tag ${m.platform}">${esc(this.sourcePlatformLabel(m.platform))}</span>
         <code class="member-model">${esc(m.model)}</code>
+        ${rule ? `<span class="member-rule" title="成员由规则同步维护；顺序按平台排序">规则</span>` : ""}
       </span>
       ${this.memberTestActionHtml(m)}
       ${this.memberTestHtml(m)}
@@ -1703,7 +1849,7 @@ const Entries = {
           <span class="switch-track" aria-hidden="true"></span>
           <span class="switch-text">启用</span>
         </label>
-        <button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>
+        ${rule ? "" : `<button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>`}
       </span>
     </div>`;
   },
@@ -1782,13 +1928,14 @@ const Entries = {
   bindMembers(e) {
     const list = document.getElementById("member-list");
     if (!list) return;
+    const rule = this.ruleMode(e);
 
     // ── 让 #member-list 自身可接收拖放（解决 0 成员时无法拖入的问题） ──
     // dropEffect 必须与拖源的 effectAllowed 一致：成员行 effectAllowed=move，
     // 这里若固定 copy，Chromium 会判定「不可放置」——只发 dragleave，
     // 永远不触发 drop，成员拖动排序整个失效（合成事件测不出来）。
     list.ondragover = (ev) => {
-      if (!ev.dataTransfer.types.includes("text/plain")) return;
+      if (rule || !ev.dataTransfer.types.includes("text/plain")) return;
       ev.preventDefault();
       ev.dataTransfer.dropEffect = this._dragMember ? "move" : "copy";
       list.classList.add("drop-into");
@@ -1801,6 +1948,7 @@ const Entries = {
     list.ondrop = async (ev) => {
       ev.preventDefault();
       list.classList.remove("drop-into");
+      if (rule) return;
       // 如果落点在某个 [data-member] 行上，由行自己的 ondrop 处理
       if (ev.target.closest("[data-member]")) return;
       const ref = ev.dataTransfer.getData("text/plain");
@@ -1821,6 +1969,7 @@ const Entries = {
     list.querySelectorAll("[data-member]").forEach((row) => {
       const mid = row.dataset.member;
       row.ondragstart = (ev) => {
+        if (rule) return;
         this._dragMember = mid;
         ev.dataTransfer.effectAllowed = "move";
         ev.dataTransfer.setData("text/plain", `member:${mid}`);
@@ -1835,7 +1984,7 @@ const Entries = {
           (r) => r.classList.remove("drop-before", "drop-after"));
       };
       row.ondragover = (ev) => {
-        if (!ev.dataTransfer.types.includes("text/plain")) return;
+        if (rule || !ev.dataTransfer.types.includes("text/plain")) return;
         ev.preventDefault();
         const rect = row.getBoundingClientRect();
         const after = ev.clientY > rect.top + rect.height / 2;
@@ -1847,6 +1996,7 @@ const Entries = {
         ev.preventDefault();
         ev.stopPropagation(); // 防止冒泡到 list.ondrop
         list.classList.remove("drop-into");
+        if (rule) return;
         const after = row.classList.contains("drop-after");
         row.classList.remove("drop-before", "drop-after");
         const ref = ev.dataTransfer.getData("text/plain");
@@ -1916,6 +2066,7 @@ const Entries = {
 
   async reorderMember(e, fromId, toId, after) {
     if (fromId === toId) return;
+    if (this.ruleMode(e)) { toast("规则方式下成员顺序由同步维护", "warn"); return; }
     const ids = e.members.map((m) => m.id).filter((x) => x !== fromId);
     let at = ids.indexOf(toId);
     if (at < 0) at = ids.length - 1;
@@ -1927,6 +2078,11 @@ const Entries = {
   },
 
   async addMembers(eid, refs, opts = {}) {
+    const cur = this.current();
+    if (cur && cur.id === eid && this.ruleMode(cur)) {
+      toast("规则方式下成员由同步自动维护；如需手动添加请先切换到手动方式", "warn");
+      return;
+    }
     try {
       const res = await api(`/api/entries/${eid}/members`,
                             { method: "POST", body: { members: refs.map((ref) => ({ ref })) } });
@@ -2038,6 +2194,7 @@ const Entries = {
     if (!confirm(`确定删除入口模型「${e.name}」？使用该模型名的调用将立即失效。`)) return;
     try {
       await api(`/api/entries/${e.id}`, { method: "DELETE" });
+      this._ruleDrafts.delete(e.id);
       this.selectedId = "";
       toast("已删除", "ok");
       await this.load();

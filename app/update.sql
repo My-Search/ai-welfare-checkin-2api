@@ -511,3 +511,27 @@ CREATE TABLE IF NOT EXISTS sync_delete_journal (
 
 CREATE INDEX IF NOT EXISTS idx_sync_delete_journal_user
     ON sync_delete_journal(user_id);
+
+-- ========================================
+-- VERSION:v1.5.0
+-- 1) 平台优先级：账号管理页拖拽平台根重排，越靠上优先级越高。
+--    优先级用于平台树 / 模型清单 / 规则同步成员等默认排序。
+--    user_platform_order 只存用户显式拖过的平台；未入表的平台按目录自然顺序
+--    排在已排序平台之后，新平台加入不会打乱既有优先级。
+-- 2) 聚合路由成员方式：
+--    manual=手动（当前拖拽添加/排序）；rule=规则（按 member_rules 自动同步）。
+--    member_rules 为多行文本，每行 ``平台/模型``，两侧支持 * 通配。
+--    规则同步结果落 last_synced_at / last_sync_summary，供管理页展示。
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS user_platform_order (
+    user_id   TEXT NOT NULL,
+    platform  TEXT NOT NULL,
+    sort_order INTEGER NOT NULL,
+    PRIMARY KEY (user_id, platform)
+);
+
+ALTER TABLE entry_models ADD COLUMN member_mode TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE entry_models ADD COLUMN member_rules TEXT NOT NULL DEFAULT '';
+ALTER TABLE entry_models ADD COLUMN last_synced_at REAL;
+ALTER TABLE entry_models ADD COLUMN last_sync_summary TEXT NOT NULL DEFAULT '';

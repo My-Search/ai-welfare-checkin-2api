@@ -10,10 +10,13 @@ from . import config, db
 from .core import auth
 from .core.security import hash_password
 from . import platforms as platform_registry
+from .plugin_runtime.magpie.runtime import runtime as magpie_runtime
+from .plugin_runtime.wasm.runtime import runtime as wasm_runtime
 from .routers import (accounts_router, apikey_router, auth_router, backup_router,
-                      checkin_router, entry_router, platforms_router, proxy_router,
+                      checkin_router, entry_router, magpie_accounts_router,
+                      platforms_router, plugin_market_router, proxy_router,
                       providers_router, quota_router, sync_router, tree_router,
-                      usage_router)
+                      usage_router, wasm_accounts_router)
 from .routers.trae_callback_server import ensure_callback_server
 from .services import quota_service
 from .services.scheduler import start_scheduler
@@ -31,6 +34,9 @@ app.include_router(accounts_router.router)
 app.include_router(providers_router.router)
 app.include_router(tree_router.router)
 app.include_router(platforms_router.router)
+app.include_router(plugin_market_router.router)
+app.include_router(magpie_accounts_router.router)
+app.include_router(wasm_accounts_router.router)
 # 平台自有路由（OAuth / 领取 / 验证码等）经注册表统一装配：
 # 加平台 = 写 app/platforms/<key>/ 包并在 spec.routers 声明，本文件不再逐个改
 for _p in platform_registry.all_platforms():
@@ -165,12 +171,31 @@ async def on_startup():
     db.init_db()
     from .platforms import installed as platform_installed
     platform_installed.ensure_baseline()
+    # 已启用的 Magpie / WASM 插件 → 平台启用清单
+    # （升级/首次接入时补齐 magpie-* / wasm-* key）
+    from .plugin_market import service as plugin_market_service
+    # 首次启动：把本机官方 wasm 插件库**复制**进我们自己的数据卷。必须在
+    # 平台登记之前做，否则插件要等下一次重载才会变成平台。
+    try:
+        wasm_runtime.adopt_local_library()
+    except Exception:
+        pass
+    plugin_market_service.reconcile_plugin_platforms()
     problems = platform_registry.validate()
     if problems:
         raise RuntimeError("平台注册表自检失败: " + "; ".join(problems))
     db.purge_expired_sessions()
     apply_password_reset_request()
     ensure_callback_server()   # Trae OAuth 本地回调（127.0.0.1:18080）
+    # 有已启用的 Magpie 插件才拉起 sidecar；后台线程启动，不阻塞应用就绪
+    magpie_runtime.ensure_started_if_installed()
+    # 同理：有已启用的 WASM provider 插件才拉起 wasm 宿主；宿主就绪后再对齐
+    # 一次平台清单（plugin 能力位来自运行时握手，启动前拿不到）。
+    try:
+        wasm_runtime.ensure_started_if_installed(
+            on_ready=plugin_market_service.reconcile_plugin_platforms)
+    except Exception as exc:  # noqa: BLE001 - 插件异常不应让签到站起不来
+        print(f"[WASM] 运行时启动失败：{exc}")
     start_scheduler()
     # 启动后自动刷新一次额度（按用户各自补齐缺失/过期快照），无需手动触发
     for u in db.list_users():
@@ -182,4 +207,8 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
-    pass
+    magpie_runtime.stop()
+    try:
+        wasm_runtime.stop()
+    except Exception:
+        pass

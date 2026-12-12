@@ -1,59 +1,32 @@
-"""反代账号池：按平台选号 + 冷却状态机 + 会话粘性。
+"""反代账号池：按平台选号 + 模型级冷却状态机 + 会话粘性。
 
 - 候选账号来自 ``accounts`` 表（enabled=1 且 proxy_enabled=1）。
-- 按额度剩余（quota_json）降序、其次最久未用，做加权选择。
-- 错误分类驱动冷却：
-  - **账号侧失败**（权益不足 4008/14018/1005、限流 4011/429、上游 5xx）→ 立即
-    打 ``FAIL_COOLDOWN``（30s）短冷却，并**异步复检额度**：确认该通道余额为 0
-    就升级 ``PLAN_COOLDOWN_LONG``（6h）。已在冷却中则原样跳过（不重置时长、
-    不再复检），否则一次滞后失败会把 6h 覆盖回 30s。连续失败按 30s→60s→…→4min
-    递增（成功清零），收敛「上游按日/按模型限额、快照却显示有余额」的账号。
-  - **请求侧错误**（模型名/参数类 4xx）与账号无关：404 短冷却，其余累计 3 次后 10min。
-  - 401/403 → 账号登录失效（硬禁用，需重新授权）。例外：403 带明确的额度/计费
-    签名（Qoder `110 Billing daily count exceeded`、ZCode 验证码挑战）属账号侧
-    限制而非凭证问题，按各自类别冷却，不硬禁用。
-- 会话粘性（``X-Session-ID`` 等）优先复用同一账号，提升上游缓存命中。
-- **账号级「优先使用该账号」**（``accounts.use_first``，见 ``_prefer_first``）：勾选后
-  该账号在**所属平台内**优先被使用——选号先只在「勾选且可用」的账号里挑，
-  勾选账号全部不可用（停用 / 不反代 / 冷却中 / 凭证失效 / 额度**确凿**为 0）
-  才回落到未勾选账号，勾选账号恢复可用后自动切回。这是**账号级**而非平台级
-  语义：勾的是「这个账号先用完」，不是「整个平台先用完」。一个平台下没有
-  任何账号勾选时行为与历史完全一致（``_prefer_first`` 原样返回候选集）。
-  多个勾选账号之间沿用下面的评分。分层是**硬过滤**而非评分加分：否则高额度
-  的普通账号会抢走优先账号，「先把勾选账号用完」的目标就废了。
-- **额度刷新后置**（``note_quota``）：每次额度刷新（页面手动/自动、导入补齐、
-  失败复检、到期复核内部的刷新）落库后，若检查到**该通道额度确凿为 0** 且平台
-  模式**不是「无差别消除」**，直接把该通道推进 ``PLAN_COOLDOWN_LONG``
-  （6h）长冷却——不必再等一次空打上游的失败。这是「额度顺序」上额度刷新的
-  后置动作，由 ``quota_service.refresh_account_quota`` 调用（见下「冷却的解除」）。
-  平台模式为**无差别消除**时跳过（0 额度账号稍后会被整平台清除，先冻结没有
-  意义）；**有余额消除**时照常冻结（0 额度账号本就不在该模式的清除范围内，
-  保持长冷却正是它的语义）。「确凿为 0」的判据见 ``_snapshot_zero``：
-  **不超过该平台耗尽阈值** + 有额度结构证据（``_has_quota_evidence``：
-  ``capacity``/``used`` 非 0，或解析器报告 ``quota_parsed``）。ZCode 上游按
-  token 计量、账号真耗尽时下发全 0 的 ``balances``，与「字段漂移的空壳」数值
-  完全相同，靠 ``quota_parsed`` 区分。
-- **冷却的解除只有四条出路**：① 自然到期（到期时由 ``recheck_expired_cooldowns``
-  刷新额度复核：仍为 0 且平台模式为**关闭或有余额消除**则**继续长冷却**
-  （有余额模式下 0 额度账号本就不该被放出来空打），模式为**无差别消除**或
-  已有额度则放行——复核只作用于**已到期**的冷却，不会提前解冻）；② 签到成功且
-  额度刷新**刷出积分**（``unfreeze_on_refill``）；③ 页面「手动恢复」``reset(aid)``；
-  ④ **平台全部冷却时的自动解冷却**（``maybe_clear_platform_cooldowns``，需管理员
-  在面板为该平台选**无差别消除**或**有余额消除**，见 runtime_settings：
-  无差别=整平台清；有余额=只清快照确凿有余额的账号，0 额度/无快照的保持冷却）。
-  反代请求成功（``note_success``）、页面/定时的普通额度刷新、选号过程都**不会**
-  把冷却中的账号重置回可用——否则并发在途请求的成功、刷新时序差异都会让
-  「额度冷却还没到期就恢复」。状态在内存中，服务重启即全部复位。
+- 按额度剩余（quota_json）参与评分，但**额度快照不触发冷却**：额度可能是
+  过期快照、或只对某个模型/套餐维度生效，不能用它代替真实调用结果。
+- **冷却只有一条来源：真实调用失败**，且粒度是 ``(账号, 通道, 模型)``：
+  - 某模型在账号 A 上失败 → 只冷却 A×该模型；A 的其它模型、其它账号的同
+    模型都不受影响。
+  - 权益不足 / 限流 / 上游 5xx / 请求侧 4xx：模型级冷却，连续失败按
+    30s→60s→…→4min 递增（成功清零该模型的连击）。
+  - ``ERR_CLIENT`` / ``ERR_NOT_FOUND``：仍按累计阈值/短冷却，但同样落在
+    模型级条目上。
+  - 401/403 → 账号登录失效（硬禁用，需重新授权），与模型无关。
+  - 账号级风控（403 + 11140 等）→ 账号级 2h 冷却，等上游解封；重新授权无用。
+- **冷却解除**：自然到期（``recheck_expired_cooldowns`` 只做内存清理）、
+  页面「手动恢复」``reset(aid)``、平台全部冷却时的显式自动解冷却。反代请求
+  成功、额度刷新都不会提前清冷却。
+- 会话粘性（``X-Session-ID`` 等）优先复用同一账号；但该账号对当前模型冷却
+  时会自动换号。
+- **账号级「优先使用该账号」**（``accounts.use_first``，见 ``_prefer_first``）：
+  勾选后该账号在所属平台内优先；勾选账号对**当前模型**全部不可用（停用 /
+  不反代 / 冷却中 / 凭证失效）才回落到未勾选账号。额度快照不参与分层。
 
-**Trae 双通道（solo / work）**：Trae 账号的积分分「通用」（general，SOLO
-``llm_utils_chat`` 通道消耗）与「Work」（work，``create_agent_task`` 通道消耗）
-两池，互不通用。选号时按额度快照给账号定通道（``_channel_prefs``）：通用积分
-优先走 solo，work 作为兜底——通用积分耗尽或 solo 冷却时改走 work，让 work
-积分与通用积分一样被反代透明消耗。返回的账号 dict 上带 ``_channel`` 供
-service 选择对应模块。冷却状态**按 (账号, 通道) 独立**（solo 状态在
-``_entries``、work 状态在 ``_work_entries``）：solo 因 4008 冷却不影响同账号
-work 通道的调度（反之亦然）；``reset(aid)`` / ``account_state(aid)`` 等对外
-接口默认合并两通道（手动恢复一键清干净、状态展示取更严重者）。
+**Trae 双通道（solo / work）**：Trae 账号的积分分「通用」与「Work」两池，
+互不通用。选号时按额度快照给账号定通道（``_channel_prefs``）：通用积分优先
+走 solo，work 作为兜底；返回的账号 dict 上带 ``_channel`` 供 service 选择模块。
+冷却状态同样按通道独立：solo 的失败不影响同账号 work 通道的调度（反之亦然）；
+``reset(aid)`` / ``account_state(aid)`` 等对外接口默认合并两通道（手动恢复
+一键清干净、状态展示给出模型级明细）。
 
 注意：**流内业务错误**（HTTP 200 + ``event: error`` / 错误 JSON）也走
 ``classify(200, body)`` 判定，Trae 的 4008、WorkBuddy 的 14018 必须能识别，
@@ -81,18 +54,17 @@ ERR_CLIENT = "client"              # 其它 4xx
 # ERR_SOFT_RATE 不同——它不是等几十秒就能恢复的限流，而是等上游解封。
 ERR_RESTRICTED = "restricted"
 
-PLAN_COOLDOWN_LONG = 6 * 3600   # 额度复检确认该通道余额为 0：长冷却，避免反复空打上游
-SOFT_COOLDOWN = 60              # 请求侧 404：短暂冷却，避免同一坏请求反复落到同一账号
-# 账号侧失败（权益不足 / 限流 / 上游 5xx）的短冷却：**立即**让坏账号退出调度，
-# 而不是被并发请求反复选中；同一账号连续失败则翻倍递增（上限 FAIL_COOLDOWN_MAX），
-# 避免「快照仍有余额、上游却按日/按模型拒绝」的账号被每 30s 空打一次。
+SOFT_COOLDOWN = 60              # 模型级 404：短暂冷却，避免同一坏请求反复落到同一账号
+# 模型侧失败（权益不足 / 限流 / 上游 5xx）的短冷却：**立即**让该模型退出调度，
+# 而不是被并发请求反复选中；同一模型连续失败则翻倍递增（上限 FAIL_COOLDOWN_MAX），
+# 避免它被每 30s 空打一次。
 FAIL_COOLDOWN = 30
 FAIL_COOLDOWN_MAX = 4 * 60
-ERR_THRESHOLD = 3               # 请求侧错误（模型名/参数类 4xx）连续多少次才冷却账号
+ERR_THRESHOLD = 3               # 请求侧错误（模型名/参数类 4xx）连续多少次才冷却该模型
 ERR_COOLDOWN = 10 * 60
 # 账号级风控限制（11140）的冷却时长：参考实现 wb_proxy.RESTRICTED_403_COOLDOWN
 # 的 2h。取「等上游自动解除」的量级，而不是普通失败的 30s 重试节奏——风控期间
-# 反复探测只会加重判定。解封后自愈（自然到期 + 到期复核放行）。
+# 反复探测只会加重判定。解封后自愈（自然到期清理放行）。
 RESTRICTED_COOLDOWN = 2 * 3600
 
 # 失败原因文案：前端「冷却中：<reason>，约 X 后自动恢复」直接展示（见 app.js）
@@ -105,14 +77,7 @@ FAIL_REASONS = {
     ERR_RESTRICTED: "上游风控限制（账号存在异常行为，请勿换号重试，等解封或申诉）",
 }
 
-# 失败后的异步额度复检：全站并发上限 + 同一账号最小间隔 + 在途去重。
-# 上游风控敏感，失败风暴下不能把额度接口打爆。
-RECHECK_WORKERS = 4
-RECHECK_MIN_INTERVAL = 60
-_recheck_lock = threading.Lock()
-_recheck_inflight: set[str] = set()
-_recheck_last: dict[str, float] = {}
-_recheck_sem = threading.Semaphore(RECHECK_WORKERS)
+
 
 # ---------------------------------------------------------------------------
 # 账号并发槽位（``max_concurrency`` 声明式上限的调度侧）
@@ -158,8 +123,13 @@ PLATFORM_AVAILABLE = "available"
 PLATFORM_CIRCUIT_OPEN = "circuit_open"
 
 _lock = threading.Lock()
-_entries: dict[str, dict] = {}        # 默认通道（solo / WorkBuddy）状态
-_work_entries: dict[str, dict] = {}   # Trae Work 通道状态（仅 work 通道用过才有）
+_entries: dict[str, dict] = {}        # 账号级状态（默认通道 solo / WorkBuddy）
+_work_entries: dict[str, dict] = {}   # 账号级状态（Trae Work 通道）
+# 模型级冷却状态：channel -> (账号id, 模型名) -> 条目。
+# 只有**真实调用失败**才会写入；额度快照为 0 不再直接冻结任何账号。
+_model_entries: dict[str, dict[tuple[str, str], dict]] = {
+    CH_SOLO: {}, CH_WORK: {},
+}
 _affinity: dict[str, tuple[str, float]] = {}  # session_key -> (account_id, ts)
 _in_use: dict[tuple[str, str], int] = {}      # (账号id, 通道) → 全局在途请求数
 # 平台级在途（跨聚合路由/直连的全局计数，含虚拟账号）：并发上限平台的成员
@@ -176,15 +146,14 @@ def _blank_entry() -> dict:
     return {"until": 0.0, "reason": "", "err_count": 0,
             "in_flight": 0, "last_used": 0.0,
             "success": 0, "err": 0, "disabled": False, "kind": "",
-            "fail_streak": 0, "epoch": 0}
+            "fail_streak": 0}
 
 
 def _entry(aid: str, channel: str = CH_SOLO) -> dict:
-    """取（或建）某账号在某通道的状态条目。
+    """取（或建）某账号在某通道的**账号级**状态条目。
 
-    ``fail_streak``：账号侧失败连击数，成功即清零，用于冷却时长递增；
-    ``epoch``：状态「被清除」的次数（签到刷出积分解冻 / 手动恢复 / 自动解冷却），
-    后台复检据此作废——复检是异步的，回来时账号可能已被解冻，不能拿旧结论再冻结它。
+    账号级条目只承载登录失效、账号级风控与并发/统计；模型级冷却另存
+    ``_model_entries``，见 ``_model_entry``。
     """
     store = _store(channel)
     e = store.get(aid)
@@ -192,6 +161,47 @@ def _entry(aid: str, channel: str = CH_SOLO) -> dict:
         e = _blank_entry()
         store[aid] = e
     return e
+
+
+def _model_store(channel: str) -> dict[tuple[str, str], dict]:
+    return _model_entries[CH_WORK if channel == CH_WORK else CH_SOLO]
+
+
+def _blank_model_entry() -> dict:
+    """一条「该账号该模型未冷却」的状态条目。"""
+    return {"until": 0.0, "reason": "", "kind": "",
+            "fail_streak": 0, "err_count": 0}
+
+
+def _model_entry(aid: str, channel: str, model: str) -> dict:
+    """取（或建）某账号某通道某模型的冷却条目。
+
+    ``model`` 为空表示调用方没有模型上下文（如底层鉴权失败）；这类失败按
+    「账号级」处理，避免冷却信息丢失。
+    """
+    key = (aid, str(model or "").strip())
+    store = _model_store(channel)
+    e = store.get(key)
+    if e is None:
+        e = _blank_model_entry()
+        store[key] = e
+    return e
+
+
+def _model_cooling(aid: str, channel: str, model: str,
+                   now: float) -> dict | None:
+    """该 (账号, 通道, 模型) 是否在冷却中；是则返回条目（须持锁）。"""
+    if not model:
+        return None
+    e = _model_store(channel).get((aid, str(model).strip()))
+    if e is not None and e["until"] > now:
+        return e
+    return None
+
+
+def _is_restricted_entry(e: dict) -> bool:
+    """该账号级状态条目是否处于账号级风控冷却（``ERR_RESTRICTED``）。"""
+    return bool(e) and e.get("kind") == ERR_RESTRICTED
 
 
 def _cooldown_clear_mode(platform: str) -> str:
@@ -208,7 +218,8 @@ def _cooldown_clear_mode(platform: str) -> str:
         return runtime_settings.COOLDOWN_MODE_OFF
 
 
-def _platform_all_cooling(candidates: list[dict], now: float) -> bool:
+def _platform_all_cooling(candidates: list[dict], now: float,
+                          model: str = "") -> bool:
     """给定候选账号是否**全部**不可用（须在持锁上下文中调用）。
 
     用 ``_resolve_channel`` 判定「该账号现在能不能被选中」——它是选号的权威口径
@@ -229,7 +240,7 @@ def _platform_all_cooling(candidates: list[dict], now: float) -> bool:
             continue
         if _restricted_locked(a["id"]):
             continue
-        if _resolve_channel(a, now) is not None:
+        if _resolve_channel(a, now, model=model) is not None:
             return False
         saw_cooling = True
     return saw_cooling
@@ -248,26 +259,26 @@ def _restricted_locked(aid: str) -> bool:
     return False
 
 
-def maybe_clear_platform_cooldowns(platform: str, user_id: str) -> list[str]:
+def maybe_clear_platform_cooldowns(platform: str, user_id: str,
+                                   model: str = "") -> list[str]:
     """该平台冷却消除模式**非关闭**、且账号**全部冷却**时，解冷却。
 
-    触发点放在「账号刚被打冷却」之后（``note_error`` 与长冷却升级），即在冷却
-    发生的那一刻就判断，而不是等请求进来发现选不出号——这样下一个请求到来时
-    平台已恢复可用，不会先失败一次。
+    触发点放在「账号刚被打冷却」之后（``note_error``），即在冷却发生的那一刻
+    就判断，而不是等请求进来发现选不出号——这样下一个请求到来时平台已恢复
+    可用，不会先失败一次。
 
     触发条件与模式无关：参与反代的账号（含登录失效排除后的口径，见
     ``_platform_all_cooling``）**全部**不可用才动作；**清除范围**按模式分流：
 
-    - ``any``（无差别消除）：候选账号全部解除——含额度确凿为 0 的（管理员明知
-      「上游真故障会冷却→清除→再冷却反复重试」仍选择恢复可用）。
+    - ``any``（无差别消除）：候选账号全部解除（含额度快照为 0 的）。
     - ``balance``（有余额消除）：**逐账号**判定，只解除快照**确凿有余额**
-      （任一通道余额 > 0）的账号；余额为 0、无快照/查不到额度的保持冷却——
-      宁可保守，别把确凿 0 额度的账号放出来反复空打上游。
+      （任一通道余额 > 0）的账号；余额为 0、无快照/查不到额度的保持冷却。
+      这是管理员显式选择的恢复口径，不会反过来触发冷却。
 
-    清除动作本身：只清**冷却**（``until``/原因/连击/错误计数），**不动
-    ``disabled``**（登录失效是凭证问题，清了也不可用，还会掩盖真实故障）；
-    ``epoch`` 自增作废在途的额度复检，否则复检回来会把刚解冷却的账号又冻成
-    6h 长冷却。
+    清除动作本身：只清**冷却**（账号级 + 模型级），**不动 ``disabled``**
+    （登录失效是凭证问题，清了也不可用，还会掩盖真实故障）。disabled 与
+    账号级风控（``ERR_RESTRICTED``）账号**始终不参与清除**——它们的正确恢复
+    方式是重新授权/等上游解封，自动解冷却只会让它们继续挨打。
 
     ⚠️ 上游真全平台故障时会出现「冷却→清除→再冷却」循环——这是用户显式为该
     平台打开消除时选择的取舍（宁可反复重试，也不让整平台长时间不可用）。
@@ -282,14 +293,18 @@ def maybe_clear_platform_cooldowns(platform: str, user_id: str) -> list[str]:
         candidates = [a for a in db.list_accounts(user_id)
                       if a["platform"] == platform and a["enabled"]
                       and a.get("proxy_enabled", 1)]
-        if not candidates or not _platform_all_cooling(candidates, now):
+        if not candidates or not _platform_all_cooling(candidates, now, model):
             return []
+        # 只清真正「可被冷却消除恢复」的账号：disabled / 风控不属于冷却问题。
+        eligible = [a for a in candidates
+                    if not _disabled_locked(a["id"])
+                    and not _restricted_locked(a["id"])]
         if mode == runtime_settings.COOLDOWN_MODE_BALANCE:
-            candidates = [a for a in candidates if _has_balance(a)]
-        if not candidates:
+            eligible = [a for a in eligible if _has_balance(a)]
+        if not eligible:
             return []
         cleared: list[str] = []
-        for a in candidates:
+        for a in eligible:
             touched = False
             for channel in _CHANNELS:
                 e = _store(channel).get(a["id"])
@@ -302,7 +317,12 @@ def maybe_clear_platform_cooldowns(platform: str, user_id: str) -> list[str]:
                 e["kind"] = ""
                 e["err_count"] = 0
                 e["fail_streak"] = 0
-                e["epoch"] += 1     # 作废在途额度复检：别把刚解冷却的账号又冻 6h
+            # 模型级冷却一并清除：这是「整平台恢复可用」的显式动作。
+            for channel in _CHANNELS:
+                store = _model_store(channel)
+                for key in [k for k in store if k[0] == a["id"]]:
+                    store.pop(key, None)
+                    touched = True
             if touched:
                 cleared.append(a["id"])
         return cleared
@@ -412,7 +432,7 @@ def _disabled_locked(aid: str) -> bool:
 
 def _resolve_channel(account: dict, now: float, ignore_cooldown: bool = False,
                      prefer: str = "", exclude: set | None = None,
-                     skip_full: bool = False) -> str | None:
+                     skip_full: bool = False, model: str = "") -> str | None:
     """账号当前该走哪个通道；全部不可用返回 None（须在持锁上下文中调用）。
 
     ``exclude`` 可含 ``(账号id, 通道)`` 对（本次请求已尝试过的组合）；
@@ -420,6 +440,10 @@ def _resolve_channel(account: dict, now: float, ignore_cooldown: bool = False,
     ``skip_full``：跳过并发槽位已满（``max_concurrency`` 声明上限）的通道——
     选号主链路开着它，让「本账号满载」自动溢到其它账号/平台；忽略满载的
     口径（``ignore_cooldown``）留给模型清单拉取等不吃额度的旁路。
+
+    健康判据分两层：账号级（登录失效 / 风控）与**模型级**（该模型真实调用
+    失败后的冷却）。``ignore_cooldown`` 仍排除登录失效与风控，但忽略模型级
+    冷却（拉模型清单不是一次模型调用）。
     """
     prefs = _channel_prefs(account)
     if prefer and prefer in prefs:
@@ -428,11 +452,15 @@ def _resolve_channel(account: dict, now: float, ignore_cooldown: bool = False,
         if exclude and (account["id"], channel) in exclude:
             continue
         e = _entry(account["id"], channel)
-        if ignore_cooldown:
-            if not e["disabled"]:
-                return channel
-        elif not _healthy(e, now):
+        if e["disabled"]:
             continue
+        if _is_restricted_entry(e):
+            continue
+        if not ignore_cooldown:
+            if not _healthy(e, now):
+                continue
+            if _model_cooling(account["id"], channel, model, now) is not None:
+                continue
         if skip_full and _at_concurrency_limit(account, channel):
             continue
         return channel
@@ -444,15 +472,11 @@ def _at_concurrency_limit(account: dict, channel: str) -> bool:
 
     上限 = 生效值（账号级配置优先，否则插件 spec 声明），被忙码收窄
     （``_narrow_limit_locked``）下调后取小者。
-    判据与冷却消除的「有账号可用」口径同构：额度确凿为 0 的账号**不计入**
-    满载集合（它们卡在额度冷却里，不是被并发占住，等等也不会腾出槽位）。
     """
     now = time.time()
     limit = _narrow_limit_locked(account["id"], channel,
                                  _limit_of_account(account), now)
     if limit <= 0:
-        return False
-    if _quota_exhausted(account, channel):
         return False
     return _in_use.get((account["id"], channel), 0) >= limit
 
@@ -468,28 +492,32 @@ def _candidates(platform: str, user_id: str) -> list[dict]:
     return out
 
 
-def _account_ready_locked(account: dict, now: float) -> bool:
+def _account_ready_locked(account: dict, now: float,
+                          model: str = "") -> bool:
     """账号是否至少有一个通道当前可被选中（须在持锁上下文中调用）。
 
     这里只做只读判断，不使用 ``_entry`` 懒建状态：平台可用性检查会在每个
     聚合请求和管理页加载时调用，不能为了探测把“从未使用”写成一条状态记录。
 
-    **并发满载不算不可用**：满载只是槽位被其它请求暂时占着，账号本身健康
-    （没冷却没失效没耗尽额度）。聚合路由的平台剔除只看「账号不可用」，
-    满载由 ``platforms_overloaded`` 单独表达（仅影响尝试顺序，不跳过成员）。
+    **并发满载与额度快照都不算不可用**：满载只是槽位被其它请求暂时占着；
+    额度快照可能是过期/模型维度的。聚合路由的平台剔除只看登录失效、风控
+    与**本次模型**的真实失败冷却，满载由 ``platforms_overloaded`` 单独表达。
     """
+    aid = account["id"]
+    if _disabled_locked(aid) or _restricted_locked(aid):
+        return False
     for channel in _channel_prefs(account):
-        e = _store(channel).get(account["id"])
-        if e is None:
-            if not _quota_exhausted(account, channel):
-                return True
+        if model and _model_cooling(aid, channel, model, now) is not None:
             continue
-        if _healthy(e, now) and not _quota_exhausted(account, channel):
-            return True
+        e = _store(channel).get(aid)
+        if e is not None and not _healthy(e, now):
+            continue
+        return True
     return False
 
 
-def _platform_reason_locked(candidates: list[dict], now: float) -> str:
+def _platform_reason_locked(candidates: list[dict], now: float,
+                            model: str = "") -> str:
     """全部候选都不可用时给出一条面向用户的平台级原因。"""
     # 并发满载优先：账号本身健康（没冷却没失效），只是槽位被其它请求占满——
     # 按「冷却/失效」给文案会误导用户去重新授权或等额度。
@@ -500,22 +528,30 @@ def _platform_reason_locked(candidates: list[dict], now: float) -> str:
     disabled = False
     cooling = False
     for account in candidates:
+        aid = account["id"]
+        if _disabled_locked(aid):
+            disabled = True
+        if _restricted_locked(aid):
+            kinds.add(ERR_RESTRICTED)
         for channel in _channel_prefs(account):
-            e = _store(channel).get(account["id"])
-            if e is None:
-                continue
-            if e["disabled"]:
-                disabled = True
-            if e["until"] > now:
-                cooling = True
-            if e.get("kind"):
-                kinds.add(e["kind"])
+            e = _store(channel).get(aid)
+            if e is not None:
+                if e["until"] > now:
+                    cooling = True
+                if e.get("kind"):
+                    kinds.add(e["kind"])
+            if model:
+                me = _model_cooling(aid, channel, model, now)
+                if me is not None:
+                    cooling = True
+                    if me.get("kind"):
+                        kinds.add(me["kind"])
     if ERR_RESTRICTED in kinds:
         return "平台账号被上游风控限制，等待解封或申诉"
     if ERR_PLAN_LIMIT in kinds:
-        return "平台账号额度/权益不足"
+        return "平台账号在该模型上额度/权益不足"
     if ERR_SOFT_RATE in kinds:
-        return "平台账号触发限流"
+        return "平台账号在该模型上触发限流"
     if disabled:
         return "平台账号登录已失效，请重新授权"
     if ERR_SERVER in kinds:
@@ -526,16 +562,19 @@ def _platform_reason_locked(candidates: list[dict], now: float) -> str:
 
 
 def _platform_availability_locked(platform: str, accounts: list[dict],
-                                  now: float) -> dict:
+                                  now: float, model: str = "") -> dict:
     """构造单个平台的可用性快照（须在持锁上下文中调用）。"""
     if platform in VIRTUAL_ACCOUNTS:
         template = VIRTUAL_ACCOUNTS[platform]
         e = _entries.get(template["id"])
-        ready = e is None or _healthy(e, now)
+        me = (_model_cooling(template["id"], CH_SOLO, model, now)
+              if model else None)
+        ready = (e is None or _healthy(e, now)) and me is None
         # 并发满载不算不可用（与真实账号同口径）：满载只是暂态，平台仍参与
         # 聚合路由，由 platforms_overloaded 决定尝试顺序。
         reason = "" if ready else (
-            FAIL_REASONS.get(e.get("kind") or "") or "上游通道冷却或不可用")
+            FAIL_REASONS.get((me or e or {}).get("kind") or "")
+            or "上游通道冷却或不可用")
         return {
             "platform": platform,
             "state": PLATFORM_AVAILABLE if ready else PLATFORM_CIRCUIT_OPEN,
@@ -548,7 +587,8 @@ def _platform_availability_locked(platform: str, accounts: list[dict],
     platform_accounts = [a for a in accounts if a["platform"] == platform]
     candidates = [a for a in platform_accounts
                   if a["enabled"] and a.get("proxy_enabled", 1)]
-    ready_accounts = [a for a in candidates if _account_ready_locked(a, now)]
+    ready_accounts = [a for a in candidates
+                      if _account_ready_locked(a, now, model)]
     if not platform_accounts:
         return {
             "platform": platform,
@@ -576,39 +616,37 @@ def _platform_availability_locked(platform: str, accounts: list[dict],
             "ready_accounts": len(ready_accounts),
             "cooldown_until": None,
         }
-    # 每个账号至少有一个通道被额度确凿耗尽，才算平台额度耗尽。
-    # 非 Trae 账号只有一个通道；Trae 可能 solo 0 / work 有余额，不能误判。
-    quota_exhausted = all(
-        any(_quota_exhausted(account, channel)
-            for channel in _channel_prefs(account))
-        for account in candidates
-    )
     cooldown_until = None
     for account in candidates:
+        aid = account["id"]
         for channel in _channel_prefs(account):
-            e = _store(channel).get(account["id"])
+            e = _store(channel).get(aid)
             if e is not None and e["until"] > now:
                 cooldown_until = max(cooldown_until or 0.0, e["until"])
+            me = _model_cooling(aid, channel, model, now) if model else None
+            if me is not None:
+                cooldown_until = max(cooldown_until or 0.0, me["until"])
     return {
         "platform": platform,
         "state": PLATFORM_CIRCUIT_OPEN,
-        "reason": ("平台账号额度已确认耗尽"
-                   if quota_exhausted
-                   else _platform_reason_locked(candidates, now)),
+        "reason": _platform_reason_locked(candidates, now, model),
         "accounts": len(candidates),
         "ready_accounts": 0,
         "cooldown_until": cooldown_until,
     }
 
 
-def platform_availability_map(user_id: str, platforms) -> dict[str, dict]:
+def platform_availability_map(user_id: str, platforms,
+                              model: str = "") -> dict[str, dict]:
     """一次读取账号表，返回若干平台的**只读**可用性快照。
 
     聚合路由在尝试成员前用它整平台跳过熔断成员；管理页用同一快照展示
-    「熔断中」。判定口径与 ``pick`` 一致：至少一个候选账号有一个健康**且未满载**
-    的通道才算平台可用；冷却、登录失效、风控、额度长冷却与并发满载都在状态机
-    里体现。完全没有账号的平台不判熔断（由原链路给「无可用账号」），但「有账号却
-    全部停用 / 未参与反代」属于确定性不可用，判熔断，避免每轮空跑。
+    「熔断中」。判定口径与 ``pick`` 一致：至少一个候选账号有一个未登录失效、
+    未风控的通道才算平台可用。**并发满载不算不可用**（由
+    ``platforms_overloaded`` 单独表达）；传了 ``model`` 时还要求该模型未在
+    真实调用失败后的冷却中。完全没有账号的平台不判熔断（由原链路给「无可用
+    账号」），但「有账号却全部停用 / 未参与反代」属于确定性不可用，判熔断，
+    避免每轮空跑。
     """
     wanted = {str(p).strip() for p in (platforms or ()) if str(p).strip()}
     if not user_id or not wanted:
@@ -616,7 +654,8 @@ def platform_availability_map(user_id: str, platforms) -> dict[str, dict]:
     accounts = db.list_accounts(user_id)
     now = time.time()
     with _lock:
-        return {platform: _platform_availability_locked(platform, accounts, now)
+        return {platform: _platform_availability_locked(platform, accounts, now,
+                                                    model)
                 for platform in sorted(wanted)}
 
 
@@ -640,8 +679,9 @@ def _platform_full_locked(platform: str, accounts: list[dict]) -> bool:
     """给定参与账号是否全部满载（须持锁；任一账号不限并发 → False）。
 
     上限口径与 ``pick`` 一致：账号级配置优先（``_limit_of_account``），否则
-    spec 声明；额度确凿为 0 的账号不计入（它们卡在额度冷却里，等不来空位）；
-    登录失效的账号跳过。无账号平台（虚拟账号）按平台级在途数判定。
+    spec 声明。登录失效 / 账号级风控的账号跳过（它们不会被选中，等不来空位）；
+    模型级冷却不影响并发满载口径——账号在其它模型上仍会占用槽位。无账号平台
+    （虚拟账号）按平台级在途数判定。
     """
     if platform in VIRTUAL_ACCOUNTS:
         limit = _limit_of(platform)
@@ -653,12 +693,10 @@ def _platform_full_locked(platform: str, accounts: list[dict]) -> bool:
         if a["platform"] != platform or not a["enabled"] \
                 or not a.get("proxy_enabled", 1):
             continue
-        if _disabled_locked(a["id"]):
+        if _disabled_locked(a["id"]) or _restricted_locked(a["id"]):
             continue
         saw = True
         for channel in _channel_prefs(a):
-            if _quota_exhausted(a, channel):
-                continue        # 额度耗尽账号等不来空位，不计入
             limit = _narrow_limit_locked(a["id"], channel,
                                          _limit_of_account(a), now)
             if limit <= 0:
@@ -693,59 +731,33 @@ def platform_full_reason(platform: str) -> str:
     return f"平台并发已满（单账号上限 {limit} 路），等待空位或由其它平台承接"
 
 
-def _quota_exhausted(account: dict, channel: str) -> bool:
-    """该账号在 ``channel`` 上是否**确凿**已把额度用完（「优先使用该账号」的回落判据）。
-
-    与 ``note_quota`` 升级长冷却同口径（``_snapshot_zero``）：剩余不超过该平台
-    耗尽阈值 + 存在额度结构证据。**查不到额度**（无快照 / ``ok`` 非真 / 登录
-    失效 / 不限量）一律返回 False —— 「不知道」不等于「用完」，优先账号仍应
-    先被尝试（推荐口径：0=不可用，未知=可用）。
-
-    为什么要单独判一次而不是只靠冷却：冷却状态在内存里，**服务重启即全部
-    复位**，而 ``quota_json`` 是落库的。重启后一个已耗尽的优先账号没有冷却
-    记录，只靠冷却会让它再空打一次上游。
-    """
-    q = _quota(account)
-    if q is None:
-        return False
-    return _snapshot_zero(q, account.get("platform") or "", channel)
-
-
-def _prefer_first(all_accounts: list[dict], cands: list[dict],
-                  check_quota: bool = True) -> list[dict]:
+def _prefer_first(all_accounts: list[dict], cands: list[dict]) -> list[dict]:
     """账号级「优先使用该账号」硬分层：返回本轮真正参与评分的候选集。
 
     语义（按平台独立，且是**账号级**而非平台级）：
 
-    1. 该平台**没有任何**账号勾选 ``use_first`` → 原样返回，行为与历史完全一致；
-    2. 有勾选 → 只保留勾选账号；勾选账号全部不可用（已在冷却 / 停用 / 不反代 /
-       凭证失效 / 额度确凿为 0，这些在 ``cands`` 里本就被过滤掉或在这里被滤掉）
-       才回落到其它账号；
+    1. 该平台**没有任何**账号勾选 ``use_first`` → 原样返回；
+    2. 有勾选 → 只保留勾选账号；勾选账号全部不可用（已在**本次模型**的冷却 /
+       停用 / 不反代 / 凭证失效）才回落到其它账号；
     3. 勾选账号恢复可用后，下一次选号自动切回。
 
     分层是**硬过滤**而不是评分加分：评分里的额度占比会让高额度普通账号压过
     优先账号，「先把勾选账号用完」就失效了。
 
     ``all_accounts`` 用**未过滤**的参与账号（``_candidates`` 结果），这样「勾选
-    账号正在冷却」也算「该平台配置了优先级」，从而仍按两层语义回落；若只看
-    过滤后的候选集，勾选账号冷却时会被误判成「没有勾选」，与普通账号混排。
+    账号正在冷却」也算「该平台配置了优先级」，从而仍按两层语义回落。
 
-    额度确凿为 0 的账号两层都剔除（它们已经「用完了」，再选只是空打上游）；
-    但若剔除后一个都不剩，则退回未剔除集合（快照可能过期，上游也许已回充，
-    宁可多试一次也别让平台彻底不可用）。``check_quota=False`` 供模型清单拉取
-    使用——拉清单不吃额度，0 额度账号也该能返回真实模型表。
+    额度快照不参与分层：模型级冷却已经来自真实调用失败，快照 0 不再提前
+    排除账号（快照可能是过期或模型维度的）。
     """
     if not any(a.get("use_first") for a in all_accounts):
         return cands
-    usable = ([a for a in cands if not _quota_exhausted(a, a["_channel"])]
-              if check_quota else cands)
-    pool_ = usable or cands
-    preferred = [a for a in pool_ if a.get("use_first")]
-    return preferred or pool_
+    preferred = [a for a in cands if a.get("use_first")]
+    return preferred or cands
 
 
 def _virtual_pick(platform: str, user_id: str, exclude: set,
-                  ignore_cooldown: bool) -> dict | None:
+                  ignore_cooldown: bool, model: str = "") -> dict | None:
     """无账号平台的「选号」：返回虚拟账号模板（冷却态仍生效）。
 
     并发满载**不返回 None**（与真实账号同口径）：满载只是暂态，返回 None 会把
@@ -759,11 +771,13 @@ def _virtual_pick(platform: str, user_id: str, exclude: set,
     now = time.time()
     with _lock:
         e = _entry(tmpl["id"], CH_SOLO)
-        if ignore_cooldown:
-            if e["disabled"]:
-                return None
-        elif not _healthy(e, now):
+        if e["disabled"] or _is_restricted_entry(e):
             return None
+        if not ignore_cooldown:
+            if not _healthy(e, now):
+                return None
+            if _model_cooling(tmpl["id"], CH_SOLO, model, now) is not None:
+                return None
         limit = _limit_of(platform)
         overloaded = (not ignore_cooldown and limit > 0
                       and _platform_in_use.get(platform, 0) >= limit)
@@ -777,7 +791,7 @@ def _virtual_pick(platform: str, user_id: str, exclude: set,
 
 def pick(platform: str, session_key: str = "", user_id: str = "",
          exclude: set | None = None, ignore_cooldown: bool = False,
-         prefer_channel: str = "") -> dict | None:
+         prefer_channel: str = "", model: str = "") -> dict | None:
     """从**该用户**的可用账号里选一个。exclude 为本次已尝试过的账号 id 或
     ``(账号id, 通道)`` 对。返回账号 dict 上带 ``_channel`` 供 service 选择模块。
 
@@ -790,16 +804,16 @@ def pick(platform: str, session_key: str = "", user_id: str = "",
     一路只是慢一点，返回 None 会把平台判成熔断、请求直接失败）。回落账号带
     ``_overloaded=True`` 标注供调用方观察。
 
-    ``ignore_cooldown=True`` 供模型列表拉取使用：拉清单不吃额度，账号即使
-    因额度耗尽在冷却中也能返回真实模型表（否则会静默回退静态表）。
-    登录失效（disabled）的账号仍会被排除。
+    ``ignore_cooldown=True`` 供模型列表拉取使用：拉清单不是一次模型调用，
+    忽略模型级冷却；登录失效（disabled）与账号级风控仍会被排除。
     """
     if not user_id:
         return None
     exclude = exclude or set()
     if platform in VIRTUAL_ACCOUNTS:
         # 无账号平台：不查库，直接返回虚拟账号（仍尊重 exclude/冷却/并发满载）
-        return _virtual_pick(platform, user_id, exclude, ignore_cooldown)
+        return _virtual_pick(platform, user_id, exclude, ignore_cooldown,
+                             model)
     now = time.time()
     with _lock:
         all_accounts = _candidates(platform, user_id)
@@ -807,44 +821,35 @@ def pick(platform: str, session_key: str = "", user_id: str = "",
         for a in all_accounts:
             if a["id"] in exclude:
                 continue
-            if ignore_cooldown and _disabled_locked(a["id"]):
+            if ignore_cooldown and (_disabled_locked(a["id"])
+                                    or _restricted_locked(a["id"])):
                 continue
             channel = _resolve_channel(a, now, ignore_cooldown=ignore_cooldown,
                                        prefer=prefer_channel, exclude=exclude,
-                                       skip_full=not ignore_cooldown)
+                                       skip_full=not ignore_cooldown,
+                                       model=model)
             if channel is None:
                 continue
             a["_channel"] = channel
             cands.append(a)
         # 账号级「优先使用该账号」：只在勾选账号里挑，全不可用才回落（见 _prefer_first）。
         # 放在粘性之前——优先账号可用时，已绑定普通账号的会话也要改绑过去，
-        # 否则「先用完勾选账号」会被既有粘性绕过。拉清单（ignore_cooldown）不看
-        # 额度：不吃额度的请求不该因「快照 0」把一个账号从清单里抹掉。
-        cands = _prefer_first(all_accounts, cands,
-                              check_quota=not ignore_cooldown)
-        if (not ignore_cooldown and cands
-                and all(_quota_exhausted(a, a["_channel"]) for a in cands)
-                and any(_at_concurrency_limit(a, _channel_prefs(a)[0])
-                        for a in all_accounts)):
-            # `_prefer_first` 在「额度剔除后为空」时会退回未剔除集合——那是
-            # 「一个账号都不剩」场景的兜底。这里不是：平台还有**满载健康账号**
-            # （等一等就腾出槽位），比确凿 0 额度账号（必然空打上游）更值得等，
-            # 清空让下面的满载回落接管。
-            cands = []
+        # 否则「先用完勾选账号」会被既有粘性绕过。
+        cands = _prefer_first(all_accounts, cands)
         if not cands:
             # 并发维度全部满载 → 回落选一个满载账号（软上限，见 docstring）。
-            # 额度确凿为 0 的账号不参与回落：它们卡在额度冷却里，选了也空打。
+            # 登录失效 / 风控 / 本模型冷却中的账号不参与回落。
             fallback = []
             for a in all_accounts:
                 if a["id"] in exclude or _disabled_locked(a["id"]):
                     continue
                 channel = _resolve_channel(a, now, prefer=prefer_channel,
-                                           exclude=exclude, skip_full=False)
-                if channel is not None and not _quota_exhausted(a, channel):
+                                           exclude=exclude, skip_full=False,
+                                           model=model)
+                if channel is not None:
                     a["_channel"] = channel
                     fallback.append(a)
-            preferred = _prefer_first(all_accounts, fallback,
-                                      check_quota=True)
+            preferred = _prefer_first(all_accounts, fallback)
             if not preferred:
                 return None
             chosen = min(preferred,
@@ -1093,22 +1098,24 @@ def note_busy_narrow(aid: str, channel: str, platform: str) -> bool:
     return True
 
 
-def note_success(aid: str, channel: str = CH_SOLO) -> None:
+def note_success(aid: str, channel: str = CH_SOLO, model: str = "") -> None:
     """记一次成功：只清失败连击与请求侧错误计数（统计/选号评分用）。
 
-    **不清冷却、不递增 ``epoch``**：冷却中的账号不允许被一次成功重置回可用
-    ——并发在途请求的成功、换模型/免费模型的成功都可能落在额度冷却期间，
-    清了就会「额度冷却还没到期却自动恢复」。冷却只许四条出路：自然到期、
-    签到刷出积分（``unfreeze_on_refill``）、手动 ``reset``、平台全部冷却时的
-    自动解冷却（``maybe_clear_platform_cooldowns``）。同样，成功不是
-    额度证据，不能作废在途的额度复检（否则复检确认的 6h 冻结会被并发成功
-    拦掉，账号在余额 0 的情况下反复进出调度）。
+    **不清冷却**：模型级冷却只可自然到期、手动 ``reset``（或平台全部冷却的
+    显式自动解冷却）解除。一次成功不代表上游已经完全恢复，尤其不能把
+    **其它模型**的失败冷却顺手清掉。
+
+    忙码收窄也不因成功提前解除（见下）。
     """
     with _lock:
         e = _entry(aid, channel)
         e["success"] += 1
         e["err_count"] = 0
         e["fail_streak"] = 0
+        if model:
+            me = _model_entry(aid, channel, model)
+            me["err_count"] = 0
+            me["fail_streak"] = 0
         # ⚠️ 忙码收窄**不**因成功提前解除：收窄账号在降档内成功是常态，一次
         # 成功证明不了上游上限已恢复（提前解除会「收窄→成功→解除→再撞」震荡）。
         # 恢复只有两条路：NARROW_FOR 到期（_narrow_limit_locked 自动清）或手动
@@ -1128,441 +1135,60 @@ def _fail_cooldown(streak: int) -> float:
     """连续失败第 streak 次的冷却时长：30s 起翻倍递增，上限 ``FAIL_COOLDOWN_MAX``。
 
     单次失败恒为 30s（满足「立即冷却 30 秒」）；递增只为收敛
-    「上游按日/按模型限额、而额度快照显示仍有余额」这类查不出余额 0 的账号，
-    避免它被每 30s 空打一次。任一次成功即清零（``note_success``）。
+    「上游按日/按模型限额」这类账号级快照查不出的失败，避免同一个模型被
+    每 30s 空打一次。该模型任一次成功即清零（``note_success``）。
     """
     if streak <= 1:
         return FAIL_COOLDOWN
     return float(min(FAIL_COOLDOWN * (2 ** (streak - 1)), FAIL_COOLDOWN_MAX))
 
 
-def _channel_remaining(result, platform: str, channel: str) -> float | None:
-    """从额度结果里取**该通道**的剩余量；**无法确认该通道存在额度**时返回 None。
-
-    Trae 双通道各取各的池（通用 / Work）；其余平台用总量 ``remaining``。
-    与 ``balance_for`` 的区别：这里对 ``unlimited`` / 解析失败返回 None
-    （「不限量」不等于 0，不能拿它去做「额度耗尽」的判定）。
-
-    ⚠️ Trae 还要看「该池本次是否真的下发了额度包」（``general_parsed`` /
-    ``work_parsed``）：Trae 免费账号只有通用积分包、**从不下发 Work 池**，
-    算出来的 ``work`` 同样是 0，与「Work 池有包、已用尽」数值完全相同。
-    只看数值会把前者判成「Work 通道确凿耗尽」→ 每次额度刷新都冻 work 通道
-    6h，界面显示「权益不足（额度已用尽）」而余额明明还在（用户报障根因）。
-    故该池没有包时返回 None（查不到 = 不参与耗尽判定）。
-
-    ``parsed`` 标记为 None 表示旧格式/非本解析器产出（历史快照）：通用池回退
-    总量 ``remaining``（历史行为），Work 池按「无法确认」处理——保守方向是
-    **不冻结**，宁可多试一次也不误伤有余额的账号。
-    """
-    if not isinstance(result, dict) or not result.get("ok"):
-        return None
-    if result.get("expired") or result.get("unlimited"):
-        return None
-    if platform == "trae":
-        if channel == CH_WORK:
-            v = _num(result.get("work"))
-            if v is None or result.get("work_parsed") is not True:
-                return None     # 没有 Work 池（或旧格式）：不是「用尽」
-            return max(0.0, v)
-        v = _num(result.get("general"))
-        if v is None:
-            v = _num(result.get("remaining"))    # 旧格式快照无 general
-            return None if v is None else max(0.0, v)
-        if result.get("general_parsed") is False:
-            return None         # 本次没有通用池：不是「用尽」
-        return max(0.0, v)
-    v = _num(result.get("remaining"))
-    return None if v is None else max(0.0, v)
-
-
-def _has_quota_evidence(result) -> bool:
-    """额度结果是否带「额度结构证据」。
-
-    三种证据任一成立即可：
-
-    1. ``capacity`` / ``used`` 至少一个非 0——上游字段漂移或解析降级时解析器会
-       给出 ``ok=True, remaining=0, capacity=0, used=0`` 的空壳结果，只看
-       ``remaining`` 会把「查不到额度」误判成「额度耗尽」。真实耗尽账号是
-       ``remaining=0, used=500``（WorkBuddy）或 ``general=0, work=0``（Trae），
-       故 ``used>0`` 能覆盖。
-    2. ``quota_parsed`` 为真——解析器明确报告「额度结构已成功解析」（ZCode：
-       ``balances`` 键真实存在）。ZCode 上游按 token 计量，账号真耗尽时下发
-       ``balances: []`` 或全 0 的桶，算出的 total/remaining 都是 0，与字段漂移
-       的空壳数值完全相同，**只能靠这个标记区分**（见
-       ``zcode.billing.normalize_balance``）。
-    """
-    if result.get("quota_parsed"):
-        return True
-    return bool((_num(result.get("capacity")) or 0.0) > 0
-                or (_num(result.get("used")) or 0.0) > 0)
-
-
-def _zero_threshold(platform: str) -> float:
-    """该平台「剩余 ≤ 此值即算耗尽」的阈值（token 量纲）；未配置返回 0。
-
-    只对 ZCode 生效（上游按 token 计量）。其它平台返回 0 = 「必须精确为 0」，
-    行为与历史上完全一致——阈值是 ZCode 专项，不借道改变其它平台的判据。
-    """
-    if platform != "zcode":
-        return 0.0
-    try:
-        from ... import runtime_settings
-        return max(0.0, runtime_settings.zcode_zero_tokens())
-    except Exception:
-        # 配置层异常不该影响反代主链路：按「精确为 0」处理（保守）
-        return 0.0
-
-
-def _snapshot_zero(result, platform: str, channel: str) -> bool:
-    """额度结果是否**确凿**表明该通道余额为 0（可用于升级长冷却）。
-
-    要求「剩余不超过该平台的耗尽阈值」且「有额度结构证据」：上游字段漂移或
-    解析降级时解析器会给出 ``ok=True, remaining=0`` 的空壳结果，只看剩余会把
-    「查不到额度」误判成「额度耗尽」，把好账号冻结 6 小时。
-
-    ZCode 的阈值默认可配（``_zero_threshold``）：上游按 token 计量，账户真耗尽
-    时下发 0，「还剩几百分之一 token」的账号通常也调不通，故留可调余量；
-    其它平台恒为「精确为 0」。
-    """
-    rem = _channel_remaining(result, platform, channel)
-    if rem is None or rem > _zero_threshold(platform):
-        return False
-    return _has_quota_evidence(result)
-
-
-def _is_restricted_entry(e: dict) -> bool:
-    """该状态条目是否正处于账号级风控冷却（``ERR_RESTRICTED``）。
-
-    风控冷却只能由「自然到期」或「手动恢复」结束：上游按设备指纹关联，提前放回
-    调度等于继续挨打（参考实现 wb-proxy #422 的连坐放大）。所有「提前解冻/改写
-    冷却」的入口都要先问这一句。
-    """
-    return bool(e) and e.get("kind") == ERR_RESTRICTED
-
-
-def _apply_long_cooldown(aid: str, channel: str, epoch: int) -> bool:
-    """把该通道升级为 6h 长冷却（不缩短既有冷却）；``epoch`` 不符则放弃。
-
-    额度复检是异步的，回来时账号可能已被签到解冻或手动恢复——那种情况下
-    不能再拿旧结论冻结它（``unfreeze_on_refill`` / ``reset`` 会递增 ``epoch``）。
-    反代请求成功（``note_success``）**不**递增：成功不是额度证据，拦不掉
-    复检确认的「余额为 0」结论。
-    """
-    now = time.time()
-    with _lock:
-        e = _store(channel).get(aid)
-        if e is None or e.get("epoch") != epoch or e["disabled"]:
-            return False
-        if _is_restricted_entry(e):
-            return False        # 风控冷却：不升级、也不改写（等解封/手动恢复）
-        e["until"] = max(e["until"], now + PLAN_COOLDOWN_LONG)
-        e["reason"] = "权益不足（额度已用尽，长冷却）"
-        e["kind"] = ERR_PLAN_LIMIT
-        return True
-
-
-def unfreeze_on_refill(aid: str, platform: str, result: dict) -> list[str]:
-    """签到完成刷出积分后解除该账号的冷却——**唯一允许的提前解冻入口**。
-
-    由 ``checkin_service.checkin_account`` 在「签到**完成**（无论成败）+ 额度刷新」
-    后调用。刷新结果 ``ok`` 且**该通道**余额 > 0 才解除该通道的冷却（``epoch`` +1
-    作废在途复检——复检可能正拿着刷新前「余额为 0」的旧结论）；余额没变
-    （刷新失败 / 仍是 0）就保持原冷却。登录失效（disabled）不在此列：那是
-    凭证问题，等重新授权。
-
-    其余场景一律**不**提前解除：反代请求成功（``note_success``）、页面手动/
-    自动额度刷新、选号过程都不会重置冷却中的账号；冷却只能自然到期，或由本
-    函数 / ``reset`` / ``maybe_clear_platform_cooldowns`` 解除。与冻结判定对称，
-    用 ``_channel_remaining``（余额 > 0 才放行），
-    不看快照时间戳——时间戳比的是时钟，挡不住并发刷新「先查询后落库」。
-
-    **账号级风控（``ERR_RESTRICTED``）例外**：签到刷出积分不代表上游解封（风控与
-    额度无关），提前放回调度只会继续挨打，故风控冷却保持到自然到期或手动恢复。
-
-    ⚠️ 只要该通道**刷出积分**就递增 ``epoch``（即便该通道当前已到期、不在冷却）：
-    到期复核（``_expiry_worker``）与失败复检都可能在途，刷新出积分的结论必须
-    作废它们手里「余额为 0」的旧结论，否则刚恢复的账号会被回溯冻成 6h。
-    """
-    if not isinstance(result, dict) or not result.get("ok"):
-        return []
-    now = time.time()
-    unfrozen: list[str] = []
-    with _lock:
-        for channel in _CHANNELS:
-            e = _store(channel).get(aid)
-            if e is None or e["disabled"]:
-                continue
-            if _is_restricted_entry(e):
-                continue        # 风控冷却：与额度无关，保持到自然到期/手动恢复
-            if (_channel_remaining(result, platform, channel) or 0.0) <= 0:
-                continue        # 该通道仍没有积分：保持冷却
-            if e["until"] > now:            # 正在冷却：清除并解冻
-                e["until"] = 0.0
-                e["reason"] = ""
-                e["kind"] = ""
-                e["fail_streak"] = 0
-                unfrozen.append(channel)
-            # 无论是否在冷却，刷出积分都作废在途复检（见 docstring）
-            e["epoch"] += 1
-    if unfrozen:
-        print(f"[pool] 签到刷出积分，解除冷却 id={aid} "
-              f"channels={','.join(unfrozen)}", flush=True)
-    return unfrozen
-
-
-def note_quota(aid: str, platform: str, result: dict) -> list[str]:
-    """额度刷新**后置**：检查到该账号额度为 0 时，按平台冷却消除模式决定是否
-    直接把该通道推进 ``PLAN_COOLDOWN_LONG``（6h）长冷却。
-
-    模式分流（见 ``_cooldown_clear_mode``）：**关闭** / **有余额消除** → 照常
-    推进长冷却（有余额模式下 0 额度账号本就不在清除范围内，冻结正是它的语义）；
-    **无差别消除** → 跳过（0 额度账号稍后会被整平台无差别清除，先冻结没有
-    意义）。
-
-    由 ``quota_service.refresh_account_quota`` 在每次额度刷新（含页面手动/自动、
-    导入补齐、失败复检与到期复核内部的刷新）**落库之后**调用——即「额度顺序」
-    上额度刷新的后置动作。判据与 ``_snapshot_zero`` 完全一致：该通道余额不超过
-    耗尽阈值、且有额度结构证据（``capacity``/``used`` 非 0，或解析器报告
-    ``quota_parsed``）才算数，「查不到额度」的空壳结果不冻结。
-
-    ``unlimited`` / ``expired``（不限量、登录失效）与虚拟账号（无账号平台，
-    不在库中）都不处理：前者不是 0，后者本就走短冷却。
-
-    与其它冷却入口的两点差异：
-    - **可覆盖既有冷却**：普通短冷却（30s/60s…）升级为 6h 是这里的目的，
-      故不走 ``_apply_long_cooldown`` 的 ``epoch`` 守卫、也不提前 return；
-      但**已 disabled（登录失效）的账号不动**——凭证问题清了也不可用。
-    - **清掉失败连击**：既然已确认额度为 0，连击递增失去意义（避免下次
-      额度恢复后仍从更高的短冷却起步）。
-
-    清除范围仅冷却本身：``disabled`` 不动、``epoch`` 自增作废在途的失败复检
-    与到期复核（否则它们手里的旧结论会把刚恢复的账号回溯冻成 6h）。
-    返回被推进长冷却的通道（供调用方记日志）。
-    """
-    if not aid or aid.startswith("virtual:"):
-        return []
-    if not isinstance(result, dict) or not result.get("ok"):
-        return []
-    if result.get("expired") or result.get("unlimited"):
-        return []
-    if _cooldown_clear_mode(platform) == runtime_settings.COOLDOWN_MODE_ANY:
-        return []       # 无差别消除：0 额度账号会被整平台清除，先冻结没有意义
-    now = time.time()
-    cooled: list[str] = []
-    with _lock:
-        for channel in _CHANNELS:
-            # work 是 Trae 专属通道；其它平台只走 solo，别把无关通道也冻上
-            # （account_state 合并两通道，误冻会让状态展示凭空多出一段冷却）
-            if channel == CH_WORK and platform != "trae":
-                continue
-            if not _snapshot_zero(result, platform, channel):
-                continue
-            e = _entry(aid, channel)
-            if e["disabled"]:
-                continue        # 登录失效：凭证问题，等重新授权
-            e["until"] = max(e["until"], now + PLAN_COOLDOWN_LONG)
-            e["reason"] = "权益不足（额度已用尽，长冷却）"
-            e["kind"] = ERR_PLAN_LIMIT
-            e["fail_streak"] = 0
-            e["epoch"] += 1     # 作废在途复检/到期复核的旧结论
-            cooled.append(channel)
-    if cooled:
-        print(f"[pool] 额度刷新后置：额度为 0 → 长冷却 id={aid} "
-              f"channels={','.join(cooled)}", flush=True)
-    return cooled
-
-
-def _recheck_worker(aid: str, channel: str, epoch: int,
-                    platform: str = "", user_id: str = "") -> None:
-    """失败后的额度复检：刷新账户额度快照；确认该通道余额为 0 则升级长冷却。
-
-    与签到/保活巡检互斥：额度刷新里 ``ensure_token`` 可能轮换 refreshToken，
-    与巡检并发会互相作废凭证（见 ``scheduler.run_token_keepalive``）。取不到
-    锁就跳过本轮——账号已被短冷却兜住，下次失败再复检。
-
-    升级长冷却后同样走一次「该平台是否已全部冷却」判断：复检是**延后**生效的，
-    升级那一刻可能正是最后一个账号被冻住的时点，不在这里判就漏掉了。
-    """
-    try:
-        from .. import checkin_service   # 延迟导入，避免循环依赖
-        from .. import quota_service
-        if not checkin_service.try_acquire():
-            return
-        try:
-            acct = db.get_account_by_id(aid)
-            if not acct:
-                return
-            result = quota_service.refresh_account_quota(acct)
-            if _snapshot_zero(result, acct.get("platform") or "", channel):
-                if _apply_long_cooldown(aid, channel, epoch):
-                    _maybe_clear_and_log(platform or (acct.get("platform") or ""),
-                                         user_id)
-        finally:
-            checkin_service.release()
-    except Exception as e:  # 复检失败不影响调度（账号已被短冷却）
-        print(f"[pool] 额度复检失败 id={aid}: {e}", flush=True)
-    finally:
-        with _recheck_lock:
-            _recheck_inflight.discard(aid)
-        _recheck_sem.release()
-
-
-def _spawn_recheck(aid: str, channel: str, epoch: int,
-                   platform: str = "", user_id: str = "",
-                   worker=None) -> bool:
-    """异步额度复检的去重/限流闸门：同账号在途去重 + 最小间隔 + 全局并发上限。
-
-    取不到并发额度（复检太多）时本轮不排队：账号已被短冷却兜住，下次失败再试。
-    ``worker`` 缺省为失败复检 ``_recheck_worker``；冷却到期复核传
-    ``_expiry_worker``（同样的闸门与槽位归还，只是决策不同）。
-    返回是否真的投递了一个复核线程（被去重/限流拦下时 False）。
-    """
-    now = time.time()
-    with _recheck_lock:
-        if aid in _recheck_inflight:
-            return False
-        if now - _recheck_last.get(aid, 0.0) < RECHECK_MIN_INTERVAL:
-            return False
-        if not _recheck_sem.acquire(blocking=False):
-            return False
-        _recheck_inflight.add(aid)
-        _recheck_last[aid] = now
-    try:
-        threading.Thread(target=worker or _recheck_worker,
-                         args=(aid, channel, epoch, platform, user_id),
-                         daemon=True, name="quota-recheck").start()
-    except Exception:   # 线程起不来：归还额度，别把并发槽位泄漏掉
-        with _recheck_lock:
-            _recheck_inflight.discard(aid)
-        _recheck_sem.release()
-        raise
-    return True
-
-
-def _settle_expired(aid: str, channel: str, epoch: int) -> bool:
-    """冷却自然到期、复核判定可放行后：清掉残留冷却痕迹（判定见 ``_expiry_worker``）。
-
-    ``epoch`` 不符（期间被签到解冻 / 手动恢复 / 又被冷却）或该通道重新进入冷却
-    （``until`` 已推到未来）则放弃，避免覆盖并发写入。只清冷却与连击，不动
-    ``disabled``（登录失效是凭证问题）。返回是否确实清理。
-    """
-    with _lock:
-        e = _store(channel).get(aid)
-        if e is None or e.get("epoch") != epoch:
-            return False
-        if e["until"] > time.time():
-            return False        # 复核期间又被冷却：保持
-        e["until"] = 0.0
-        e["reason"] = ""
-        e["kind"] = ""
-        e["fail_streak"] = 0
-        return True
-
-
-def _expiry_worker(aid: str, channel: str, epoch: int,
-                   platform: str = "", user_id: str = "") -> None:
-    """**冷却自然到期**时的额度复核（由 ``recheck_expired_cooldowns`` 触发）。
-
-    与失败复检（``_recheck_worker``）同一道闸门与互斥（``checkin_service`` 执行权），
-    区别只在决策：冷却已经到期、账号本可重新入池，这里刷新一次额度**确认它是否真的
-    恢复了**——
-      - 仍为 0（``_snapshot_zero``）且平台模式为**关闭或有余额消除** → 继续 6h
-        长冷却（避免刚到期就被选中、再空打上游一次；有余额模式下 0 额度账号
-        本就不在清除范围内，冻结正是它的语义）；
-      - 否则（有额度 / 模式为**无差别消除** / 无法确认）→ 清理残留冷却痕迹、放行。
-    登录失效（disabled）不在此列：凭证问题，等重新授权。
-    """
-    try:
-        from .. import checkin_service   # 延迟导入，避免循环依赖
-        from .. import quota_service
-        if not checkin_service.try_acquire():
-            return      # 签到/保活占用：本轮跳过，下轮再复核（保留待复核状态）
-        try:
-            acct = db.get_account_by_id(aid)
-            if not acct:
-                _settle_expired(aid, channel, epoch)   # 账号已删：清掉残留
-                return
-            plat = platform or (acct.get("platform") or "")
-            result = quota_service.refresh_account_quota(acct)
-            mode = _cooldown_clear_mode(plat)
-            if (_snapshot_zero(result, plat, channel)
-                    and mode != runtime_settings.COOLDOWN_MODE_ANY):
-                # 仍为 0 且非「无差别消除」→ 继续长冷却
-                if not _apply_long_cooldown(aid, channel, epoch):
-                    _settle_expired(aid, channel, epoch)
-            else:
-                _settle_expired(aid, channel, epoch)
-        finally:
-            checkin_service.release()
-    except Exception as e:  # 复核失败不影响调度（账号已自然到期可用）
-        print(f"[pool] 冷却到期复核失败 id={aid}: {e}", flush=True)
-    finally:
-        with _recheck_lock:
-            _recheck_inflight.discard(aid)
-        _recheck_sem.release()
-
-
 def recheck_expired_cooldowns() -> int:
-    """扫描「冷却刚到期」的 (账号, 通道)，异步刷新额度复核是否真的恢复。
+    """清掉自然到期的冷却痕迹（不再刷新额度、不因快照 0 回溯冻结）。
 
-    由调度线程周期性调用（见 scheduler.scheduler_loop）。只挑 ``until`` 已到期
-    （``0 < until <= now``）的条目——**已到期**才复核，绝不提前解冻；复核完成前
-    该账号本就已可被选中，故不影响可用性，只决定「是否要再冻回去」。
-
-    跳过登录失效（disabled）与虚拟账号（无账号平台，不在 accounts 表）。
-    返回本轮投递的复核数量（供日志）。
+    冷却只来自真实调用失败，且是**模型级**：``until`` 到期即恢复。这里由
+    调度线程周期性调用，只做内存清理，返回清理的条目数（供日志）。
     """
     now = time.time()
-    jobs: list[tuple[str, str, int]] = []
+    removed = 0
     with _lock:
         for channel in _CHANNELS:
-            for aid, e in list(_store(channel).items()):
-                if aid.startswith("virtual:") or e["disabled"]:
-                    continue
-                if 0 < e["until"] <= now:
-                    jobs.append((aid, channel, e["epoch"]))
-    delivered = 0
-    for aid, channel, epoch in jobs:
-        acct = db.get_account_by_id(aid)
-        if not acct:
-            _settle_expired(aid, channel, epoch)   # 账号已删：直接清残留
-            continue
-        plat = acct.get("platform") or ""
-        uid = acct.get("user_id") or ""
-        if _spawn_recheck(aid, channel, epoch, plat, uid, worker=_expiry_worker):
-            delivered += 1
-    return delivered
+            store = _model_store(channel)
+            for key, e in list(store.items()):
+                if e["until"] and e["until"] <= now:
+                    store.pop(key, None)
+                    removed += 1
+            for e in _store(channel).values():
+                if e["kind"] and e["until"] and e["until"] <= now:
+                    e["until"] = 0.0
+                    e["reason"] = ""
+                    e["kind"] = ""
+                    e["fail_streak"] = 0
+                    removed += 1
+    return removed
 
 
 def note_error(aid: str, kind: str, channel: str = CH_SOLO,
-               platform: str = "", user_id: str = "") -> None:
-    """按错误类别更新冷却状态（按通道独立）。
+               platform: str = "", user_id: str = "",
+               model: str = "") -> None:
+    """按错误类别更新冷却状态（**模型级**，账号级仅承载登录失效/风控）。
 
-    ``platform`` / ``user_id`` 可选：带上时，若该平台冷却消除模式**非关闭**
-    （面板配置），在**本次冷却生效后**判断并执行（见
-    ``maybe_clear_platform_cooldowns``）。不带则只做冷却，不做自动清除——旧调用
-    点不传也不会出错，只是少了自动恢复。
-
-    **账号侧失败**（权益不足 / 限流 / 上游 5xx）：
-    1. 立即打 ``FAIL_COOLDOWN``（30s）并把账号移出调度——失败当下就止损，
-       而不是等累计 3 次（旧行为）期间继续被并发请求选中；
-    2. **已在冷却中则原样跳过**：不重置时长、不递增连击、不触发复检，
-       否则一次滞后失败会把刚升级的 6h 长冷却覆盖回 30s；
-    3. 同时异步触发额度复检（``_spawn_recheck``）：复检确认**该通道**余额为 0
-       就把冷却升级为 ``PLAN_COOLDOWN_LONG``（6h），治「快照过期显示有余额、
-       上游实际已耗尽」的账号。虚拟账号（无账号平台）不在库中，跳过复检。
+    只有**真实调用失败**才会调用这里；额度快照（``quota_json``）不再直接
+    冻结账号——额度是账号/模型/套餐多维度的，不能用一份账号级快照代替真实
+    调用结果。冷却键是 ``(账号, 通道, 模型)``，某模型失败不封锁同账号的其它
+    模型，也不封锁其它账号的同模型。
 
     ``ERR_NONE``（未知业务码/无状态信息）不计入：多半是请求本身的问题，
     不该让账号背锅被冷却。
 
-    **请求侧错误**（``ERR_CLIENT`` / ``ERR_NOT_FOUND``）与账号无关，沿用旧行为
-    （累计阈值 / 短冷却），换号也不会好。
-
-    登录失效（``ERR_SESSION_DEAD``）与通道无关：两个通道一起禁用。
-
-    账号级风控（``ERR_RESTRICTED``，403 + 11140）单独一类：固定
-    ``RESTRICTED_COOLDOWN``（2h）冷却、不额度复检、不判登录失效——凭证是好的，
-    重新授权救不了，只有等上游解封。
+    - **模型侧失败**（权益不足 / 限流 / 上游 5xx / 请求侧 4xx）：写入该模型
+      的冷却条目，串行失败按 30s→60s→… 递增；``ERR_CLIENT``/``ERR_NOT_FOUND``
+      仍沿用累计阈值/短冷却（换号无用，但同一模型不应被反复空打）。
+    - **登录失效**（``ERR_SESSION_DEAD``）与通道、模型无关：账号级硬禁用。
+    - **账号级风控**（``ERR_RESTRICTED``）：账号级 2h 冷却，等上游解封；
+      它不是「某个模型坏了」，重新授权也救不了。
+    - ``model`` 为空表示调用方没有模型上下文（如底层鉴权失败），此时退回
+      账号级短冷却，避免失败信息丢失；正常的对话/向量请求都必须传模型名。
     """
     if not kind or kind == ERR_NONE:
         return
@@ -1586,62 +1212,61 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO,
 
     now = time.time()
     cooled = False
+    model = str(model or "").strip()
     if kind == ERR_RESTRICTED:
-        # 账号级风控（11140）：固定 2h 冷却，等上游解封，**不做额度复检**。
-        # 复检会立刻再打一次上游（额度接口同样在该账号身份下发出），风控期间
-        # 每一次请求都在加重判定，而这本身也查不出「解封」——解封由时间/申诉
-        # 决定，与额度无关。不缩短既有冷却（可能已是更长的冻结），也不累加连击
-        # （风控不是「同一条请求的连续失败」，让它把后续短冷却抬高没有意义）。
+        # 账号级风控：固定 2h 冷却，等上游解封；不判登录失效，也不做额度复检。
         with _lock:
-            e = _entry(aid, channel)
-            e["err"] += 1
-            e["kind"] = kind
-            e["until"] = max(e["until"], now + RESTRICTED_COOLDOWN)
-            e["reason"] = FAIL_REASONS[kind]
-            e["fail_streak"] = 0
+            for ch in _CHANNELS:
+                e = _entry(aid, ch)
+                e["err"] += 1
+                e["kind"] = kind
+                e["until"] = max(e["until"], now + RESTRICTED_COOLDOWN)
+                e["reason"] = FAIL_REASONS[kind]
+                e["fail_streak"] = 0
         cooled = True
     elif kind in FAIL_REASONS:
-        # 账号侧失败：立即短冷却 + 异步额度复检
+        # 账号侧失败：只冷却该模型
         with _lock:
-            e = _entry(aid, channel)
-            e["err"] += 1
+            _entry(aid, channel)["err"] += 1
+            e = _model_entry(aid, channel, model) if model \
+                else _entry(aid, channel)
             e["kind"] = kind
             if e["until"] > now:
-                return              # 已在冷却：跳过（不重置、不复检）
+                return              # 该模型已在冷却：不重置、不递增
             e["fail_streak"] += 1
             e["until"] = now + _fail_cooldown(e["fail_streak"])
             e["reason"] = FAIL_REASONS[kind]
-            epoch = e["epoch"]
         cooled = True
-        if not aid.startswith("virtual:"):
-            _spawn_recheck(aid, channel, epoch, platform, user_id)
     else:
         with _lock:
-            e = _entry(aid, channel)
-            e["err"] += 1
+            _entry(aid, channel)["err"] += 1
+            e = _model_entry(aid, channel, model) if model \
+                else _entry(aid, channel)
             e["kind"] = kind
             if kind == ERR_NOT_FOUND:
-                e["until"] = now + SOFT_COOLDOWN
+                # max：请求侧短冷却不能把已有的失败长冷却缩短
+                e["until"] = max(e["until"], now + SOFT_COOLDOWN)
                 e["reason"] = "资源不存在"
                 cooled = True
             else:
                 # 其它请求侧错误（4xx）累计到阈值才冷却
                 e["err_count"] += 1
                 if e["err_count"] >= ERR_THRESHOLD:
-                    e["until"] = now + ERR_COOLDOWN
+                    e["until"] = max(e["until"], now + ERR_COOLDOWN)
                     e["reason"] = "连续错误"
                     e["err_count"] = 0
                     cooled = True
     # 本次确实造成了冷却 → 判断该平台是否已「全部冷却」，是则整体解冷却
     if cooled:
-        _maybe_clear_and_log(platform, user_id)
+        _maybe_clear_and_log(platform, user_id, model)
 
 
-def _maybe_clear_and_log(platform: str, user_id: str) -> None:
+def _maybe_clear_and_log(platform: str, user_id: str,
+                         model: str = "") -> None:
     """执行「平台全部冷却即自动解冷却」并记一行日志（供面板/排障看到确实发生过）。"""
     if not platform or not user_id:
         return
-    cleared = maybe_clear_platform_cooldowns(platform, user_id)
+    cleared = maybe_clear_platform_cooldowns(platform, user_id, model)
     if cleared:
         print(f"[pool] 平台全部冷却 → 自动解冷却 platform={platform} "
               f"mode={_cooldown_clear_mode(platform)} accounts={len(cleared)}",
@@ -1674,7 +1299,13 @@ def reset(aid: str) -> bool:
             e["disabled"] = False
             e["err_count"] = 0
             e["fail_streak"] = 0
-            e["epoch"] += 1     # 作废在途的额度复检：别把刚恢复的账号又冻结 6h
+        # 模型级冷却一并清除（任何模型都要恢复）
+        for channel in _CHANNELS:
+            store = _model_store(channel)
+            for key in [k for k in store if k[0] == aid]:
+                found = True
+                abnormal = True
+                store.pop(key, None)
         # 忙码收窄一并清除（两通道）：手动恢复的语义是「回到出厂可用态」
         narrowed = [k for k in _narrow if k[0] == aid]
         for k in narrowed:
@@ -1683,7 +1314,7 @@ def reset(aid: str) -> bool:
 
 
 def blocking_reason(platform: str, user_id: str,
-                    exclude: set | None = None) -> str:
+                    exclude: set | None = None, model: str = "") -> str:
     """池中选不出账号时，返回主要阻塞类别（供 service 映射准确的错误码）。
 
     - 所有候选都在冷却：取优先级最高的类别（风控限制 > 权益不足 > 限流 > 连续
@@ -1696,20 +1327,22 @@ def blocking_reason(platform: str, user_id: str,
     exclude = exclude or set()
     if platform in VIRTUAL_ACCOUNTS:
         with _lock:
-            e = _entries.get(VIRTUAL_ACCOUNTS[platform]["id"])
-            if e is None:
-                return ""
+            aid = VIRTUAL_ACCOUNTS[platform]["id"]
+            e = _entries.get(aid) or {}
+            me = _model_store(CH_SOLO).get((aid, str(model or "").strip())) \
+                if model else None
+            kind = (me or {}).get("kind") or e.get("kind") or ""
             # 按 kind 判定（与下方真实账号分支同语义）：连续错误等其它冷却
             # 返回 ERR_NONE → 调用方给通用 502，不要一律误报成限流 429。
-            if e.get("kind") == ERR_RESTRICTED:
+            if kind == ERR_RESTRICTED:
                 return ERR_RESTRICTED
-            if e.get("kind") == ERR_PLAN_LIMIT:
+            if kind == ERR_PLAN_LIMIT:
                 return ERR_PLAN_LIMIT
-            if e.get("kind") == ERR_SOFT_RATE:
+            if kind == ERR_SOFT_RATE:
                 return ERR_SOFT_RATE
             if e.get("disabled"):
                 return ERR_SESSION_DEAD
-            return ERR_NONE if e.get("kind") else ""
+            return ERR_NONE if kind else ""
     with _lock:
         cands = [a for a in _candidates(platform, user_id) if a["id"] not in exclude]
         if not cands:
@@ -1717,14 +1350,19 @@ def blocking_reason(platform: str, user_id: str,
         kinds = set()
         any_disabled = False
         for a in cands:
+            aid = a["id"]
+            if _disabled_locked(aid):
+                any_disabled = True
+            if _restricted_locked(aid):
+                kinds.add(ERR_RESTRICTED)
             for channel in _CHANNELS:
-                e = _store(channel).get(a["id"])
-                if e is None:
-                    continue
-                if e.get("kind"):
+                e = _store(channel).get(aid)
+                if e is not None and e.get("kind"):
                     kinds.add(e["kind"])
-                if e["disabled"]:
-                    any_disabled = True
+                if model:
+                    me = _model_cooling(aid, channel, model, time.time())
+                    if me is not None and me.get("kind"):
+                        kinds.add(me["kind"])
         if ERR_RESTRICTED in kinds:
             return ERR_RESTRICTED
         if ERR_PLAN_LIMIT in kinds:
@@ -1835,7 +1473,7 @@ def classify(status: int, body: str = "", platform: str = "") -> str:
         # 这是**请求侧**问题：同一段坏历史换个账号重放照样被拒，换号只会白跑
         # 整个账号池，最后报 502 no_healthy_account，客户端拿不到可行动的结论。
         # 归 ERR_CLIENT → 立即停止换号、透传 4xx。
-        # （请求侧错误按 note_error 的 ERR_CLIENT 分支累计到阈值才冷却账号，
+        # （请求侧错误按 note_error 的 ERR_CLIENT 分支累计到阈值才冷却该模型，
         # 不会立刻惩罚健康账号。）
         if code == 11148:
             return ERR_CLIENT
@@ -1927,8 +1565,8 @@ def classify(status: int, body: str = "", platform: str = "") -> str:
     if status == 429:
         return ERR_SOFT_RATE
     # 402 Payment Required：额度/账单不足（Qoder 等可能用它表示积分耗尽），
-    # 属账号侧失败 → 短冷却 + 额度复检。若漏判会落到下面的 ERR_CLIENT，
-    # 于是「不换号、不冷却、不复检」，额度耗尽的账号就永远显示可用。
+    # 属账号侧失败 → 该模型短冷却。若漏判会落到下面的 ERR_CLIENT，
+    # 于是「不换号、要累计 3 次才冷却该模型」，额度耗尽的账号会被反复空打。
     if status == 402:
         return ERR_PLAN_LIMIT
     # 418：上游把自身 provider 故障/额度故障包成 418（见 qoder2api IsTransientUpstream）。
@@ -1969,7 +1607,25 @@ def _idle_state() -> dict:
     """无状态条目的账号：空闲可用（字段与 ``_merge_state`` 输出保持一致）。"""
     return {"healthy": True, "cooling": False, "cooldown_until": None,
             "reason": "", "disabled": False, "in_flight": 0,
-            "cooling_channels": [], "usable_channels": [], "partial": False}
+            "cooling_channels": [], "usable_channels": [], "partial": False,
+            "cooling_models": []}
+
+
+def _model_state_rows(aid: str, channels, now: float) -> list[dict]:
+    """该账号当前仍在冷却的模型条目（展示用；须持锁）。"""
+    rows = []
+    for channel in channels:
+        for (owner, model), e in _model_store(channel).items():
+            if owner != aid or not e["until"] or e["until"] <= now:
+                continue
+            rows.append({
+                "model": model or "(未标注模型)",
+                "channel": channel,
+                "cooldown_until": e["until"],
+                "reason": e["reason"],
+                "kind": e["kind"],
+            })
+    return rows
 
 def _merge_state(states: list[dict]) -> dict:
     """合并多通道状态：disabled / 冷却取更严重者，冷却截止取最晚。
@@ -1981,7 +1637,8 @@ def _merge_state(states: list[dict]) -> dict:
     """
     current = {"healthy": True, "cooling": False, "cooldown_until": None,
                "reason": "", "disabled": False, "in_flight": 0,
-               "cooling_channels": [], "usable_channels": [], "partial": False}
+               "cooling_channels": [], "usable_channels": [], "partial": False,
+               "cooling_models": []}
     for st in states:
         current["in_flight"] += st["in_flight"]
         if st["disabled"]:
@@ -2033,7 +1690,24 @@ def account_state(aid: str, now: float | None = None, platform: str = "") -> dic
             states.append(_state_of(e, now, channel))
         if not states:
             return _idle_state()
-        return _merge_state(states)
+        merged = _merge_state(states)
+        models = _model_state_rows(aid, channels, now)
+        if models:
+            merged["cooling_models"] = sorted({m["model"] for m in models})
+            merged["cooldown_until"] = max(
+                merged["cooldown_until"] or 0.0,
+                max(m["cooldown_until"] for m in models))
+            merged["cooling"] = True
+            merged["reason"] = merged["reason"] or models[0]["reason"]
+            channels_cooling = {m["channel"] for m in models}
+            merged["cooling_channels"] = list(dict.fromkeys(
+                [*merged["cooling_channels"], *channels_cooling]))
+            # 模型级冷却只封锁该模型；账号对其它模型仍可服务。但若账号已被
+            # 登录失效/风控/账号级冷却封住所有通道，模型明细不能把它洗成部分可用。
+            partially_usable = bool(merged["usable_channels"])
+            merged["partial"] = not merged["disabled"] and partially_usable
+            merged["healthy"] = not merged["disabled"] and partially_usable
+        return merged
 
 
 def status(user_id: str) -> list[dict]:

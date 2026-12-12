@@ -979,28 +979,41 @@ def test_custom_provider_icon_candidates_parse_link_tags(monkeypatch):
 # 平台注册表（插件化 Phase 1）
 # ---------------------------------------------------------------------------
 def _install_all_platforms(monkeypatch, tmp_path):
-    """注册表测试前置：把安装清单落到 tmp 目录并安装全部内置平台。"""
+    """注册表测试前置：把安装清单落到 tmp 目录并安装全部内置平台。
+
+    同时隔离 ``PLUGIN_MARKET_DIR``：插件市场装的 Magpie/Agent2API 动态平台
+    不应混进「内置平台」数量断言里。
+    """
     from app import config
     from app.platforms import available_platforms, installed
+    from app.platforms._registry import reset_cache
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    installed.save_installed([p.key for p in available_platforms()])
+    monkeypatch.setattr(config, "PLUGIN_MARKET_DIR", tmp_path / "plugin_market")
+    reset_cache()
+    builtin = [p.key for p in available_platforms()
+               if not (p.spec.extra or {}).get("pluginRuntime")]
+    installed.save_installed(builtin)
     return tmp_path
 
 
 def test_platform_registry_specs_valid(monkeypatch, tmp_path):
     from app.platforms import all_platforms, validate
+    from app.platforms._registry import reset_cache
 
     _install_all_platforms(monkeypatch, tmp_path)
-    problems = validate()
-    assert problems == [], problems
-    platforms = all_platforms()
-    keys = [p.key for p in platforms]
-    # 内置平台新增时同步 +1（当前 11 个 + minimax CN/国际 + dumate + officeace = 15）
-    assert len(keys) == len(set(keys)) == 15
-    assert "opencode-zen" in keys and "loomy" in keys and "codearts" in keys
-    assert "minimax" in keys and "minimax-global" in keys
-    assert "dumate" in keys and "officeace" in keys
+    try:
+        problems = validate()
+        assert problems == [], problems
+        platforms = all_platforms()
+        keys = [p.key for p in platforms]
+        # 内置平台新增时同步 +1（当前 11 个 + minimax CN/国际 + dumate + officeace = 15）
+        assert len(keys) == len(set(keys)) == 15
+        assert "opencode-zen" in keys and "loomy" in keys and "codearts" in keys
+        assert "minimax" in keys and "minimax-global" in keys
+        assert "dumate" in keys and "officeace" in keys
+    finally:
+        reset_cache()
     # 每个非 virtual 平台的钩子都能真正解析
     for p in platforms:
         if p.spec.virtual:

@@ -7,19 +7,208 @@
   <div class="page-actions">
     <button class="btn btn-ghost" onclick="PlatformCenter.pickZip()">{{ icon('upload') }} 本地安装</button>
     <button class="btn btn-ghost" onclick="PlatformCenter.openGithub()">{{ icon('download') }} GitHub 安装</button>
-    <button class="btn btn-ghost" onclick="PlatformCenter.load()">{{ icon('refresh') }} 刷新</button>
+    <button class="btn btn-ghost" onclick="PluginMarket.load(true); PlatformCenter.load()">{{ icon('refresh') }} 刷新</button>
     <input id="plugin-zip-file" type="file" accept=".zip,application/zip" hidden
            onchange="PlatformCenter.onZip(this)">
   </div>
 </div>
-<div class="card settings-card">
-  <p class="muted" style="margin:0 0 8px">平台以插件形式提供：默认不安装，安装后出现在账号树 / 反代 / 额度统计里；卸载不会删除账号数据（重新安装即恢复）。
-    外部插件支持本地压缩包或 GitHub 仓库安装：包内为单个插件目录（含 <code>spec.py</code>，提供
-    <code>SPEC = PlatformSpec(...)</code>），代码钩子点路径用 <code>plugins.&lt;key&gt;.模块:属性</code>。</p>
-  <div id="plugin-center-body">加载中…</div>
+
+<div class="settings-tabs-bar plugin-tabs-bar" role="tablist" aria-label="插件中心分区">
+  <button class="settings-tab-btn active" type="button" role="tab"
+          data-plugin-tab="market" onclick="PluginTabs.switch('market')">
+    {{ icon('sparkle') }} 插件市场
+    <span class="plugin-tab-count" id="plugin-tab-market-count"></span>
+  </button>
+  <button class="settings-tab-btn" type="button" role="tab"
+          data-plugin-tab="installed" onclick="PluginTabs.switch('installed')">
+    {{ icon('folder-plus') }} 已安装
+    <span class="plugin-tab-count" id="plugin-tab-installed-count"></span>
+  </button>
+  <button class="settings-tab-btn" type="button" role="tab"
+          data-plugin-tab="runtime" onclick="PluginTabs.switch('runtime')">
+    {{ icon('server') }} 运行环境
+    <span class="plugin-tab-count" id="plugin-tab-runtime-count"></span>
+  </button>
 </div>
 
-<!-- GitHub 安装弹窗 -->
+<div class="settings-tab-pane plugin-tab-pane active" id="plugin-tab-pane-market">
+  <section class="card settings-card market-card">
+    <div class="market-head">
+      <div class="market-head-text">
+        <h3>{{ icon('sparkle') }} 插件市场</h3>
+        <p class="muted">统一目录：本仓库平台、Magpie / OpenCode 社区插件、Agent2Providers WASM 插件。
+          安装只负责落盘，启用后才执行；插件运行在本机 sidecar，不在 Python 进程内，也不依赖任何外部 Agent2API 进程。</p>
+      </div>
+      <div class="market-toolbar">
+        <input id="market-search" class="input market-search" type="search"
+               name="plugin-market-query" autocomplete="off" autocapitalize="off"
+               autocorrect="off" spellcheck="false"
+               placeholder="搜索名称 / provider / 描述"
+               readonly onfocus="this.removeAttribute('readonly')"
+               oninput="PluginMarket.applyFilter()">
+        <select id="market-source" class="input market-source" onchange="PluginMarket.applyFilter()">
+          <option value="">全部来源</option>
+          <option value="native">本仓库</option>
+          <option value="magpie">Magpie</option>
+          <option value="agent2api-wasm">Agent2Providers</option>
+          <option value="github">GitHub</option>
+        </select>
+        <button class="btn btn-ghost btn-sm" onclick="PluginMarket.load(true)">{{ icon('refresh') }} 刷新目录</button>
+      </div>
+    </div>
+    <div id="market-summary" class="market-summary"></div>
+    <div id="market-warnings" class="market-warnings" hidden></div>
+    <div id="plugin-market-list" class="market-list">加载中…</div>
+    <div class="market-more">
+      <button id="market-more-btn" class="btn btn-ghost btn-sm" hidden
+              onclick="PluginMarket.more()">显示更多</button>
+    </div>
+  </section>
+</div>
+
+<div class="settings-tab-pane plugin-tab-pane" id="plugin-tab-pane-installed" hidden>
+  <section class="card settings-card">
+    <div class="market-head">
+      <div class="market-head-text">
+        <h3>{{ icon('folder-plus') }} 已安装</h3>
+        <p class="muted">按运行时来源查看已安装插件：本仓库平台、Magpie 社区包、Agent2Providers WASM 插件。
+          启停、更新、卸载与账号同步统一走市场动作。</p>
+      </div>
+      <div class="market-toolbar">
+        <button class="btn btn-danger-ghost btn-sm" onclick="PluginMarket.cleanupUnused()">{{ icon('trash') }} 清理无账号插件</button>
+        <button class="btn btn-ghost btn-sm" onclick="PluginMarket.load(true)">{{ icon('refresh') }} 刷新目录</button>
+      </div>
+    </div>
+    <div class="sub-tabs installed-subtabs" role="tablist" aria-label="已安装插件来源">
+      <button class="sub-tab-btn installed-subtab-btn active" type="button" role="tab"
+              data-installed-tab="native-python" onclick="PluginMarket.switchInstalled('native-python')">
+        {{ icon('folder-plus') }} 本仓库
+        <span class="plugin-tab-count" id="installed-tab-native-python-count"></span>
+      </button>
+      <button class="sub-tab-btn installed-subtab-btn" type="button" role="tab"
+              data-installed-tab="magpie" onclick="PluginMarket.switchInstalled('magpie')">
+        {{ icon('sparkle') }} Magpie
+        <span class="plugin-tab-count" id="installed-tab-magpie-count"></span>
+      </button>
+      <button class="sub-tab-btn installed-subtab-btn" type="button" role="tab"
+              data-installed-tab="wasm" onclick="PluginMarket.switchInstalled('wasm')">
+        {{ icon('cpu') }} WASM
+        <span class="plugin-tab-count" id="installed-tab-wasm-count"></span>
+      </button>
+    </div>
+    <div id="installed-plugin-list" class="market-list">加载中…</div>
+  </section>
+</div>
+
+<div class="settings-tab-pane plugin-tab-pane" id="plugin-tab-pane-runtime" hidden>
+  <div class="sub-tabs runtime-subtabs" role="tablist" aria-label="运行环境分区">
+    <button class="sub-tab-btn runtime-subtab-btn active" type="button" role="tab"
+            data-runtime-tab="wasm" onclick="PluginTabs.switchRuntime('wasm')">
+      {{ icon('cpu') }} WASM 插件宿主
+    </button>
+    <button class="sub-tab-btn runtime-subtab-btn" type="button" role="tab"
+            data-runtime-tab="magpie" onclick="PluginTabs.switchRuntime('magpie')">
+      {{ icon('server') }} Magpie 运行时
+    </button>
+  </div>
+
+  <div class="settings-tab-pane runtime-subpane active" id="runtime-subpane-wasm">
+    <section class="card settings-card" id="wasm-runtime-card">
+    <div class="market-head">
+      <div class="market-head-text">
+        <h3>{{ icon('cpu') }} WASM 插件宿主（自研）</h3>
+        <p class="muted">本仓库自己实现的 Agent2API WASM 兼容层：插件包由我们加载、宿主方法由我们实现，
+          不依赖 Agent2API 进程，也不占用它的 3065 端口。装好的 provider 会变成
+          <code>wasm-&lt;provider&gt;</code> 平台，与内置平台共用账号树、签到、额度与反代。</p>
+      </div>
+      <div class="market-toolbar">
+        <span id="wasm-runtime-badge" class="tag">检测中…</span>
+        <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.startHost()">{{ icon('play') }} 启动</button>
+        <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.reloadHost()">{{ icon('refresh') }} 重载</button>
+        <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.stopHost()">{{ icon('pause') }} 停止</button>
+        <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.discover()">{{ icon('search') }} 导入本机官方插件</button>
+        <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.pickZip()">{{ icon('upload') }} 本地 zip</button>
+        <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.load(true)">{{ icon('refresh') }} 刷新</button>
+        <input id="wasm-plugin-zip" type="file" accept=".zip,application/zip" hidden
+               onchange="WasmPlugins.onZip(this)">
+      </div>
+    </div>
+    <div id="wasm-runtime-status" class="market-summary"></div>
+    <div id="wasm-plugin-list" class="provider-list">加载中…</div>
+    </section>
+  </div>
+
+  <div class="settings-tab-pane runtime-subpane" id="runtime-subpane-magpie" hidden>
+    <section class="card settings-card" id="magpie-runtime-card">
+    <div class="market-head">
+      <div class="market-head-text">
+        <h3>{{ icon('server') }} Magpie 运行时</h3>
+        <p class="muted">本地 sidecar 加载已启用的 Magpie provider 包，并暴露 OpenAI 兼容网关；
+          「接入反代」会把网关登记成一个自定义提供商，模型与对话走既有编排。</p>
+      </div>
+      <div class="market-toolbar">
+        <button class="btn btn-ghost btn-sm" onclick="PluginMarket.runtimeStart()">{{ icon('play') }} 启动</button>
+        <button class="btn btn-ghost btn-sm" onclick="PluginMarket.runtimeReload()">{{ icon('refresh') }} 重载</button>
+        <button class="btn btn-ghost btn-sm" onclick="PluginMarket.runtimeStop()">{{ icon('pause') }} 停止</button>
+        <button class="btn btn-primary btn-sm" onclick="PluginMarket.connectMagpie()">{{ icon('zap') }} 接入反代</button>
+      </div>
+    </div>
+    <div id="magpie-runtime-body" class="runtime-panel">加载中…</div>
+    <div id="magpie-provider-list" class="provider-list"></div>
+    </section>
+  </div>
+</div>
+
+<!-- 插件详情 -->
+<div class="modal-mask" id="modal-market-detail" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="market-detail-title">{{ icon('sparkle') }} 插件详情</h3>
+      <button class="modal-close" aria-label="关闭" title="关闭" onclick="PluginMarket.closeDetail()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body" id="market-detail-body"></div>
+  </div>
+</div>
+
+<!-- Magpie 鉴权 -->
+<div class="modal-mask" id="modal-magpie-auth" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="magpie-auth-title">{{ icon('key') }} Provider 鉴权</h3>
+      <button class="modal-close" aria-label="关闭" title="关闭" onclick="PluginMarket.closeAuth()">{{ icon('close') }}</button>
+    </div>
+    <div class="modal-body">
+      <div class="notice notice-error" id="magpie-auth-error" hidden></div>
+      <label class="field-label">鉴权方式</label>
+      <select id="magpie-auth-method" class="input" onchange="PluginMarket.authMethodChanged()"></select>
+      <div id="magpie-auth-prompts" class="auth-prompts"></div>
+      <div id="magpie-auth-key-wrap" class="auth-key-wrap">
+        <label class="field-label">API Key / Token</label>
+        <input id="magpie-auth-key" class="input" type="password" autocomplete="off" spellcheck="false"
+               placeholder="粘贴该 provider 的 API Key">
+        <p class="muted" style="font-size:12px;margin:6px 0 0">
+          只保存在本机运行时（<code>data/plugin_market/magpie/auth.json</code>），不会回显完整值。</p>
+      </div>
+      <div id="magpie-auth-oauth" class="auth-oauth" hidden>
+        <p class="muted" id="magpie-auth-instructions">浏览器完成登录后，本页会自动轮询结果。</p>
+        <a id="magpie-auth-url" class="btn btn-ghost btn-sm" target="_blank" rel="noopener"
+           href="#" style="display:none">打开登录页</a>
+        <div id="magpie-auth-code-wrap" hidden style="margin-top:10px">
+          <label class="field-label" id="magpie-auth-code-label">验证码 / 回调链接</label>
+          <input id="magpie-auth-code" class="input" autocomplete="one-time-code" spellcheck="false"
+                 placeholder="短信验证码，或授权后回调地址">
+          <button class="btn btn-ghost btn-sm" style="margin-top:8px"
+                  onclick="PluginMarket.submitAuthCode()">{{ icon('check-circle') }} 提交</button>
+        </div>
+        <div id="magpie-auth-flow" class="auth-flow muted"></div>
+      </div>
+      <button class="btn btn-primary" style="margin-top:14px;width:100%"
+              onclick="PluginMarket.submitAuth()">{{ icon('check-circle') }} 保存 / 开始</button>
+    </div>
+  </div>
+</div>
+
+<!-- GitHub 安装弹窗（本仓库 Python 插件） -->
 <div class="modal-mask" id="modal-plugin-github" hidden>
   <div class="modal modal-sm">
     <div class="modal-head">

@@ -1,0 +1,1 @@
+"""Magpie 运行时（OpenCode / Magpie ESM 插件，Node/Bun sidecar）。"""

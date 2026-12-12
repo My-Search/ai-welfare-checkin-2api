@@ -107,6 +107,9 @@ PlatformSpec(
     credit_parser="plugins.demoext.client:parse_quota",
     account_view_hook="plugins.demoext.spec:account_view",   # 树账号行平台特有展示（可选）
     uid_extractor="plugins.demoext.client:uid_of",           # OAuth 去重（可选）
+    credential_normalizer="plugins.demoext.client:decorate", # 凭证入库前补槽位（可选）
+    credential_validator="plugins.demoext.client:has_primary", # 主凭据判定（可选）
+    credential_identity_keys=("providerKey", "accountKey"),  # 重新鉴权时从旧凭证续上的身份键
     routers=("plugins.demoext.router",),          # 平台自有 APIRouter（OAuth/领取端点，安装即挂载）
     auth=AuthFlow(type="device-poll", start="/api/oauth/demo/start",
                   poll="/api/oauth/demo/poll", hint="…"),
@@ -136,8 +139,13 @@ PlatformSpec(
 ## 安全与卸载
 
 - 安装插件等于向服务端引入**任意 Python 代码**，两个安装入口均仅限**管理员**；
-  系统侧另有护栏：路径穿越/体积上限（zip 20MB、解压 100MB、2000 条目）、key 白名单、
+  系统侧另有护栏：路径穿越/体积上限（zip 20MB、解压 100MB、4000 条目）、key 白名单、
   暂存区试导入（语法错/缺钩子/不可导入模块直接拒绝）。
 - 卸载：平台下有账号时默认 409 拒绝，`force` 会**级联删除全部用户**在该平台的账号、
   签到日志与分组（不可恢复）；外部插件同时删除 `data/plugins/<key>/` 目录。
 - 平台自有路由安装后立即挂载；卸载后路由保留至重启（注册表已过滤，handler 自然失效）。
+
+> Magpie / OpenCode 社区包与 Agent2Providers WASM 插件的安装、运行时与兼容边界，
+> 见 [plugin-market.md](plugin-market.md)。装好的三方插件会映射成 `magpie-*` /
+> `wasm-*` 平台，与本仓库平台共用插件中心、账号树、添加账号与反代；
+> 两者都由本机自己的 sidecar 执行，**不连接任何外部 Agent2API 进程**。

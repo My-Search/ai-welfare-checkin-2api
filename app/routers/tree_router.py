@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from .. import db, platforms as platform_registry
 from ..core.auth import require_user
-from ..services import providers, quota_service
+from ..services import platform_order, providers, quota_service
 from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
@@ -110,7 +110,7 @@ def _account_view(a: dict) -> dict:
     return view
 
 
-def _build_platform_tree(user_id: str, platform: str) -> dict:
+def _build_platform_tree(user_id: str, platform: str, priority: int = 0) -> dict:
     children_map = _group_children_map(user_id)
     accounts_map = _accounts_by_group(user_id)
 
@@ -140,6 +140,8 @@ def _build_platform_tree(user_id: str, platform: str) -> dict:
         "platform": platform,
         "name": _platform_root_name(user_id, platform),
         "id": f"root:{platform}",
+        # 优先级 1 = 最高（拖拽顺序即优先级）。
+        "priority": priority,
         "children": root_children,
     }
 
@@ -151,8 +153,26 @@ async def get_tree(user=Depends(require_user)):
         quota_service.ensure_auto_refresh(user["id"])
     except Exception:
         pass
-    return {"platforms": [_build_platform_tree(user["id"], p)
-                          for p in _user_platforms(user["id"])]}
+    ordered = platform_order.ordered(user["id"], _user_platforms(user["id"]))
+    return {"platforms": [_build_platform_tree(user["id"], p, idx + 1)
+                          for idx, p in enumerate(ordered)]}
+
+
+@router.post("/platforms/reorder")
+async def reorder_platforms(body: dict, user=Depends(require_user)):
+    """拖拽平台根重排优先级：``ids`` 为全量平台串，顺序即优先级（首个最高）。"""
+    raw = body.get("ids")
+    if not isinstance(raw, list):
+        raise HTTPException(400, "ids 应为数组")
+    ids = [str(x) for x in raw]
+    visible = set(_user_platforms(user["id"]))
+    unknown = [p for p in ids if p not in visible]
+    if unknown:
+        raise HTTPException(400, f"未知平台：{'、'.join(unknown)}")
+    if len(set(ids)) != len(ids):
+        raise HTTPException(400, "ids 不能重复")
+    platform_order.save(user["id"], ids)
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

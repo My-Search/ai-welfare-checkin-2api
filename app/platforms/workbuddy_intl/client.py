@@ -27,8 +27,8 @@ from ...clients import credit_parse
 from . import webagent as wb_webagent
 from ..base import BaseClient, PlatformError, http_request
 from ...clients.credit_parse import upstream_hint
-from ..workbuddy.client import (build_credit_resource_body, normalize_model_list,
-                        parse_credits_text)
+from ..workbuddy.client import (build_credit_resource_body, ensure_model_response,
+                        normalize_model_list, parse_credits_text)
 from ..workbuddy.identity import APP_NAME_INTL, chat_identity_headers
 
 BASE = "https://www.workbuddy.ai"
@@ -474,10 +474,7 @@ class WorkBuddyIntlClient(BaseClient):
         from ..workbuddy.client import endpoint_of
         resp = http_request("GET", f"{endpoint_of(BASE, self.cred)}{MODELS_PATH}",
                             chat_headers(self.cred))
-        code = resp.get("code")
-        if code not in (0, None):
-            raise PlatformError(f"模型接口业务错误 code={code}: "
-                                f"{str(resp.get('msg') or '')[:120]}")
+        resp = ensure_model_response(resp, "WorkBuddy 国际版")
         data = resp.get("data")
         if not isinstance(data, dict):
             raise PlatformError("模型接口响应缺少 data")

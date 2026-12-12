@@ -9,7 +9,8 @@
   满载账号（软上限，带 _overloaded 标注）、额度耗尽账号不参与回落；
 - acquire/release 成对的全局计数（含虚拟账号的平台级计数）与异常归零；
 - 平台可用性快照：**满载不算不可用**（并发满载仍 available，只是并发满载集合
-  单列）；冷却/失效/额度耗尽才判 circuit_open；
+  单列）；只有登录失效/账号风控/本模型真实失败冷却才判 circuit_open；
+- 模型级冷却：同账号 m1 失败只冷却 m1；额度快照 0 不触发冷却；
 - 聚合路由 order_members：顺序模式把满载成员排到队尾、全员满载保序；粘性模式
   不重排（严格按会话算出的顺序）；
 - Trae 双通道计数互不干扰（solo 满 work 仍可选）。
@@ -18,6 +19,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,8 @@ def reset_state():
     with pool._lock:
         pool._entries.clear()
         pool._work_entries.clear()
+        for store in pool._model_entries.values():
+            store.clear()
         pool._affinity.clear()
         pool._in_use.clear()
         pool._platform_in_use.clear()
@@ -134,16 +138,16 @@ def test_pick_falls_back_when_all_full(uid):
     assert picked.get("_overloaded") is True
 
 
-def test_pick_fallback_excludes_quota_exhausted(uid):
-    """额度确凿为 0 的账号不参与满载回落（选了也空打上游）。"""
+def test_pick_ignores_quota_snapshot_without_real_failure(uid):
+    """额度快照为 0 不再提前排除账号：只有真实调用失败才冷却。"""
     a1 = new_account(uid, "full")
     a2 = new_account(uid, "empty")
     fill(a1, n=3)
     snap = {"ok": True, "remaining": 0, "capacity": 100, "used": 100,
             "quota_parsed": True}
     db.set_account_quota(a2, json.dumps(snap))
-    picked = pool.pick("codearts", user_id=uid)
-    assert picked["id"] == a1
+    picked = pool.pick("codearts", user_id=uid, model="m1")
+    assert picked["id"] == a2
 
 
 def test_normal_pick_has_no_overloaded_flag(uid):
@@ -419,3 +423,188 @@ def test_platform_full_uses_narrowed_limit(uid):
     # 收窄到期恢复 → 不再满载（_narrow_limit_locked 走真实时钟，直接清记录）
     _reset_narrow()
     assert pool.platforms_overloaded({"codearts"}, uid) == set()
+
+
+# ── 模型级冷却（只有真实调用失败才冷却）──────────────────────────────────
+def test_model_cooldown_is_isolated_per_model(uid):
+    """同账号：m1 真实失败后只冷却 m1，m2 仍可正常选中。"""
+    a1 = new_account(uid, "a1")
+    assert pool.pick("codearts", user_id=uid, model="m1")["id"] == a1
+
+    pool.note_error(a1, pool.ERR_PLAN_LIMIT, model="m1")
+
+    assert pool.pick("codearts", user_id=uid, model="m1") is None
+    assert pool.pick("codearts", user_id=uid, model="m2")["id"] == a1
+
+
+def test_quota_snapshot_zero_does_not_create_cooldown(uid):
+    """额度快照 0 不是调用失败：不冷却、不阻止选号。"""
+    a1 = new_account(uid, "a1")
+    db.set_account_quota(a1, json.dumps({
+        "ok": True, "remaining": 0, "capacity": 100, "used": 100,
+        "quota_parsed": True}))
+    assert pool.pick("codearts", user_id=uid, model="m1")["id"] == a1
+    state = pool.account_state(a1, platform="codearts")
+    assert state["healthy"] and not state["cooling"]
+    assert state["cooling_models"] == []
+
+
+def test_expiry_cleanup_never_refreezes_by_quota(uid):
+    """到期清理只清冷却，不会因为额度快照为 0 把账号重新冻住。"""
+    a1 = new_account(uid, "a1")
+    db.set_account_quota(a1, json.dumps({
+        "ok": True, "remaining": 0, "capacity": 100, "used": 100,
+        "quota_parsed": True}))
+    pool.recheck_expired_cooldowns()
+    assert pool.pick("codearts", user_id=uid, model="m1")["id"] == a1
+
+
+def test_model_cooldown_display_and_reset(uid):
+    """账号级展示给出模型明细；手动恢复清空全部模型冷却。"""
+    a1 = new_account(uid, "a1")
+    pool.note_error(a1, pool.ERR_PLAN_LIMIT, model="m1")
+    pool.note_error(a1, pool.ERR_SOFT_RATE, model="m2")
+    state = pool.account_state(a1, platform="codearts")
+    assert state["cooling"] is True and state["partial"] is True
+    assert state["cooling_models"] == ["m1", "m2"]
+    assert pool.reset(a1) is True
+    state = pool.account_state(a1, platform="codearts")
+    assert state["cooling_models"] == [] and not state["cooling"]
+
+
+def test_account_level_restriction_wins_over_model_display(uid):
+    """账号级风控封住所有通道时，模型明细不能把账号洗成「部分可用」。"""
+    a1 = new_account(uid, "a1")
+    pool.note_error(a1, pool.ERR_PLAN_LIMIT, model="m1")
+    pool.note_error(a1, pool.ERR_RESTRICTED, model="m1")
+    state = pool.account_state(a1, platform="codearts")
+    assert state["cooling"] is True
+    assert state["partial"] is False
+    assert state["healthy"] is False
+    assert state["cooling_models"] == ["m1"]
+
+
+def test_platform_availability_is_model_aware(uid):
+    """平台熔断按请求模型判定：m1 全冷却时 m2 仍可用。"""
+    a1 = new_account(uid, "a1")
+    a2 = new_account(uid, "a2")
+    for aid in (a1, a2):
+        pool.note_error(aid, pool.ERR_PLAN_LIMIT, model="m1")
+    assert pool.platform_availability_map(uid, {"codearts"}, model="m1")[
+        "codearts"]["state"] == pool.PLATFORM_CIRCUIT_OPEN
+    assert pool.platform_availability_map(uid, {"codearts"}, model="m2")[
+        "codearts"]["state"] == pool.PLATFORM_AVAILABLE
+
+
+def test_account_wide_failures_still_block_all_models(uid):
+    """登录失效与账号级风控仍是账号级：所有模型都不可用。"""
+    a1 = new_account(uid, "a1")
+    pool.note_error(a1, pool.ERR_SESSION_DEAD, model="m1")
+    assert pool.pick("codearts", user_id=uid, model="m1") is None
+    assert pool.pick("codearts", user_id=uid, model="m2") is None
+
+    pool.reset(a1)
+    pool.note_error(a1, pool.ERR_RESTRICTED, model="m1")
+    assert pool.pick("codearts", user_id=uid, model="m1") is None
+    assert pool.pick("codearts", user_id=uid, model="m2") is None
+
+
+def test_auto_clear_never_releases_restricted_accounts(uid, monkeypatch):
+    """平台自动解冷却只清真正冷却的账号，不放过风控账号。"""
+    monkeypatch.setattr(pool.runtime_settings, "cooldown_clear_mode",
+                        lambda platform: "any")
+    restricted = new_account(uid, "restricted")
+    normal = new_account(uid, "normal")
+    pool.note_error(restricted, pool.ERR_RESTRICTED, model="m1",
+                   platform="codearts", user_id=uid)
+
+    # 普通账号的模型冷却触发「平台全部冷却 → 自动解冷却」，
+    # 但风控账号必须保持封禁（否则会被立刻送回上游继续挨打）。
+    pool.note_error(normal, pool.ERR_PLAN_LIMIT, model="m1",
+                    platform="codearts", user_id=uid)
+    assert pool.pick("codearts", user_id=uid, model="m1")["id"] == normal
+    assert pool.pick("codearts", user_id=uid, model="m2",
+                     exclude={normal}) is None
+
+
+def test_model_cooldown_isolated_across_accounts(uid):
+    """同模型在不同账号上互不影响：A 的 m1 失败不影响 B 的 m1。"""
+    a1 = new_account(uid, "a1")
+    a2 = new_account(uid, "a2")
+    pool.note_error(a1, pool.ERR_PLAN_LIMIT, model="m1")
+
+    assert pool.pick("codearts", user_id=uid, model="m1")["id"] == a2
+    assert pool.pick("codearts", user_id=uid, model="m1", exclude={a2}) is None
+
+
+def test_model_cooldown_isolated_across_trae_channels(uid):
+    """Trae 的 work 通道失败只冷却 work×该模型，同账号 solo 仍可承接。"""
+    a1 = new_account(uid, "t", platform="trae")
+    pool.note_error(a1, pool.ERR_PLAN_LIMIT, channel=pool.CH_WORK,
+                    model="m1")
+    picked = pool.pick("trae", user_id=uid, model="m1")
+    assert picked["id"] == a1 and picked["_channel"] == pool.CH_SOLO
+
+    pool.note_error(a1, pool.ERR_PLAN_LIMIT, channel=pool.CH_SOLO,
+                    model="m1")
+    assert pool.pick("trae", user_id=uid, model="m1") is None
+    assert pool.pick("trae", user_id=uid,
+                     model="m2")["_channel"] == pool.CH_SOLO
+
+
+def test_ignore_cooldown_bypasses_model_but_not_account_level(uid):
+    """拉模型清单忽略模型冷却，但仍排除登录失效/账号级风控。"""
+    a1 = new_account(uid, "a1")
+    pool.note_error(a1, pool.ERR_PLAN_LIMIT, model="m1")
+    assert pool.pick("codearts", user_id=uid, model="m1",
+                     ignore_cooldown=True)["id"] == a1
+
+    pool.note_error(a1, pool.ERR_RESTRICTED, model="m1")
+    assert pool.pick("codearts", user_id=uid, model="m1",
+                     ignore_cooldown=True) is None
+
+
+def test_model_fail_streak_escalates_and_success_resets(uid):
+    """同一模型连续失败 30s→60s→2min→4min；成功只清连击、不提前解冷却。"""
+    a1 = new_account(uid, "a1")
+    store = pool._model_entries[pool.CH_SOLO]
+    key = (a1, "m1")
+
+    for streak, expected in enumerate((30, 60, 120, 240), start=1):
+        if key in store:
+            store[key]["until"] = 0.0     # 模拟上次短冷却已到期
+        t0 = time.time()
+        pool.note_error(a1, pool.ERR_SERVER, model="m1")
+        entry = store[key]
+        assert expected - 2 <= entry["until"] - t0 <= expected + 2
+        assert entry["fail_streak"] == streak
+
+    pool.note_success(a1, model="m1")
+    assert store[key]["fail_streak"] == 0
+    assert store[key]["err_count"] == 0
+    assert store[key]["until"] > time.time()   # 成功不清冷却
+
+    store[key]["until"] = 0.0
+    t0 = time.time()
+    pool.note_error(a1, pool.ERR_SERVER, model="m1")
+    assert 28 <= store[key]["until"] - t0 <= 32  # 连击归零后从 30s 重新起算
+
+
+def test_expired_model_cooldown_is_cleaned(uid):
+    """到期清理只删过期模型条目，随后该模型重新可选。"""
+    a1 = new_account(uid, "a1")
+    pool.note_error(a1, pool.ERR_PLAN_LIMIT, model="m1")
+    assert pool.pick("codearts", user_id=uid, model="m1") is None
+
+    pool._model_entries[pool.CH_SOLO][(a1, "m1")]["until"] = time.time() - 1
+    assert pool.recheck_expired_cooldowns() >= 1
+    assert (a1, "m1") not in pool._model_entries[pool.CH_SOLO]
+    assert pool.pick("codearts", user_id=uid, model="m1")["id"] == a1
+
+
+def test_note_error_without_model_falls_back_to_account_cooling(uid):
+    """没有模型上下文的调用方（底层鉴权失败）退回账号级短冷却。"""
+    a1 = new_account(uid, "a1")
+    pool.note_error(a1, pool.ERR_SERVER)
+    assert pool.pick("codearts", user_id=uid, model="m1") is None
+    assert pool.pick("codearts", user_id=uid, model="m2") is None

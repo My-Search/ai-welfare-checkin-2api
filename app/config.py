@@ -236,15 +236,110 @@ except ValueError:
 if ZCODE_TOKENS_PER_CREDIT <= 0:
     ZCODE_TOKENS_PER_CREDIT = 31874.0
 
-# ZCode「额度为 0」的判定阈值（**token 量纲**，与上游一致）：剩余 token
-# **≤ 该值**即视为确凿耗尽，反代据此把账号推进长冷却（见 pool._snapshot_zero）。
-# 默认 0.01 ≈ 「精确为 0」的严格语义；上游按 token 计量，账户真耗尽时下发 0，
-# 而「还剩几百分之一 token」的账号通常也调不通，故留这个可调余量。
-# 面板可改（runtime_settings.zcode_zero_tokens），环境变量只是首次默认值/兜底。
+
+
+# ---------------------------------------------------------------------------
+# 插件市场（统一目录 + 运行时适配）
+# ---------------------------------------------------------------------------
+# 插件子系统数据（市场目录、Magpie 运行时、WASM 宿主）都落 DATA_DIR 下，
+# 随数据卷持久化。目录名沿用 plugin_market，避免已有本机数据搬迁。
+PLUGIN_MARKET_DIR = Path(os.environ.get("PLUGIN_MARKET_DIR",
+                                        DATA_DIR / "plugin_market"))
+
+# 目录缓存有效期（秒）。Magpie / GitHub 都是公开源，失败时回退旧缓存。
 try:
-    ZCODE_ZERO_TOKENS = float(os.environ.get("ZCODE_ZERO_TOKENS", "0.01"))
+    PLUGIN_MARKET_CACHE_TTL = int(
+        os.environ.get("PLUGIN_MARKET_CACHE_TTL", str(6 * 3600)))
 except ValueError:
-    ZCODE_ZERO_TOKENS = 0.01
-if ZCODE_ZERO_TOKENS < 0:
-    ZCODE_ZERO_TOKENS = 0.01
+    PLUGIN_MARKET_CACHE_TTL = 6 * 3600
+
+# Magpie 官方分发索引：dist 分支的 index.json（tgz + sha512），以及包元数据
+# registry.json（providers / 官方推荐标记 / 多语言简介）。两者都可被镜像
+# 覆盖；索引地址的父目录同时作为 tgz 的下载基址。
+PLUGIN_MARKET_MAGPIE_INDEX = os.environ.get(
+    "PLUGIN_MARKET_MAGPIE_INDEX",
+    "https://raw.githubusercontent.com/magpie-community/plugins/dist/index.json"
+).strip()
+PLUGIN_MARKET_MAGPIE_REGISTRY = os.environ.get(
+    "PLUGIN_MARKET_MAGPIE_REGISTRY",
+    "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json"
+).strip()
+# CDN 兜底：raw.githubusercontent 在部分网络不可达时改走 Agent2API 的社区镜像。
+PLUGIN_MARKET_MAGPIE_INDEX_FALLBACK = os.environ.get(
+    "PLUGIN_MARKET_MAGPIE_INDEX_FALLBACK",
+    "https://cdn.agent2api.dev/agent2api/feeds/community/distribution.json"
+).strip()
+PLUGIN_MARKET_MAGPIE_REGISTRY_FALLBACK = os.environ.get(
+    "PLUGIN_MARKET_MAGPIE_REGISTRY_FALLBACK",
+    "https://cdn.agent2api.dev/agent2api/feeds/community/registry.json"
+).strip()
+PLUGIN_MARKET_MAGPIE_DIST_BASE = os.environ.get(
+    "PLUGIN_MARKET_MAGPIE_DIST_BASE",
+    "https://raw.githubusercontent.com/magpie-community/plugins/dist"
+).strip().rstrip("/")
+
+# Agent2Providers 官方商店目录（WASM provider 插件）。
+#
+# 我们**只读它的目录与发行包**，插件由本仓库自研的 wasm 宿主执行：
+# 不要求本机装 Agent2API，也不连它的 3065。目录结构见官方
+# ``plugin_host::update::read_index_result``：``{schema:1, plugins:[...]}``，
+# 每项带 ``releases[0].assets[].browser_download_url``，其中
+# ``*-wasm32-unknown-unknown.zip`` 就是可直接安装的插件包。
+PLUGIN_MARKET_AGENT2PROVIDERS_INDEX = os.environ.get(
+    "PLUGIN_MARKET_AGENT2PROVIDERS_INDEX",
+    "https://cdn.agent2api.dev/agent2api/feeds/plugins/catalog.json"
+).strip()
+PLUGIN_MARKET_AGENT2PROVIDERS_INDEX_FALLBACK = os.environ.get(
+    "PLUGIN_MARKET_AGENT2PROVIDERS_INDEX_FALLBACK",
+    "https://agent2api.dev/api/plugins/catalog"
+).strip()
+
+# GitHub 上的第三方 Magpie 包（topic:magpie-plugin）。匿名 Search API 限流
+# 严格，默认开启但失败静默；配置 GITHUB_TOKEN 可放宽。
+PLUGIN_MARKET_GITHUB_ENABLED = _env_bool("PLUGIN_MARKET_GITHUB_ENABLED", True)
+PLUGIN_MARKET_GITHUB_TOPIC = os.environ.get(
+    "PLUGIN_MARKET_GITHUB_TOPIC", "magpie-plugin").strip() or "magpie-plugin"
+
+# 单包/解压/下载上限（三类插件共用；见 app/core/archive.py、download.py）。
+PLUGIN_PACKAGE_MAX = int(
+    os.environ.get("PLUGIN_PACKAGE_MAX", str(20 * 1024 * 1024)))
+PLUGIN_UNPACK_MAX = int(
+    os.environ.get("PLUGIN_UNPACK_MAX", str(100 * 1024 * 1024)))
+PLUGIN_MAX_ENTRIES = int(
+    os.environ.get("PLUGIN_MAX_ENTRIES", "4000"))
+PLUGIN_DOWNLOAD_MAX = int(
+    os.environ.get("PLUGIN_DOWNLOAD_MAX", str(50 * 1024 * 1024)))
+
+# 已安装插件的自动更新检查间隔（小时）。0 = 关闭后台检查线程。
+try:
+    PLUGIN_AUTOUPDATE_INTERVAL_HOURS = max(
+        0, int(os.environ.get("PLUGIN_AUTOUPDATE_INTERVAL_HOURS", "6")))
+except ValueError:
+    PLUGIN_AUTOUPDATE_INTERVAL_HOURS = 6
+
+# Magpie 运行时（Bun/Node sidecar）监听端口与自动启动开关。
+try:
+    MAGPIE_RUNTIME_PORT = int(os.environ.get("MAGPIE_RUNTIME_PORT", "18765"))
+except ValueError:
+    MAGPIE_RUNTIME_PORT = 18765
+MAGPIE_RUNTIME_AUTOSTART = _env_bool("MAGPIE_RUNTIME_AUTOSTART", True)
+# 显式指定运行时二进制；留空则依次找 node（≥18）、bun。
+MAGPIE_RUNTIME_BIN = os.environ.get("MAGPIE_RUNTIME_BIN", "").strip()
+
+# Agent2API WASM 插件运行时（我们自己的 Node 宿主，见 plugin_runtime/wasm/host.mjs）。
+# 与 Magpie 并列：Magpie 跑 ESM 插件，这里跑 wasm32 provider 插件。
+try:
+    WASM_RUNTIME_PORT = int(os.environ.get("WASM_RUNTIME_PORT", "18766"))
+except ValueError:
+    WASM_RUNTIME_PORT = 18766
+WASM_RUNTIME_AUTOSTART = _env_bool("WASM_RUNTIME_AUTOSTART", True)
+# 留空自动找 node（Worker + Atomics 需要 node 18+）。
+WASM_RUNTIME_BIN = os.environ.get("WASM_RUNTIME_BIN", "").strip()
+# 本机官方 wasm 插件库（Agent2API 桌面端的安装目录）。首次启动会从这里**复制**
+# 一份到我们自己的数据卷；只读文件、不连接其进程，也不需要它保持运行。
+WASM_LOCAL_PLUGIN_DIR = Path(
+    os.environ.get("WASM_LOCAL_PLUGIN_DIR", "").strip()
+    or (Path.home() / ".agent2api" / "plugins"))
+# 打开后把每次宿主调用打进 wasm-runtime.log（排障用，默认关）。
+WASM_RUNTIME_DEBUG = _env_bool("WASM_RUNTIME_DEBUG", False)
 

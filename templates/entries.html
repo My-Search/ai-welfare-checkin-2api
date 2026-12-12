@@ -47,8 +47,9 @@
       </div>
       <button class="btn btn-ghost btn-sm" onclick="Entries.reloadSources(this)">{{ icon('refresh') }} 刷新模型</button>
     </div>
-    <p class="muted">
-      把模型标签拖到左侧成员列表即可加入；清单与「API 反代」页同源，标注了来源与更新时间。
+    <p class="muted" id="palette-hint">
+      手动方式：把模型标签拖到左侧成员列表即可加入；规则方式：按左侧规则从这份清单自动同步。
+      清单与「API 反代」页同源，并按账号管理里拖拽保存的平台顺序排列。
     </p>
     <div id="model-palette" class="model-palette"><div class="muted">加载中…</div></div>
   </div>

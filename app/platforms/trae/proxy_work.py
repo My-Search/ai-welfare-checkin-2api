@@ -417,7 +417,7 @@ async def stream_chat(account: dict, body: dict, access_token: str):
                         200, json.dumps({"code": code, "message": msg},
                                         ensure_ascii=False))
                 # 已输出内容：只能注入错误事件（HTTP 200 已发出），尽力冷却
-                _cool_account(account, code, msg)
+                _cool_account(account, code, msg, str(body.get("model") or ""))
                 account["_stream_error"] = msg
                 yield (f'event: error\ndata: {json.dumps({"error": {"message": msg, "code": code}}, ensure_ascii=False)}\n\n')
                 yield "data: [DONE]\n\n"
@@ -427,7 +427,8 @@ async def stream_chat(account: dict, body: dict, access_token: str):
         yield "data: [DONE]\n\n"
 
 
-def _cool_account(account: dict, code: int, msg: str) -> None:
+def _cool_account(account: dict, code: int, msg: str,
+                  model: str = "") -> None:
     """流内业务错误 → pool 冷却（work 通道；尽力而为，不让异常打断响应流）。
 
     传 ``platform`` / ``user_id``：平台若开了「全部冷却即自动解冷却」，
@@ -439,7 +440,7 @@ def _cool_account(account: dict, code: int, msg: str) -> None:
                                               ensure_ascii=False))
         _pool.note_error(account["id"], kind, channel=_pool.CH_WORK,
                          platform=account.get("platform", ""),
-                         user_id=account.get("user_id", ""))
+                         user_id=account.get("user_id", ""), model=model)
     except Exception:
         pass
 

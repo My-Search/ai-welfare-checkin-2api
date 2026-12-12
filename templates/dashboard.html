@@ -39,6 +39,7 @@
 <!-- 额度总览（自动查询，无需手动触发） -->
 <div class="quota-summary" id="quota-summary"><div class="quota-stat"><div class="quota-stat-label">{{ icon('coins') }} 可用总积分</div><div class="quota-stat-value">加载中…</div></div></div>
 <div class="card" id="tree-card">
+  <div class="tree-hint muted">拖动平台行调整顺序：越靠上越靠前；拖动期间子项自动收起，松手恢复。</div>
   <div id="tree" class="tree">加载中…</div>
 </div>
 {% endblock %}</main>
@@ -107,6 +108,58 @@
           <select id="add-autoclaw-vendor" class="input" hidden>
             <option value="zai" selected>Z.ai</option>
           </select>
+        </div>
+        <!-- Magpie 插件平台：鉴权方式由插件声明（API Key / OAuth） -->
+        <div class="oauth-manual" id="add-magpie" hidden>
+          <div class="oauth-manual-tip" id="add-magpie-tip"></div>
+          <label class="field-label">插件鉴权方式</label>
+          <select id="add-magpie-method" class="input" onchange="AddModal.magpieMethodChanged()"></select>
+          <div id="add-magpie-prompts"></div>
+          <div id="add-magpie-key-wrap">
+            <label class="field-label">API Key / Token</label>
+            <input id="add-magpie-key" class="input" type="password" autocomplete="off"
+              placeholder="粘贴该 provider 的 API Key">
+          </div>
+          <div class="oauth-link-row" id="add-magpie-link-row" hidden>
+            <a id="add-magpie-link" class="oauth-link" target="_blank" rel="noopener">打开授权页面</a>
+          </div>
+          <div class="oauth-manual-actions">
+            <button class="btn btn-primary btn-sm" id="add-magpie-btn"
+              onclick="AddModal.startMagpieAuth()">{{ icon('key') }} 鉴权并添加</button>
+            <button class="btn btn-ghost btn-sm" id="add-magpie-import-btn" hidden
+              onclick="AddModal.importMagpieAccount()">{{ icon('user-plus') }} 用已有授权直接添加</button>
+          </div>
+          <div class="oauth-status" id="add-magpie-status" hidden>
+            <span class="spinner"></span><span id="add-magpie-status-text"></span>
+          </div>
+        </div>
+        <!-- Agent2Providers WASM 平台：登录方式由插件 login_methods 声明 -->
+        <div class="oauth-manual" id="add-wasm" hidden>
+          <div class="oauth-manual-tip" id="add-wasm-tip"></div>
+          <label class="field-label">插件声明的登录方式</label>
+          <div class="wasm-method-list" id="add-wasm-methods"></div>
+          <div class="oauth-manual-actions">
+            <button class="btn btn-primary btn-sm" id="add-wasm-start"
+              onclick="AddModal.startWasmLogin()" hidden>开始网页登录</button>
+          </div>
+          <div id="add-wasm-flow" hidden>
+            <div class="oauth-manual-tip" id="add-wasm-flow-hint"></div>
+            <div class="oauth-link-row" id="add-wasm-link-row" hidden>
+              <a id="add-wasm-link" class="oauth-link" target="_blank" rel="noopener">打开授权页面</a>
+            </div>
+            <div class="oauth-status" id="add-wasm-status" hidden>
+              <span class="spinner"></span><span id="add-wasm-status-text"></span>
+            </div>
+            <div class="oauth-manual-actions" id="add-wasm-callback-row" hidden>
+              <input id="add-wasm-callback" class="input" autocomplete="off"
+                placeholder="粘贴授权完成后的完整回调地址 / Cookie">
+              <button class="btn btn-primary btn-sm" onclick="AddModal.submitWasmCallback()">
+                {{ icon('key') }} 提交回调</button>
+            </div>
+            <div class="oauth-manual-actions">
+              <button class="btn btn-ghost btn-sm" onclick="AddModal.cancelWasmLogin()">取消登录</button>
+            </div>
+          </div>
         </div>
         <!-- 两种登录方式：默认手机验证码，可切换为粘贴 Cookie / 凭证 -->
         <div class="login-method-switch" id="add-method-switch" hidden>
@@ -226,6 +279,24 @@
         </select>
         <button class="btn btn-primary" id="reauth-btn" onclick="ReauthModal.start()">{{ icon('key') }} 开始重新授权</button>
       </div>
+      <!-- Magpie 插件平台：用插件自己的鉴权方式覆盖当前账号 -->
+      <div class="oauth-manual" id="reauth-magpie" hidden>
+        <label class="field-label">插件鉴权方式</label>
+        <select id="reauth-magpie-method" class="input" onchange="ReauthModal.magpieMethodChanged()"></select>
+        <div id="reauth-magpie-prompts"></div>
+        <div id="reauth-magpie-key-wrap">
+          <label class="field-label">API Key / Token</label>
+          <input id="reauth-magpie-key" class="input" type="password" autocomplete="off"
+            placeholder="粘贴该 provider 的 API Key">
+        </div>
+        <div class="oauth-link-row" id="reauth-magpie-link-row" hidden>
+          <a id="reauth-magpie-link" class="oauth-link" target="_blank" rel="noopener">打开授权页面</a>
+        </div>
+        <div class="oauth-manual-actions">
+          <button class="btn btn-primary btn-sm" id="reauth-magpie-btn"
+            onclick="ReauthModal.startMagpie()">{{ icon('key') }} 鉴权并恢复该账号</button>
+        </div>
+      </div>
       <!-- 两种登录方式：默认手机验证码，可切换为粘贴 Cookie / session -->
       <div class="login-method-switch" id="reauth-method-switch" hidden>
         <button type="button" class="login-method is-active" data-method="sms"
@@ -341,6 +412,8 @@
     </div>
     <div class="modal-body">
       <div class="oauth-hint" id="oa-trial-message"></div>
+      <ul id="oa-trial-agreements" class="muted" hidden
+        style="margin:10px 0;padding-left:20px;line-height:1.7;font-size:13px"></ul>
       <label class="muted" style="display:flex;gap:8px;align-items:flex-start;margin:12px 0;line-height:1.5">
         <input type="checkbox" id="oa-trial-consent" onchange="OfficeAceTrial.toggle()">
         <span>我已阅读并同意服务声明，仅授权开通 <b>0 元个人体验套餐</b>，不自动续费。</span>

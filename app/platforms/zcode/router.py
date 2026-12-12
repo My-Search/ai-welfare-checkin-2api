@@ -32,7 +32,7 @@ from .protocol import constants as zcode_constants
 from .protocol import fingerprint as zcode_fingerprint
 from .protocol import oauth as zcode_oauth
 from ...core.auth import require_user
-from ...services.proxy import pool as proxy_pool
+
 from . import proxy as zcode_chat
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
@@ -274,7 +274,8 @@ async def claim(body: dict, user=Depends(require_user)):
         await run_in_threadpool(quota_service.refresh_account_quota, account)
     except Exception:
         pass
-    proxy_pool.reset(account["id"])   # 领取到额度即视为恢复，解除反代冷却
+    # 领取成功只刷新额度快照；反代冷却是模型级、只由真实调用失败产生，
+    # 不因额度入账提前解除（与签到/额度刷新口径一致，见 pool.note_error）。
 
     db.add_log(user["id"], account["id"], account["name"], PLATFORM,
                f"领取成功: {plan_id}", "", True, detail="")
@@ -299,7 +300,7 @@ async def claim_auto(body: dict, user=Depends(require_user)):
 
     from ...services import quota_service
     from ...services.checkin_service import checkin_account
-    # 与签到同一条路径（含自动过码、落库、额度刷新、冷却解冻）
+    # 与签到同一条路径（含自动过码、落库、额度刷新；不解除模型级反代冷却）
     outcome = await run_in_threadpool(checkin_account, account)
     return {"ok": bool(outcome.get("ok")), "status": outcome.get("status", ""),
             "credits": outcome.get("credits", ""),

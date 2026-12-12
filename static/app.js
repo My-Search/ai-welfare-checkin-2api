@@ -36,6 +36,17 @@ function hasBothLoginFlows(platform) {
 }
 
 function applyPlatformMeta(list) {
+  // 可重复调用（插件市场装/卸后要热刷新，不能等整页重载）
+  for (const k of Object.keys(PLATFORM_LABEL)) delete PLATFORM_LABEL[k];
+  for (const k of Object.keys(PLATFORM_NAME_PREFIX)) delete PLATFORM_NAME_PREFIX[k];
+  for (const k of Object.keys(PLATFORM_LOGO)) delete PLATFORM_LOGO[k];
+  for (const k of Object.keys(PLATFORM_GLYPH)) delete PLATFORM_GLYPH[k];
+  for (const k of Object.keys(STAT_LOGO)) delete STAT_LOGO[k];
+  for (const k of Object.keys(CUSTOM_LABELS)) delete CUSTOM_LABELS[k];
+  PLATFORM_ORDER.length = 0;
+  MANUAL_PLATFORMS.length = 0;
+  OAUTH_PASTE_FALLBACK.length = 0;
+  TOKEN_INFO_PLATFORMS.length = 0;
   PLATFORM_META_LIST.length = 0;
   PLATFORM_META_LIST.push(...list);
   const fixed = list.filter((p) => !isCustomPlatform(p.key));
@@ -62,9 +73,12 @@ function applyPlatformMeta(list) {
     const t = p.auth?.type;
     if (t === "url-poll" && p.paste) OAUTH_PASTE_FALLBACK.push(p.key);
     // paste-only（百度搭子）：无 OAuth 入口，凭证框常驻（同 sms/custom）
-    if (t === "sms" || t === "paste-only") MANUAL_PLATFORMS.push(p.key);
+    if (t === "sms" || t === "paste-only" || t === "wasm") MANUAL_PLATFORMS.push(p.key);
   }
 }
+
+/** 是否为自研 WASM 宿主执行的插件平台（凭证是插件原生 secret）。 */
+const isWasmPlatform = (platform) => platformMeta(platform)?.auth?.type === "wasm";
 
 /** 拉取平台 manifest（幂等）；页面初始化与各渲染入口 await 它。 */
 function ensurePlatformMeta() {
@@ -74,6 +88,12 @@ function ensurePlatformMeta() {
       .catch((e) => { console.warn("[platforms] 清单加载失败", e); });
   }
   return _platformMetaPromise;
+}
+
+/** 强制重取平台清单：插件市场安装/启停/卸载后，添加账号下拉要立刻可用。 */
+function refreshPlatformMeta() {
+  _platformMetaPromise = null;
+  return ensurePlatformMeta();
 }
 
 function platformLabel(platform) {
@@ -118,6 +138,7 @@ const ICONS = {
   shield: '<path d="M12 2.5 4.5 5.5v5.2c0 4.9 3.2 8.6 7.5 10.8 4.3-2.2 7.5-5.9 7.5-10.8V5.5L12 2.5z"/>',
   pencil: '<path d="M14.5 5.5 18.5 9.5 8.5 19.5H4.5v-4L14.5 5.5z"/><path d="m13 7 4 4"/>',
   box: '<path d="M12 2.8 20.5 7v10L12 21.2 3.5 17V7L12 2.8z"/><path d="M3.7 7.2 12 11.5l8.3-4.3"/><path d="M12 11.5v9.5"/>',
+cpu: '<rect x="7" y="7" width="10" height="10" rx="1.5"/><rect x="10.2" y="10.2" width="3.6" height="3.6" rx="0.6"/><path d="M10 3.5v3M14 3.5v3M10 17.5v3M14 17.5v3M3.5 10h3M3.5 14h3M17.5 10h3M17.5 14h3"/>',
   gauge: '<path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 18 4.5-6.5"/><circle cx="12" cy="18" r="1.4"/>',
   coins: '<ellipse cx="9" cy="7" rx="5.5" ry="2.5"/><path d="M3.5 7v4c0 1.4 2.5 2.5 5.5 2.5s5.5-1.1 5.5-2.5V7"/><path d="M3.5 11v4c0 1.4 2.5 2.5 5.5 2.5 1 0 2-.1 2.8-.4"/><ellipse cx="15.5" cy="15.5" rx="5" ry="2.3"/><path d="M10.5 15.5v4c0 1.3 2.2 2.3 5 2.3s5-1 5-2.3v-4"/>',
   server: '<rect x="3.5" y="4" width="17" height="6.5" rx="2"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/><path d="M7 7.2h.01M7 16.7h.01"/>',
@@ -217,6 +238,66 @@ window.customIconFallback = function (img) {
   span.setAttribute("aria-label", img.getAttribute("alt") || "");
   span.setAttribute("title", img.getAttribute("title") || "");
   span.innerHTML = svgIcon("api-provider");
+  img.replaceWith(span);
+};
+
+/** 图标值 → 可加载 URL：远程 / data URI、站内路径、static/logos 下的文件名。 */
+function assetIconSrc(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (/^(https?:\/\/|data:image\/|\/api\/|\/static\/)/i.test(raw)) return raw;
+  if (/^[A-Za-z0-9._-]+\.(svg|png|webp|jpe?g|gif)$/i.test(raw)) {
+    return `/static/logos/${raw}`;
+  }
+  return "";
+}
+
+/** 单色图标：SVG 内是 currentColor，经 <img> 加载会被固定成黑色，改用 mask 上色。 */
+function isMonoIcon(src) {
+  return String(src || "").includes("/static/plugin-icons/mono/");
+}
+
+function monoIconMarkup(src, cls) {
+  return `<span class="${cls} mono-icon" style="-webkit-mask-image:url('${esc(src)}');mask-image:url('${esc(src)}')"></span>`;
+}
+
+/** 插件运行时列表的行图标：优先插件自带 favicon，其次平台品牌图；
+    停用的插件不在平台 meta 里，则用后端附带的本机品牌图兜底。 */
+function pluginRowIcon(row, runtime = "wasm") {
+  const platform = String(row?.platform || "");
+  const icon = assetIconSrc(row?.icon);
+  if (icon) {
+    if (isMonoIcon(icon)) return monoIconMarkup(icon, "provider-icon");
+    return `<img class="provider-icon" src="${esc(icon)}" alt="" loading="lazy"
+      data-platform="${esc(platform)}" data-runtime="${esc(runtime)}"
+      data-logo="${esc(row?.logo || "")}" onerror="pluginRowIconFallback(this)">`;
+  }
+  if (platform && platformMeta(platform)) return platformIcon(platform, "provider-icon");
+  const logo = assetIconSrc(row?.logo);
+  if (logo) {
+    return `<img class="provider-icon" src="${esc(logo)}" alt="" loading="lazy">`;
+  }
+  return `<span class="platform-icon group provider-icon">${svgIcon(runtime === "wasm" ? "cpu" : "sparkle")}</span>`;
+}
+
+/** 远程 favicon 加载失败 → 退回平台品牌图 / 运行时字形，避免破图。 */
+window.pluginRowIconFallback = function (img) {
+  if (!img || !img.parentNode) return;
+  const tpl = document.createElement("template");
+  tpl.innerHTML = pluginRowIcon({
+    platform: img.dataset.platform || "",
+    logo: img.dataset.logo || "",
+  }, img.dataset.runtime || "wasm");
+  const node = tpl.content.firstElementChild;
+  if (node) img.replaceWith(node);
+};
+
+/** 市场卡片图标加载失败 → 退回通用字形，避免破图。 */
+window.marketIconFallback = function (img, fallback) {
+  if (!img || !img.parentNode) return;
+  const span = document.createElement("span");
+  span.className = "market-icon-glyph";
+  span.innerHTML = svgIcon(fallback || "folder");
   img.replaceWith(span);
 };
 
@@ -426,13 +507,15 @@ function proxyStateOf(a) {
   if (px.disabled) return { cls: "fail", short: "登录失效", long: `登录失效：${px.reason || "凭证无效"}，反代不再调度该账号` };
   if (px.cooling) {
     const left = px.cooldown_until ? fmtDuration(px.cooldown_until - Date.now() / 1000) : "";
-    const cool = proxyChannelsText(px.cooling_channels);
+    const models = Array.isArray(px.cooling_models) ? px.cooling_models : [];
+    const cool = models.length ? models.join(" · ") : proxyChannelsText(px.cooling_channels);
     const usable = proxyChannelsText(px.usable_channels);
+    const scope = models.length ? "模型" : "通道";
     if (px.partial) {
-      return { cls: "ok", short: "部分可用",
-               long: `${cool || "部分通道"}冷却中：${px.reason || "未知原因"}`
+      return { cls: "ok", short: models.length ? "部分模型冷却" : "部分可用",
+               long: `${cool || `部分${scope}`}冷却中：${px.reason || "未知原因"}`
                      + `${left ? `，约 ${left} 后自动恢复` : ""}；`
-                     + `${usable || "其余通道"}仍可正常反代` };
+                     + `${models.length ? "其它模型" : (usable || "其余通道")}仍可正常反代` };
     }
     return { cls: "warn", short: "冷却中",
              long: `冷却中：${px.reason || "未知原因"}${cool ? `（${cool}）` : ""}`
@@ -697,41 +780,106 @@ const ProviderModal = {
   },
 };
 
+/* ---------- 插件中心：Tab 分区 ---------- */
+const PluginTabs = {
+  key: "plugins-tab",
+  runtimeKey: "plugins-runtime-tab",
+  tabs: ["market", "installed", "runtime"],
+  runtimeTabs: ["wasm", "magpie"],
+  init() {
+    const tabs = this.tabs;
+    let saved = "market";
+    try {
+      const hash = (location.hash || "").replace(/^#/, "");
+      saved = tabs.includes(hash) ? hash : (localStorage.getItem(this.key) || "market");
+    } catch (e) {}
+    this.switch(saved, false);
+  },
+  switch(tabId, save = true) {
+    const tabs = this.tabs;
+    if (!tabs.includes(tabId)) tabId = "market";
+    const pane = document.getElementById(`plugin-tab-pane-${tabId}`);
+    if (!pane) return;
+    document.querySelectorAll(".plugin-tabs-bar .settings-tab-btn").forEach((btn) => {
+      const active = btn.dataset.pluginTab === tabId;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".plugin-tab-pane").forEach((p) => {
+      const active = p.id === `plugin-tab-pane-${tabId}`;
+      p.hidden = !active;
+      p.classList.toggle("active", active);
+    });
+    if (save) {
+      try { localStorage.setItem(this.key, tabId); } catch (e) {}
+      try { history.replaceState(null, "", `#${tabId}`); } catch (e) {}
+    }
+    if (tabId === "runtime") this.switchRuntime(this.runtimeTab(), false);
+    if (tabId === "installed" && typeof PluginMarket !== "undefined") {
+      PluginMarket.renderInstalled();
+    }
+  },
+  /** 记住上次查看的运行时；默认 WASM（自研宿主，没有外部依赖） */
+  runtimeTab() {
+    try {
+      const saved = localStorage.getItem(this.runtimeKey);
+      return this.runtimeTabs.includes(saved) ? saved : "wasm";
+    } catch (e) {
+      return "wasm";
+    }
+  },
+  switchRuntime(tabId, save = true) {
+    if (!this.runtimeTabs.includes(tabId)) tabId = "wasm";
+    document.querySelectorAll(".runtime-subtabs .runtime-subtab-btn").forEach((btn) => {
+      const active = btn.dataset.runtimeTab === tabId;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".runtime-subpane").forEach((p) => {
+      const active = p.id === `runtime-subpane-${tabId}`;
+      p.hidden = !active;
+      p.classList.toggle("active", active);
+    });
+    if (save) {
+      try { localStorage.setItem(this.runtimeKey, tabId); } catch (e) {}
+    }
+    // 只刷新当前可见的运行时，另一套留在后台，切过去时再取。
+    if (tabId === "wasm" && typeof WasmPlugins !== "undefined") {
+      WasmPlugins.load();
+    }
+    if (tabId === "magpie" && typeof PluginMarket !== "undefined") {
+      PluginMarket.loadProviders().catch(() => {});
+    }
+  },
+  count(tabId, text, tone = "") {
+    const el = document.getElementById(`plugin-tab-${tabId}-count`);
+    if (!el) return;
+    el.textContent = text || "";
+    el.classList.toggle("is-ok", tone === "ok");
+    el.classList.toggle("is-warn", tone === "warn");
+  },
+};
+
 /* ---------- 插件中心（平台安装/卸载） ----------
  * 平台 = 插件：默认不安装，在设置页按需启用；安装状态全局生效。
  * 外部插件（本地压缩包 / GitHub 安装）额外支持从插件目录装新包，卸载即删目录。
  */
 const PlatformCenter = {
-  plugins: [],   // /center 返回的清单缓存：toggle 时判断 external 定制确认文案
+  plugins: [],   // /center 返回的清单缓存：toggle 时判断 external / managed
   async load() {
-    const body = document.getElementById("plugin-center-body");
-    if (!body) return;
+    // 「已安装」列表由 PluginMarket 统一渲染；这里只维护平台动作需要的缓存。
     try {
       const res = await api("/api/platforms/center");
       this.plugins = res.plugins || [];
-      body.innerHTML = this.plugins.map((p) => {
-        // ⚠️ 这里是 JS 模板串：不能用 Jinja 的 {{ icon() }}（不渲染，原样输出），
-        // 图标一律走 svgIcon()；logo 用专用 class 控制尺寸。
-        const icon = p.logo
-          ? `<img class="plugin-logo" src="${logoUrl(`/static/logos/${p.logo}`, p.key)}" alt="">`
-          : `<span class="plugin-logo plugin-glyph">${svgIcon(p.glyph || "folder")}</span>`;
-        const occupy = p.accounts
-          ? `<span class="muted" title="卸载前需先删除这些账号">${p.accounts} 个账号</span>` : "";
-        const action = p.installed
-          ? `<button class="btn btn-ghost btn-sm" onclick="PlatformCenter.toggle('${esc(p.key)}', false)">${svgIcon("close")} 卸载</button>`
-          : `<button class="btn btn-primary btn-sm" onclick="PlatformCenter.toggle('${esc(p.key)}', true)">${svgIcon("plus")} 安装</button>`;
-        const tags = p.installed
-          ? `<span class="tag ok">已安装</span>${p.external ? '<span class="tag">外部</span>' : ''}`
-          : '<span class="tag">未安装</span>';
-        return `<div class="settings-row plugin-row" data-key="${esc(p.key)}">
-          <span class="plugin-name">${icon} ${esc(p.label)}${tags}</span>
-          ${occupy}
-          ${action}
-        </div>`;
-      }).join("");
-    } catch (e) { body.innerHTML = `<div class="muted">加载失败：${esc(e.message)}</div>`; }
+    } catch (e) { /* 保留旧缓存；平台动作本身仍会由后端校验 */ }
   },
   async toggle(key, installing, force = false) {
+    const plugin = (this.plugins || []).find((p) => p.key === key);
+    if (plugin?.managed) {
+      toast("该平台由插件市场管理，请在「插件中心 → 插件市场」里启停/卸载", "err");
+      this.gotoMarket();
+      return;
+    }
     if (!installing && !force) {
       const ext = (this.plugins || []).some((p) => p.key === key && p.external);
       const tip = ext
@@ -756,6 +904,16 @@ const PlatformCenter = {
       }
       toast(e.message, "err");
     }
+  },
+  gotoMarket() {
+    PluginTabs.switch("market");
+    setTimeout(() => {
+      const card = document.querySelector(".market-card");
+      if (!card) return;
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+      card.classList.add("is-flash");
+      setTimeout(() => card.classList.remove("is-flash"), 1600);
+    }, 30);
   },
   /* 本地压缩包安装：隐藏 file input + 按钮代点（与备份导入同款模式） */
   pickZip() { document.getElementById("plugin-zip-file")?.click(); },
@@ -800,6 +958,936 @@ const PlatformCenter = {
   },
 };
 
+/* ---------- 插件市场（统一目录 + Magpie/WASM 运行时） ---------- */
+const PluginMarket = {
+  data: null,
+  entries: [],
+  filtered: [],
+  providers: [],
+  _providersLoading: false,
+  runtime: null,
+  shown: 40,
+  detailId: "",
+  authProvider: null,
+  authMethods: [],
+  authFlowTimer: null,
+  authFlowId: "",
+  installedTabKey: "plugins-installed-tab",
+  installedTabs: ["native-python", "magpie", "wasm"],
+  _installedTab: "",
+
+  async load(force = false) {
+    const list = document.getElementById("plugin-market-list");
+    if (!list) return;
+    // 搜索框只是纯前端过滤，不是表单：避免浏览器把保存的用户名/个人资料
+    // 自动填进来（首次进入清空一次；之后刷新目录保留用户已输入的关键词）。
+    if (!this._queryInit) {
+      this._queryInit = true;
+      const q = document.getElementById("market-search");
+      if (q) q.value = "";
+    }
+    list.innerHTML = `<div class="muted market-loading">正在加载目录…（首次抓取远程索引可能需要几秒）</div>`;
+    try {
+      const res = await api(`/api/plugin-market/entries?refresh=${force ? 1 : 0}`);
+      this.data = res;
+      this.entries = res.entries || [];
+      const counts = res.counts || {};
+      const installedCount = this.entries.filter((e) => e.installed).length;
+      this.data.counts = {
+        ...counts,
+        total: this.entries.length,
+        installed: installedCount,
+      };
+      this.runtimes = res.runtimes || {};
+      this.renderSummary();
+      PluginTabs.count("installed", String(installedCount));
+      this.applyFilter();
+      this.renderInstalled();
+      this.renderRuntime();
+      this.loadProviders().catch(() => {});
+    } catch (e) {
+      list.innerHTML = `<div class="notice notice-error">目录加载失败：${esc(e.message)}</div>`;
+      const installed = document.getElementById("installed-plugin-list");
+      if (installed) installed.innerHTML =
+        `<div class="notice notice-error">已安装列表加载失败：${esc(e.message)}</div>`;
+    }
+  },
+
+  /** 市场图标：支持远程 URL、data URI、/static 与平台 logo 文件名。 */
+  iconMarkup(value, fallback = "folder") {
+    const src = assetIconSrc(value);
+    if (src) {
+      if (isMonoIcon(src)) return monoIconMarkup(src, "market-icon-img");
+      return `<img class="market-icon-img" src="${esc(src)}" alt="" loading="lazy"
+        onerror="marketIconFallback(this, '${esc(fallback)}')">`;
+    }
+    return `<span class="market-icon-glyph">${svgIcon(fallback)}</span>`;
+  },
+
+  applyFilter() {
+    const q = (document.getElementById("market-search")?.value || "").trim().toLowerCase();
+    const source = document.getElementById("market-source")?.value || "";
+    this.filtered = (this.entries || []).filter((e) => {
+      if (source && e.source !== source) return false;
+      if (!q) return true;
+      return [e.id, e.name, e.title, e.description, (e.providers || []).join(" ")]
+        .join(" ").toLowerCase().includes(q);
+    });
+    this.shown = 40;
+    this.renderSummary();
+    this.renderList();
+  },
+
+  more() {
+    this.shown += 60;
+    this.renderList();
+  },
+
+  renderSummary() {
+    const el = document.getElementById("market-summary");
+    if (!el) return;
+    const c = this.data?.counts || {};
+    const rs = this.runtimes || this.data?.runtimes || {};
+    const total = c.total || 0;
+    const shown = (this.filtered || []).length;
+    const labels = { magpie: "Magpie", wasm: "WASM" };
+    const states = Object.entries(rs).map(([key, rt]) =>
+      `<span class="tag ${rt?.running ? "ok" : "warn"}">${esc(labels[key] || key)} ${rt?.running ? "运行中" : "未启动"}</span>`).join("");
+    const anyRunning = Object.values(rs).some((rt) => rt?.running);
+    el.innerHTML = `<span class="market-count">共 ${total} 个条目${shown !== total ? ` · 当前筛选 ${shown}` : ""} · 已安装 ${c.installed || 0}</span>
+      ${states}<span class="muted">目录源：本仓库 / Magpie / Agent2Providers WASM / GitHub</span>`;
+    PluginTabs.count("market", total ? String(total) : "");
+    PluginTabs.count("runtime", anyRunning ? "运行中" : "未启动", anyRunning ? "ok" : "warn");
+    const warn = document.getElementById("market-warnings");
+    if (!warn) return;
+    const items = this.data?.warnings || [];
+    warn.hidden = !items.length;
+    warn.innerHTML = items.length
+      ? `<strong>目录部分源刷新失败（已回退缓存）</strong><ul>${items.slice(0, 6).map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`
+      : "";
+  },
+
+  renderList() {
+    const list = document.getElementById("plugin-market-list");
+    if (!list) return;
+    const rows = (this.filtered || []).slice(0, this.shown);
+    if (!rows.length) {
+      list.innerHTML = `<div class="empty-market muted">没有匹配的插件。可以换关键词或来源筛选。</div>`;
+    } else {
+      list.innerHTML = rows.map((e) => this.renderRow(e)).join("");
+    }
+    const btn = document.getElementById("market-more-btn");
+    if (btn) {
+      btn.hidden = (this.filtered || []).length <= this.shown;
+      btn.textContent = `显示更多（还剩 ${Math.max(0, (this.filtered || []).length - this.shown)} 个）`;
+    }
+  },
+
+  /** 已安装页的二级来源 tab：本仓库 / Magpie / WASM */
+  installedTabId() {
+    if (this.installedTabs.includes(this._installedTab)) return this._installedTab;
+    try {
+      const saved = localStorage.getItem(this.installedTabKey);
+      return this.installedTabs.includes(saved) ? saved : "native-python";
+    } catch (e) {
+      return "native-python";
+    }
+  },
+
+  switchInstalled(tabId, save = true) {
+    if (!this.installedTabs.includes(tabId)) tabId = "native-python";
+    this._installedTab = tabId;
+    if (save) {
+      try { localStorage.setItem(this.installedTabKey, tabId); } catch (e) {}
+    }
+    this.renderInstalled();
+  },
+
+  renderInstalled() {
+    const list = document.getElementById("installed-plugin-list");
+    if (!list) return;
+    const active = this.installedTabId();
+    const installed = (this.entries || []).filter((e) => e.installed);
+    const counts = { "native-python": 0, magpie: 0, wasm: 0 };
+    for (const e of installed) {
+      if (counts[e.runtime] !== undefined) counts[e.runtime] += 1;
+    }
+    for (const key of this.installedTabs) {
+      const el = document.getElementById(`installed-tab-${key}-count`);
+      if (el) el.textContent = counts[key] ? String(counts[key]) : "";
+    }
+    document.querySelectorAll(".installed-subtabs .installed-subtab-btn").forEach((btn) => {
+      const on = btn.dataset.installedTab === active;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const rows = installed.filter((e) => e.runtime === active);
+    list.innerHTML = rows.length
+      ? rows.map((e) => this.renderRow(e)).join("")
+      : `<div class="empty-market muted">该来源还没有已安装的插件。可以到「插件市场」安装。</div>`;
+  },
+
+  renderRow(e) {
+    const icon = this.iconMarkup(
+      e.icon,
+      e.runtime === "native-python" ? "folder" : e.runtime === "wasm" ? "cpu" : "sparkle");
+    const compatClass = e.compatibility === "full" ? "ok"
+      : e.compatibility === "partial" ? "warn" : "muted";
+    const tags = [
+      `<span class="tag">${esc(e.publisherLabel || e.publisher)}</span>`,
+      `<span class="tag">${esc(this.runtimeLabel(e.runtime))}</span>`,
+      `<span class="tag ${compatClass}" title="${esc(e.compatibilityNote || "")}">${esc(e.compatibilityLabel || e.compatibility)}</span>`,
+    ];
+    if (e.installed) tags.unshift(`<span class="tag ok">已安装${e.updateAvailable ? " · 可更新" : ""}</span>`);
+    if (e.installed && e.enabled === false) tags.push(`<span class="tag warn">已停用</span>`);
+    const caps = (e.capabilityLabels || []).slice(0, 6)
+      .map((c) => `<span class="chip">${esc(c)}</span>`).join("");
+    const perms = e.permissionLabels || [];
+    const risky = perms.filter((p) => p !== "访问上游网络");
+    const permLine = perms.length
+      ? `<div class="market-perms ${risky.length ? "warn" : ""}" title="${esc(perms.join("、"))}">
+           ${svgIcon(risky.length ? "shield" : "lock")} 权限：${esc(perms.join("、"))}</div>`
+      : "";
+    return `<div class="market-row ${e.installed ? "installed" : ""}" data-id="${esc(e.id)}">
+      <div class="market-icon">${icon}</div>
+      <div class="market-main">
+        <div class="market-name"><button class="link-btn" data-id="${esc(e.id)}"
+          onclick="PluginMarket.openDetail(this.dataset.id)">${esc(e.title || e.name)}</button>${tags.join("")}</div>
+        <div class="market-desc">${esc(shortText(e.description || "", 220))}</div>
+        <div class="market-meta">
+          <span>${esc(e.version || "—")}</span>
+          ${e.providers?.length ? `<span>provider：${esc(e.providers.join("、"))}</span>` : ""}
+          ${e.meta?.platformKeys?.length ? `<span>平台：${esc(e.meta.platformKeys.join("、"))}</span>` : ""}
+          <span class="market-caps">${caps}</span>
+        </div>
+        ${permLine}
+      </div>
+      <div class="market-actions">${this.rowActions(e)}</div>
+    </div>`;
+  },
+
+  rowActions(e) {
+    if (e.source === "native") {
+      if (e.installed) {
+        return `<button class="btn btn-ghost btn-sm" onclick="PlatformCenter.toggle('${esc(e.name)}', false)">${svgIcon("trash")} 卸载</button>`;
+      }
+      return `<button class="btn btn-primary btn-sm" data-id="${esc(e.id)}"
+        onclick="PluginMarket.install(this.dataset.id)">${svgIcon("plus")} 安装</button>`;
+    }
+    if (e.compatibility === "unsupported") {
+      return `<button class="btn btn-ghost btn-sm" disabled title="${esc(e.compatibilityNote)}">不支持</button>`;
+    }
+    if (!e.installable && !e.installed) {
+      return `<button class="btn btn-ghost btn-sm" disabled title="${esc(e.compatibilityNote)}">不可安装</button>`;
+    }
+    if (!e.installed) {
+      return `<button class="btn btn-primary btn-sm" data-id="${esc(e.id)}"
+        onclick="PluginMarket.install(this.dataset.id)">${svgIcon("download")} 安装</button>`;
+    }
+    const buttons = [];
+    if (e.updateAvailable && e.installable) {
+      buttons.push(`<button class="btn btn-primary btn-sm" data-id="${esc(e.id)}"
+        onclick="PluginMarket.install(this.dataset.id)">${svgIcon("refresh")} 更新</button>`);
+    }
+    buttons.push(`<button class="btn btn-ghost btn-sm" data-id="${esc(e.id)}" data-enabled="${e.enabled ? 1 : 0}"
+      onclick="PluginMarket.toggle(this.dataset.id, this.dataset.enabled !== '1')">${e.enabled ? `${svgIcon("pause")} 停用` : `${svgIcon("play")} 启用`}</button>`);
+    buttons.push(`<button class="btn btn-ghost btn-sm" data-id="${esc(e.id)}"
+      onclick="PluginMarket.uninstall(this.dataset.id)">${svgIcon("trash")} 卸载</button>`);
+    return buttons.join("");
+  },
+
+  runtimeLabel(runtime) {
+    return runtime === "native-python" ? "Python 进程内"
+      : runtime === "magpie" ? "Magpie sidecar"
+        : runtime === "wasm" ? "自研 WASM 宿主" : runtime;
+  },
+
+  find(id) {
+    return (this.entries || []).find((e) => e.id === id);
+  },
+
+  openDetail(id) {
+    const e = this.find(id);
+    if (!e) return;
+    this.detailId = id;
+    const modal = document.getElementById("modal-market-detail");
+    const title = document.getElementById("market-detail-title");
+    const body = document.getElementById("market-detail-body");
+    if (!modal || !body) return;
+    if (title) title.textContent = e.title || e.name;
+    const repo = e.repository
+      ? `<a class="link-btn" href="${esc(e.repository)}" target="_blank" rel="noopener">${svgIcon("external")} 仓库 / 主页</a>` : "";
+    body.innerHTML = `
+      <div class="market-detail-head">
+        <div><strong>${esc(e.name)}</strong><span class="muted"> · ${esc(e.version || "—")}</span></div>
+        <div class="market-detail-tags">${esc(e.publisherLabel || e.publisher)} · ${esc(this.runtimeLabel(e.runtime))}</div>
+      </div>
+      <p>${esc(e.description || "无描述")}</p>
+      <div class="market-detail-grid">
+        <div><span class="muted">兼容性</span><div>${esc(e.compatibilityLabel || e.compatibility)}</div></div>
+        <div><span class="muted">来源</span><div>${esc(e.source)}</div></div>
+        <div><span class="muted">provider</span><div>${esc((e.providers || []).join("、") || "—")}</div></div>
+        <div><span class="muted">已安装版本</span><div>${esc(e.installedVersion || (e.installed ? "是" : "否"))}</div></div>
+      </div>
+      <div class="market-detail-note">${esc(e.compatibilityNote || "")}</div>
+      <div class="market-detail-line"><span class="muted">能力</span>${(e.capabilityLabels || []).map((c) => `<span class="chip">${esc(c)}</span>`).join("") || "—"}</div>
+      <div class="market-detail-line"><span class="muted">权限</span>${(e.permissionLabels || []).map((c) => `<span class="chip">${esc(c)}</span>`).join("") || "—"}</div>
+      ${repo}
+      ${e.meta?.readme ? `<pre class="market-readme">${esc(e.meta.readme)}</pre>` : ""}
+      <div class="market-detail-footer">
+        ${e.installed
+          ? `<button class="btn btn-ghost" onclick="PluginMarket.closeDetail()">关闭</button>`
+          : e.compatibility === "unsupported" || !e.installable
+            ? `<span class="muted">当前不可本地安装</span><button class="btn btn-ghost" onclick="PluginMarket.closeDetail()">关闭</button>`
+            : `<button class="btn btn-primary" data-id="${esc(e.id)}" onclick="PluginMarket.install(this.dataset.id)">安装</button>`}
+      </div>`;
+    modal.hidden = false;
+  },
+
+  closeDetail() {
+    const modal = document.getElementById("modal-market-detail");
+    if (modal) modal.hidden = true;
+  },
+
+  async install(id) {
+    const e = this.find(id);
+    if (!e) return;
+    try {
+      toast(e.source === "native" ? "正在安装平台插件…" : `正在安装 ${e.title || e.name}…`);
+      await api("/api/plugin-market/install", { method: "POST", body: { id } });
+      toast("安装完成", "ok");
+      this.closeDetail();
+      if (e.source === "native") {
+        setTimeout(() => location.reload(), 600);
+      } else {
+        await this.refreshAfterChange();
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  },
+
+  /** 市场动作后热刷新：市场条目 + 平台清单 + 树 + 插件中心，无需整页重载。 */
+  async refreshAfterChange() {
+    await this.load();
+    await refreshPlatformMeta();
+    try { await PlatformCenter.load(); } catch (e) { /* 页面不在插件页时忽略 */ }
+    try { await Tree.load(); } catch (e) { /* 同上 */ }
+  },
+
+  async uninstall(id) {
+    const e = this.find(id);
+    if (!e) return;
+    if (!confirm(`确定卸载 ${e.title || e.name}？它提供的平台会从账号树/反代中移除；若还有账号会拒绝，请先删除账号。`)) return;
+    try {
+      await api("/api/plugin-market/uninstall", { method: "POST", body: { id } });
+      toast("已卸载", "ok");
+      await this.refreshAfterChange();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  },
+
+  /** 一键清理所有无账号插件：先预览候选清单，确认后批量卸载。 */
+  async cleanupUnused() {
+    let preview;
+    try {
+      preview = await api("/api/plugin-market/cleanup-unused",
+        { method: "POST", body: { dryRun: true } });
+    } catch (err) {
+      toast(err.message, "err");
+      return;
+    }
+    const candidates = preview.candidates || [];
+    if (!candidates.length) {
+      toast(`没有可清理的插件：${preview.kept || 0} 个已安装插件全部有账号在用。`, "ok");
+      return;
+    }
+    const lines = candidates.map((c) => `· ${c.title}（${this.runtimeLabel(c.runtime)}）`);
+    if (!confirm(`以下 ${candidates.length} 个插件没有任何账号，将被卸载：\n\n${lines.join("\n")}\n\n账号数据不受影响（它们本来就没有账号）。继续吗？`)) return;
+    try {
+      toast(`正在清理 ${candidates.length} 个插件…`);
+      const result = await api("/api/plugin-market/cleanup-unused", { method: "POST", body: {} });
+      const removed = result.removed || [];
+      const failed = result.failed || [];
+      if (removed.length) toast(`已清理 ${removed.length} 个无账号插件`, "ok");
+      if (failed.length) toast(`${failed.length} 个清理失败：${failed.map((f) => f.title).join("、")}`, "err");
+      if (!removed.length && !failed.length) toast("没有需要清理的插件", "ok");
+      if (removed.length) await this.refreshAfterChange();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  },
+
+  async toggle(id, enabled) {
+    try {
+      await api("/api/plugin-market/enable", { method: "POST", body: { id, enabled } });
+      toast(enabled ? "已启用" : "已停用", "ok");
+      await this.refreshAfterChange();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  },
+
+  /* ---- Magpie 运行时 ---- */
+  renderRuntime() {
+    const el = document.getElementById("magpie-runtime-body");
+    if (!el) return;
+    const r = (this.runtimes || {}).magpie || {};
+    const state = r.running ? `<span class="tag ok">运行中</span>` : `<span class="tag warn">未启动</span>`;
+    const avail = r.available ? `<span class="tag">${esc(r.bin || "")}</span>` : `<span class="tag err">未找到 Node/Bun</span>`;
+    el.innerHTML = `
+      <div class="runtime-line">${state}${avail}
+        <span class="muted">端口 ${esc(r.port || "—")}</span>
+        <span class="muted">插件 ${esc(r.plugins ?? 0)} · provider ${esc(r.providers ?? 0)}</span>
+        ${r.error ? `<span class="err-text">${esc(r.error)}</span>` : ""}
+        ${(r.errors || []).length ? `<span class="err-text" title="${esc((r.errors || []).join("\n"))}">${esc((r.errors || [])[0])}</span>` : ""}
+      </div>
+      <div class="runtime-hint muted">安装 Magpie provider 包后，每个 provider 会以
+        <code>magpie-&lt;provider&gt;</code> 平台出现在账号树与「添加账号」；「鉴权」成功会自动
+        创建/更新该 provider 的账号（也可点「建账号」用已有授权补建）。「接入反代」是
+        可选的整栈入口，另建 <code>magpie-runtime</code> 自定义提供商。</div>`;
+  },
+
+  async runtimeStart() {
+    try { await api("/api/plugin-market/magpie/start", { method: "POST", body: {} }); await this.loadProviders(); }
+    catch (e) { toast(e.message, "err"); }
+  },
+  async runtimeReload() {
+    try {
+      toast("正在重载运行时…");
+      await api("/api/plugin-market/magpie/reload", { method: "POST", body: {} });
+      await this.loadProviders();
+    } catch (e) { toast(e.message, "err"); }
+  },
+  async runtimeStop() {
+    try { await api("/api/plugin-market/magpie/stop", { method: "POST", body: {} }); await this.loadProviders(); }
+    catch (e) { toast(e.message, "err"); }
+  },
+
+  async loadProviders() {
+    const box = document.getElementById("magpie-provider-list");
+    if (!box) return;
+    if (this._providersLoading) return;
+    this._providersLoading = true;
+    box.innerHTML = `<div class="muted market-loading">同步运行时…</div>`;
+    try {
+      const res = await api("/api/plugin-market/magpie/providers");
+      this.providers = res.providers || [];
+      this.runtimes = { ...(this.runtimes || {}), magpie: res.runtime || {} };
+      const rs = this.runtimes || {};
+      const anyRunning = Object.values(rs).some((rt) => rt?.running);
+      PluginTabs.count("runtime", anyRunning ? "运行中" : "未启动", anyRunning ? "ok" : "warn");
+      this.renderRuntime();
+      this.renderProviders();
+    } catch (e) {
+      box.innerHTML = `<div class="notice notice-error">运行时不可用：${esc(e.message)}</div>`;
+    } finally {
+      this._providersLoading = false;
+    }
+  },
+
+  renderProviders() {
+    const box = document.getElementById("magpie-provider-list");
+    if (!box) return;
+    if (!this.providers.length) {
+      box.innerHTML = `<div class="empty-market muted">还没有已启用的 Magpie provider。先在上面的市场里安装
+        <code>@magpie-community/opencode-*-auth</code> 包并启用。</div>`;
+      return;
+    }
+    box.innerHTML = this.providers.map((p) => {
+      const caps = (p.capabilities || []).map((c) => `<span class="chip">${esc(c)}</span>`).join("");
+      const auth = p.auth?.configured
+        ? `<span class="tag ok">已鉴权${p.auth.current?.accountId ? " · " + esc(p.auth.current.accountId) : ""}</span>`
+        : `<span class="tag warn">未鉴权</span>`;
+      const accounts = p.platform
+        ? `<span class="tag ${Number(p.accounts || 0) > 0 ? "ok" : "warn"}">${Number(p.accounts || 0)} 账号</span>`
+        : "";
+      // 插件声明的开关（free_first 等）：直接放在行内，改完下次请求即生效。
+      const optionSwitches = (p.auth?.options || []).map((o) => {
+        const on = o.default !== false;
+        const label = o.labels?.zh || o.label || o.key;
+        const tip = o.descriptions?.zh || o.description || "";
+        return `<label class="provider-switch" title="${esc(tip)}">
+            <input type="checkbox" ${on ? "checked" : ""}
+                   onchange="PluginMarket.setProviderOption('${esc(p.id)}','${esc(o.key)}',this.checked)">
+            <span>${esc(label)}</span></label>`;
+      }).join("");
+      const icon = pluginRowIcon(p, "magpie");
+      return `<div class="provider-row" data-provider="${esc(p.id)}">
+        <div class="provider-main">
+          <div class="provider-name">${icon}${esc(p.name)} <span class="tag">${esc(p.id)}</span>${auth}${accounts}</div>
+          <div class="provider-meta">${caps}
+            <span class="muted">静态模型 ${esc((p.models || []).length)} 个 · ${esc(p.npm || "未声明 npm")}</span></div>
+          ${optionSwitches ? `<div class="provider-options">${optionSwitches}</div>` : ""}
+        </div>
+        <div class="provider-actions">
+          <button class="btn btn-ghost btn-sm" onclick="PluginMarket.openAuth('${esc(p.id)}')">${svgIcon("key")} 鉴权</button>
+          ${p.auth?.configured && p.platform ? `<button class="btn btn-primary btn-sm" onclick="PluginMarket.importAccount('${esc(p.id)}')">${svgIcon("user-plus")} 建账号</button>` : ""}
+          <button class="btn btn-ghost btn-sm" onclick="PluginMarket.providerModels('${esc(p.id)}')">${svgIcon("list")} 模型</button>
+          <button class="btn btn-ghost btn-sm" onclick="PluginMarket.providerCall('${esc(p.id)}', 'usage')">${svgIcon("gauge")} 用量</button>
+          <button class="btn btn-ghost btn-sm" onclick="PluginMarket.providerCall('${esc(p.id)}', 'checkin')">${svgIcon("coins")} 签到</button>
+        </div>
+        <pre class="provider-output" id="provider-out-${esc(p.id)}" hidden></pre>
+      </div>`;
+    }).join("");
+  },
+
+  providerOutput(id, data) {
+    const el = document.getElementById(`provider-out-${id}`);
+    if (!el) return;
+    el.hidden = false;
+    el.textContent = JSON.stringify(data, null, 2).slice(0, 20000);
+  },
+
+  /** 切换插件声明的 provider 开关（如 ZCode 的 free_first）。 */
+  async setProviderOption(providerId, key, value) {
+    try {
+      const res = await api(
+        `/api/plugin-market/magpie/providers/${encodeURIComponent(providerId)}/options`,
+        { method: "POST", body: { options: { [key]: Boolean(value) } } });
+      const saved = res?.options || {};
+      // 用服务端回显校正 UI（未声明的 key 会被丢弃）
+      const provider = this.providers.find((p) => p.id === providerId);
+      if (provider) {
+        for (const option of provider.auth?.options || []) {
+          if (Object.prototype.hasOwnProperty.call(saved, option.key)) {
+            option.default = Boolean(saved[option.key]);
+          }
+        }
+      }
+      toast(`${key} 已${value ? "开启" : "关闭"}`, "ok");
+    } catch (e) {
+      toast(`保存开关失败：${e.message}`, "err");
+      this.renderProviders();
+    }
+  },
+
+  async providerModels(id) {
+    try { this.providerOutput(id, await api(`/api/plugin-market/magpie/models/${encodeURIComponent(id)}`)); }
+    catch (e) { toast(e.message, "err"); }
+  },
+
+  async providerCall(id, kind) {
+    try {
+      toast(kind === "usage" ? "正在查询额度…" : "正在签到…");
+      const res = await api(`/api/plugin-market/magpie/${kind}`,
+        { method: "POST", body: { provider: id } });
+      this.providerOutput(id, res.result ?? res);
+    } catch (e) { toast(e.message, "err"); }
+  },
+
+  async connectMagpie() {
+    try {
+      toast("正在接入 Magpie 网关…");
+      const res = await api("/api/plugin-market/magpie/connect", { method: "POST", body: {} });
+      toast(`已接入自定义提供商 ${res.provider?.name || "Magpie Runtime"}（${res.providers?.join("、") || "无 provider"}）`, "ok");
+      setTimeout(() => location.reload(), 900);
+    } catch (e) { toast(e.message, "err"); }
+  },
+
+  /* ---- Magpie 鉴权 ---- */
+  openAuth(providerId) {
+    const provider = this.providers.find((p) => p.id === providerId);
+    const modal = document.getElementById("modal-magpie-auth");
+    if (!provider || !modal) return;
+    this.authProvider = provider;
+    this.authMethods = provider.auth?.methods || [];
+    const title = document.getElementById("magpie-auth-title");
+    if (title) title.textContent = `${provider.name} · 鉴权`;
+    const sel = document.getElementById("magpie-auth-method");
+    if (sel) {
+      sel.innerHTML = this.authMethods.map((m) =>
+        `<option value="${m.index}">${esc(m.label)}（${esc(m.type)}）</option>`).join("");
+    }
+    document.getElementById("magpie-auth-error").hidden = true;
+    modal.hidden = false;
+    this.authMethodChanged();
+  },
+
+  closeAuth() {
+    if (this.authFlowTimer) clearInterval(this.authFlowTimer);
+    this.authFlowTimer = null;
+    this.authFlowId = "";
+    const codeWrap = document.getElementById("magpie-auth-code-wrap");
+    if (codeWrap) codeWrap.hidden = true;
+    const modal = document.getElementById("modal-magpie-auth");
+    if (modal) modal.hidden = true;
+  },
+
+  currentAuthMethod() {
+    const sel = document.getElementById("magpie-auth-method");
+    const index = Number(sel?.value ?? 0);
+    return this.authMethods.find((m) => m.index === index) || this.authMethods[0] || null;
+  },
+
+  authMethodChanged() {
+    const method = this.currentAuthMethod();
+    const prompts = document.getElementById("magpie-auth-prompts");
+    const keyWrap = document.getElementById("magpie-auth-key-wrap");
+    const oauth = document.getElementById("magpie-auth-oauth");
+    const flow = document.getElementById("magpie-auth-flow");
+    if (flow) flow.textContent = "";
+    const url = document.getElementById("magpie-auth-url");
+    if (url) { url.href = "#"; url.style.display = "none"; }
+    if (!method) {
+      if (prompts) prompts.innerHTML = `<div class="notice notice-error">该 provider 没有可用的鉴权方式。</div>`;
+      if (keyWrap) keyWrap.hidden = true;
+      if (oauth) oauth.hidden = true;
+      return;
+    }
+    if (prompts) {
+      prompts.innerHTML = (method.prompts || []).map((p) => {
+        const key = esc(p.key || "value");
+        if (p.type === "select") {
+          const opts = (p.options || []).map((o) =>
+            `<option value="${esc(o.value ?? "")}">${esc(o.label ?? o.value ?? "")}</option>`).join("");
+          return `<label class="field-label" style="margin-top:10px">${esc(p.message || p.key)}</label>
+            <select class="input" data-key="${key}">${opts}</select>`;
+        }
+        return `<label class="field-label" style="margin-top:10px">${esc(p.message || p.key)}</label>
+          <input class="input" data-key="${key}" placeholder="${esc(p.message || p.key)}">`;
+      }).join("");
+    }
+    const isApi = method.type === "api";
+    if (keyWrap) keyWrap.hidden = !isApi;
+    if (oauth) oauth.hidden = isApi;
+  },
+
+  collectAuthInputs() {
+    const out = {};
+    document.querySelectorAll("#magpie-auth-prompts [data-key]").forEach((el) => {
+      out[el.dataset.key] = el.value;
+    });
+    return out;
+  },
+
+  async submitAuth() {
+    const provider = this.authProvider;
+    const method = this.currentAuthMethod();
+    const err = document.getElementById("magpie-auth-error");
+    if (!provider || !method) return;
+    const inputs = this.collectAuthInputs();
+    if (method.type === "api") {
+      inputs.key = (document.getElementById("magpie-auth-key")?.value || "").trim();
+      if (!inputs.key) {
+        err.textContent = "请填写 API Key";
+        err.hidden = false;
+        return;
+      }
+    }
+    try {
+      const res = await api("/api/plugin-market/magpie/auth/method", {
+        method: "POST",
+        body: { provider: provider.id, index: method.index, inputs },
+      });
+      err.hidden = true;
+      if (method.type === "api") {
+        toast("鉴权已保存", "ok");
+        await this.importAfterAuth(provider);
+        this.closeAuth();
+        await this.loadProviders();
+        return;
+      }
+      const flowId = res.flowId;
+      const link = document.getElementById("magpie-auth-url");
+      if (res.url && link) { link.href = res.url; link.style.display = "inline-flex"; }
+      const instructions = document.getElementById("magpie-auth-instructions");
+      if (instructions) instructions.textContent = res.instructions || "在浏览器完成登录后，本页会自动轮询结果。";
+      // method=code（短信验证码 / 粘贴回调）：插件要用户输入才能完成，
+      // 显示输入框；其余流程由插件自己等浏览器回调。
+      this.authFlowId = flowId;
+      const codeWrap = document.getElementById("magpie-auth-code-wrap");
+      const codeInput = document.getElementById("magpie-auth-code");
+      const needsCode = String(res.method || "").toLowerCase() === "code";
+      if (codeWrap) codeWrap.hidden = !needsCode;
+      if (codeInput) codeInput.value = "";
+      if (needsCode) {
+        const label = document.getElementById("magpie-auth-code-label");
+        if (label) label.textContent = "验证码 / 回调链接";
+      }
+      this.pollAuthFlow(provider.id, flowId);
+    } catch (e) {
+      err.textContent = e.message;
+      err.hidden = false;
+    }
+  },
+
+  /** 提交 method=code 的验证码 / 回调链接。 */
+  async submitAuthCode() {
+    const flowId = this.authFlowId;
+    const input = document.getElementById("magpie-auth-code");
+    const err = document.getElementById("magpie-auth-error");
+    const code = (input?.value || "").trim();
+    if (!flowId) return;
+    if (!code) {
+      if (err) { err.textContent = "请填写验证码或回调链接"; err.hidden = false; }
+      return;
+    }
+    try {
+      const res = await api(
+        `/api/plugin-market/magpie/oauth/${encodeURIComponent(flowId)}/code`,
+        { method: "POST", body: { code } });
+      if (err) err.hidden = true;
+      if (res.status === "success") {
+        if (this.authFlowTimer) clearInterval(this.authFlowTimer);
+        this.authFlowTimer = null;
+        toast("登录成功", "ok");
+        const provider = this.authProvider;
+        await this.importAfterAuth(provider || {});
+        await this.loadProviders();
+        setTimeout(() => this.closeAuth(), 800);
+        return;
+      }
+      if (err) { err.textContent = res.error || "验证码未通过"; err.hidden = false; }
+    } catch (e) {
+      if (err) { err.textContent = e.message; err.hidden = false; }
+    }
+  },
+
+  pollAuthFlow(providerId, flowId) {
+    if (this.authFlowTimer) clearInterval(this.authFlowTimer);
+    const box = document.getElementById("magpie-auth-flow");
+    const tick = async () => {
+      try {
+        const res = await api(`/api/plugin-market/magpie/oauth/${encodeURIComponent(flowId)}`);
+        if (box) box.textContent = `状态：${res.status}${res.error ? " · " + res.error : ""}`;
+        if (res.status === "success") {
+          clearInterval(this.authFlowTimer);
+          this.authFlowTimer = null;
+          toast("OAuth 登录成功", "ok");
+          const provider = this.providers.find((p) => p.id === providerId);
+          await this.importAfterAuth(provider || { id: providerId });
+          await this.loadProviders();
+          setTimeout(() => this.closeAuth(), 800);
+        } else if (res.status === "failed") {
+          clearInterval(this.authFlowTimer);
+          this.authFlowTimer = null;
+          const err = document.getElementById("magpie-auth-error");
+          if (err) { err.textContent = res.error || "OAuth 未完成"; err.hidden = false; }
+        }
+      } catch (e) {
+        if (box) box.textContent = `轮询失败：${e.message}`;
+      }
+    };
+    tick();
+    this.authFlowTimer = setInterval(tick, 2200);
+  },
+
+  /** 把 provider 已保存的鉴权直接落成账号（不重新登录）。 */
+  async importAccount(providerId) {
+    const p = (this.providers || []).find((x) => x.id === providerId) || {};
+    if (!p.platform) {
+      toast("该 provider 还没有映射平台，请先在插件市场启用对应插件", "err");
+      return;
+    }
+    try {
+      toast("正在用已授权凭证创建账号…");
+      const res = await api(
+        `/api/magpie/platforms/${encodeURIComponent(p.platform)}/import-current`,
+        { method: "POST", body: {} });
+      toast(res.created ? `账号已创建：${res.uid}` : "已更新该账号的凭证", "ok");
+      await Tree.load();
+    } catch (e) {
+      toast(`创建账号失败：${e.message}`, "err");
+    }
+  },
+
+  /** 鉴权成功后的收尾：自动建/更新账号，避免「已鉴权但 0 账号」。 */
+  async importAfterAuth(provider) {
+    if (!provider?.platform) return;
+    try {
+      const res = await api(
+        `/api/magpie/platforms/${encodeURIComponent(provider.platform)}/import-current`,
+        { method: "POST", body: {} });
+      toast(res.created ? `已自动创建账号：${res.uid}` : "已更新该账号的凭证", "ok");
+      await Tree.load();
+    } catch (e) {
+      toast(`鉴权已保存，但自动建账号失败：${e.message}`, "err");
+    }
+  },
+};
+
+/* ---------- WASM 插件宿主（自研兼容层） ----------
+ * 我们自己的宿主进程 + 我们自己的插件目录，不连任何外部进程。
+ * 插件装好后会映射成 wasm-<provider> 平台。
+ */
+const WasmPlugins = {
+  data: null,
+  runtime: null,
+  loading: false,
+
+  async load(force = false) {
+    const box = document.getElementById("wasm-plugin-list");
+    if (!box) return;
+    if (this.loading && !force) return;
+    this.loading = true;
+    try {
+      const res = await api("/api/plugin-market/wasm/providers");
+      this.data = res;
+      this.runtime = res.runtime || {};
+      this.renderRuntime();
+      this.renderList();
+    } catch (e) {
+      box.innerHTML = `<div class="notice notice-error">读取失败：${esc(e.message)}</div>`;
+      const badge = document.getElementById("wasm-runtime-badge");
+      if (badge) { badge.className = "tag warn"; badge.textContent = "不可用"; }
+    } finally {
+      this.loading = false;
+    }
+  },
+
+  renderRuntime() {
+    const rt = this.runtime || {};
+    const badge = document.getElementById("wasm-runtime-badge");
+    const status = document.getElementById("wasm-runtime-status");
+    if (badge) {
+      badge.className = `tag ${rt.running ? "ok" : rt.available ? "warn" : ""}`;
+      badge.textContent = rt.running
+        ? `运行中 · ${rt.ready}/${rt.providers} 就绪`
+        : ((rt.plugins || 0) === 0
+          ? "未启动（无插件）"
+          : (rt.available ? "未启动" : "未找到 Node"));
+    }
+    if (!status) return;
+    const bits = [
+      `<span class="tag">${esc(rt.version || "—")}</span>`,
+      rt.port ? `<span class="tag">127.0.0.1:${esc(rt.port)}</span>` : "",
+      `<span class="tag">${rt.plugins || 0} 个插件</span>`,
+    ].filter(Boolean);
+    const noPluginHint = (!rt.running && (rt.plugins || 0) === 0)
+      ? " —— 先点「导入本机官方插件」或从插件市场装一个 wasm 包，装好后宿主会自动启动。"
+      : "";
+    // 登记表与端口上跑着的插件集不一致 = 旧 sidecar 还在（换插件后没重启）。
+    // 如实指出，而不是让 provider 行一直显示「未就绪」却不知道为什么。
+    const stale = rt.running && (rt.plugins || 0) !== (rt.providers || 0)
+      ? `<div class="notice notice-warn">运行中的宿主只加载了 ${rt.providers || 0} 个插件，
+          登记表有 ${rt.plugins} 个。点「重载」让两者对齐。</div>` : "";
+    const err = rt.error
+      ? `<div class="notice notice-error">${esc(rt.error)}${esc(noPluginHint)}</div>` : "";
+    status.innerHTML = bits.join(" ") + stale + err;
+  },
+
+  renderList() {
+    const box = document.getElementById("wasm-plugin-list");
+    if (!box) return;
+    const rows = this.data?.providers || [];
+    if (!rows.length) {
+      box.innerHTML = `<div class="empty-market muted">还没有装任何 WASM 插件。点「导入本机官方插件」把
+        Agent2API 目录里的包复制过来（之后由我们自己的宿主执行），或上传本地 zip。</div>`;
+      return;
+    }
+    box.innerHTML = rows.map((row) => {
+      const caps = (row.capabilities || [])
+        .map((c) => `<span class="tag">${esc(c)}</span>`).join("");
+      const state = row.ready
+        ? '<span class="tag ok">就绪</span>'
+        : `<span class="tag warn">${esc(row.error || "未就绪")}</span>`;
+      const icon = pluginRowIcon(row, "wasm");
+      return `<div class="provider-row wasm-pack-row" data-provider="${esc(row.provider)}">
+        <div class="provider-main">
+          <div class="provider-name">${icon}${esc(row.label)}
+            <span class="tag">${esc(row.version || "—")}</span>
+            <span class="tag ${row.enabled ? "ok" : "warn"}">${row.enabled ? "已启用" : "已停用"}</span>
+            ${state}
+          </div>
+          <div class="provider-meta">
+            <code>${esc(row.platform)}</code>
+            <span class="muted">${row.accounts} 个账号</span>
+            ${caps}
+          </div>
+        </div>
+        <div class="provider-actions">
+          <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.toggle('${esc(row.id)}', ${row.enabled ? "false" : "true"})">
+            ${row.enabled ? `${svgIcon("pause")} 停用` : `${svgIcon("play")} 启用`}</button>
+          <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.uninstall('${esc(row.id)}')">${svgIcon("trash")} 卸载</button>
+        </div>
+      </div>`;
+    }).join("");
+  },
+
+  async action(path, okText, body) {
+    try {
+      const res = await api(`/api/plugin-market/wasm/${path}`, { method: "POST", body });
+      // start/reload 在「没有已启用的 wasm 插件」时会按设计拒绝启动：
+      // 不能报成功，否则弹「已启动」而卡片仍是「未启动」，自相矛盾。
+      const wantsRunning = path === "start" || path === "reload";
+      if (wantsRunning && res && res.running === false) {
+        toast(res.error || "WASM 宿主未启动：还没有已启用的 wasm 插件", "err");
+      } else {
+        toast(okText, "ok");
+      }
+      await this.load(true);
+      try { await PlatformCenter.load(); } catch (e) {}
+      try { await Tree.load(); } catch (e) {}
+      return res;
+    } catch (e) {
+      toast(e.message, "err");
+      return null;
+    }
+  },
+
+  startHost() {
+    toast("正在启动 WASM 宿主…（首次会先从本机官方插件库采纳插件）");
+    return this.action("start", "WASM 宿主已启动");
+  },
+  reloadHost() {
+    toast("正在重载 WASM 宿主…");
+    return this.action("reload", "WASM 宿主已重载");
+  },
+  stopHost() { return this.action("stop", "WASM 宿主已停止"); },
+
+  async discover() {
+    toast("正在扫描本机插件目录…");
+    try {
+      const res = await api("/api/plugin-market/wasm/plugins/discover",
+        { method: "POST", body: {} });
+      if (res.reason === "missing") {
+        toast(`没有找到本机插件目录：${res.source}。请用「本地 zip」安装，或到插件市场装一个 wasm 包。`, "err");
+      } else if (res.added?.length) {
+        toast(`已导入 ${res.added.length} 个插件`
+          + (res.failed?.length ? `，失败 ${res.failed.length} 个` : ""), "ok");
+      } else {
+        toast("没有新的插件可导入"
+          + (res.skipped?.length ? `（已装 ${res.skipped.length} 个）` : ""), "ok");
+      }
+      await this.load(true);
+      try { await PlatformCenter.load(); } catch (e) {}
+      try { await Tree.load(); } catch (e) {}
+    } catch (e) { toast(e.message, "err"); }
+  },
+
+  pickZip() {
+    const input = document.getElementById("wasm-plugin-zip");
+    if (input) input.click();
+  },
+
+  async onZip(input) {
+    const file = input?.files?.[0];
+    input.value = "";
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      toast("正在安装插件包…");
+      await api("/api/plugin-market/wasm/plugins/upload", { method: "POST", form: form });
+      toast("插件已安装", "ok");
+      await this.load(true);
+      try { await PlatformCenter.load(); } catch (e) {}
+    } catch (e) { toast(e.message, "err"); }
+  },
+
+  toggle(id, enabled) {
+    return this.action("plugins/toggle", enabled ? "插件已启用" : "插件已停用",
+      { id, enabled });
+  },
+
+  async uninstall(id) {
+    if (!confirm(`确定卸载 ${id}？它映射的平台会从平台清单消失。`)) return;
+    await this.action("plugins/uninstall", "插件已卸载", { id });
+  },
+};
+
 /* ---------- 树 ---------- */
 const Tree = {
   data: null,
@@ -809,19 +1897,21 @@ const Tree = {
      「正在刷新」——否则只有一个 2.6s 就消失的 toast，用户会以为按钮没反应。
      这个集合既驱动行内转圈，也驱动轮询的退出条件。 */
   refreshing: new Set(),
-  async load() {
+  async load(opts = {}) {
     if (!document.getElementById("tree")) return;   // 非账号管理页无需渲染
     try {
       this.data = await api("/api/tree");
       for (const p of this.data.platforms || []) {
         if (isCustomPlatform(p.platform)) CUSTOM_LABELS[p.platform] = p.name;
       }
-      this.restoreExpanded();
+      this.restoreExpanded(opts.keepExpanded);
       this.render();
       Quota.load();   // 树变化后同步顶部额度总览（仅在账号管理页生效）
     } catch (e) { toast(e.message, "err"); }
   },
-  restoreExpanded() {
+  restoreExpanded(keepExpanded = false) {
+    // 平台优先级拖拽结束后按拖前状态原样恢复，不再强行展开默认层。
+    if (keepExpanded) return;
     // 默认展开平台根和第一层分组
     for (const p of this.data.platforms) {
       this.expanded.add(p.id);
@@ -837,12 +1927,12 @@ const Tree = {
     const root = document.getElementById("tree");
     if (!this.data) return;
     let html = "";
-    for (const p of this.data.platforms) html += this.renderNode(p, 0);
+    this.data.platforms.forEach((p) => { html += this.renderNode(p); });
     if (!html) html = `<div class="empty-tree">${svgIcon("box", "empty-tree-icon")}<p>还没有账号，点击右上角「添加账号」开始</p></div>`;
     root.innerHTML = html;
     this.bind();
   },
-  renderNode(node, depth) {
+  renderNode(node) {
     if (node.type === "account") return this.renderAccount(node);
     const isPlatform = node.type === "platform";
     const collapsed = !this.expanded.has(node.id);
@@ -852,13 +1942,15 @@ const Tree = {
     if (isPlatform) icon = platformIcon(node.platform);
     else icon = `<span class="platform-icon group">${svgIcon("folder")}</span>`;
 
-    const childrenHtml = (node.children || []).map((c) => this.renderNode(c, depth + 1)).join("");
+    const childrenHtml = (node.children || []).map((c) => this.renderNode(c)).join("");
     const emptyHint = !hasChildren && !isPlatform
       ? `<div class="muted" style="padding:4px 0 4px 30px;font-size:12px">（空分组）</div>` : "";
 
     return `
     <div class="tree-node" data-id="${node.id}" data-type="${node.type}" data-platform="${node.platform}">
-      <div class="tree-row ${isPlatform ? "platform-row" : ""}" draggable="${!isPlatform}" data-drop="${node.id}">
+      <div class="tree-row ${isPlatform ? "platform-row" : ""}" draggable="true" data-drop="${node.id}"
+           ${isPlatform ? `title="拖动调整平台顺序（越靠上越靠前），点击展开 / 收起"` : ""}>
+        ${isPlatform ? `<span class="tree-grip" title="拖动调整平台顺序">≡</span>` : ""}
         <span class="tree-caret ${collapsed ? "collapsed" : ""} ${!hasChildren && !isPlatform ? "leaf-hidden" : ""}"
               data-toggle="${node.id}">${svgIcon("chevron-down")}</span>
         ${icon}
@@ -963,7 +2055,6 @@ const Tree = {
         ${platformIcon(a.platform)}
         <span class="tree-label">
           <span class="tree-name" title="${esc(a.name)}">${esc(a.name)}</span>
-          ${a.uid ? `<span class="tree-uid" title="${esc(a.uid)}">${esc(a.uid)}</span>` : ""}
 </span>
         ${stHtml}
         ${firstBadge}
@@ -975,7 +2066,8 @@ const Tree = {
         </span>
         <span class="tree-actions">
           ${(platformMeta(a.platform)?.hasCheckin === false) ? "" : `<button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>`}
-          ${a.platform === "officeace" ? `<button class="icon-btn" title="免费体验套餐：查询状态 / 开通（0 元，不自动续费）" data-officeace-trial="${a.id}">${svgIcon("gift")}</button>` : ""}
+          ${platformMeta(a.platform)?.extra?.claims ? `<button class="icon-btn claim-btn" title="领取活动福利" data-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
+          ${(a.platform === "officeace" || a.platform === "wasm-officeace") ? `<button class="icon-btn" title="免费体验套餐：查询状态 / 开通（0 元，不自动续费）" data-officeace-trial="${a.id}">${svgIcon("gift")}</button>` : ""}
           ${quotaExpired ? `<button class="icon-btn reauth-quick" title="登录已失效：重新登录（默认手机验证码，也可切换 Cookie / 凭证；名称与分组保持不变）" data-reauth="${a.id}">${svgIcon("key")}</button>` : ""}
           ${platformMeta(a.platform)?.extra?.claimGift ? `<button class="icon-btn claim-btn" title="领取活动套餐（需人机验证）" data-zcode-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
@@ -1032,6 +2124,26 @@ const Tree = {
           toast(res.changed ? "已恢复为正常状态" : "该账号当前已是正常状态", "ok");
           this.load();
         } catch (e) { toast(e.message, "err"); }
+      };
+    });
+
+    // 插件平台通用领取：调用后端账号的 claim 钩子（不依赖浏览器过码）
+    root.querySelectorAll("[data-claim]").forEach((el) => {
+      el.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (el.disabled) return;
+        el.disabled = true;
+        try {
+          const res = await api(`/api/accounts/${el.dataset.claim}/claim`,
+                                { method: "POST" });
+          toast(res.status || (res.ok ? "领取成功" : "没有可领取的福利"),
+                res.ok ? "ok" : "");
+          Quota.load();
+        } catch (e) {
+          toast(e.message, "err");
+        } finally {
+          el.disabled = false;
+        }
       };
     });
 
@@ -1177,23 +2289,71 @@ const Tree = {
         await OfficeAceTrial.open(el.dataset.officeaceTrial);
       };
     });
-    // 拖拽：账号/分组 → 分组或平台根
-    let dragId = null, dragType = null;
+    // 拖拽：
+    //  - 账号/分组 → 分组或平台根（现有移动语义）
+    //  - 平台根 → 平台根（重排优先级）；拖动期间用根节点上的类收起全部子节点，
+    //    松手后移除类即恢复拖拽前的展开状态，不动 expanded 集合。
+    let dragId = null, dragType = null, dragPlatform = null;
     root.querySelectorAll("[draggable=true]").forEach((row) => {
       row.ondragstart = (ev) => {
-        dragId = row.closest(".tree-node").dataset.id;
-        dragType = row.closest(".tree-node").dataset.type;
+        const node = row.closest(".tree-node");
+        dragType = node.dataset.type;
+        if (dragType === "platform") {
+          dragId = node.dataset.platform;
+          dragPlatform = node.dataset.platform;
+          root.classList.add("platform-dragging");
+          ev.dataTransfer.setData("text/plain", `platform:${dragPlatform}`);
+        } else {
+          dragId = node.dataset.id;
+          dragPlatform = null;
+          ev.dataTransfer.setData("text/plain", `${dragType}:${dragId}`);
+        }
         row.classList.add("dragging");
         ev.dataTransfer.effectAllowed = "move";
       };
-      row.ondragend = () => { row.classList.remove("dragging"); };
+      row.ondragend = () => {
+        row.classList.remove("dragging");
+        root.classList.remove("platform-dragging");
+        root.querySelectorAll(".drop-target,.drop-before,.drop-after").forEach((x) =>
+          x.classList.remove("drop-target", "drop-before", "drop-after"));
+        dragId = null; dragType = null; dragPlatform = null;
+      };
     });
     root.querySelectorAll("[data-drop]").forEach((row) => {
-      row.ondragover = (ev) => { ev.preventDefault(); row.classList.add("drop-target"); };
-      row.ondragleave = () => row.classList.remove("drop-target");
-      row.ondrop = async (ev) => {
-        ev.preventDefault(); row.classList.remove("drop-target");
+      const node = row.closest(".tree-node");
+      row.ondragover = (ev) => {
         if (!dragId) return;
+        if (dragType === "platform") {
+          if (node.dataset.type !== "platform") return;   // 平台只与平台根换序
+          ev.preventDefault();
+          ev.dataTransfer.dropEffect = "move";
+          const rect = row.getBoundingClientRect();
+          const after = ev.clientY > rect.top + rect.height / 2;
+          row.classList.toggle("drop-before", !after);
+          row.classList.toggle("drop-after", after);
+          row.classList.remove("drop-target");
+          return;
+        }
+        ev.preventDefault();
+        row.classList.add("drop-target");
+      };
+      row.ondragleave = (ev) => {
+        // 在行内子元素之间移动会触发 dragleave；只处理真正离开该行
+        if (ev.relatedTarget && row.contains(ev.relatedTarget)) return;
+        row.classList.remove("drop-target", "drop-before", "drop-after");
+      };
+      row.ondrop = async (ev) => {
+        ev.preventDefault();
+        const after = row.classList.contains("drop-after");
+        row.classList.remove("drop-target", "drop-before", "drop-after");
+        if (!dragId) return;
+        if (dragType === "platform") {
+          if (node.dataset.type !== "platform") return;
+          const from = dragPlatform, to = node.dataset.platform;
+          dragId = null; dragType = null; dragPlatform = null;
+          await this.reorderPlatform(from, to, after);
+          return;
+        }
         const targetId = row.dataset.drop;
         if (targetId === dragId) return;
         try {
@@ -1205,9 +2365,22 @@ const Tree = {
           toast("已移动", "ok");
           this.load();
         } catch (e) { toast(e.message, "err"); }
-        dragId = null;
+        dragId = null; dragType = null; dragPlatform = null;
       };
     });
+  },
+  /** 平台根重排：ids 顺序即优先级；拖拽结束后按拖前展开状态重绘。 */
+  async reorderPlatform(from, to, after) {
+    if (!from || !to || from === to) return;
+    const ids = this.data.platforms.map((p) => p.platform).filter((x) => x !== from);
+    let at = ids.indexOf(to);
+    if (at < 0) at = ids.length - 1;
+    ids.splice(after ? at + 1 : at, 0, from);
+    try {
+      await api("/api/tree/platforms/reorder", { method: "POST", body: { ids } });
+      toast("平台顺序已更新", "ok");
+      await this.load({ keepExpanded: true });
+    } catch (e) { toast(e.message, "err"); }
   },
   /** 只重绘某个账号的额度区块（不动整棵树）：
       整树重绘会重建 DOM，打断滚动与展开状态，而额度刷新只需要更新
@@ -1357,9 +2530,11 @@ function openPlaceholderWindow() {
 const OfficeAceTrial = {
   accountId: "",
   canActivate: false,
+  agreements: [],
   async open(accountId) {
     this.accountId = accountId;
     this.canActivate = false;
+    this.agreements = [];
     try {
       const res = await api(`/api/officeace/accounts/${accountId}/subscription`);
       if (!res || !res.status) { toast("套餐状态未知", "err"); return; }
@@ -1368,7 +2543,13 @@ const OfficeAceTrial = {
         return;
       }
       this.canActivate = true;
+      this.agreements = Array.isArray(res.agreements) ? res.agreements : [];
       document.getElementById("oa-trial-message").textContent = res.message || "";
+      const list = document.getElementById("oa-trial-agreements");
+      const links = this.agreements.filter((row) => row
+        && /^https?:\/\//i.test(String(row.url || "")));
+      list.innerHTML = links.map((row) => `<li><a href="${esc(row.url)}" target="_blank" rel="noreferrer">${esc(row.title || row.statement || "服务声明")}</a></li>`).join("");
+      list.hidden = links.length === 0;
       document.getElementById("oa-trial-consent").checked = false;
       const btn = document.getElementById("oa-trial-activate");
       btn.disabled = true;
@@ -1397,7 +2578,13 @@ const OfficeAceTrial = {
     status.textContent = "正在校验零元套餐并提交订单…";
     try {
       const res = await api(`/api/officeace/accounts/${this.accountId}/subscription`, {
-        method: "POST", body: { confirm_agreements: true },
+        method: "POST",
+        body: {
+          confirm_agreements: true,
+          agreements: this.agreements
+            .filter((row) => row && row.statement && row.version)
+            .map((row) => ({ statement: row.statement, version: row.version })),
+        },
       });
       status.textContent = res.message || "";
       if (res.status === "activated" || res.status === "already_active") {
@@ -1854,7 +3041,7 @@ function parseManualCreds(platform, text) {
     // 由后端按平台口径解析）；其它平台裸文本按 accessToken 处理。
     const field = platformMeta(platform)?.tokenField || "accessToken";
     if (field === "cookie") return normalizeManualCreds(platform, { cookie: raw });
-    return { accessToken: raw };
+    return normalizeManualCreds(platform, { [field]: raw });
   }
   // Cookie 型平台（tokenField=cookie）：形如 "a=1; b=2" 的整行是**一条 Cookie**
   // （多个键），不是多个凭证字段——原样交给后端解析。
@@ -1896,7 +3083,8 @@ function normalizeManualCreds(platform, src) {
   // 注意：主凭证校验必须按 tokenField 分派——Cookie 型平台没有 accessToken，
   // 先查 accessToken 会让「粘贴整行 Cookie」必然报「缺少 accessToken」。
   const tokenField = platformMeta(platform)?.tokenField || "accessToken";
-  const access = pick("accessToken", "access_token", "token", "access");
+  const access = pick(tokenField, "accessToken", "access_token", "token", "access",
+                      "apiKey", "api_key", "key");
   const out = {};
   if (tokenField === "cookie") {
     // 粘贴的是「name=value; name2=value2」整行 Cookie
@@ -1904,9 +3092,11 @@ function normalizeManualCreds(platform, src) {
     if (!cookie) throw new Error("缺少 Cookie");
     out.cookie = cookie;
   } else {
-    if (!access) throw new Error("缺少 accessToken");
-    out.accessToken = access;
-    out.refreshToken = pick("refreshToken", "refresh_token");
+    if (!access) throw new Error(`缺少 ${tokenField}`);
+    out[tokenField] = access;
+    if (tokenField === "accessToken") {
+      out.refreshToken = pick("refreshToken", "refresh_token");
+    }
   }
   const device = pick("deviceId", "device_id");
   if (device) out.deviceId = device;
@@ -1915,6 +3105,8 @@ function normalizeManualCreds(platform, src) {
     const n = Number(expires);
     if (isFinite(n)) out.expiresAt = n > 1e11 ? n / 1000 : n;
   }
+  // 平台连接信息（gateway / provider / baseUrl 等）由后端
+  // `_decorate_platform_credentials` 统一注入，前端不再各自拼这些字段。
   return out;
 }
 
@@ -1945,6 +3137,29 @@ async function verifyPastedCreds(platform, text, credentials) {
     toast(`凭证校验失败：${e.message}`, "err");
     return null;
   }
+}
+
+/** WASM 插件平台：把录入的插件原生凭证交 `account.normalize`，一次性拿到
+ *  可入库的 secret（插件在 normalize 里自己做校验/换 token）。裸文本（如整段
+ *  Cookie 或 accessToken）与 JSON 凭据都按原文提交，不再强行包成对象。
+ *  provider / 账号槽位由后端 `_decorate_platform_credentials` 统一补齐。 */
+async function buildWasmCredentials(platform, text) {
+  const raw = String(text || "").trim();
+  if (!raw) throw new Error("请先填写插件凭证");
+  let res;
+  try {
+    res = await api(`/api/wasm/platforms/${encodeURIComponent(platform)}/normalize`,
+      { method: "POST", body: { credentials: raw } });
+  } catch (e) {
+    throw new Error(e.message || "凭证校验失败");
+  }
+  const account = res && res.account;
+  const secret = account && account.secret;
+  if (secret == null || (typeof secret === "object" && !Object.keys(secret).length)) {
+    throw new Error("插件没有返回可用凭证");
+  }
+  const pub = (account && account.public) || {};
+  return { wasmSecret: secret, wasmLabel: pub.name || pub.nickname || "" };
 }
 
 /** 校验粘贴的是不是「回调链接」而不是授权页/登录页地址。返回错误文案，空串=通过。
@@ -2007,6 +3222,8 @@ function callbackPasteMeta(platform) {
 const AddModal = {
   flow: null, timer: null, groups: [], tree: null,
   smsDeviceId: "", smsMsgId: "",
+  magpie: null,    // 当前 Magpie 插件平台声明的鉴权方法
+  wasm: null,      // 当前 WASM 插件平台的登录方式与进行中的流程
   method: "sms",   // 登录方式：sms=手机验证码（默认）/ cred=粘贴 Cookie·凭证
   async open() {
     document.getElementById("modal-add").hidden = false;
@@ -2058,11 +3275,14 @@ const AddModal = {
     document.getElementById("modal-add").hidden = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     AuthFlow.stop();
+    this.cancelWasmLogin();
     if (this.popup && !this.popup.closed) this.popup.close();
     this.popup = null;
     this.flow = null;
     this.smsDeviceId = "";
     this.smsMsgId = "";
+    this.magpie = null;
+    this.wasm = null;
   },
   groupName() {
     const v = document.getElementById("add-group").value;
@@ -2122,9 +3342,21 @@ const AddModal = {
     const manualOnly = MANUAL_PLATFORMS.includes(platform);
     const isCustom = isCustomPlatform(platform);
     const smsFlow = smsFlowOf(platform);
+    // 第三方插件平台（Magpie）：鉴权方式由插件声明，走独立面板
+    const magpieFlow = !!(auth && auth.type === "magpie");
+    // Agent2Providers WASM 插件平台：登录方式同样由插件声明（login_methods）
+    const wasmFlow = !!(auth && auth.type === "wasm");
+    const magpieBox = document.getElementById("add-magpie");
+    if (magpieBox) magpieBox.hidden = !magpieFlow;
+    const wasmBox = document.getElementById("add-wasm");
+    if (wasmBox) wasmBox.hidden = !wasmFlow;
+    if (!wasmFlow) {
+      this.stopWasmPoll();
+      this.wasm = null;
+    }
     // 短信 + 粘贴都能用 → 给「手机验证码 / Cookie·凭证」切换，默认验证码
     const both = hasBothLoginFlows(platform);
-    btn.hidden = manualOnly || isCustom || !oauthCapable;
+    btn.hidden = manualOnly || isCustom || magpieFlow || wasmFlow || !oauthCapable;
     const pasteToggle = document.getElementById("add-paste-toggle");
     if (pasteToggle) {
       // 短信/纯粘贴平台靠「方式切换」或常驻凭证框，不再额外放「填写凭证」按钮；
@@ -2161,6 +3393,17 @@ const AddModal = {
     } else if (smsFlow) {
       // 短信平台（即使没开粘贴兜底）默认且只走验证码
       this.method = "sms";
+    } else if (magpieFlow) {
+      // 插件鉴权面板：方法列表异步加载，未加载完不显示保存按钮
+      this.method = "magpie";
+      this.loadMagpieMethods(platform);
+    } else if (wasmFlow) {
+      // WASM 插件：登录方式由插件声明；下方凭据框常驻作兜底
+      this.method = "wasm";
+      box.hidden = false;
+      document.getElementById("add-manual-tip").innerHTML = manualTip(platform);
+      document.getElementById("add-manual-input").placeholder = manualPlaceholder(platform);
+      this.loadWasmMethods(platform);
     } else if (manualOnly || isCustom) {
       this.method = "cred";
       box.hidden = false;
@@ -2168,6 +3411,431 @@ const AddModal = {
       document.getElementById("add-manual-input").placeholder = manualPlaceholder(platform);
     } else {
       this.method = "";
+    }
+  },
+  /** 读取 Magpie provider 声明的鉴权方式（API Key / OAuth）并渲染下拉。 */
+  async loadMagpieMethods(platform) {
+    if (!platform) return;
+    this.magpie = { platform, methods: [], accountId: "" };
+    const sel = document.getElementById("add-magpie-method");
+    const prompts = document.getElementById("add-magpie-prompts");
+    const tip = document.getElementById("add-magpie-tip");
+    const keyWrap = document.getElementById("add-magpie-key-wrap");
+    const linkRow = document.getElementById("add-magpie-link-row");
+    const status = document.getElementById("add-magpie-status");
+    if (!sel) return;
+    sel.innerHTML = `<option value="">加载中…</option>`;
+    if (prompts) prompts.innerHTML = "";
+    if (keyWrap) keyWrap.hidden = true;
+    if (linkRow) linkRow.hidden = true;
+    const importBtn = document.getElementById("add-magpie-import-btn");
+    if (importBtn) importBtn.hidden = true;
+    if (status) status.hidden = true;
+    if (tip) {
+      tip.innerHTML = platformMeta(platform)?.auth?.hint
+        || "该平台由第三方插件提供，鉴权方式由插件声明。";
+    }
+    try {
+      const info = await api(`/api/magpie/platforms/${encodeURIComponent(platform)}`);
+      // 用户可能已切到别的分组：丢弃过期响应
+      if (!this.magpie || this.magpie.platform !== platform) return;
+      const methods = Array.isArray(info.methods) ? info.methods : [];
+      this.magpie.methods = methods;
+      const importBtn = document.getElementById("add-magpie-import-btn");
+      if (importBtn) {
+        importBtn.hidden = !(info.provider?.auth?.configured);
+      }
+      if (!methods.length) {
+        sel.innerHTML = `<option value="">该插件没有声明鉴权方式</option>`;
+        this.magpieStatus("插件没有 auth.methods，无法添加账号", true);
+        return;
+      }
+      sel.innerHTML = methods.map((m, i) => {
+        const label = m.label || (m.type === "api" ? "API Key" : "OAuth 登录");
+        return `<option value="${Number(m.index ?? i)}">${esc(label)}</option>`;
+      }).join("");
+      this.magpieMethodChanged();
+    } catch (e) {
+      if (!this.magpie || this.magpie.platform !== platform) return;
+      sel.innerHTML = `<option value="">无法读取插件鉴权方式</option>`;
+      this.magpieStatus(e.message, true);
+    }
+  },
+  magpieStatus(text, failed = false) {
+    const box = document.getElementById("add-magpie-status");
+    const el = document.getElementById("add-magpie-status-text");
+    if (!box || !el) return;
+    box.hidden = !text;
+    box.className = "oauth-status" + (failed ? " failed" : "");
+    el.textContent = text || "";
+  },
+
+  /* ---------- WASM 插件平台：按插件 login_methods 渲染登录方式 ---------- */
+  async loadWasmMethods(platform) {
+    if (!platform) return;
+    this.stopWasmPoll();
+    this.wasm = { platform, methods: [], index: 0, flow: "" };
+    this.resetWasmFlow();
+    const box = document.getElementById("add-wasm-methods");
+    const tip = document.getElementById("add-wasm-tip");
+    if (!box) return;
+    box.innerHTML = `<span class="muted">正在读取插件登录方式…</span>`;
+    if (tip) {
+      tip.innerHTML = platformMeta(platform)?.auth?.hint
+        || "该平台由 Agent2Providers WASM 插件提供。";
+    }
+    try {
+      const res = await api(`/api/wasm/platforms/${encodeURIComponent(platform)}`);
+      // 用户可能已切到别的分组：丢弃过期响应
+      if (!this.wasm || this.wasm.platform !== platform) return;
+      this.wasm.methods = Array.isArray(res.provider?.loginMethods)
+        ? res.provider.loginMethods : [];
+      if (!this.wasm.methods.length) {
+        box.innerHTML = `<span class="muted">插件没有声明登录方式，请直接填写凭据。</span>`;
+        this.applyWasmMethod();
+        return;
+      }
+      this.selectWasmMethod(0);
+    } catch (e) {
+      if (!this.wasm || this.wasm.platform !== platform) return;
+      box.innerHTML = `<span class="muted">读取插件登录方式失败：${esc(e.message)}</span>`;
+      const startBtn = document.getElementById("add-wasm-start");
+      if (startBtn) startBtn.hidden = true;
+    }
+  },
+  renderWasmMethodButtons() {
+    const box = document.getElementById("add-wasm-methods");
+    const methods = this.wasm?.methods || [];
+    if (!box) return;
+    // 登录方式只是「选哪一个入口」，用 tab 样式；不要再和下方真正的
+    // 「开始网页登录」动作按钮共用 btn-primary，两个蓝按钮会互相误导。
+    box.innerHTML = methods.map((m, i) => {
+      const kindTag = m.kind === "browser" ? "网页登录" : m.kind === "token" ? "凭据"
+        : m.kind === "desktop" ? "本机" : m.kind === "sms" ? "短信" : m.kind || "";
+      const active = i === (this.wasm.index || 0);
+      return `<button type="button" class="wasm-method-tab ${active ? "is-active" : ""}"
+        aria-pressed="${active ? "true" : "false"}"
+        onclick="AddModal.selectWasmMethod(${i})">${esc(m.button || m.label || kindTag)}</button>`;
+    }).join("");
+  },
+  selectWasmMethod(index) {
+    if (!this.wasm) return;
+    this.stopWasmPoll();
+    this.resetWasmFlow();
+    this.wasm.index = Number(index) || 0;
+    this.renderWasmMethodButtons();
+    this.applyWasmMethod();
+  },
+  /** 当前方法决定「主入口」：网页登录给按钮，凭据类复用下方文本框。 */
+  applyWasmMethod() {
+    const m = (this.wasm?.methods || [])[this.wasm?.index || 0] || {};
+    const startBtn = document.getElementById("add-wasm-start");
+    const tipEl = document.getElementById("add-manual-tip");
+    const input = document.getElementById("add-manual-input");
+    const browser = m.kind === "browser";
+    if (startBtn) {
+      startBtn.hidden = !browser;
+      // 动作按钮明确表达「开始」，避免和上方登录方式 tab 的文案完全相同。
+      const action = m.button || (m.kind === "browser" ? "网页登录" : "登录");
+      startBtn.textContent = /^(开始|打开|使用|去)/.test(action)
+        ? action : `开始${action}`;
+      startBtn.disabled = false;
+    }
+    if (browser) {
+      if (tipEl) {
+        tipEl.innerHTML = m.hint
+          ? `${esc(m.hint)}<br>也可以直接粘贴插件原生凭据 JSON（网页登录不可用时兜底）。`
+          : "或直接粘贴插件原生凭据 JSON（网页登录不可用时兜底）。";
+      }
+      if (input) {
+        input.placeholder = platformMeta(this.wasm.platform)?.paste?.placeholder || "";
+      }
+    } else if (m.kind === "token") {
+      if (tipEl) tipEl.innerHTML = m.hint || `粘贴${esc(m.label || "登录凭据")}。`;
+      if (input) input.placeholder = m.placeholder || "";
+    } else {
+      if (tipEl) {
+        tipEl.innerHTML = m.kind === "desktop"
+          ? "该登录方式需要读取本机客户端凭据，本系统不支持；请改用凭据粘贴。"
+          : "插件声明的该登录方式当前不可用；请改用凭据粘贴。";
+      }
+    }
+  },
+  setWasmStatus(text, failed = false) {
+    const box = document.getElementById("add-wasm-status");
+    const el = document.getElementById("add-wasm-status-text");
+    if (!box || !el) return;
+    box.hidden = !text;
+    box.className = "oauth-status" + (failed ? " failed" : "");
+    el.textContent = text || "";
+  },
+  resetWasmFlow() {
+    if (this.wasm) this.wasm.flow = "";
+    for (const id of ["add-wasm-flow", "add-wasm-link-row", "add-wasm-callback-row",
+                      "add-wasm-status"]) {
+      const el = document.getElementById(id);
+      if (el) el.hidden = true;
+    }
+    const input = document.getElementById("add-wasm-callback");
+    if (input) input.value = "";
+  },
+  async startWasmLogin() {
+    if (!this.wasm) return;
+    const m = (this.wasm.methods || [])[this.wasm.index] || {};
+    if (m.kind === "desktop") {
+      toast("该登录方式需要读取本机客户端凭据，本系统不支持；请改用凭据粘贴。", "err");
+      return;
+    }
+    this.stopWasmPoll();
+    this.resetWasmFlow();
+    const flowBox = document.getElementById("add-wasm-flow");
+    if (flowBox) flowBox.hidden = false;
+    const btn = document.getElementById("add-wasm-start");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api(
+        `/api/wasm/platforms/${encodeURIComponent(this.wasm.platform)}/login/start`,
+        { method: "POST", body: { methodIndex: this.wasm.index } });
+      this.wasm.flow = res.flow || "";
+      const linkRow = document.getElementById("add-wasm-link-row");
+      const link = document.getElementById("add-wasm-link");
+      if (res.url) {
+        if (linkRow) linkRow.hidden = false;
+        if (link) link.href = res.url;
+        // 官方授权页：新窗口打开；弹窗被拦截时用户仍可点链接
+        window.open(res.url, "_blank", "noopener");
+      }
+      const hint = document.getElementById("add-wasm-flow-hint");
+      if (hint) hint.innerHTML = res.instructions || "请在打开的官方页面完成登录…";
+      this.setWasmStatus("等待你在官方页面完成登录…");
+      // 插件可以把授权页放在顶层 url（zcode）或 interaction.browser.url（托管
+      // 流程，如 trae）；后端已把两处归一。是否需要手动粘贴回调由插件声明的
+      // callbackInput 决定，与有没有轮询间隔无关。
+      const wantsCallback = (res.callbackInput || res.loginUi?.callbackInput) === "url";
+      const callbackRow = document.getElementById("add-wasm-callback-row");
+      if (callbackRow) callbackRow.hidden = !wantsCallback;
+      if (wantsCallback) {
+        this.setWasmStatus("完成授权后会自动回到本页；若浏览器停在回调地址，"
+          + "请复制地址栏里的完整链接粘贴提交。");
+      }
+      this.beginWasmPoll(res.pollIntervalMs > 0 ? res.pollIntervalMs : 2000);
+    } catch (e) {
+      this.setWasmStatus(e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+  beginWasmPoll(intervalMs) {
+    this.stopWasmPoll();
+    if (!this.wasm) return;
+    // 轮询是「一次往返可能超过间隔」的异步调用：加在途保护，避免两个 poll
+    // 同时打到后端（托管流程的换码是一次性的，重复请求只会报 code_spent）。
+    this.wasm.busy = false;
+    const tick = async () => {
+      if (!this.wasm || !this.wasm.flow || this.wasm.busy) return;
+      const platform = this.wasm.platform;
+      const flow = this.wasm.flow;
+      this.wasm.busy = true;
+      try {
+        const res = await api(
+          `/api/wasm/platforms/${encodeURIComponent(platform)}/login/poll`,
+          { method: "POST", body: { flow } });
+        if (!this.wasm || this.wasm.flow !== flow) return;
+        if (res.state === "pending") {
+          if (res.hint) this.setWasmStatus(res.hint);
+          return;
+        }
+        this.stopWasmPoll();
+        if (res.state === "done") { await this.finishWasmLogin(res); return; }
+        this.setWasmStatus(res.message || "登录失败或被取消，请重新发起", true);
+      } catch (e) {
+        this.stopWasmPoll();
+        this.setWasmStatus(e.message, true);
+      } finally {
+        if (this.wasm && this.wasm.flow === flow) this.wasm.busy = false;
+      }
+    };
+    this.wasm.timer = setInterval(tick, Math.max(1000, Number(intervalMs) || 2000));
+    tick();
+  },
+  stopWasmPoll() {
+    if (this.wasm?.timer) {
+      clearInterval(this.wasm.timer);
+      this.wasm.timer = null;
+    }
+  },
+  async finishWasmLogin(res) {
+    const secret = res.secret;
+    if (secret == null || (typeof secret === "object" && !Object.keys(secret).length)) {
+      this.setWasmStatus(res.message || "登录完成但插件没有返回可用凭证", true);
+      return;
+    }
+    const platform = this.wasm?.platform;
+    if (!platform) return;
+    const pub = res.public || {};
+    const uid = pub.uid || "";
+    const { name } = this.groupName();
+    if (!this.flow || this.flow.platform !== platform) {
+      this.flow = { platform, name, group: this.groupForPlatform(platform) };
+    }
+    this.setWasmStatus("登录成功，正在保存账号…");
+    const credentials = { wasmSecret: secret, wasmLabel: pub.name || pub.nickname || "" };
+    document.getElementById("add-step1").hidden = true;
+    document.getElementById("add-step2").hidden = false;
+    document.getElementById("oauth-hint").innerHTML = "网页登录已完成，正在保存账号…";
+    document.getElementById("oauth-link").parentElement.hidden = true;
+    const status = document.getElementById("oauth-status");
+    status.className = "oauth-status";
+    document.getElementById("oauth-status-text").textContent = "正在保存账号…";
+    await this.saveAccount(platform, uid, credentials);
+  },
+  async submitWasmCallback() {
+    if (!this.wasm?.flow) { toast("请先开始网页登录", "err"); return; }
+    const input = document.getElementById("add-wasm-callback");
+    const url = (input?.value || "").trim();
+    if (!url) { toast("请粘贴回调地址或 Cookie", "err"); return; }
+    try {
+      const res = await api(
+        `/api/wasm/platforms/${encodeURIComponent(this.wasm.platform)}/login/callback`,
+        { method: "POST", body: { flow: this.wasm.flow, url } });
+      if (res.state === "done") { await this.finishWasmLogin(res); return; }
+      this.setWasmStatus(res.message || res.hint || "回调已提交，等待插件确认…");
+    } catch (e) {
+      this.setWasmStatus(e.message, true);
+    }
+  },
+  async cancelWasmLogin() {
+    const flow = this.wasm?.flow;
+    this.stopWasmPoll();
+    this.resetWasmFlow();
+    if (!flow) return;
+    const platform = this.wasm.platform;
+    try {
+      await api(`/api/wasm/platforms/${encodeURIComponent(platform)}/login/cancel`,
+        { method: "POST", body: { flow } });
+    } catch (e) { /* 取消失败不打扰用户 */ }
+  },
+  magpieMethodChanged() {
+    const sel = document.getElementById("add-magpie-method");
+    const prompts = document.getElementById("add-magpie-prompts");
+    const keyWrap = document.getElementById("add-magpie-key-wrap");
+    const btn = document.getElementById("add-magpie-btn");
+    if (!sel || !prompts || !this.magpie) return;
+    const index = Number(sel.value);
+    const method = this.magpie.methods.find((m) => Number(m.index) === index);
+    if (!method) { prompts.innerHTML = ""; if (keyWrap) keyWrap.hidden = true; return; }
+    const isApi = String(method.type || "").toLowerCase() === "api";
+    prompts.innerHTML = (method.prompts || []).map((p, i) => {
+      const key = esc(p.key || `p${i}`);
+      const label = esc(p.message || p.label || p.key || "参数");
+      const hint = p.placeholder ? ` placeholder="${esc(p.placeholder)}"` : "";
+      if (String(p.type || "").toLowerCase() === "select") {
+        const opts = (p.options || []).map((o) => {
+          const val = esc(o.value ?? o.label ?? "");
+          const text = esc(o.label ?? o.value ?? "");
+          const suffix = o.hint ? `（${esc(o.hint)}）` : "";
+          return `<option value="${val}">${text}${suffix}</option>`;
+        }).join("");
+        return `<label class="field-label">${label}</label>
+          <select class="input" data-magpie-key="${key}">${opts}</select>`;
+      }
+      const secret = /key|token|secret|password|cookie/i.test(`${p.key || ""} ${p.message || ""}`);
+      return `<label class="field-label">${label}</label>
+        <input class="input" data-magpie-key="${key}" type="${secret ? "password" : "text"}"
+          autocomplete="off"${hint}>`;
+    }).join("");
+    if (keyWrap) keyWrap.hidden = !isApi;
+    if (btn) btn.textContent = isApi ? "鉴权并添加" : "打开授权页并添加";
+  },
+  /** 用插件声明的鉴权方式添加账号：API 直接入库，OAuth 轮询 flow。 */
+  async startMagpieAuth() {
+    const platform = this.platformOfGroup();
+    const state = this.magpie;
+    if (!state || state.platform !== platform) { toast("鉴权方式尚未加载", "err"); return; }
+    const sel = document.getElementById("add-magpie-method");
+    const index = Number(sel?.value);
+    const method = state.methods.find((m) => Number(m.index) === index);
+    if (!method) { toast("请选择鉴权方式", "err"); return; }
+    const inputs = {};
+    document.querySelectorAll("#add-magpie-prompts [data-magpie-key]")
+      .forEach((el) => { inputs[el.dataset.magpieKey] = el.value.trim(); });
+    const isApi = String(method.type || "").toLowerCase() === "api";
+    if (isApi) {
+      const key = document.getElementById("add-magpie-key").value.trim();
+      if (!key) { toast("请填写 API Key", "err"); return; }
+      inputs.key = key;
+    }
+    const { name } = this.groupName();
+    this.flow = { platform, name, group: this.groupForPlatform(platform) };
+    const btn = document.getElementById("add-magpie-btn");
+    btn.disabled = true;
+    this.magpieStatus(isApi ? "正在校验并登记凭证…" : "正在获取授权地址…");
+    try {
+      const res = await api(`/api/magpie/platforms/${encodeURIComponent(platform)}/auth`, {
+        method: "POST",
+        body: { index, inputs, account_id: state.accountId || "" },
+      });
+      if (!res.oauth) {
+        toast("鉴权通过，正在保存账号…", "ok");
+        this.magpieStatus("鉴权通过，正在保存账号…");
+        await this.saveAccount(platform, res.credentials?.magpieUid || "", res.credentials);
+        return;
+      }
+      const linkRow = document.getElementById("add-magpie-link-row");
+      const link = document.getElementById("add-magpie-link");
+      if (res.url) {
+        if (link) link.href = res.url;
+        if (linkRow) linkRow.hidden = false;
+        window.open(res.url, "_blank", "noopener");
+      }
+      this.magpieStatus(res.instructions || "请在打开的授权页完成登录，完成后会自动继续…");
+      const deadline = Date.now() + 15 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 2500));
+        let data;
+        try {
+          data = await api(`/api/magpie/flows/${encodeURIComponent(res.flowId)}`);
+        } catch (e) { continue; }
+        if (data.status === "done") {
+          toast("授权完成，正在保存账号…", "ok");
+          this.magpieStatus("授权完成，正在保存账号…");
+          await this.saveAccount(platform, data.uid || "", data.credentials);
+          return;
+        }
+        if (data.status === "failed") {
+          this.magpieStatus(`授权失败：${data.error || "未知错误"}`, true);
+          return;
+        }
+      }
+      this.magpieStatus("授权超时，请重试", true);
+    } catch (e) {
+      this.magpieStatus(`鉴权失败：${e.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  },
+  /** 插件市场里已鉴权过：复用现有凭证直接建账号，不用再走一遍浏览器登录。 */
+  async importMagpieAccount() {
+    const platform = this.platformOfGroup();
+    if (!platform) return;
+    const importBtn = document.getElementById("add-magpie-import-btn");
+    if (importBtn) importBtn.disabled = true;
+    this.flow = this.flow || {};
+    this.flow.platform = platform;
+    const { name } = this.groupName();
+    const group = this.groupForPlatform(platform);
+    try {
+      const res = await api(
+        `/api/magpie/platforms/${encodeURIComponent(platform)}/import-current`,
+        { method: "POST", body: { name, group_id: group } });
+      toast(res.created ? `账号已创建：${res.uid}` : "已更新该账号的凭证", "ok");
+      this.close();
+      await Tree.load();
+      if (window.Quota) Quota.load();
+    } catch (e) {
+      this.magpieStatus(`创建账号失败：${e.message}`, true);
+    } finally {
+      if (importBtn) importBtn.disabled = false;
     }
   },
   /** 切换登录方式：手机验证码（默认）/ 粘贴 Cookie·凭证（仅双通道平台可切）。 */
@@ -2327,6 +3995,9 @@ const AddModal = {
     }
     const text = document.getElementById("add-manual-input").value.trim();
     if (!text) { toast("请先粘贴凭证", "err"); return; }
+    if (isWasmPlatform(platform)) {
+      return this.submitWasmManual(platform, text);
+    }
     let credentials;
     try {
       credentials = parseManualCreds(platform, text);
@@ -2361,6 +4032,29 @@ const AddModal = {
     document.getElementById("oauth-manual").hidden = true;
     const smsBox = document.getElementById("add-sms");
     if (smsBox) smsBox.hidden = true;
+    const status = document.getElementById("oauth-status");
+    status.className = "oauth-status";
+    document.getElementById("oauth-status-text").textContent = "正在保存账号…";
+    await this.saveAccount(platform, "", credentials);
+  },
+  /** WASM 插件平台专用：凭证是插件原生 secret，交插件校验后落成 wasmSecret。 */
+  async submitWasmManual(platform, text) {
+    const btn = document.getElementById("add-manual-btn");
+    if (btn) btn.disabled = true;
+    let credentials;
+    try {
+      credentials = await buildWasmCredentials(platform, text);
+    } catch (e) {
+      toast(e.message, "err");
+      return;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+    document.getElementById("add-step1").hidden = true;
+    document.getElementById("add-step2").hidden = false;
+    document.getElementById("oauth-hint").innerHTML =
+      "凭证已提交，正在保存账号并触发首次同步…";
+    document.getElementById("oauth-link").parentElement.hidden = true;
     const status = document.getElementById("oauth-status");
     status.className = "oauth-status";
     document.getElementById("oauth-status-text").textContent = "正在保存账号…";
@@ -2478,6 +4172,13 @@ const AddModal = {
         setTimeout(() => { this.close(); Tree.load(); }, 600);
         return;
       }
+      if (platformMeta(platform)?.hasCheckin === false) {
+        // 三方插件/网关没有统一签到协议：别让用户空等「首次签到」
+        toast("账号添加成功", "ok");
+        document.getElementById("oauth-status-text").textContent = "账号已保存";
+        setTimeout(() => { this.close(); Tree.load(); }, 600);
+        return;
+      }
       toast("账号添加成功，正在执行首次签到…", "ok");
       // 后端已自动触发首次签到；弹窗保持在「签到中」状态直到出结果
       this.pollFirstCheckin(res.id, platform, uid);
@@ -2545,6 +4246,7 @@ const AddModal = {
 const ReauthModal = {
   account: null,
   smsSession: "",
+  magpie: null,    // 当前 Magpie 账号的 provider/槽位/鉴权方法
   method: "sms",   // 登录方式：sms=手机验证码（默认）/ cred=粘贴 Cookie·session
   async open(accountId) {
     const a = await this.findAccount(accountId);
@@ -2560,6 +4262,10 @@ const ReauthModal = {
     const tip = document.getElementById("reauth-tip");
     const manualPlatform = MANUAL_PLATFORMS.includes(a.platform) || isCustomPlatform(a.platform);
     const meta = platformMeta(a.platform);
+    // 第三方插件平台：鉴权方式由插件声明，复用市场运行时
+    const magpieFlow = !!(meta?.auth && meta.auth.type === "magpie");
+    const magpieBox = document.getElementById("reauth-magpie");
+    if (magpieBox) magpieBox.hidden = !magpieFlow;
     const smsFlow = smsFlowOf(a.platform);
     // 验证码平台按钮/入口都叫「重新登录」，弹窗标题跟随，避免「授权」听起来像 OAuth
     if (smsFlow) document.getElementById("reauth-title").textContent = "重新登录";
@@ -2601,7 +4307,7 @@ const ReauthModal = {
     const credBox = document.getElementById("reauth-cred");
     if (credBox) {
       credBox.hidden = !pasteOnly;
-      document.getElementById("reauth-btn").hidden = manualPlatform;
+      document.getElementById("reauth-btn").hidden = manualPlatform || magpieFlow;
       const credInput = document.getElementById("reauth-cred-input");
       if (manualPlatform) {
         credInput.value = "";
@@ -2610,9 +4316,13 @@ const ReauthModal = {
       }
     }
     const switchEl = document.getElementById("reauth-method-switch");
-    if (switchEl) switchEl.hidden = !both;
+    if (switchEl) switchEl.hidden = !both || magpieFlow;
     this.method = both ? "sms" : "";
     if (both) this.setMethod("sms");
+    if (magpieFlow) {
+      this.method = "magpie";
+      this.loadMagpieContext(a.id, a.platform);
+    }
     const vendorSel = document.getElementById("reauth-autoclaw-vendor");
     if (vendorSel) vendorSel.hidden = !platformMeta(a.platform)?.auth?.vendor;
     const status = document.getElementById("reauth-status");
@@ -2628,6 +4338,7 @@ const ReauthModal = {
     this.smsSession = "";
     document.getElementById("modal-reauth").hidden = true;
     this.account = null;
+    this.magpie = null;
   },
   /** 切换登录方式：手机验证码（默认）/ 粘贴 Cookie·session（仅双通道平台可切）。 */
   setMethod(method) {
@@ -2662,6 +4373,142 @@ const ReauthModal = {
           + "也可切到「Cookie / 凭证」粘贴新的 session。"
         : "请粘贴新的 <b>Cookie / session 凭证</b>覆盖该账号（保存时先校验可用性），"
           + "<b>不会新建账号</b>，原名称、分组与启用状态均保留。";
+    }
+  },
+  /** 读取该 Magpie 账号的 provider/账号槽位与鉴权方式。 */
+  async loadMagpieContext(accountId, platform) {
+    this.magpie = { platform, accountId: "", methods: [] };
+    const sel = document.getElementById("reauth-magpie-method");
+    const prompts = document.getElementById("reauth-magpie-prompts");
+    const keyWrap = document.getElementById("reauth-magpie-key-wrap");
+    const linkRow = document.getElementById("reauth-magpie-link-row");
+    const status = document.getElementById("reauth-status");
+    if (!sel) return;
+    sel.innerHTML = `<option value="">加载中…</option>`;
+    if (prompts) prompts.innerHTML = "";
+    if (keyWrap) keyWrap.hidden = true;
+    if (linkRow) linkRow.hidden = true;
+    if (status) status.hidden = true;
+    try {
+      const ctx = await api(`/api/magpie/accounts/${encodeURIComponent(accountId)}/context`);
+      if (!this.magpie || this.magpie.platform !== platform) return;
+      this.magpie.accountId = String(ctx.accountId || "");
+      const methods = Array.isArray(ctx.methods) ? ctx.methods : [];
+      this.magpie.methods = methods;
+      if (!methods.length) {
+        sel.innerHTML = `<option value="">该插件没有声明鉴权方式</option>`;
+        return;
+      }
+      sel.innerHTML = methods.map((m, i) => {
+        const label = m.label || (m.type === "api" ? "API Key" : "OAuth 登录");
+        return `<option value="${Number(m.index ?? i)}">${esc(label)}</option>`;
+      }).join("");
+      this.magpieMethodChanged();
+    } catch (e) {
+      if (!this.magpie || this.magpie.platform !== platform) return;
+      sel.innerHTML = `<option value="">无法读取插件鉴权方式</option>`;
+      this.fail(`读取插件鉴权方式失败：${e.message}`);
+    }
+  },
+  magpieMethodChanged() {
+    const sel = document.getElementById("reauth-magpie-method");
+    const prompts = document.getElementById("reauth-magpie-prompts");
+    const keyWrap = document.getElementById("reauth-magpie-key-wrap");
+    const btn = document.getElementById("reauth-magpie-btn");
+    if (!sel || !prompts || !this.magpie) return;
+    const index = Number(sel.value);
+    const method = this.magpie.methods.find((m) => Number(m.index) === index);
+    if (!method) { prompts.innerHTML = ""; if (keyWrap) keyWrap.hidden = true; return; }
+    const isApi = String(method.type || "").toLowerCase() === "api";
+    prompts.innerHTML = (method.prompts || []).map((p, i) => {
+      const key = esc(p.key || `p${i}`);
+      const label = esc(p.message || p.label || p.key || "参数");
+      const hint = p.placeholder ? ` placeholder="${esc(p.placeholder)}"` : "";
+      if (String(p.type || "").toLowerCase() === "select") {
+        const opts = (p.options || []).map((o) => {
+          const val = esc(o.value ?? o.label ?? "");
+          const text = esc(o.label ?? o.value ?? "");
+          const suffix = o.hint ? `（${esc(o.hint)}）` : "";
+          return `<option value="${val}">${text}${suffix}</option>`;
+        }).join("");
+        return `<label class="field-label">${label}</label>
+          <select class="input" data-magpie-key="${key}">${opts}</select>`;
+      }
+      const secret = /key|token|secret|password|cookie/i.test(`${p.key || ""} ${p.message || ""}`);
+      return `<label class="field-label">${label}</label>
+        <input class="input" data-magpie-key="${key}" type="${secret ? "password" : "text"}"
+          autocomplete="off"${hint}>`;
+    }).join("");
+    if (keyWrap) keyWrap.hidden = !isApi;
+    if (btn) btn.textContent = isApi ? "鉴权并恢复该账号" : "打开授权页并恢复";
+  },
+  /** 用插件声明的方式重新鉴权：覆盖当前账号，不新建。 */
+  async startMagpie() {
+    const a = this.account;
+    const state = this.magpie;
+    if (!a || !state || state.platform !== a.platform) {
+      toast("鉴权方式尚未加载", "err"); return;
+    }
+    const sel = document.getElementById("reauth-magpie-method");
+    const index = Number(sel?.value);
+    const method = state.methods.find((m) => Number(m.index) === index);
+    if (!method) { toast("请选择鉴权方式", "err"); return; }
+    const inputs = {};
+    document.querySelectorAll("#reauth-magpie-prompts [data-magpie-key]")
+      .forEach((el) => { inputs[el.dataset.magpieKey] = el.value.trim(); });
+    const isApi = String(method.type || "").toLowerCase() === "api";
+    if (isApi) {
+      const key = document.getElementById("reauth-magpie-key").value.trim();
+      if (!key) { toast("请填写 API Key", "err"); return; }
+      inputs.key = key;
+    }
+    const btn = document.getElementById("reauth-magpie-btn");
+    btn.disabled = true;
+    const statusEl = document.getElementById("reauth-status");
+    const statusText = document.getElementById("reauth-status-text");
+    statusEl.hidden = false;
+    statusEl.className = "oauth-status";
+    statusText.textContent = isApi ? "正在校验并登记凭证…" : "正在获取授权地址…";
+    try {
+      const res = await api(`/api/magpie/platforms/${encodeURIComponent(a.platform)}/auth`, {
+        method: "POST",
+        body: { index, inputs, account_id: state.accountId || "" },
+      });
+      if (!res.oauth) {
+        toast("鉴权通过，正在覆盖该账号…", "ok");
+        await this.apply(a.platform, res.credentials?.magpieUid || "", res.credentials);
+        return;
+      }
+      const linkRow = document.getElementById("reauth-magpie-link-row");
+      const link = document.getElementById("reauth-magpie-link");
+      if (res.url) {
+        if (link) link.href = res.url;
+        if (linkRow) linkRow.hidden = false;
+        window.open(res.url, "_blank", "noopener");
+      }
+      statusText.textContent = res.instructions || "请在打开的授权页完成登录，完成后会自动继续…";
+      const deadline = Date.now() + 15 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 2500));
+        let data;
+        try {
+          data = await api(`/api/magpie/flows/${encodeURIComponent(res.flowId)}`);
+        } catch (e) { continue; }
+        if (data.status === "done") {
+          toast("授权完成，正在覆盖该账号…", "ok");
+          await this.apply(a.platform, data.uid || "", data.credentials);
+          return;
+        }
+        if (data.status === "failed") {
+          this.fail(`重新授权失败：${data.error || "未知错误"}`);
+          return;
+        }
+      }
+      this.fail("授权超时，请重试");
+    } catch (e) {
+      this.fail(`重新授权失败：${e.message}`);
+    } finally {
+      btn.disabled = false;
     }
   },
   async findAccount(accountId) {
@@ -2815,6 +4662,9 @@ const ReauthModal = {
     if (!a) return;
     const text = document.getElementById("reauth-cred-input").value.trim();
     if (!text) { toast("请先粘贴凭证", "err"); return; }
+    if (isWasmPlatform(a.platform)) {
+      return this.submitWasmCred(a.platform, text);
+    }
     let credentials;
     try {
       credentials = parseManualCreds(a.platform, text);
@@ -2829,6 +4679,19 @@ const ReauthModal = {
       const verified = await verifyPastedCreds(a.platform, text, credentials);
       if (!verified) return;
       await this.apply(a.platform, "", verified);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+  /** WASM 插件平台：用新的插件原生 secret 覆盖该账号（不新建）。 */
+  async submitWasmCred(platform, text) {
+    const btn = document.getElementById("reauth-cred-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const credentials = await buildWasmCredentials(platform, text);
+      await this.apply(platform, "", credentials);
+    } catch (e) {
+      toast(e.message, "err");
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -3941,17 +5804,23 @@ const Quota = {
     if (s.unlimited_count) warn.push(`${s.unlimited_count} 个企业账号不限量`);
     /* 水印字形（stat-*）优先：它带平台配色（.stat-<key> .stat-bg 上色），
        logo 图只给没有字形的项目（raccoon/autoclaw/qoder——CSS 对它们的
-       .stat-logo 有尺寸约束）。两者都用会把 trae/zcode 的无约束 svg 撑爆卡片。 */
-    const iconBg = (key) => PLATFORM_GLYPH[key]
-      ? svgIcon(PLATFORM_GLYPH[key])
-      : PLATFORM_LOGO[key]
-        ? `<img src="${PLATFORM_LOGO[key]}" alt="">`
-        : svgIcon("stat-points");
-    const iconLabel = (key) => PLATFORM_GLYPH[key]
-      ? svgIcon(PLATFORM_GLYPH[key])
-      : PLATFORM_LOGO[key]
-        ? `<img class="stat-logo" src="${PLATFORM_LOGO[key]}" alt="">`
-        : svgIcon("coins");
+       .stat-logo 有尺寸约束）。两者都用会把 trae/zcode 的无约束 svg 撑爆卡片。
+       插件平台（Magpie / WASM）的 glyph 只是通用占位（sparkle / cpu），
+       有插件品牌图时优先用图，避免所有三方平台统计块长得一模一样。 */
+    const pluginRuntime = (key) => platformMeta(key)?.extra?.pluginRuntime || "";
+    const statIcon = (key, kind) => {
+      const logo = kind === "bg"
+        ? (STAT_LOGO[key] || PLATFORM_LOGO[key])
+        : PLATFORM_LOGO[key];
+      const glyph = PLATFORM_GLYPH[key];
+      if (glyph && !(pluginRuntime(key) && logo)) return svgIcon(glyph);
+      if (logo) {
+        return `<img${kind === "label" ? ' class="stat-logo"' : ""} src="${logo}" alt="">`;
+      }
+      return svgIcon(kind === "bg" ? "stat-points" : "coins");
+    };
+    const iconBg = (key) => statIcon(key, "bg");
+    const iconLabel = (key) => statIcon(key, "label");
     // 固定平台卡片按 manifest 顺序逐平台渲染（各平台独立一张，不合并）
     const fixedCards = [];
     for (const p of PLATFORM_META_LIST) {
@@ -4635,6 +6504,116 @@ const WbIntl = {
   },
 };
 
+/* ---------- 插件自动更新（仅管理员） ----------
+ * 两套外部插件系统（Magpie / Agent2Providers WASM）默认全开；后台按间隔检查
+ * 市场目录，只更新检测到新版本的已安装插件。开关存 meta，立即生效。
+ * 支持「立即检查更新」与最近一轮报告展示（逐插件结果与目录告警）。 */
+const PluginAutoUpdate = {
+  async load() {
+    if (!document.getElementById("plugin-autoupdate-magpie")) return;  // 非管理员页面没有这块
+    try {
+      this.apply(await api("/api/settings/plugins"));
+      await this.loadReport();
+    } catch (e) { /* 非管理员或网络抖动：静默 */ }
+  },
+  apply(res) {
+    if (!res) return;
+    const values = res.autoupdate || {};
+    document.getElementById("plugin-autoupdate-magpie").checked = values.magpie !== false;
+    document.getElementById("plugin-autoupdate-wasm").checked = values.wasm !== false;
+    this.renderStatus(res);
+  },
+  renderStatus(res) {
+    const el = document.getElementById("plugin-autoupdate-status");
+    if (!el) return;
+    const values = res.autoupdate || {};
+    const overridden = res.overridden || {};
+    const state = [
+      values.magpie === false ? "Magpie 已关闭" : "Magpie 自动更新",
+      values.wasm === false ? "WASM 已关闭" : "WASM 自动更新",
+    ];
+    const defaults = [];
+    if (!overridden.magpie) defaults.push("Magpie");
+    if (!overridden.wasm) defaults.push("WASM");
+    const interval = Number(res.interval_hours ?? 6);
+    const timer = interval <= 0 ? "后台检查已关闭（环境变量）" : `每 ${interval} 小时检查`;
+    el.textContent = state.join(" · ") + ` · ${timer}`
+      + (defaults.length ? `（${defaults.join("、")}仍用默认开启）` : "");
+  },
+  async loadReport() {
+    const el = document.getElementById("plugin-autoupdate-report");
+    if (!el) return;
+    try {
+      const res = await api("/api/settings/plugins/report");
+      this.renderReport(res.report);
+    } catch (e) { /* 静默 */ }
+  },
+  renderReport(report) {
+    const el = document.getElementById("plugin-autoupdate-report");
+    if (!el) return;
+    if (!report || !report.checked_at) { el.textContent = ""; return; }
+    const items = report.items || [];
+    const parts = [`最近检查 ${fmtTime(report.checked_at)}`];
+    if (!items.length) {
+      parts.push("（无已安装插件）");
+    } else {
+      const counts = { updated: 0, failed: 0, skip: 0 };
+      for (const item of items) {
+        if (item.action === "updated") counts.updated++;
+        else if (item.action === "failed") counts.failed++;
+        else counts.skip++;
+      }
+      parts.push(`更新 ${counts.updated} · 失败 ${counts.failed} · 跳过 ${counts.skip}`);
+    }
+    const warnings = (report.warnings || []).length;
+    if (warnings) parts.push(`目录告警 ${warnings} 条`);
+    el.textContent = parts.join(" · ");
+  },
+  async checkNow() {
+    const btn = document.getElementById("plugin-autoupdate-check");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/settings/plugins/check", { method: "POST", body: {} });
+      this.renderReport(res.report);
+      const counts = (res.report.results || []).filter((r) => r.ok).length;
+      toast(`检查完成：更新 ${counts} 个插件`, counts ? "ok" : "");
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+  payload() {
+    return {
+      magpie: document.getElementById("plugin-autoupdate-magpie").checked,
+      wasm: document.getElementById("plugin-autoupdate-wasm").checked,
+    };
+  },
+  async save() {
+    const btn = document.getElementById("plugin-autoupdate-save");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/settings/plugins", { method: "POST", body: this.payload() });
+      this.apply(res);
+      toast("插件自动更新设置已保存", "ok");
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+  async reset() {
+    if (!confirm("把两套外部插件的自动更新都恢复为默认开启？")) return;
+    try {
+      const res = await api("/api/settings/plugins/reset", { method: "POST", body: {} });
+      this.apply(res);
+      toast("已恢复默认：两套插件均自动更新", "ok");
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  },
+};
+
 /* ---------- 反代冷却消除（仅管理员） ----------
  * 每平台三选一：关闭（默认）/ 无差别消除 / 有余额消除。
  * 平台参与反代的账号「全部冷却」时按所选模式解冷却，
@@ -4902,8 +6881,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
   else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
-  else if (path === "/settings-view") { SettingsTabs.init(); Settings.load(); Users.load(); WbIntl.load(); CooldownClear.load(); WebdavSync.load(); }
-  else if (path === "/plugins-view") { PlatformCenter.load(); }
+  else if (path === "/settings-view") { SettingsTabs.init(); Settings.load(); Users.load(); WbIntl.load(); PluginAutoUpdate.load(); CooldownClear.load(); WebdavSync.load(); }
+  else if (path === "/plugins-view") { PluginTabs.init(); PlatformCenter.load(); PluginMarket.load(); WasmPlugins.load(); }
 
   // 全局快捷键 Ctrl+K / Cmd+K 快速定位搜索框
   document.addEventListener("keydown", (e) => {
@@ -4916,4 +6895,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
   });
+});
+
+// 浏览器从 bfcache 恢复页面时可能还原表单值：市场搜索只是纯前端过滤，
+// 清掉它，避免把用户名等自动填充内容带回来。
+window.addEventListener("pageshow", (event) => {
+  if (!event.persisted) return;
+  const q = document.getElementById("market-search");
+  if (q) q.value = "";
 });

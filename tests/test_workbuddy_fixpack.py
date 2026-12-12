@@ -573,7 +573,6 @@ def test_w7_bare_401_after_refresh_is_soft_rate_not_disabled(monkeypatch, tmp_pa
     from app.services.proxy import pool, service
 
     _install_platforms(monkeypatch, tmp_path)
-    monkeypatch.setattr(service.pool, "_spawn_recheck", lambda *a, **k: False)
     monkeypatch.setattr(wproxy, "_refresh_for_retry", lambda acc: "new-tok")
     monkeypatch.setattr(wproxy.http, "get_client", lambda: _WBFakeClient([
         _WBResp(401, text="bare"), _WBResp(401, text="bare"),
@@ -592,6 +591,8 @@ def test_w7_bare_401_after_refresh_is_soft_rate_not_disabled(monkeypatch, tmp_pa
     assert result["status"] == 401
     state = pool.account_state("wb-w7e")
     assert state["disabled"] is False
+    # 真实调用失败只冷却该模型，不把整个账号冻住
+    assert state["cooling_models"] == ["glm-5.3"]
 
 
 def test_w7_invalid_token_401_still_session_dead(monkeypatch, tmp_path):
@@ -599,7 +600,6 @@ def test_w7_invalid_token_401_still_session_dead(monkeypatch, tmp_path):
     from app.services.proxy import pool, service
 
     _install_platforms(monkeypatch, tmp_path)
-    monkeypatch.setattr(service.pool, "_spawn_recheck", lambda *a, **k: False)
     monkeypatch.setattr(wproxy, "_refresh_for_retry", lambda acc: "new-tok")
     monkeypatch.setattr(wproxy.http, "get_client", lambda: _WBFakeClient([
         _WBResp(401, text="x", headers={"www-authenticate": _INVALID_CHALLENGE}),

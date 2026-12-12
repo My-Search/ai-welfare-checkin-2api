@@ -222,6 +222,28 @@ def test_resources_accepts_http_wrapped_array():
     assert activation.resources(Client()) == [ORDER_ROW]
 
 
+def test_refresh_if_needed_reads_millisecond_expiry(monkeypatch):
+    class Client:
+        def __init__(self, expires):
+            self.cred = {"expiresAt": expires}
+            self.refreshed = 0
+
+        def can_refresh(self):
+            return True
+
+        def refresh(self):
+            self.refreshed += 1
+            return True
+
+    expired = Client(int(time.time() * 1000) - 1_000)
+    assert activation._refresh_if_needed(expired) is True
+    assert expired.refreshed == 1
+
+    fresh = Client(int(time.time() * 1000) + 3_600_000)
+    assert activation._refresh_if_needed(fresh) is True
+    assert fresh.refreshed == 0
+
+
 def test_preview_inactive_and_active():
     client = FakeClient([UNSUB])
     result = activation.preview(client, "aid")

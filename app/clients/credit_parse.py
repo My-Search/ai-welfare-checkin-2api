@@ -480,10 +480,24 @@ def _wb_accounts(payload) -> tuple[list, dict]:
     return [], {}
 
 
+def _workbuddy_is_enterprise(payload) -> bool:
+    """判断是否为 WorkBuddy 企业版响应（``get-enterprise-user-usage``）。"""
+    if not isinstance(payload, dict):
+        return False
+    return (dig(payload, ["limitNum"]) is not None
+            or dig(payload, ["limit_num"]) is not None)
+
+
 def parse_workbuddy(payload) -> dict:
-    """解析个人版 ``get-user-resource`` 响应（国内版 / 国际版同构）。"""
+    """解析个人/企业版 WorkBuddy 响应（国内版 / 国际版同构）。
+
+    - 个人版 ``get-user-resource``：data.Response.Data.Accounts；
+    - 企业版 ``get-enterprise-user-usage``：data 里的 limitNum / credit。
+    """
     if not isinstance(payload, dict):
         return error_result("响应格式异常")
+    if _workbuddy_is_enterprise(payload):
+        return parse_workbuddy_enterprise(payload)
 
     accounts, node = _wb_accounts(payload)
     if not accounts:
@@ -866,9 +880,9 @@ def parse_zcode(payload) -> dict:
                          "kind": str(seg.get("kind") or "额度")})
 
     segments = merge_segments(segments)
-    # remaining 保留**原始精度**（不 _r2）：反代侧按「剩余 token ≤ 阈值」判定确凿
-    # 耗尽（见 pool._snapshot_zero），四舍五入会把微小余额抹成 0 造成误冻结。
-    # 前端展示走 fmtCredits/zcodeTokensToCredits，本就有自己的取整，不受影响。
+    # remaining 保留**原始精度**（不 _r2）：前端展示走 fmtCredits/
+    # zcodeTokensToCredits，自有一套取整；这里保留精确读数便于诊断，也不因
+    # 四舍五入把微小余额抹成 0。
     remaining = _num(data.get("remaining")) or 0.0
     capacity = _r2(data.get("total") or 0)
     used = _r2(data.get("used") or 0)

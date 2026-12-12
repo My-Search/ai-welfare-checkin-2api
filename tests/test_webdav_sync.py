@@ -140,6 +140,19 @@ def test_merge_both_sides_new_accounts_are_kept():
     assert stats["added_remote"] == 1
 
 
+def test_merge_opaque_platform_records_are_preserved():
+    """本机没装插件的平台记录：原样保留，绝不因为本地缺记录而判删除。"""
+    rec = _acct("X")
+    remote = {"账号:magpie-trae|X": dict(rec, platform="magpie-trae")}
+    base = {"账号:magpie-trae|X": dict(rec, platform="magpie-trae")}
+    merged, stats = webdav_sync.merge_states(
+        {"账号:workbuddy|Y": _acct("Y")}, remote, base,
+        journal=set(), opaque=set(remote))
+    assert merged["账号:magpie-trae|X"]["deleted_at"] is None
+    assert stats["opaque"] == 1
+    assert stats["deleted_remote"] == 0
+
+
 def test_merge_unchanged_records_are_untouched():
     rec = _acct("X")
     merged, stats = webdav_sync.merge_states(

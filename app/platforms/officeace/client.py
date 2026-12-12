@@ -420,6 +420,40 @@ def _attach_rates(models: list[dict], rates: list[tuple[str, float]]) -> None:
             model["rate"] = index[name]
 
 
+def _parse_rate_rows(payload: dict) -> list[tuple[str, float]]:
+    """解析 ``/v1/model-token-rates`` 的倍率表（模型名小写 → 倍率）。"""
+    out = []
+    rows = payload.get("models") if isinstance(payload, dict) else None
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("model_name") or "").strip().lower()
+        try:
+            rate = float(row.get("cost_coefficient"))
+        except (TypeError, ValueError):
+            continue
+        if name and rate >= 0:
+            out.append((name, rate))
+    return out
+
+
+def _models_from_rate_rows(rates: list[tuple[str, float]]) -> list[dict]:
+    """倍率表 → 模型目录：按官方展示白名单收窄，空结果回退完整倍率表。"""
+    rows = [{"id": name, "name": name, "rate": rate} for name, rate in rates]
+    return _whitelist(rows) if rows else []
+
+
+def models_from_rates(secret: dict) -> list[dict]:
+    """从控制面倍率接口取模型目录（不经过模型网关 Basic 密钥）。
+
+    ``/v2/models`` 走模型网关的 Basic 密钥，密钥会被上游按积分/套餐停用；
+    而 ``/v1/model-token-rates`` 是控制面签名接口，返回同一批模型与倍率，
+    与模型密钥是否可用、剩余积分是否为 0 无关。模型列表因此不应被后者拖垮。
+    """
+    value = gateway_call(secret, "GET", "/v1/model-token-rates")
+    return _models_from_rate_rows(_parse_rate_rows(value))
+
+
 def classify_extra(status: int, body: str):
     lower = (body or "").lower()
     if "apig.1009" in lower or '"code":"1009"' in lower \
@@ -592,18 +626,14 @@ class OfficeAceClient(BaseClient):
         self.control()
         value = self._retry(lambda: gateway_call(
             self.cred, "GET", "/v1/model-token-rates"))
-        out = []
-        for row in value.get("models") if isinstance(value.get("models"), list) else []:
-            if not isinstance(row, dict):
-                continue
-            name = str(row.get("model_name") or "").strip().lower()
-            try:
-                rate = float(row.get("cost_coefficient"))
-            except (TypeError, ValueError):
-                continue
-            if name and rate >= 0:
-                out.append((name, rate))
-        return out
+        return _parse_rate_rows(value)
+
+    def _models_from_control(self) -> list[dict]:
+        """控制面倍率表 → 模型目录；失败返回空表而不是抛错。"""
+        try:
+            return _models_from_rate_rows(self.rates())
+        except (PlatformError, ControlError):
+            return []
 
     def bonus(self) -> dict:
         self.control()
@@ -639,6 +669,12 @@ class OfficeAceClient(BaseClient):
             message = pick_text(response, ("error_msg", "message", "msg"))
             code = pick_text(response, ("error_code", "code"))
             if status == 401 and code == "APIG.1009":
+                # 模型网关 Basic 密钥被停用（常见于积分耗尽）并不影响控制面：
+                # 倍率接口返回同一批模型，用它继续给出目录，不再把列表失败
+                # 归因成「没有积分」。
+                models = self._models_from_control()
+                if models:
+                    return models
                 raise PlatformError(self._apig_1009_hint())
             raise PlatformError(message or f"OfficeAce 模型目录请求失败"
                                            f"（HTTP {status}）")
@@ -650,21 +686,13 @@ class OfficeAceClient(BaseClient):
         return models
 
     def _apig_1009_hint(self) -> str:
-        if not self.has_control() or not self.can_refresh():
-            return ("果办模型网关拒绝当前密钥（APIG.1009）：套餐未开通/已到期，"
-                    "或账号剩余积分为 0；请先在官方客户端核对套餐与积分")
-        try:
-            snapshot = self.subscription()
-        except PlatformError:
-            return "果办模型网关拒绝当前密钥（APIG.1009），请核对套餐与积分"
-        status = str(snapshot.get("subscribe_status") or "")
-        if status in ("UNSUBSCRIBED", "EXPIRED", "FROZEN"):
-            return "果办套餐未开通、已到期或被冻结，模型网关密钥已失效，请先核对套餐状态"
-        available = sub.summarize(snapshot).get("available")
-        if isinstance(available, (int, float)) and available <= 0:
-            return "果办剩余可用积分为 0（华为云网关在积分为 0 时会停用模型密钥）；"\
-                   "请先签到领取今日积分或补充套餐积分"
-        return "果办模型网关拒绝当前密钥（APIG.1009），请核对套餐与积分"
+        # 这是「模型网关基本目录」与「控制面倍率表」都失败后的兜底文案；
+        # 不再断言模型列表依赖积分（控制面已证明二者独立）。
+        if not self.has_control():
+            return ("果办模型网关拒绝当前密钥（APIG.1009），且账号缺少控制面凭据，"
+                    "无法从倍率接口补取目录；请网页登录补齐授权")
+        return ("果办模型网关拒绝了当前模型密钥（APIG.1009），控制面倍率表也未能"
+                "返回模型；请核对套餐状态与剩余积分后重试")
 
     def query_credits_detail(self) -> dict:
         return self.subscription()

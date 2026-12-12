@@ -47,6 +47,10 @@ async def plugin_center(user=Depends(require_user)):
             "accounts": count,
             "authType": (p.spec.auth.type if p.spec.auth else "paste-only"),
             "external": p.external,
+            # 第三方插件市场映射出来的平台：安装/启停/卸载只能在插件市场做，
+            # 插件中心在这里只读展示（否则会与市场登记表打架）。
+            "managed": str((p.spec.extra or {}).get("pluginRuntime") or ""),
+            "pluginId": str((p.spec.extra or {}).get("pluginId") or ""),
         })
     return {"plugins": items}
 
@@ -88,6 +92,9 @@ async def install_plugin(key: str, request: Request,
 
     if registry.available(key) is None:
         raise HTTPException(404, f"没有名为 {key} 的平台插件")
+    p = registry.available(key)
+    if (p.spec.extra or {}).get("pluginRuntime"):
+        raise HTTPException(400, "该平台由插件市场管理，请在「插件市场」里安装/启用")
     _activate(request, key)
     return {"ok": True, "installed": registry.keys()}
 
@@ -106,6 +113,8 @@ async def uninstall_plugin(key: str, request: Request, body: dict | None = None,
     p = registry.available(key)
     if p is None:
         raise HTTPException(404, f"没有名为 {key} 的平台插件")
+    if (p.spec.extra or {}).get("pluginRuntime"):
+        raise HTTPException(400, "该平台由插件市场管理，请在「插件市场」里停用/卸载")
     if registry.get(key) is None:
         return {"ok": True, "installed": registry.keys()}
     count = sum(1 for a in db.list_accounts(user["id"])
@@ -120,6 +129,10 @@ async def uninstall_plugin(key: str, request: Request, body: dict | None = None,
         from ..platforms import ext_install
 
         ext_install.remove_external(key)
+    # 平台没了：摘掉所有用户聚合路由里指向它的成员。
+    from ..services.proxy import entry_sync
+
+    entry_sync.platform_removed([key])
     return {"ok": True, "installed": registry.keys()}
 
 
