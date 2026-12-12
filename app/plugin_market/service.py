@@ -26,6 +26,9 @@ from .errors import MarketError
 _ENTRY_CACHE = {"at": 0.0, "entries": [], "warnings": []}
 _ENTRY_LOCK = threading.Lock()
 _ENTRY_TTL = 90
+# 目录构建单飞：首屏冷缓存要抓多个远程源，重复点击/多个页面同时打开
+# 不能各跑一遍，否则网络与 CPU 成倍放大。
+_BUILD_LOCK = threading.Lock()
 
 # 安装/卸载/启停与自动更新串行：同一时刻只允许一个插件落盘动作。
 _ACTION_LOCK = threading.RLock()
@@ -51,38 +54,52 @@ def invalidate_cache() -> None:
         _ENTRY_CACHE["at"] = 0.0
 
 
+def _cached_entries() -> tuple[list[model.MarketEntry], list[str]] | None:
+    """TTL 内的目录快照；空目录也缓存，避免无条目时反复抓远程源。"""
+    with _ENTRY_LOCK:
+        if _ENTRY_CACHE["at"] and time.time() - _ENTRY_CACHE["at"] < _ENTRY_TTL:
+            return list(_ENTRY_CACHE["entries"]), list(_ENTRY_CACHE["warnings"])
+    return None
+
+
 def _all_entries(force: bool = False) -> tuple[list[model.MarketEntry], list[str]]:
     from concurrent.futures import ThreadPoolExecutor
 
-    with _ENTRY_LOCK:
-        if (not force and _ENTRY_CACHE["entries"]
-                and time.time() - _ENTRY_CACHE["at"] < _ENTRY_TTL):
-            return list(_ENTRY_CACHE["entries"]), list(_ENTRY_CACHE["warnings"])
-    warnings: list[str] = []
-    entries: list[model.MarketEntry] = sources.native_entries()
-    # 三个远程源互不依赖：并发抓，首屏等待取最大值而不是相加。
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        magpie_future = pool.submit(sources.magpie_entries, force)
-        github_future = pool.submit(sources.github_entries, force)
-        a2p_future = pool.submit(sources.agent2providers_entries, force)
-        magpie_list, w = magpie_future.result()
-        github_list, w2 = github_future.result()
-        a2p_list, w3 = a2p_future.result()
-    warnings.extend(w)
-    warnings.extend(w2)
-    warnings.extend(w3)
-    # 已装的 GitHub 三方包再逐仓库直查 API：不受 topic 榜单前 30 限制，
-    # 跌出榜单的包也能拿到最新 pushed_at 判断更新；按 id 合并，直查结果优先。
-    github_list, extra_w = _merge_github_repos(github_list, force)
-    warnings.extend(extra_w)
-    entries.extend(magpie_list)
-    entries.extend(github_list)
-    entries.extend(a2p_list)
-    entries = adapters.annotate(entries)
-    with _ENTRY_LOCK:
-        _ENTRY_CACHE.update({"at": time.time(), "entries": entries,
-                             "warnings": warnings})
-    return entries, warnings
+    if not force:
+        cached = _cached_entries()
+        if cached is not None:
+            return cached
+    with _BUILD_LOCK:
+        # 等锁期间可能已有别的请求构建完成，再查一次避免重复抓取。
+        if not force:
+            cached = _cached_entries()
+            if cached is not None:
+                return cached
+        warnings: list[str] = []
+        entries: list[model.MarketEntry] = sources.native_entries()
+        # 三个远程源互不依赖：并发抓，首屏等待取最大值而不是相加。
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            magpie_future = pool.submit(sources.magpie_entries, force)
+            github_future = pool.submit(sources.github_entries, force)
+            a2p_future = pool.submit(sources.agent2providers_entries, force)
+            magpie_list, w = magpie_future.result()
+            github_list, w2 = github_future.result()
+            a2p_list, w3 = a2p_future.result()
+        warnings.extend(w)
+        warnings.extend(w2)
+        warnings.extend(w3)
+        # 已装的 GitHub 三方包再逐仓库直查 API：不受 topic 榜单前 30 限制，
+        # 跌出榜单的包也能拿到最新 pushed_at 判断更新；按 id 合并，直查结果优先。
+        github_list, extra_w = _merge_github_repos(github_list, force)
+        warnings.extend(extra_w)
+        entries.extend(magpie_list)
+        entries.extend(github_list)
+        entries.extend(a2p_list)
+        entries = adapters.annotate(entries)
+        with _ENTRY_LOCK:
+            _ENTRY_CACHE.update({"at": time.time(), "entries": entries,
+                                 "warnings": warnings})
+        return entries, warnings
 
 
 def _merge_github_repos(

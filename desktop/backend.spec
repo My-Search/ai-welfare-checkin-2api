@@ -9,9 +9,17 @@
 产物：``desktop/resources/awc-backend/awc-backend(.exe)`` + ``_internal/``
 （onedir，避免 onefile 每次启动解压几百 MB）。
 """
+import struct
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
+
+# 32 位 Python 在 Windows 上加载 CA 证书会慢两个数量级（每次 SSL context
+# 可到数秒），插件市场首屏会因此打满多核。桌面包只发 64 位，构建时直接拦。
+if struct.calcsize("P") * 8 != 64:
+    raise SystemExit(
+        "桌面后端必须使用 64 位 Python 构建：当前解释器是 32 位。"
+        "请用 64 位 Python 3.12 重新执行 PyInstaller。")
 
 # SPECPATH 由 PyInstaller 注入，指向本 spec 所在目录（desktop/）
 ROOT = Path(SPECPATH).resolve().parent

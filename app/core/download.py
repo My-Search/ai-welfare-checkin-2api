@@ -3,9 +3,17 @@
 插件安装的各条路径（Python 插件 / Magpie 分发包 / WASM 发行包）与市场目录
 拉取共用这里，避免「某一路径没校验重定向」这类安全漂移。远程 zip 的分段读取
 也走这里。
+
+HTTP 客户端与 SSL context 全局复用：构造 ``httpx.Client`` 会重新加载 CA
+证书，32 位 Python 上单次可达数秒；插件市场首屏有上百个请求，逐个新建会把
+多核打满。客户端线程安全，连接池还能复用 TLS 连接。
 """
+import atexit
+import ssl
+import threading
 from urllib.parse import urljoin, urlsplit
 
+import certifi
 import httpx
 
 from .. import config
@@ -22,6 +30,37 @@ class DownloadTooLarge(DownloadError):
 #: 只有 GitHub 自家域名才带 ``GITHUB_TOKEN``。重定向可能落到别的受信域名
 #: （发行包 CDN、npm），令牌不能跟着请求一起发过去。
 _GITHUB_HOST = "github.com"
+
+_CLIENT_LOCK = threading.Lock()
+_CLIENT: httpx.Client | None = None
+
+
+def _close_client() -> None:
+    global _CLIENT
+    client, _CLIENT = _CLIENT, None
+    if client is not None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _client() -> httpx.Client:
+    """全局 HTTP 客户端：连接池 + 单份 SSL context（线程安全）。"""
+    global _CLIENT
+    if _CLIENT is not None:
+        return _CLIENT
+    with _CLIENT_LOCK:
+        if _CLIENT is None:
+            # 显式传 verify context，避免 httpx 为每个 transport（含代理）
+            # 重新加载一遍 CA 证书。
+            _CLIENT = httpx.Client(
+                follow_redirects=False,
+                timeout=httpx.Timeout(60.0),
+                verify=ssl.create_default_context(cafile=certifi.where()),
+            )
+            atexit.register(_close_client)
+    return _CLIENT
 
 
 def check_url(url: str, *, trusted_hosts: set[str] | None = None,
@@ -68,28 +107,29 @@ def request(url: str, *, label: str = "插件包", user_agent: str,
     limit = config.PLUGIN_DOWNLOAD_MAX if max_bytes is None else int(max_bytes)
     current = check_url(url, trusted_hosts=trusted_hosts, allow_http=allow_http)
     try:
-        with httpx.Client(follow_redirects=False, timeout=timeout) as client:
-            for _ in range(max_redirects + 1):
-                headers = headers_for(current, user_agent, extra_headers)
-                with client.stream("GET", current, headers=headers) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308):
-                        location = resp.headers.get("location") or ""
-                        if not location:
-                            raise DownloadError(f"{label}下载重定向缺少 Location")
-                        current = check_url(
-                            urljoin(current, location),
-                            trusted_hosts=trusted_hosts,
-                            allow_http=allow_http)
-                        continue
-                    if resp.status_code >= 400:
-                        raise DownloadError(
-                            f"{label}下载失败：HTTP {resp.status_code}")
-                    chunks = bytearray()
-                    for chunk in resp.iter_bytes():
-                        chunks.extend(chunk)
-                        if len(chunks) > limit:
-                            raise DownloadTooLarge(f"{label}超过大小上限")
-                    return resp.status_code, resp.headers, bytes(chunks)
+        client = _client()
+        for _ in range(max_redirects + 1):
+            headers = headers_for(current, user_agent, extra_headers)
+            with client.stream("GET", current, headers=headers,
+                               timeout=timeout) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location") or ""
+                    if not location:
+                        raise DownloadError(f"{label}下载重定向缺少 Location")
+                    current = check_url(
+                        urljoin(current, location),
+                        trusted_hosts=trusted_hosts,
+                        allow_http=allow_http)
+                    continue
+                if resp.status_code >= 400:
+                    raise DownloadError(
+                        f"{label}下载失败：HTTP {resp.status_code}")
+                chunks = bytearray()
+                for chunk in resp.iter_bytes():
+                    chunks.extend(chunk)
+                    if len(chunks) > limit:
+                        raise DownloadTooLarge(f"{label}超过大小上限")
+                return resp.status_code, resp.headers, bytes(chunks)
         raise DownloadError(f"{label}下载重定向次数过多")
     except DownloadError:
         raise

@@ -58,6 +58,8 @@ def test_pyinstaller_spec_bundles_runtime_assets():
         'collect_submodules("app.platforms")',
     ):
         assert needed in spec, f"PyInstaller spec 缺少 {needed}"
+    # 32 位后端会让 SSL/CA 加载慢两个数量级，插件市场首屏打满 CPU。
+    assert "calcsize" in spec and "64 位" in spec
 
 
 def test_tauri_bundles_backend_and_node_resources():
@@ -105,6 +107,9 @@ def test_workflow_covers_three_platforms_and_artifacts():
     assert "npm run build:linux" in flow
     assert "npm run ui:typecheck" in flow
     assert "desktop/smoke_backend.py" in flow
+    assert "architecture: ${{ matrix.pyarch }}" in flow
+    assert flow.count("pyarch:") == 4
+    assert "feat/plugin-system" not in flow
     assert "macOS 预签名嵌套二进制" in flow
     assert "codesign" in flow
     assert "bundle/nsis/*.exe" in flow and "bundle/dmg/*.dmg" in flow

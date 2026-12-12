@@ -265,6 +265,7 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
 | Windows 提示缺少 WebView2 | 安装包已带 bootstrapper（需联网）；也可手动装 Evergreen WebView2 Runtime |
 | macOS 提示「已损坏 / 无法验证」 | 未签名/未公证，右键打开或 `xattr -dr com.apple.quarantine` |
 | Linux 启动报 WebKit 相关错误 | 安装 `libwebkit2gtk-4.1-0`（AppImage）或直接装 deb 让依赖自动处理 |
+| 插件市场首次加载慢 / `awc-backend` CPU 高 | 确认安装包后端是 64 位（32 位加载 CA 证书会慢两个数量级）；首屏只抓一轮远程目录与 WASM 清单，之后走缓存。若仍长时间不结束，看日志里的目录源告警与网络连通性 |
 | 插件运行时不可用 | 看 `plugin_market/wasm-runtime.log` / `magpie-runtime.log`；确认安装包 `resources/node` 存在且有执行位 |
 | 验证码一直不可用 | 装 Chrome/Edge/Chromium；Linux 桌面可装 `chromium`，或用页面过码领取 |
 | OAuth 弹窗没反应 | 外部链接走系统浏览器；若服务商拦截，使用「粘贴回调链接」 |
