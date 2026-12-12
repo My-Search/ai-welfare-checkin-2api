@@ -5,6 +5,8 @@ name: desktop-installers
 on:
   workflow_dispatch:
   push:
+    branches:
+      - "feat/plugin-system"
     tags:
       - "v*"
 
