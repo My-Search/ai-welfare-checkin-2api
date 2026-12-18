@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import AppIcon from "@/components/common/AppIcon.vue";
 import AppModal from "@/components/common/AppModal.vue";
@@ -98,6 +98,41 @@ let authTimer: number | null = null;
 const authMethods = computed<AuthMethod[]>(() => authProvider.value?.auth?.methods || []);
 const currentMethod = computed<AuthMethod | null>(() =>
   authMethods.value.find((m) => m.index === authMethodIndex.value) || authMethods.value[0] || null);
+/** 普通 API Key 方式才显示/要求 Key；keyless 与带自定义 authorize（如粘贴 JWT）不需要。 */
+const needsApiKey = computed(() => {
+  const m = currentMethod.value;
+  return !!m && m.type === "api" && !m.keyless && !m.customAuthorize;
+});
+
+function initAuthInputs(): void {
+  const values: Record<string, string> = {};
+  (currentMethod.value?.prompts || []).forEach((p, i) => {
+    const key = p.key || `value${i}`;
+    if (String(p.type || "").toLowerCase() === "select") {
+      const first = (p.options || [])[0];
+      values[key] = String((first as any)?.value ?? (first as any)?.label ?? "");
+    } else {
+      values[key] = "";
+    }
+  });
+  authInputs.value = values;
+}
+
+watch(authMethodIndex, () => {
+  authError.value = "";
+  authFlowText.value = "";
+  authUrl.value = "";
+  authNeedsCode.value = false;
+  initAuthInputs();
+});
+
+function friendlyAuthError(message: string): string {
+  const msg = String(message || "");
+  if (/product agreements|accept its product agreements/i.test(msg)) {
+    return `${msg}\n提示：浏览器授权依赖本机的浏览器回调与插件协议记录；部署在服务器/容器时请改选「Paste a JWT token (headless / remote)」等免回调方式。`;
+  }
+  return msg;
+}
 
 function authLabel(p: MagpieProvider): string {
   return p.auth?.configured ? `已鉴权${p.auth.current?.accountId ? " · " + p.auth.current.accountId : ""}` : "未鉴权";
@@ -119,6 +154,7 @@ function openAuth(p: MagpieProvider): void {
   authUrl.value = "";
   authInstructions.value = "浏览器完成登录后，本页会自动轮询结果。";
   authMethodIndex.value = authMethods.value[0]?.index ?? 0;
+  initAuthInputs();
   authOpen.value = true;
 }
 
@@ -174,7 +210,8 @@ async function submitAuth(): Promise<void> {
   if (!p || !method) return;
   authError.value = "";
   const inputs: Record<string, string> = { ...authInputs.value };
-  if (method.type === "api") {
+  for (const k of Object.keys(inputs)) inputs[k] = String(inputs[k] ?? "").trim();
+  if (needsApiKey.value) {
     inputs.key = authKey.value.trim();
     if (!inputs.key) { authError.value = "请填写 API Key"; return; }
   }
@@ -197,7 +234,7 @@ async function submitAuth(): Promise<void> {
     authCode.value = "";
     if (res.flowId) pollAuthFlow(p.id, res.flowId);
   } catch (e) {
-    authError.value = (e as Error).message;
+    authError.value = friendlyAuthError((e as Error).message);
   }
 }
 
@@ -303,7 +340,7 @@ onBeforeUnmount(stopPolling);
   </section>
 
   <AppModal :open="authOpen" :title="`${authProvider?.name || ''} · 鉴权`" @update:open="(v: boolean) => { if (!v) closeAuth(); }">
-    <div v-if="authError" class="notice notice-error">{{ authError }}</div>
+    <div v-if="authError" class="notice notice-error" style="white-space: pre-line">{{ authError }}</div>
     <label class="field-label">鉴权方式</label>
     <select v-model.number="authMethodIndex" class="input">
       <option v-for="m in authMethods" :key="m.index" :value="m.index">{{ m.label }}（{{ m.type }}）</option>
@@ -320,11 +357,16 @@ onBeforeUnmount(stopPolling);
           </select>
           <input v-else v-model="authInputs[pr.key || 'value']" class="input" :placeholder="pr.message || pr.key">
         </template>
-        <template v-if="currentMethod.type === 'api'">
+        <template v-if="needsApiKey">
           <label class="field-label">API Key / Token</label>
           <input v-model="authKey" class="input" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴该 provider 的 API Key">
           <p class="muted" style="font-size:12px;margin:6px 0 0">
             只保存在本机运行时（<code>data/plugin_market/magpie/auth.json</code>），不会回显完整值。
+          </p>
+        </template>
+        <template v-else-if="currentMethod.type === 'api'">
+          <p class="muted" style="font-size:12px;margin:6px 0 0">
+            该方式由插件直接校验上方凭证，无需再填 API Key。
           </p>
         </template>
         <template v-else>

@@ -34,7 +34,10 @@ function errorMessage(data: unknown, status: number): string {
     }
     if (typeof d.message === "string" && d.message) return d.message;
   }
-  if (typeof data === "string" && data.trim() && data.length < 300) return data.trim();
+  if (typeof data === "string" && data.trim()) {
+    const text = data.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (text) return text.length < 300 ? text : `${text.slice(0, 200)}…（HTTP ${status}）`;
+  }
   return `请求失败(${status})`;
 }
 

@@ -138,17 +138,26 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
     if method is None:
         raise HTTPException(400, "鉴权方式不存在")
     if str(method.get("type") or "").lower() == "api":
+        # 统一交给宿主 /method 处理：
+        # - 普通 API Key 方式由宿主登记 key + select 型 metadata；
+        # - 带自定义 authorize 的方式（如 DevEco 的「粘贴 JWT」也声明为 api）
+        #   必须让插件自己校验，不能把 JWT 当 API Key 直接入库。
         key = str(inputs.get("key") or inputs.get("apiKey") or "").strip()
-        if not key:
+        if not key and not method.get("keyless") and not method.get("customAuthorize"):
             raise HTTPException(400, "缺少 API Key")
-        metadata = {k: v for k, v in inputs.items() if k not in ("key", "apiKey")}
-        auth = {"type": "api", "key": key, "metadata": metadata}
         try:
             await run_in_threadpool(
-                runtime.set_auth, provider, auth, account, True)
-            models = await run_in_threadpool(runtime.models, provider, account)
+                runtime.auth_method, provider, index, inputs, account)
         except Exception as exc:  # noqa: BLE001 - 上游/运行时错误直接展示
             raise HTTPException(400, f"鉴权未通过：{exc}") from exc
+        slots = accounts.auth_slots(provider)
+        auth = slots.get(account) if isinstance(slots, dict) else None
+        if not isinstance(auth, dict) or not auth:
+            raise HTTPException(502, "插件没有返回可保存的凭证")
+        try:
+            models = await run_in_threadpool(runtime.models, provider, account)
+        except Exception:  # noqa: BLE001 - 模型列表失败不影响保存凭证
+            models = {}
         return {
             "ok": True,
             "oauth": False,
@@ -159,8 +168,11 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
             "models": models.get("models") or [],
         }
 
-    result = await run_in_threadpool(
-        runtime.auth_method, provider, index, inputs, account)
+    try:
+        result = await run_in_threadpool(
+            runtime.auth_method, provider, index, inputs, account)
+    except Exception as exc:  # noqa: BLE001 - 例如服务器缺少 DevEco 协议记录
+        raise HTTPException(502, str(exc)) from exc
     flow_id = str(result.get("flowId") or "").strip()
     if not flow_id:
         raise HTTPException(502, "插件没有返回 OAuth flow")

@@ -147,3 +147,53 @@ def test_submit_code_rejects_other_users_flow(monkeypatch):
     with pytest.raises(HTTPException) as ei:
         asyncio.run(r.platform_flow_code("flow-code-other", {"code": "654321"}, {"id": "u1"}))
     assert ei.value.status_code == 404
+
+
+def test_api_method_with_custom_authorize_is_validated_by_plugin(monkeypatch):
+    """DevEco 的「粘贴 JWT」声明为 api 方式但带自定义 authorize：不能按 API Key 入库。"""
+    monkeypatch.setattr(
+        r.runtime, "provider",
+        lambda provider, account="default": {
+            "id": provider,
+            "auth": {"methods": [{
+                "index": 1, "type": "api", "label": "Paste a JWT token (headless / remote)",
+                "customAuthorize": True,
+                "prompts": [{"type": "password", "key": "jwt", "message": "JWT"}],
+            }]},
+        })
+    called = {}
+
+    def fake_auth_method(provider, index, inputs, account="default"):
+        called.update(provider=provider, index=index, inputs=inputs, account=account)
+        return {"ok": True, "provider": provider, "account": account,
+                "auth": {"type": "oauth", "hasKey": True}}
+
+    monkeypatch.setattr(r.runtime, "auth_method", fake_auth_method)
+    monkeypatch.setattr(r.runtime, "models", lambda provider, account="default": {"models": []})
+    monkeypatch.setattr(r.accounts, "auth_slots", lambda provider: {
+        "slot-1": {"type": "oauth", "access": "tok-1", "refresh": "jwt-1", "uid": "uid-1"},
+    })
+    out = asyncio.run(r.platform_auth(
+        "magpie-deveco", {"index": 1, "inputs": {"jwt": "a.b.c"}, "account_id": "slot-1"}, {"id": "u1"}))
+    assert called["index"] == 1
+    assert called["inputs"] == {"jwt": "a.b.c"}  # 没有强塞 API Key
+    assert called["account"] == "slot-1"
+    assert out["oauth"] is False
+    assert out["credentials"]["accessToken"] == "tok-1"
+    assert out["credentials"]["magpieUid"] == "uid-1"
+    assert out["credentials"]["magpieAccount"] == "slot-1"
+
+
+def test_oauth_method_runtime_error_maps_to_502_with_message(monkeypatch):
+    from fastapi import HTTPException
+    from app.plugin_runtime.errors import PluginRuntimeError
+
+    monkeypatch.setattr(
+        r.runtime, "auth_method",
+        lambda *a, **k: (_ for _ in ()).throw(PluginRuntimeError(
+            "Open DevEco Code on this computer, sign in and accept its product agreements")))
+
+    with pytest.raises(HTTPException) as ei:
+        asyncio.run(r.platform_auth("magpie-deveco", {"index": 0, "inputs": {}}, {"id": "u1"}))
+    assert ei.value.status_code == 502
+    assert "product agreements" in str(ei.value.detail)

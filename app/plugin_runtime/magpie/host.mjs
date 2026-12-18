@@ -588,6 +588,9 @@ function authMethodsOf(hooks) {
     // keyless：不需要 API Key 的方式（如 zen-free 的 public 凭证），
     // 前端据此隐藏 Key 输入框。
     keyless: m?.keyless === true,
+    // customAuthorize：插件自带 authorize（如 DevEco 的「粘贴 JWT」也声明为
+    // api 方式）——不能按普通 API Key 直接入库，要交给 /method 让插件自己校验。
+    customAuthorize: typeof m?.authorize === "function",
   }))
 }
 

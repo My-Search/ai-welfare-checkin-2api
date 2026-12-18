@@ -7,6 +7,7 @@ import { http } from "@/api/http";
 import type { TreeNode } from "@/api/types";
 import AppIcon from "@/components/common/AppIcon.vue";
 import AppModal from "@/components/common/AppModal.vue";
+import { useMagpieAuth } from "@/composables/useMagpieAuth";
 import { usePlatformStore } from "@/stores/platform";
 import { useUiStore } from "@/stores/ui";
 
@@ -44,6 +45,26 @@ const oauth = reactive({
 });
 let pollTimer: number | null = null;
 let popup: Window | null = null;
+
+/* Magpie 插件平台鉴权（与旧版 #add-magpie 流程一致） */
+const {
+  st: mg,
+  currentMethod: mgMethod,
+  isApi: mgIsApi,
+  needsKey: mgNeedsKey,
+  startText: mgStartText,
+  methodLabel: mgMethodLabel,
+  secretPrompt: mgSecretPrompt,
+  loadPlatform: mgLoad,
+  setMethod: mgSetMethod,
+  start: mgStart,
+  submitCode: mgSubmitCode,
+  importCurrent: mgImportCurrent,
+  reset: mgReset,
+} = useMagpieAuth({
+  onCredentials: async (uid, credentials) => { await saveAccount(uid, credentials); },
+});
+const magpieHint = computed(() => String(meta.value?.auth?.hint || "该平台由 Magpie 插件提供，鉴权方式由插件声明。"));
 
 /* ---------- 分组下拉：平台根 + 各级分组（对齐旧版文案） ---------- */
 const groupOptions = computed<Array<{ value: string; label: string }>>(() => {
@@ -145,6 +166,8 @@ function resetAll(): void {
   oauth.manual = false;
   oauth.manualUrl = "";
   oauth.manualBusy = false;
+  mgReset();
+  if (isMagpie.value) void mgLoad(platform.value);
 }
 
 watch(() => props.open, (v) => { if (v) resetAll(); });
@@ -157,7 +180,27 @@ watch(platform, (p) => {
   stopPoll();
   closePopup();
   oauth.started = false;
+  if (isMagpie.value) void mgLoad(p);
+  else mgReset();
 });
+
+async function importMagpieCurrent(): Promise<void> {
+  const target = groupId.value || `root:${platform.value}`;
+  const res = await mgImportCurrent(target, name.value);
+  if (!res) return;
+  ui.toast(res.created ? `账号已创建：${res.uid || ""}` : "已更新该账号的凭证", "ok");
+  emit("saved");
+  close();
+}
+
+async function copyMagpieLink(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(mg.flowUrl);
+    ui.toast("已复制授权链接", "ok");
+  } catch {
+    ui.toast("复制失败，请手动复制", "err");
+  }
+}
 
 function closePopup(): void {
   try { if (popup && !popup.closed) popup.close(); } catch { /* 忽略 */ }
@@ -499,9 +542,93 @@ function openManual(): void {
         >或粘贴凭证添加</button>
       </div>
 
-      <!-- 第三方插件平台 -->
+      <!-- 第三方插件平台（Magpie）：鉴权方式由插件声明 -->
       <div v-if="isMagpie" class="oauth-manual">
-        <div class="oauth-manual-tip">该平台为插件平台，请到「插件中心」或在旧版页面使用插件声明的鉴权方式添加。</div>
+        <div class="oauth-manual-tip">{{ magpieHint }}</div>
+        <div v-if="mg.loadError" class="notice notice-error">{{ mg.loadError }}</div>
+        <div v-else-if="mg.loading" class="oauth-status">
+          <span class="spinner"></span><span>正在读取插件鉴权方式…</span>
+        </div>
+        <template v-else-if="mg.methods.length">
+          <label class="field-label">鉴权方式</label>
+          <select
+            class="input"
+            :value="mg.methodIndex"
+            :disabled="mg.busy"
+            @change="mgSetMethod(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="m in mg.methods" :key="Number(m.index)" :value="Number(m.index)">{{ mgMethodLabel(m) }}</option>
+          </select>
+
+          <template v-for="(p, i) in (mgMethod?.prompts || [])" :key="p.key || i">
+            <label class="field-label">{{ p.message || p.label || p.key || "参数" }}</label>
+            <select
+              v-if="String(p.type || '').toLowerCase() === 'select'"
+              v-model="mg.prompts[p.key || `p${i}`]"
+              class="input"
+              :disabled="mg.busy"
+            >
+              <option v-for="(o, oi) in (p.options || [])" :key="oi" :value="String(o.value ?? o.label ?? '')">
+                {{ o.label ?? o.value }}<template v-if="o.hint">（{{ o.hint }}）</template>
+              </option>
+            </select>
+            <input
+              v-else
+              v-model="mg.prompts[p.key || `p${i}`]"
+              class="input"
+              :type="mgSecretPrompt(p) ? 'password' : 'text'"
+              :placeholder="p.placeholder || ''"
+              autocomplete="off"
+              :disabled="mg.busy"
+            >
+          </template>
+
+          <template v-if="mgNeedsKey">
+            <label class="field-label">API Key</label>
+            <input
+              v-model="mg.key"
+              class="input"
+              type="password"
+              autocomplete="off"
+              :disabled="mg.busy"
+              :placeholder="`粘贴 ${platforms.label(platform)} 的 API Key`"
+            >
+          </template>
+
+          <div class="oauth-manual-actions">
+            <button class="btn btn-primary btn-sm" type="button" :disabled="mg.busy || !mgMethod" @click="mgStart">
+              <AppIcon name="key" /> {{ mgIsApi ? (mgNeedsKey ? '鉴权并添加' : mgStartText) : '打开授权页并添加' }}
+            </button>
+            <button
+              v-if="mg.configured"
+              class="btn btn-ghost btn-sm"
+              type="button"
+              :disabled="mg.busy"
+              @click="importMagpieCurrent"
+            >用插件市场已授权凭证建账号</button>
+          </div>
+
+          <div v-if="mg.error" class="notice notice-error" style="white-space: pre-line">{{ mg.error }}</div>
+
+          <template v-if="mg.flowStarted">
+            <div v-if="mg.flowUrl" class="oauth-link-row">
+              <a class="oauth-link" :href="mg.flowUrl" target="_blank" rel="noopener">打开授权页面</a>
+              <button class="btn btn-ghost btn-sm" type="button" @click="copyMagpieLink"><AppIcon name="copy" /> 复制链接</button>
+            </div>
+            <div v-if="mg.status" class="oauth-status">
+              <span v-if="mg.busy" class="spinner"></span><span>{{ mg.status }}</span>
+            </div>
+            <template v-if="mg.needsCode">
+              <label class="field-label">{{ mg.codeLabel }}</label>
+              <input v-model="mg.code" class="input" type="text" autocomplete="one-time-code" :placeholder="mg.codePlaceholder">
+              <div class="oauth-manual-actions">
+                <button class="btn btn-primary btn-sm" type="button" :disabled="mg.submittingCode" @click="mgSubmitCode">
+                  提交验证码 / 回调
+                </button>
+              </div>
+            </template>
+          </template>
+        </template>
       </div>
 
       <!-- 两种登录方式：默认手机验证码，可切换为粘贴 Cookie / 凭证 -->

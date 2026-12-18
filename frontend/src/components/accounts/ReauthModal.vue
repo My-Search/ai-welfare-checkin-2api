@@ -8,6 +8,7 @@ import type { Account, TreeNode } from "@/api/types";
 import AppIcon from "@/components/common/AppIcon.vue";
 import AppModal from "@/components/common/AppModal.vue";
 import PlatformIcon from "@/components/common/PlatformIcon.vue";
+import { useMagpieAuth } from "@/composables/useMagpieAuth";
 import { usePlatformStore } from "@/stores/platform";
 import { useUiStore } from "@/stores/ui";
 
@@ -35,6 +36,23 @@ const manualUrl = ref("");
 const manualBusy = ref(false);
 let pollTimer: number | null = null;
 let popup: Window | null = null;
+
+/* Magpie 插件平台重新鉴权（与旧版 #reauth-magpie 流程一致） */
+const {
+  st: mg,
+  currentMethod: mgMethod,
+  isApi: mgIsApi,
+  needsKey: mgNeedsKey,
+  methodLabel: mgMethodLabel,
+  secretPrompt: mgSecretPrompt,
+  loadContext: mgLoadContext,
+  setMethod: mgSetMethod,
+  start: mgStart,
+  submitCode: mgSubmitCode,
+  reset: mgReset,
+} = useMagpieAuth({
+  onCredentials: async (uid, credentials) => { await apply(uid, credentials); },
+});
 
 const status = reactive({ visible: false, cls: "oauth-status", text: "" });
 
@@ -135,6 +153,7 @@ function reset(): void {
   credBusy.value = false;
   manualBusy.value = false;
   status.visible = false;
+  mgReset();
   const a = account.value;
   if (a) {
     const m = String(a.name || "").match(/1[3-9]\d{9}/);
@@ -143,6 +162,16 @@ function reset(): void {
     phoneHint.value = tail
       ? `该账号上次登录手机号：${tail}；换号登录会把凭证覆盖成新的手机号。`
       : "用添加该账号时的手机号接收验证码；换号登录会覆盖成新的手机号。";
+    if (isMagpie.value) void mgLoadContext(String(a.id || props.accountId), platform.value);
+  }
+}
+
+async function copyMagpieLink(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(mg.flowUrl);
+    ui.toast("已复制授权链接", "ok");
+  } catch {
+    ui.toast("复制失败，请手动复制", "err");
   }
 }
 
@@ -444,9 +473,87 @@ onBeforeUnmount(stopPoll);
     </div>
     <div class="oauth-hint" v-html="tip"></div>
 
-    <!-- 插件平台 -->
+    <!-- 插件平台（Magpie）：鉴权方式由插件声明 -->
     <template v-if="kind === 'magpie'">
-      <div class="oauth-manual-tip">该平台为插件平台，请到「旧版页面」或插件中心重新鉴权以恢复该账号。</div>
+      <div class="oauth-manual">
+        <div v-if="mg.loadError" class="notice notice-error">{{ mg.loadError }}</div>
+        <div v-else-if="mg.loading" class="oauth-status">
+          <span class="spinner"></span><span>正在读取插件鉴权方式…</span>
+        </div>
+        <template v-else-if="mg.methods.length">
+          <label class="field-label">鉴权方式</label>
+          <select
+            class="input"
+            :value="mg.methodIndex"
+            :disabled="mg.busy"
+            @change="mgSetMethod(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="m in mg.methods" :key="Number(m.index)" :value="Number(m.index)">{{ mgMethodLabel(m) }}</option>
+          </select>
+
+          <template v-for="(p, i) in (mgMethod?.prompts || [])" :key="p.key || i">
+            <label class="field-label">{{ p.message || p.label || p.key || "参数" }}</label>
+            <select
+              v-if="String(p.type || '').toLowerCase() === 'select'"
+              v-model="mg.prompts[p.key || `p${i}`]"
+              class="input"
+              :disabled="mg.busy"
+            >
+              <option v-for="(o, oi) in (p.options || [])" :key="oi" :value="String(o.value ?? o.label ?? '')">
+                {{ o.label ?? o.value }}<template v-if="o.hint">（{{ o.hint }}）</template>
+              </option>
+            </select>
+            <input
+              v-else
+              v-model="mg.prompts[p.key || `p${i}`]"
+              class="input"
+              :type="mgSecretPrompt(p) ? 'password' : 'text'"
+              :placeholder="p.placeholder || ''"
+              autocomplete="off"
+              :disabled="mg.busy"
+            >
+          </template>
+
+          <template v-if="mgNeedsKey">
+            <label class="field-label">API Key</label>
+            <input
+              v-model="mg.key"
+              class="input"
+              type="password"
+              autocomplete="off"
+              :disabled="mg.busy"
+              :placeholder="`粘贴 ${platforms.label(platform)} 的 API Key`"
+            >
+          </template>
+
+          <div class="oauth-manual-actions">
+            <button class="btn btn-primary btn-sm" type="button" :disabled="mg.busy || !mgMethod" @click="mgStart">
+              <AppIcon name="key" /> {{ mgIsApi ? '鉴权并恢复该账号' : '打开授权页并恢复该账号' }}
+            </button>
+          </div>
+
+          <div v-if="mg.error" class="notice notice-error" style="white-space: pre-line">{{ mg.error }}</div>
+
+          <template v-if="mg.flowStarted">
+            <div v-if="mg.flowUrl" class="oauth-link-row">
+              <a class="oauth-link" :href="mg.flowUrl" target="_blank" rel="noopener">打开授权页面</a>
+              <button class="btn btn-ghost btn-sm" type="button" @click="copyMagpieLink"><AppIcon name="copy" /> 复制链接</button>
+            </div>
+            <div v-if="mg.status" class="oauth-status">
+              <span v-if="mg.busy" class="spinner"></span><span>{{ mg.status }}</span>
+            </div>
+            <template v-if="mg.needsCode">
+              <label class="field-label">{{ mg.codeLabel }}</label>
+              <input v-model="mg.code" class="input" type="text" autocomplete="one-time-code" :placeholder="mg.codePlaceholder">
+              <div class="oauth-manual-actions">
+                <button class="btn btn-primary btn-sm" type="button" :disabled="mg.submittingCode" @click="mgSubmitCode">
+                  提交验证码 / 回调
+                </button>
+              </div>
+            </template>
+          </template>
+        </template>
+      </div>
     </template>
 
     <!-- OAuth 重新授权 -->

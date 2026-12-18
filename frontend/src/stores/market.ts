@@ -54,6 +54,8 @@ export interface AuthMethod {
   label: string;
   type: string;
   prompts?: AuthPrompt[];
+  keyless?: boolean;
+  customAuthorize?: boolean;
 }
 
 export interface AuthOption {
