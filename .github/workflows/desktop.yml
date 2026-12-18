@@ -240,8 +240,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
+          # download-artifact 保留了上传时的目录层级（如 release/bundle/dmg/x.dmg），
+          # 直接传 artifacts/* 会把目录也交给 gh，报 "is a directory"。
+          mapfile -t files < <(find artifacts -type f -print)
+          printf '待上传 %s 个文件\n' "${files[@]+"${#files[@]}"}"
+          printf ' - %s\n' "${files[@]+"${files[@]}"}"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" artifacts/* --clobber
+            gh release upload "$tag" "${files[@]}" --clobber
           else
-            gh release create "$tag" artifacts/* --generate-notes
+            gh release create "$tag" "${files[@]}" --generate-notes
           fi
