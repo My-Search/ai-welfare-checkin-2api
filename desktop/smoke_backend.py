@@ -38,7 +38,7 @@ def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 120.0) -> Non
     deadline = time.time() + timeout
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise SystemExit(f"后端启动即退出（code={proc.returncode}）")
+            raise RuntimeError(f"后端启动即退出（code={proc.returncode}）")
         try:
             status, _ = get(f"http://127.0.0.1:{port}/login")
             if status == 200:
@@ -46,7 +46,7 @@ def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 120.0) -> Non
         except Exception:
             pass
         time.sleep(0.4)
-    raise SystemExit(f"后端在 {timeout:.0f}s 内未就绪")
+    raise RuntimeError(f"后端在 {timeout:.0f}s 内未就绪")
 
 
 def main() -> None:
@@ -99,7 +99,7 @@ def main() -> None:
     output = b""
     if failure is not None and proc.stdout is not None:
         try:
-            output = proc.stdout.read()[-4000:]
+            output = proc.stdout.read()[-8000:]
         except Exception:
             pass
     if failure is not None:
@@ -107,7 +107,7 @@ def main() -> None:
         raise SystemExit(f"冒烟失败：{failure}")
     if code != 0:
         if proc.stdout is not None:
-            output = proc.stdout.read()[-4000:]
+            output = proc.stdout.read()[-8000:]
         sys.stderr.write(output.decode("utf-8", "replace"))
         raise SystemExit(f"后端未正常退出：code={code}")
     print(f"[smoke] OK port={port} data={data} exit={code}")
