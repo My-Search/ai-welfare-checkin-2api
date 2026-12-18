@@ -30,7 +30,14 @@ def uid_of(credentials_or_account) -> str:
 
 
 def account_view(account: dict) -> dict:
-    return account_view_masked(account, KEYS)
+    view = account_view_masked(account, KEYS)
+    cred = plugin_cred(account)
+    auth = credentials.auth_of(cred) or {}
+    expires = auth.get("expires")
+    if isinstance(expires, (int, float)) and expires > 0:
+        view["token_expires_at"] = (
+            expires / 1000.0 if expires > 1e11 else float(expires))
+    return view
 
 
 def classify_extra(status: int, body: str) -> str | None:
@@ -95,6 +102,26 @@ class MagpieClient(BaseClient):
     def refresh(self) -> bool:
         return False
 
+    def _sync_auth_from_runtime(self) -> None:
+        """把 sidecar 续期后的鉴权写回账号凭证，避免 DB 长期停留在旧 token。"""
+        try:
+            from . import accounts
+            latest = accounts.auth_slots(self.provider).get(self.magpie_account)
+        except Exception:  # noqa: BLE001 - 同步失败不影响本次请求
+            return
+        if not isinstance(latest, dict) or not latest:
+            return
+        if credentials.auth_of(self.cred) == latest:
+            return
+        self.cred[credentials.AUTH_KEY] = dict(latest)
+        access = str(latest.get("access") or latest.get("key") or "").strip()
+        if access:
+            self.cred["accessToken"] = access
+        uid = str(latest.get("uid") or latest.get("accountId") or "").strip()
+        if uid:
+            self.cred[credentials.UID_KEY] = uid
+        self._persist()
+
     def _preflight(self) -> None:
         if not self.provider or not self.magpie_account:
             raise PlatformError("账号缺少 Magpie provider / 账号槽位")
@@ -105,6 +132,7 @@ class MagpieClient(BaseClient):
         if view is None:
             raise PlatformError(f"插件未启用或没有 provider {self.provider}")
         _ensure_registered(self.cred, replace=False)
+        self._sync_auth_from_runtime()
 
     def probe(self) -> dict:
         self._preflight()
@@ -116,6 +144,7 @@ class MagpieClient(BaseClient):
     def fetch_models(self, timeout: int = 20) -> list[dict]:
         self._preflight()
         data = runtime.models(self.provider, account=self.magpie_account)
+        self._sync_auth_from_runtime()
         return _model_rows(data.get("models"))
 
     def query_credits_detail(self) -> dict:
@@ -123,8 +152,10 @@ class MagpieClient(BaseClient):
             self._preflight()
             result = runtime.usage(
                 self.provider, account=self.magpie_account)
+            self._sync_auth_from_runtime()
             return {"magpie": result.get("result", result)}
         except Exception as e:  # noqa: BLE001 - 页面显示原因，不炸刷新线程
+            self._sync_auth_from_runtime()
             return {"magpie": {"error": str(e)}}
 
     def run_checkin(self) -> dict:
@@ -134,11 +165,14 @@ class MagpieClient(BaseClient):
             self._preflight()
             data = runtime.checkin(
                 self.provider, account=self.magpie_account)
+            self._sync_auth_from_runtime()
         except PluginRuntimeError as e:
+            self._sync_auth_from_runtime()
             if NO_CHECKIN_HINT in str(e):
                 return {"ok": True, "status": "该插件没有签到钩子", "credits": ""}
             return {"ok": False, "status": f"签到失败：{e}", "credits": ""}
         except Exception as e:  # noqa: BLE001
+            self._sync_auth_from_runtime()
             return {"ok": False, "status": f"签到失败：{e}", "credits": ""}
         return normalize_claim(data.get("result", data))
 

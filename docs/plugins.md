@@ -163,7 +163,6 @@ PlatformSpec(
 | `checkin.db` 的 `accounts.credentials` | 各平台账号凭证（OAuth token / API Key 等） |
 | `checkin.db` 的 `api_keys.key` | 反代 API Key（另存 `key_hash` 供反查，界面照旧可显示/复制） |
 | `plugin_market/magpie/auth.json` | Magpie provider 鉴权 |
-| `plugin_market/wasm/accounts.json` | WASM 插件账号凭据 |
 
 密钥管理（`core/secrets_store.py`，全系统**只有这一套**）：
 
@@ -198,10 +197,10 @@ Node 宿主（`plugin_runtime/secret-store.mjs`）用同一格式与同一派生
   提示一致（前端被拒时会询问是否强制）。
 - 平台自有路由安装后立即挂载；卸载后路由保留至重启（注册表已过滤，handler 自然失效）。
 
-> Magpie / OpenCode 社区包与 Agent2Providers WASM 插件的安装、运行时与兼容边界，
-> 见 [plugin-market.md](plugin-market.md)。装好的三方插件会映射成 `magpie-*` /
-> `wasm-*` 平台，与本仓库平台共用插件中心、账号树、添加账号与反代；
-> 两者都由本机自己的 sidecar 执行，**不连接任何外部 Agent2API 进程**。
+> Magpie / OpenCode 社区包与 GitHub 第三方包的安装、运行时与兼容边界，
+> 见 [plugin-market.md](plugin-market.md)。装好的三方插件会映射成 `magpie-*`
+> 平台，与本仓库平台共用插件中心、账号树、添加账号与反代；
+> 由本机自己的 Magpie sidecar 执行。
 >
 > 上游插件系统升级后本项目的跟进流程，见
 > [plugin-system-maintenance.md](plugin-system-maintenance.md)。

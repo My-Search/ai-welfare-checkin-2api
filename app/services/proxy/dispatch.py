@@ -202,7 +202,7 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
             kind = pool.ERR_SOFT_RATE
         pool.note_error(account["id"], kind, channel=channel,
                         platform=platform, user_id=user_id, model=model)
-        error = _short(e.body)
+        error = _short(getattr(e, "display", "") or e.body)
         if platform == "zcode" and _zcode_edge_held():
             # Edge WAF 封锁页（本请求可能正是标记 hold 的那一发）：拦截页正文
             # 是防火墙 HTML，换成人话，避免客户端收到一屏无意义的标记语言。

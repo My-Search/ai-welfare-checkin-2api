@@ -1,158 +1,22 @@
-"""插件子系统硬化回归：签名三态、卸载守卫、启用清单、npm 源、远程分段读取。
+"""插件子系统硬化回归：卸载守卫、启用清单、npm 源与完整性约束。
 
 这些点各自对应一个曾经真实的坑：
 
-- 签名只看 sha256 证明不了「是谁发的」——必须三态（验证过 / 没签 / 验不过）。
 - 卸载/停用的账号守卫只看当前用户时，管理员把自己账号删干净仍会把别人的
   账号变成孤儿；「停用」还会让映射消失，守卫拿到空 key 直接放行。
 - 启用清单读失败被当成「没装」时，下一次保存会把用户装好的平台全抹掉。
-- npm 包没有签名，完整性值是唯一的来源保证，缺了就不能装。
-- 远程 zip 只该取需要的那几段，不能为了读几 KB 清单把整包拖下来。
+- npm 包的完整性值是唯一的来源保证，缺了就不能装。
 """
-import base64
-import hashlib
 import json
 import os
-import re
-import zipfile
 from pathlib import Path
 
 import pytest
 
 from app import config
-from app.core import jsonfile, remote_zip
+from app.core import jsonfile
 from app.plugin_market import model
 from app.plugin_market.errors import MarketError
-from app.plugin_runtime.wasm import capabilities as caps
-from app.plugin_runtime.wasm import signature
-
-
-# ---------------------------------------------------------------------------
-# 签名三态（用临时生成的密钥对，不碰官方私钥）
-# ---------------------------------------------------------------------------
-def _make_signed_pack(root: Path, tamper: bool = False) -> tuple[Path, dict]:
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-    private = Ed25519PrivateKey.generate()
-    public_hex = private.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
-    pack = root / "signed"
-    pack.mkdir(parents=True)
-    manifest = {
-        "id": "agent2api-wasm-test", "name": "Test", "version": "1.0.0",
-        "protocol": 1,
-        "providers": [{"id": "test", "label": "Test", "order": 1,
-                       "default_enabled": True}],
-        "entry": {"wasm32-unknown-unknown": "test.wasm"},
-        "signature": {"algorithm": "ed25519", "keyId": "test-key",
-                      "target": "wasm32-unknown-unknown", "value": ""},
-    }
-    (pack / "test.wasm").write_bytes(b"\0asm\1\0\0\0")
-    (pack / "wasm.json").write_text(json.dumps({
-        "abi": 1, "requires": [], "memory_mib": 64, "concurrency": 8,
-    }), encoding="utf-8")
-    binary = hashlib.sha256((pack / "test.wasm").read_bytes()).hexdigest()
-    wasm_hash = hashlib.sha256((pack / "wasm.json").read_bytes()).hexdigest()
-    payload = signature.signing_payload(manifest, signature.TARGET, binary)
-    payload += f"wasm={wasm_hash}\n"
-    manifest["signature"]["value"] = base64.b64encode(
-        private.sign(payload.encode())).decode()
-    (pack / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
-    if tamper:
-        (pack / "test.wasm").write_bytes(b"\0asm\1\0\0\0tampered")
-    return pack, {"test-key": public_hex}
-
-
-def test_signature_three_states(tmp_path):
-    """验证过 / 没签 / 验不过 是三件事，只有「验不过」必须拒绝安装。"""
-    pack, keys = _make_signed_pack(tmp_path)
-    manifest = json.loads((pack / "pack.json").read_text(encoding="utf-8"))
-    assert signature.verify_signature(pack, manifest, keys) == (
-        signature.VERIFIED, "")
-
-    unsigned = dict(manifest)
-    unsigned.pop("signature")
-    assert signature.verify_signature(pack, unsigned, keys) \
-        == (signature.UNSIGNED, "")
-
-    # 包内二进制被改：同一份签名对不上
-    tampered, _ = _make_signed_pack(tmp_path / "t", tamper=True)
-    state, reason = signature.verify_signature(
-        tampered, json.loads((tampered / "pack.json").read_text(encoding="utf-8")),
-        keys)
-    assert state == signature.INVALID
-    assert "不匹配" in reason
-
-    # 公钥不认识 / 算法不认识：都是验不过，不是「没签」
-    state, _ = signature.verify_signature(pack, manifest, {"other": "00" * 32})
-    assert state == signature.INVALID
-    wrong_algorithm = json.loads(json.dumps(manifest))
-    wrong_algorithm["signature"]["algorithm"] = "rsa"
-    assert signature.verify_signature(pack, wrong_algorithm, keys)[0] \
-        == signature.INVALID
-
-
-def test_install_refuses_invalid_signature_but_allows_unsigned(
-        tmp_path, monkeypatch):
-    """``require_signed`` 只放行验证过的包；默认允许未签名但如实登记。"""
-    from app.plugin_runtime.wasm.runtime import PluginPackError
-    from app.plugin_runtime.wasm.runtime import runtime as wasm_runtime
-
-    root = tmp_path / "data"
-    root.mkdir()
-    monkeypatch.setattr(config, "DATA_DIR", root)
-    monkeypatch.setattr(config, "PLUGIN_MARKET_DIR", root / "pm")
-    monkeypatch.setattr(config, "WASM_RUNTIME_AUTOSTART", False)
-    wasm_runtime.reset_for_tests()
-
-    unsigned, keys = _make_signed_pack(tmp_path / "u")
-    # 运行时验签只认内置公钥表：把测试公钥挂进去（只在本用例生效）
-    monkeypatch.setattr(signature, "OFFICIAL_PUBKEYS", keys)
-    manifest = json.loads((unsigned / "pack.json").read_text(encoding="utf-8"))
-    manifest.pop("signature")
-    (unsigned / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
-    record = wasm_runtime.install_from_dir(unsigned)
-    assert record["signature"] == signature.UNSIGNED
-    assert wasm_runtime.uninstall(record["id"]) is True
-    with pytest.raises(PluginPackError, match="官方签名"):
-        wasm_runtime.install_from_dir(unsigned, require_signed=True)
-
-    broken, keys = _make_signed_pack(tmp_path / "b", tamper=True)
-    monkeypatch.setattr(signature, "OFFICIAL_PUBKEYS", keys)
-    with pytest.raises(PluginPackError, match="签名与本包内容不匹配"):
-        wasm_runtime.install_from_dir(broken)
-
-
-# ---------------------------------------------------------------------------
-# 清单校验：按能力表判定，不用自由文本猜
-# ---------------------------------------------------------------------------
-def test_manifest_rejects_unknown_and_retired_capabilities():
-    """未知能力 = 与当前版本不兼容；已下线能力要给出「升级插件」的原因。"""
-    manifest = {"protocol": 1, "entry": {"wasm32-unknown-unknown": "a.wasm"},
-                "providers": [{"id": "a", "label": "A"}]}
-    base = {"abi": 1, "memory_mib": 64, "concurrency": 8}
-    with pytest.raises(caps.ManifestError, match="不支持能力 no.such.v1"):
-        caps.validate_manifest(manifest, {**base, "requires": ["no.such.v1"]})
-    retired = caps.table()["retired"]
-    assert retired, "能力表里应有已下线能力"
-    with pytest.raises(caps.ManifestError, match="已下线"):
-        caps.validate_manifest(manifest, {**base, "requires": [retired[0]]})
-
-
-def test_compat_level_follows_declared_capabilities():
-    """兼容性从「声明了什么」实算：全实现 = full，缺一部分 = partial。"""
-    full = [cap for cap in caps.official()
-            if caps.capability_status(cap) == "full"]
-    assert caps.analyze(full)["level"] == "full"
-    assert "全部实现" in caps.compat_note(full)
-
-    partial = full + [cap for cap in caps.official()
-                      if caps.capability_status(cap) == "none"][:1]
-    analysis = caps.analyze(partial)
-    assert analysis["level"] == "partial"
-    assert analysis["missing"]
-    assert "本宿主未实现" in caps.compat_note(partial)
 
 
 # ---------------------------------------------------------------------------
@@ -219,11 +83,11 @@ def test_installed_sync_keeps_other_keys(installed_env):
     """同步只增删自己该管的 key：并发安装/卸载的结果不会互相覆盖。"""
     from app.platforms import installed
 
-    installed.save_installed(["native-a", "magpie-old", "wasm-old"])
-    result = installed.sync(lambda key: not key.startswith(("magpie-", "wasm-")),
-                            ["magpie-new", "wasm-new"])
-    assert result == {"native-a", "magpie-new", "wasm-new"}
-    assert installed.load_installed() == ["magpie-new", "native-a", "wasm-new"]
+    installed.save_installed(["native-a", "magpie-old", "other-old"])
+    result = installed.sync(lambda key: not key.startswith(("magpie-", "other-")),
+                            ["magpie-new", "other-new"])
+    assert result == {"native-a", "magpie-new", "other-new"}
+    assert installed.load_installed() == ["magpie-new", "native-a", "other-new"]
 
 
 def test_installed_write_is_atomic(installed_env, tmp_path):
@@ -412,65 +276,6 @@ def test_magpie_entry_without_integrity_is_installer_refused(tmp_path, monkeypat
 
 
 # ---------------------------------------------------------------------------
-# 远程 zip：只取需要的那几段
-# ---------------------------------------------------------------------------
-def _zip_bytes(files: dict[str, bytes]) -> bytes:
-    import io
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, data in files.items():
-            zf.writestr(name, data)
-    return buf.getvalue()
-
-
-def _serve(monkeypatch, blob: bytes, *, ignore_range: bool = False) -> list[str]:
-    """把 ``download.request`` 换成一个只认 Range 的假服务器，记录每次请求。"""
-    total = len(blob)
-    seen: list[str] = []
-
-    def fake(url, *, extra_headers=None, max_bytes=None, **_kw):
-        spec = (extra_headers or {}).get("Range", "")
-        seen.append(spec)
-        if ignore_range:
-            return 200, {}, blob
-        match = re.fullmatch(r"bytes=(\d+)-(\d+)", spec)
-        if match:
-            start, end = int(match.group(1)), min(int(match.group(2)), total - 1)
-        else:
-            suffix = int(spec.removeprefix("bytes=-"))
-            start, end = max(0, total - suffix), total - 1
-        body = blob[start:end + 1]
-        return 206, {"content-range": f"bytes {start}-{end}/{total}"}, body
-
-    monkeypatch.setattr(remote_zip.download, "request", fake)
-    return seen
-
-
-def test_remote_zip_reads_member_without_whole_download(monkeypatch):
-    """读一个成员只发 2–3 段小请求，正文加起来远小于整包。"""
-    blob = _zip_bytes({"pack.json": b"x" * 500, "wasm.json": b'{"abi":1}',
-                       "big.wasm": os.urandom(200_000)})
-    seen = _serve(monkeypatch, blob)
-    assert remote_zip.read_member("https://x/y.zip", "wasm.json",
-                                  user_agent="ua") == b'{"abi":1}'
-    assert 2 <= len(seen) <= 3, seen
-
-
-def test_remote_zip_falls_back_when_server_ignores_range(monkeypatch):
-    """服务器忽略 Range 回整包：仍能读出成员（受大小上限约束）。"""
-    blob = _zip_bytes({"wasm.json": b'{"abi":1}'})
-    _serve(monkeypatch, blob)
-    monkeypatch.setattr(remote_zip, "read_member",
-                        lambda *a, **k: (_ for _ in ()).throw(
-                            remote_zip.RangeUnsupported("no range")))
-    monkeypatch.setattr(remote_zip.download, "download",
-                        lambda *a, **k: blob)
-    assert remote_zip.read_member_fallback(
-        "https://x/y.zip", "wasm.json", user_agent="ua") == b'{"abi":1}'
-
-
-# ---------------------------------------------------------------------------
 # 下载：GitHub 令牌不跟着重定向去别的主机
 # ---------------------------------------------------------------------------
 def test_github_token_only_goes_to_github_hosts(monkeypatch):
@@ -485,7 +290,7 @@ def test_github_token_only_goes_to_github_hosts(monkeypatch):
     assert "Authorization" not in download.headers_for(
         "https://raw.githubusercontent.com/x/y", "ua")
     assert "Authorization" not in download.headers_for(
-        "https://cdn.agent2api.dev/x/y", "ua")
+        "https://registry.npmjs.org/x/y", "ua")
     # 调用方显式给了鉴权头就不覆盖
     assert download.headers_for("https://github.com/x/y", "ua",
                                 {"Authorization": "Bearer own"})[

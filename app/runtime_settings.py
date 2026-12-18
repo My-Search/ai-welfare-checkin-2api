@@ -16,7 +16,7 @@ import re
 import threading
 
 from . import config, db
-from .plugin_runtime.kinds import RUNTIME_MAGPIE, RUNTIME_WASM
+from .plugin_runtime.kinds import RUNTIME_MAGPIE
 
 # meta 键：加前缀避免与其它全局 KV 撞名
 K_DAILY_MODEL = "wbintl_daily_model"
@@ -28,16 +28,13 @@ K_COOLDOWN_CLEAR_MODES = "cooldown_clear_modes"   # {平台: off|any|balance}
 # 避免库里留着一个看起来还生效、实际已被废弃的值。
 K_COOLDOWN_CLEAR_LEGACY = "cooldown_clear_platforms"
 
-# 插件自动更新：按外部插件系统分别开关（默认开启）
+# 插件自动更新：Magpie 插件开关（默认开启）
 K_PLUGIN_AUTOUPDATE_MAGPIE = "plugin_autoupdate_magpie"
-K_PLUGIN_AUTOUPDATE_WASM = "plugin_autoupdate_wasm"
 _PLUGIN_AUTOUPDATE_KEYS = {
     RUNTIME_MAGPIE: K_PLUGIN_AUTOUPDATE_MAGPIE,
-    RUNTIME_WASM: K_PLUGIN_AUTOUPDATE_WASM,
 }
 _PLUGIN_AUTOUPDATE_LABELS = {
     RUNTIME_MAGPIE: "Magpie 插件",
-    RUNTIME_WASM: "Agent2Providers WASM 插件",
 }
 
 def _cooldown_clear_choices() -> tuple[str, ...]:
@@ -283,7 +280,7 @@ def reset_cooldown_clear() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 插件自动更新：两套外部插件系统各自开关（默认开启）
+# 插件自动更新：Magpie 插件开关（默认开启）
 # ---------------------------------------------------------------------------
 def plugin_autoupdate(runtime: str) -> bool:
     """该外部插件系统是否自动更新。未设置时默认 **开启**。"""
@@ -294,7 +291,7 @@ def plugin_autoupdate(runtime: str) -> bool:
 
 
 def plugin_autoupdate_snapshot() -> dict:
-    """设置页展示：两套系统当前值、哪些被面板显式覆盖、后台检查间隔。"""
+    """设置页展示：当前值、哪些被面板显式覆盖、后台检查间隔。"""
     return {
         "autoupdate": {
             runtime: plugin_autoupdate(runtime)
@@ -310,7 +307,7 @@ def plugin_autoupdate_snapshot() -> dict:
 
 
 def save_plugin_autoupdate(payload: dict) -> str:
-    """写入两套自动更新开关；返回错误文案，空串表示通过。
+    """写入自动更新开关；返回错误文案，空串表示通过。
 
     兼容 ``{"autoupdate": {"magpie": true, ...}}`` 与扁平
     ``{"magpie": true, ...}`` 两种请求体。缺省的运行时保持原值。
@@ -330,6 +327,6 @@ def save_plugin_autoupdate(payload: dict) -> str:
 
 
 def reset_plugin_autoupdate() -> None:
-    """恢复默认：两套外部插件系统都自动更新。"""
+    """恢复默认：Magpie 插件自动更新。"""
     for key in _PLUGIN_AUTOUPDATE_KEYS.values():
         _store(key, "")

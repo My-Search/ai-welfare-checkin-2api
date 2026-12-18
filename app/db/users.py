@@ -172,6 +172,10 @@ def delete_user(uid: str) -> None:
         # WebDAV 同步配置与水位（含加密后的远端口令，随用户一并清除）
         conn.execute("DELETE FROM sync_settings WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM sync_state WHERE user_id=?", (uid,))
+        # 自定义提供商 / 模型用量 / 同步删除意图日志（此前遗漏，删用户后会残留孤儿行）
+        conn.execute("DELETE FROM custom_providers WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM usage_daily WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM sync_delete_journal WHERE user_id=?", (uid,))
         conn.execute("DELETE FROM users WHERE id=? AND is_admin=0", (uid,))
 
 

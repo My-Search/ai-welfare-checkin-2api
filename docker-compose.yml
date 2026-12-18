@@ -1,3 +1,6 @@
+# 单容器部署：前端（Vue 3 + TS，frontend/）在镜像构建阶段用 Node 构建，
+# 产物打进同一个运行时镜像并由 FastAPI 托管（/app-assets + 页面路由返回 SPA）。
+# 只需 `docker compose up -d --build`，不额外起前端/nginx 容器。
 services:
   web-checkin:
     build:
@@ -8,6 +11,8 @@ services:
       args:
         # 可选 Debian 国内镜像源：在 .env 写 APT_MIRROR=mirrors.aliyun.com
         APT_MIRROR: ${APT_MIRROR:-}
+        # 可选 npm 镜像源（前端构建阶段）：在 .env 写 NPM_REGISTRY=https://registry.npmmirror.com
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
     container_name: web-checkin
     restart: unless-stopped
     # 运行期不强制指定 DNS：容器继承 Docker 宿主解析设置。

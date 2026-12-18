@@ -6,7 +6,6 @@ const AddModal = {
   flow: null, timer: null, groups: [], tree: null,
   smsDeviceId: "", smsMsgId: "",
   magpie: null,    // 当前 Magpie 插件平台声明的鉴权方法
-  wasm: null,      // 当前 WASM 插件平台的登录方式与进行中的流程
   method: "sms",   // 登录方式：sms=手机验证码（默认）/ cred=粘贴 Cookie·凭证
   async open() {
     document.getElementById("modal-add").hidden = false;
@@ -58,14 +57,12 @@ const AddModal = {
     document.getElementById("modal-add").hidden = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     AuthFlow.stop();
-    this.cancelWasmLogin();
     if (this.popup && !this.popup.closed) this.popup.close();
     this.popup = null;
     this.flow = null;
     this.smsDeviceId = "";
     this.smsMsgId = "";
     this.magpie = null;
-    this.wasm = null;
   },
   groupName() {
     const v = document.getElementById("add-group").value;
@@ -127,19 +124,11 @@ const AddModal = {
     const smsFlow = smsFlowOf(platform);
     // 第三方插件平台（Magpie）：鉴权方式由插件声明，走独立面板
     const magpieFlow = !!(auth && auth.type === "magpie");
-    // Agent2Providers WASM 插件平台：登录方式同样由插件声明（login_methods）
-    const wasmFlow = !!(auth && auth.type === "wasm");
     const magpieBox = document.getElementById("add-magpie");
     if (magpieBox) magpieBox.hidden = !magpieFlow;
-    const wasmBox = document.getElementById("add-wasm");
-    if (wasmBox) wasmBox.hidden = !wasmFlow;
-    if (!wasmFlow) {
-      this.stopWasmPoll();
-      this.wasm = null;
-    }
     // 短信 + 粘贴都能用 → 给「手机验证码 / Cookie·凭证」切换，默认验证码
     const both = hasBothLoginFlows(platform);
-    btn.hidden = manualOnly || isCustom || magpieFlow || wasmFlow || !oauthCapable;
+    btn.hidden = manualOnly || isCustom || magpieFlow || !oauthCapable;
     const pasteToggle = document.getElementById("add-paste-toggle");
     if (pasteToggle) {
       // 短信/纯粘贴平台靠「方式切换」或常驻凭证框，不再额外放「填写凭证」按钮；
@@ -180,13 +169,6 @@ const AddModal = {
       // 插件鉴权面板：方法列表异步加载，未加载完不显示保存按钮
       this.method = "magpie";
       this.loadMagpieMethods(platform);
-    } else if (wasmFlow) {
-      // WASM 插件：登录方式由插件声明；下方凭据框常驻作兜底
-      this.method = "wasm";
-      box.hidden = false;
-      document.getElementById("add-manual-tip").innerHTML = manualTip(platform);
-      document.getElementById("add-manual-input").placeholder = manualPlaceholder(platform);
-      this.loadWasmMethods(platform);
     } else if (manualOnly || isCustom) {
       this.method = "cred";
       box.hidden = false;
@@ -199,18 +181,20 @@ const AddModal = {
   /** 读取 Magpie provider 声明的鉴权方式（API Key / OAuth）并渲染下拉。 */
   async loadMagpieMethods(platform) {
     if (!platform) return;
-    this.magpie = { platform, methods: [], accountId: "" };
+    this.magpie = { platform, methods: [], accountId: "", flowId: "", flowToken: null };
     const sel = document.getElementById("add-magpie-method");
     const prompts = document.getElementById("add-magpie-prompts");
     const tip = document.getElementById("add-magpie-tip");
     const keyWrap = document.getElementById("add-magpie-key-wrap");
     const linkRow = document.getElementById("add-magpie-link-row");
+    const codeWrap = document.getElementById("add-magpie-code-wrap");
     const status = document.getElementById("add-magpie-status");
     if (!sel) return;
     sel.innerHTML = `<option value="">加载中…</option>`;
     if (prompts) prompts.innerHTML = "";
     if (keyWrap) keyWrap.hidden = true;
     if (linkRow) linkRow.hidden = true;
+    if (codeWrap) codeWrap.hidden = true;
     const importBtn = document.getElementById("add-magpie-import-btn");
     if (importBtn) importBtn.hidden = true;
     if (status) status.hidden = true;
@@ -253,257 +237,16 @@ const AddModal = {
     el.textContent = text || "";
   },
 
-  /* ---------- WASM 插件平台：按插件 login_methods 渲染登录方式 ---------- */
-  async loadWasmMethods(platform) {
-    if (!platform) return;
-    this.stopWasmPoll();
-    this.wasm = { platform, methods: [], index: 0, flow: "" };
-    this.resetWasmFlow();
-    const box = document.getElementById("add-wasm-methods");
-    const tip = document.getElementById("add-wasm-tip");
-    if (!box) return;
-    box.innerHTML = `<span class="muted">正在读取插件登录方式…</span>`;
-    if (tip) {
-      tip.innerHTML = platformMeta(platform)?.auth?.hint
-        || "该平台由 Agent2Providers WASM 插件提供。";
-    }
-    try {
-      const res = await api(`/api/wasm/platforms/${encodeURIComponent(platform)}`);
-      // 用户可能已切到别的分组：丢弃过期响应
-      if (!this.wasm || this.wasm.platform !== platform) return;
-      this.wasm.methods = Array.isArray(res.provider?.loginMethods)
-        ? res.provider.loginMethods : [];
-      if (!this.wasm.methods.length) {
-        box.innerHTML = `<span class="muted">插件没有声明登录方式，请直接填写凭据。</span>`;
-        this.applyWasmMethod();
-        return;
-      }
-      this.selectWasmMethod(0);
-    } catch (e) {
-      if (!this.wasm || this.wasm.platform !== platform) return;
-      box.innerHTML = `<span class="muted">读取插件登录方式失败：${esc(e.message)}</span>`;
-      const startBtn = document.getElementById("add-wasm-start");
-      if (startBtn) startBtn.hidden = true;
-    }
-  },
-  renderWasmMethodButtons() {
-    const box = document.getElementById("add-wasm-methods");
-    const methods = this.wasm?.methods || [];
-    if (!box) return;
-    // 登录方式只是「选哪一个入口」，用 tab 样式；不要再和下方真正的
-    // 「开始网页登录」动作按钮共用 btn-primary，两个蓝按钮会互相误导。
-    box.innerHTML = methods.map((m, i) => {
-      const kindTag = m.kind === "browser" ? "网页登录" : m.kind === "token" ? "凭据"
-        : m.kind === "desktop" ? "本机" : m.kind === "sms" ? "短信" : m.kind || "";
-      const active = i === (this.wasm.index || 0);
-      return `<button type="button" class="wasm-method-tab ${active ? "is-active" : ""}"
-        aria-pressed="${active ? "true" : "false"}"
-        onclick="AddModal.selectWasmMethod(${i})">${esc(m.button || m.label || kindTag)}</button>`;
-    }).join("");
-  },
-  selectWasmMethod(index) {
-    if (!this.wasm) return;
-    this.stopWasmPoll();
-    this.resetWasmFlow();
-    this.wasm.index = Number(index) || 0;
-    this.renderWasmMethodButtons();
-    this.applyWasmMethod();
-  },
-  /** 当前方法决定「主入口」：网页登录给按钮，凭据类复用下方文本框。 */
-  applyWasmMethod() {
-    const m = (this.wasm?.methods || [])[this.wasm?.index || 0] || {};
-    const startBtn = document.getElementById("add-wasm-start");
-    const tipEl = document.getElementById("add-manual-tip");
-    const input = document.getElementById("add-manual-input");
-    const browser = m.kind === "browser";
-    if (startBtn) {
-      startBtn.hidden = !browser;
-      // 动作按钮明确表达「开始」，避免和上方登录方式 tab 的文案完全相同。
-      const action = m.button || (m.kind === "browser" ? "网页登录" : "登录");
-      startBtn.textContent = /^(开始|打开|使用|去)/.test(action)
-        ? action : `开始${action}`;
-      startBtn.disabled = false;
-    }
-    if (browser) {
-      if (tipEl) {
-        tipEl.innerHTML = m.hint
-          ? `${esc(m.hint)}<br>也可以直接粘贴插件原生凭据 JSON（网页登录不可用时兜底）。`
-          : "或直接粘贴插件原生凭据 JSON（网页登录不可用时兜底）。";
-      }
-      if (input) {
-        input.placeholder = platformMeta(this.wasm.platform)?.paste?.placeholder || "";
-      }
-    } else if (m.kind === "token") {
-      if (tipEl) tipEl.innerHTML = m.hint || `粘贴${esc(m.label || "登录凭据")}。`;
-      if (input) input.placeholder = m.placeholder || "";
-    } else {
-      if (tipEl) {
-        tipEl.innerHTML = m.kind === "desktop"
-          ? "该登录方式需要读取本机客户端凭据，本系统不支持；请改用凭据粘贴。"
-          : "插件声明的该登录方式当前不可用；请改用凭据粘贴。";
-      }
-    }
-  },
-  setWasmStatus(text, failed = false) {
-    const box = document.getElementById("add-wasm-status");
-    const el = document.getElementById("add-wasm-status-text");
-    if (!box || !el) return;
-    box.hidden = !text;
-    box.className = "oauth-status" + (failed ? " failed" : "");
-    el.textContent = text || "";
-  },
-  resetWasmFlow() {
-    if (this.wasm) this.wasm.flow = "";
-    for (const id of ["add-wasm-flow", "add-wasm-link-row", "add-wasm-callback-row",
-                      "add-wasm-status"]) {
-      const el = document.getElementById(id);
-      if (el) el.hidden = true;
-    }
-    const input = document.getElementById("add-wasm-callback");
-    if (input) input.value = "";
-  },
-  async startWasmLogin() {
-    if (!this.wasm) return;
-    const m = (this.wasm.methods || [])[this.wasm.index] || {};
-    if (m.kind === "desktop") {
-      toast("该登录方式需要读取本机客户端凭据，本系统不支持；请改用凭据粘贴。", "err");
-      return;
-    }
-    this.stopWasmPoll();
-    this.resetWasmFlow();
-    const flowBox = document.getElementById("add-wasm-flow");
-    if (flowBox) flowBox.hidden = false;
-    const btn = document.getElementById("add-wasm-start");
-    if (btn) btn.disabled = true;
-    try {
-      const res = await api(
-        `/api/wasm/platforms/${encodeURIComponent(this.wasm.platform)}/login/start`,
-        { method: "POST", body: { methodIndex: this.wasm.index } });
-      this.wasm.flow = res.flow || "";
-      const linkRow = document.getElementById("add-wasm-link-row");
-      const link = document.getElementById("add-wasm-link");
-      if (res.url) {
-        if (linkRow) linkRow.hidden = false;
-        if (link) link.href = res.url;
-        // 官方授权页：新窗口打开；弹窗被拦截时用户仍可点链接
-        window.open(res.url, "_blank", "noopener");
-      }
-      const hint = document.getElementById("add-wasm-flow-hint");
-      if (hint) hint.innerHTML = res.instructions || "请在打开的官方页面完成登录…";
-      this.setWasmStatus("等待你在官方页面完成登录…");
-      // 插件可以把授权页放在顶层 url（zcode）或 interaction.browser.url（托管
-      // 流程，如 trae）；后端已把两处归一。是否需要手动粘贴回调由插件声明的
-      // callbackInput 决定，与有没有轮询间隔无关。
-      const wantsCallback = (res.callbackInput || res.loginUi?.callbackInput) === "url";
-      const callbackRow = document.getElementById("add-wasm-callback-row");
-      if (callbackRow) callbackRow.hidden = !wantsCallback;
-      if (wantsCallback) {
-        this.setWasmStatus("完成授权后会自动回到本页；若浏览器停在回调地址，"
-          + "请复制地址栏里的完整链接粘贴提交。");
-      }
-      this.beginWasmPoll(res.pollIntervalMs > 0 ? res.pollIntervalMs : 2000);
-    } catch (e) {
-      this.setWasmStatus(e.message, true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  },
-  beginWasmPoll(intervalMs) {
-    this.stopWasmPoll();
-    if (!this.wasm) return;
-    // 轮询是「一次往返可能超过间隔」的异步调用：加在途保护，避免两个 poll
-    // 同时打到后端（托管流程的换码是一次性的，重复请求只会报 code_spent）。
-    this.wasm.busy = false;
-    const tick = async () => {
-      if (!this.wasm || !this.wasm.flow || this.wasm.busy) return;
-      const platform = this.wasm.platform;
-      const flow = this.wasm.flow;
-      this.wasm.busy = true;
-      try {
-        const res = await api(
-          `/api/wasm/platforms/${encodeURIComponent(platform)}/login/poll`,
-          { method: "POST", body: { flow } });
-        if (!this.wasm || this.wasm.flow !== flow) return;
-        if (res.state === "pending") {
-          if (res.hint) this.setWasmStatus(res.hint);
-          return;
-        }
-        this.stopWasmPoll();
-        if (res.state === "done") { await this.finishWasmLogin(res); return; }
-        this.setWasmStatus(res.message || "登录失败或被取消，请重新发起", true);
-      } catch (e) {
-        this.stopWasmPoll();
-        this.setWasmStatus(e.message, true);
-      } finally {
-        if (this.wasm && this.wasm.flow === flow) this.wasm.busy = false;
-      }
-    };
-    this.wasm.timer = setInterval(tick, Math.max(1000, Number(intervalMs) || 2000));
-    tick();
-  },
-  stopWasmPoll() {
-    if (this.wasm?.timer) {
-      clearInterval(this.wasm.timer);
-      this.wasm.timer = null;
-    }
-  },
-  async finishWasmLogin(res) {
-    const secret = res.secret;
-    if (secret == null || (typeof secret === "object" && !Object.keys(secret).length)) {
-      this.setWasmStatus(res.message || "登录完成但插件没有返回可用凭证", true);
-      return;
-    }
-    const platform = this.wasm?.platform;
-    if (!platform) return;
-    const pub = res.public || {};
-    const uid = pub.uid || "";
-    const { name } = this.groupName();
-    if (!this.flow || this.flow.platform !== platform) {
-      this.flow = { platform, name, group: this.groupForPlatform(platform) };
-    }
-    this.setWasmStatus("登录成功，正在保存账号…");
-    const credentials = { wasmSecret: secret, wasmLabel: pub.name || pub.nickname || "" };
-    document.getElementById("add-step1").hidden = true;
-    document.getElementById("add-step2").hidden = false;
-    document.getElementById("oauth-hint").innerHTML = "网页登录已完成，正在保存账号…";
-    document.getElementById("oauth-link").parentElement.hidden = true;
-    const status = document.getElementById("oauth-status");
-    status.className = "oauth-status";
-    document.getElementById("oauth-status-text").textContent = "正在保存账号…";
-    await this.saveAccount(platform, uid, credentials);
-  },
-  async submitWasmCallback() {
-    if (!this.wasm?.flow) { toast("请先开始网页登录", "err"); return; }
-    const input = document.getElementById("add-wasm-callback");
-    const url = (input?.value || "").trim();
-    if (!url) { toast("请粘贴回调地址或 Cookie", "err"); return; }
-    try {
-      const res = await api(
-        `/api/wasm/platforms/${encodeURIComponent(this.wasm.platform)}/login/callback`,
-        { method: "POST", body: { flow: this.wasm.flow, url } });
-      if (res.state === "done") { await this.finishWasmLogin(res); return; }
-      this.setWasmStatus(res.message || res.hint || "回调已提交，等待插件确认…");
-    } catch (e) {
-      this.setWasmStatus(e.message, true);
-    }
-  },
-  async cancelWasmLogin() {
-    const flow = this.wasm?.flow;
-    this.stopWasmPoll();
-    this.resetWasmFlow();
-    if (!flow) return;
-    const platform = this.wasm.platform;
-    try {
-      await api(`/api/wasm/platforms/${encodeURIComponent(platform)}/login/cancel`,
-        { method: "POST", body: { flow } });
-    } catch (e) { /* 取消失败不打扰用户 */ }
-  },
   magpieMethodChanged() {
     const sel = document.getElementById("add-magpie-method");
     const prompts = document.getElementById("add-magpie-prompts");
     const keyWrap = document.getElementById("add-magpie-key-wrap");
+    const codeWrap = document.getElementById("add-magpie-code-wrap");
     const btn = document.getElementById("add-magpie-btn");
     if (!sel || !prompts || !this.magpie) return;
+    this.magpie.flowId = "";
+    this.magpie.flowToken = null;
+    if (codeWrap) codeWrap.hidden = true;
     const index = Number(sel.value);
     const method = this.magpie.methods.find((m) => Number(m.index) === index);
     if (!method) { prompts.innerHTML = ""; if (keyWrap) keyWrap.hidden = true; return; }
@@ -551,7 +294,11 @@ const AddModal = {
     const { name } = this.groupName();
     this.flow = { platform, name, group: this.groupForPlatform(platform) };
     const btn = document.getElementById("add-magpie-btn");
+    const codeWrap = document.getElementById("add-magpie-code-wrap");
     btn.disabled = true;
+    state.flowId = "";
+    state.flowToken = null;
+    if (codeWrap) codeWrap.hidden = true;
     this.magpieStatus(isApi ? "正在校验并登记凭证…" : "正在获取授权地址…");
     try {
       const res = await api(`/api/magpie/platforms/${encodeURIComponent(platform)}/auth`, {
@@ -571,30 +318,91 @@ const AddModal = {
         if (linkRow) linkRow.hidden = false;
         window.open(res.url, "_blank", "noopener");
       }
+      // flow 收尾权：轮询与「提交验证码」谁先看到成功谁保存，另一路直接退出
+      const token = { done: false };
+      state.flowId = res.flowId;
+      state.flowToken = token;
+      const needsCode = String(res.method || "").toLowerCase() === "code"
+        || !!res.acceptsCode;
+      if (needsCode && codeWrap) {
+        const codeLabel = document.getElementById("add-magpie-code-label");
+        const codeInput = document.getElementById("add-magpie-code");
+        const isLink = /回调|链接|callback|url/i.test(String(res.instructions || ""));
+        if (codeLabel) codeLabel.textContent = isLink ? "授权回调链接 / Code" : "短信验证码";
+        if (codeInput) {
+          codeInput.placeholder = isLink ? "粘贴回调地址或授权码" : "输入收到的短信验证码";
+          codeInput.value = "";
+          codeInput.focus();
+        }
+        codeWrap.hidden = false;
+      }
       this.magpieStatus(res.instructions || "请在打开的授权页完成登录，完成后会自动继续…");
       const deadline = Date.now() + 15 * 60 * 1000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 2500));
+        if (token.done) return;
         let data;
         try {
           data = await api(`/api/magpie/flows/${encodeURIComponent(res.flowId)}`);
         } catch (e) { continue; }
+        if (token.done) return;
         if (data.status === "done") {
+          token.done = true;
           toast("授权完成，正在保存账号…", "ok");
           this.magpieStatus("授权完成，正在保存账号…");
           await this.saveAccount(platform, data.uid || "", data.credentials);
           return;
         }
         if (data.status === "failed") {
+          token.done = true;
           this.magpieStatus(`授权失败：${data.error || "未知错误"}`, true);
           return;
         }
       }
+      token.done = true;
       this.magpieStatus("授权超时，请重试", true);
     } catch (e) {
       this.magpieStatus(`鉴权失败：${e.message}`, true);
     } finally {
       btn.disabled = false;
+      if (state.flowToken && !state.flowToken.done) state.flowToken.done = true;
+      state.flowId = "";
+      state.flowToken = null;
+      if (codeWrap) codeWrap.hidden = true;
+    }
+  },
+  /** method=code 流程（短信验证码 / 回调链接）：提交后成功即保存账号。 */
+  async submitMagpieCode() {
+    const state = this.magpie;
+    const flowId = state && state.flowId;
+    const token = state && state.flowToken;
+    const input = document.getElementById("add-magpie-code");
+    const code = (input?.value || "").trim();
+    if (!flowId || !token || token.done) { toast("请先点击上方按钮获取验证码", "warn"); return; }
+    if (!code) { toast("请填写验证码", "err"); input?.focus(); return; }
+    const btn = document.getElementById("add-magpie-code-btn");
+    if (btn) btn.disabled = true;
+    this.magpieStatus("正在提交验证码…");
+    try {
+      const r = await api(`/api/magpie/flows/${encodeURIComponent(flowId)}/code`, {
+        method: "POST", body: { code },
+      });
+      if (r.status === "failed") {
+        token.done = true;
+        this.magpieStatus(`验证失败：${r.error || "验证码错误或已过期"}`, true);
+      } else if (r.status === "done") {
+        token.done = true;
+        const platform = state.platform;
+        toast("授权完成，正在保存账号…", "ok");
+        this.magpieStatus("授权完成，正在保存账号…");
+        await this.saveAccount(platform, r.credentials?.magpieUid || r.uid || "", r.credentials);
+      } else {
+        this.magpieStatus("验证码已提交，等待授权完成…");
+      }
+    } catch (e) {
+      this.magpieStatus(`提交失败：${e.message}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   },
   /** 插件市场里已鉴权过：复用现有凭证直接建账号，不用再走一遍浏览器登录。 */
@@ -778,9 +586,6 @@ const AddModal = {
     }
     const text = document.getElementById("add-manual-input").value.trim();
     if (!text) { toast("请先粘贴凭证", "err"); return; }
-    if (isWasmPlatform(platform)) {
-      return this.submitWasmManual(platform, text);
-    }
     let credentials;
     try {
       credentials = parseManualCreds(platform, text);
@@ -815,29 +620,6 @@ const AddModal = {
     document.getElementById("oauth-manual").hidden = true;
     const smsBox = document.getElementById("add-sms");
     if (smsBox) smsBox.hidden = true;
-    const status = document.getElementById("oauth-status");
-    status.className = "oauth-status";
-    document.getElementById("oauth-status-text").textContent = "正在保存账号…";
-    await this.saveAccount(platform, "", credentials);
-  },
-  /** WASM 插件平台专用：凭证是插件原生 secret，交插件校验后落成 wasmSecret。 */
-  async submitWasmManual(platform, text) {
-    const btn = document.getElementById("add-manual-btn");
-    if (btn) btn.disabled = true;
-    let credentials;
-    try {
-      credentials = await buildWasmCredentials(platform, text);
-    } catch (e) {
-      toast(e.message, "err");
-      return;
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-    document.getElementById("add-step1").hidden = true;
-    document.getElementById("add-step2").hidden = false;
-    document.getElementById("oauth-hint").innerHTML =
-      "凭证已提交，正在保存账号并触发首次同步…";
-    document.getElementById("oauth-link").parentElement.hidden = true;
     const status = document.getElementById("oauth-status");
     status.className = "oauth-status";
     document.getElementById("oauth-status-text").textContent = "正在保存账号…";
@@ -940,9 +722,21 @@ const AddModal = {
     const longPrefix = `${PLATFORM_LABEL[platform] || platform}-`;
     const typed = (this.flow?.name || "").trim();
     const isPlaceholder = !typed || typed === shortPrefix || typed === longPrefix;
-    const name = isPlaceholder
-      ? (uid ? shortPrefix + uid : platformLabel(platform))
-      : typed;
+    let name;
+    if (!uid) {
+      name = isPlaceholder ? platformLabel(platform) : typed;
+    } else if (isPlaceholder) {
+      // 名称上限 64（后端校验）：插件平台展示名很长时不能再直接拼 36 位 UID，
+      // 否则「前缀 + UID」超长被拒（保存失败：账号名称过长），这里截短前缀保住 UID。
+      name = shortPrefix + uid;
+      if (name.length > 64) {
+        const room = Math.max(0, 64 - uid.length - 1);
+        const head = shortPrefix.replace(/-$/, "").slice(0, room);
+        name = head ? `${head}-${uid}` : uid.slice(0, 64);
+      }
+    } else {
+      name = typed;
+    }
     try {
       const res = await api("/api/accounts", {
         method: "POST",
@@ -952,6 +746,7 @@ const AddModal = {
         // 自定义提供商无签到概念：后端仅后台刷新额度，直接收尾
         toast("账号添加成功", "ok");
         document.getElementById("oauth-status-text").textContent = "账号已保存";
+        if (this.magpie) this.magpieStatus("账号已保存");
         setTimeout(() => { this.close(); Tree.load(); }, 600);
         return;
       }
@@ -959,6 +754,7 @@ const AddModal = {
         // 三方插件/网关没有统一签到协议：别让用户空等「首次签到」
         toast("账号添加成功", "ok");
         document.getElementById("oauth-status-text").textContent = "账号已保存";
+        if (this.magpie) this.magpieStatus("账号已保存");
         setTimeout(() => { this.close(); Tree.load(); }, 600);
         return;
       }
@@ -972,6 +768,9 @@ const AddModal = {
         await this.recoverExisting(platform, uid, credentials, e.message);
         return;
       }
+      // 插件鉴权面板显示的是 #add-magpie-status，不能只写 step2 里的 oauth-status，
+      // 否则错误被藏起来、插件面板一直停在「正在保存账号…」转圈。
+      if (this.magpie) this.magpieStatus(`保存失败：${e.message}`, true);
       this.failStatus(`保存失败：${e.message}`);
     }
   },
@@ -1160,17 +959,19 @@ const ReauthModal = {
   },
   /** 读取该 Magpie 账号的 provider/账号槽位与鉴权方式。 */
   async loadMagpieContext(accountId, platform) {
-    this.magpie = { platform, accountId: "", methods: [] };
+    this.magpie = { platform, accountId: "", methods: [], flowId: "", flowToken: null };
     const sel = document.getElementById("reauth-magpie-method");
     const prompts = document.getElementById("reauth-magpie-prompts");
     const keyWrap = document.getElementById("reauth-magpie-key-wrap");
     const linkRow = document.getElementById("reauth-magpie-link-row");
+    const codeWrap = document.getElementById("reauth-magpie-code-wrap");
     const status = document.getElementById("reauth-status");
     if (!sel) return;
     sel.innerHTML = `<option value="">加载中…</option>`;
     if (prompts) prompts.innerHTML = "";
     if (keyWrap) keyWrap.hidden = true;
     if (linkRow) linkRow.hidden = true;
+    if (codeWrap) codeWrap.hidden = true;
     if (status) status.hidden = true;
     try {
       const ctx = await api(`/api/magpie/accounts/${encodeURIComponent(accountId)}/context`);
@@ -1197,8 +998,12 @@ const ReauthModal = {
     const sel = document.getElementById("reauth-magpie-method");
     const prompts = document.getElementById("reauth-magpie-prompts");
     const keyWrap = document.getElementById("reauth-magpie-key-wrap");
+    const codeWrap = document.getElementById("reauth-magpie-code-wrap");
     const btn = document.getElementById("reauth-magpie-btn");
     if (!sel || !prompts || !this.magpie) return;
+    this.magpie.flowId = "";
+    this.magpie.flowToken = null;
+    if (codeWrap) codeWrap.hidden = true;
     const index = Number(sel.value);
     const method = this.magpie.methods.find((m) => Number(m.index) === index);
     if (!method) { prompts.innerHTML = ""; if (keyWrap) keyWrap.hidden = true; return; }
@@ -1249,9 +1054,13 @@ const ReauthModal = {
     btn.disabled = true;
     const statusEl = document.getElementById("reauth-status");
     const statusText = document.getElementById("reauth-status-text");
+    const codeWrap = document.getElementById("reauth-magpie-code-wrap");
     statusEl.hidden = false;
     statusEl.className = "oauth-status";
     statusText.textContent = isApi ? "正在校验并登记凭证…" : "正在获取授权地址…";
+    state.flowId = "";
+    state.flowToken = null;
+    if (codeWrap) codeWrap.hidden = true;
     try {
       const res = await api(`/api/magpie/platforms/${encodeURIComponent(a.platform)}/auth`, {
         method: "POST",
@@ -1269,29 +1078,94 @@ const ReauthModal = {
         if (linkRow) linkRow.hidden = false;
         window.open(res.url, "_blank", "noopener");
       }
+      // flow 收尾权：轮询与「提交验证码」谁先看到成功谁覆盖账号，另一路直接退出
+      const token = { done: false };
+      state.flowId = res.flowId;
+      state.flowToken = token;
+      const needsCode = String(res.method || "").toLowerCase() === "code"
+        || !!res.acceptsCode;
+      if (needsCode && codeWrap) {
+        const codeLabel = document.getElementById("reauth-magpie-code-label");
+        const codeInput = document.getElementById("reauth-magpie-code");
+        const isLink = /回调|链接|callback|url/i.test(String(res.instructions || ""));
+        if (codeLabel) codeLabel.textContent = isLink ? "授权回调链接 / Code" : "短信验证码";
+        if (codeInput) {
+          codeInput.placeholder = isLink ? "粘贴回调地址或授权码" : "输入收到的短信验证码";
+          codeInput.value = "";
+          codeInput.focus();
+        }
+        codeWrap.hidden = false;
+      }
       statusText.textContent = res.instructions || "请在打开的授权页完成登录，完成后会自动继续…";
       const deadline = Date.now() + 15 * 60 * 1000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 2500));
+        if (token.done) return;
         let data;
         try {
           data = await api(`/api/magpie/flows/${encodeURIComponent(res.flowId)}`);
         } catch (e) { continue; }
+        if (token.done) return;
         if (data.status === "done") {
+          token.done = true;
           toast("授权完成，正在覆盖该账号…", "ok");
           await this.apply(a.platform, data.uid || "", data.credentials);
           return;
         }
         if (data.status === "failed") {
+          token.done = true;
           this.fail(`重新授权失败：${data.error || "未知错误"}`);
           return;
         }
       }
+      token.done = true;
       this.fail("授权超时，请重试");
     } catch (e) {
       this.fail(`重新授权失败：${e.message}`);
     } finally {
       btn.disabled = false;
+      if (state.flowToken && !state.flowToken.done) state.flowToken.done = true;
+      state.flowId = "";
+      state.flowToken = null;
+      if (codeWrap) codeWrap.hidden = true;
+    }
+  },
+  /** method=code 流程（短信验证码 / 回调链接）：提交后成功即覆盖该账号。 */
+  async submitMagpieCode() {
+    const state = this.magpie;
+    const flowId = state && state.flowId;
+    const token = state && state.flowToken;
+    const input = document.getElementById("reauth-magpie-code");
+    const code = (input?.value || "").trim();
+    if (!flowId || !token || token.done) { toast("请先点击上方按钮获取验证码", "warn"); return; }
+    if (!code) { toast("请填写验证码", "err"); input?.focus(); return; }
+    const btn = document.getElementById("reauth-magpie-code-btn");
+    if (btn) btn.disabled = true;
+    const statusEl = document.getElementById("reauth-status");
+    const statusText = document.getElementById("reauth-status-text");
+    statusEl.hidden = false;
+    statusEl.className = "oauth-status";
+    statusText.textContent = "正在提交验证码…";
+    try {
+      const r = await api(`/api/magpie/flows/${encodeURIComponent(flowId)}/code`, {
+        method: "POST", body: { code },
+      });
+      if (r.status === "failed") {
+        token.done = true;
+        this.fail(`验证失败：${r.error || "验证码错误或已过期"}`);
+      } else if (r.status === "done") {
+        token.done = true;
+        const a = this.account;
+        toast("授权完成，正在覆盖该账号…", "ok");
+        statusText.textContent = "授权完成，正在覆盖该账号…";
+        await this.apply(a.platform, r.credentials?.magpieUid || r.uid || "", r.credentials);
+      } else {
+        statusText.textContent = "验证码已提交，等待授权完成…";
+      }
+    } catch (e) {
+      this.fail(`提交失败：${e.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   },
   async findAccount(accountId) {
@@ -1445,9 +1319,6 @@ const ReauthModal = {
     if (!a) return;
     const text = document.getElementById("reauth-cred-input").value.trim();
     if (!text) { toast("请先粘贴凭证", "err"); return; }
-    if (isWasmPlatform(a.platform)) {
-      return this.submitWasmCred(a.platform, text);
-    }
     let credentials;
     try {
       credentials = parseManualCreds(a.platform, text);
@@ -1462,19 +1333,6 @@ const ReauthModal = {
       const verified = await verifyPastedCreds(a.platform, text, credentials);
       if (!verified) return;
       await this.apply(a.platform, "", verified);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  },
-  /** WASM 插件平台：用新的插件原生 secret 覆盖该账号（不新建）。 */
-  async submitWasmCred(platform, text) {
-    const btn = document.getElementById("reauth-cred-btn");
-    if (btn) btn.disabled = true;
-    try {
-      const credentials = await buildWasmCredentials(platform, text);
-      await this.apply(platform, "", credentials);
-    } catch (e) {
-      toast(e.message, "err");
     } finally {
       if (btn) btn.disabled = false;
     }

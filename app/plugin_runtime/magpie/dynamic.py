@@ -87,6 +87,10 @@ def build_specs(existing_keys) -> list:
                 paste_placeholder='{"type":"api","key":"..."} 或裸 API Key',
                 paste_check="",
                 extra={},
+                # 备注名默认前缀用短 provider id（如 workbuddy-），不用完整
+                # 展示名：自动补全「前缀 + 36 位 UUID」会超过后端 64 字符上限，
+                # 保存账号直接被拒（账号名称过长）。
+                name_prefix=provider,
             )
             fields["key"] = key
             fields["add_order"] = _ADD_ORDER_BASE + index

@@ -125,14 +125,29 @@ function authFor(provider, account = "default") {
   return bucket[account || "default"] ?? null
 }
 
+/** 与官方 ``authCopy`` 一致：给插件的是副本，插件改字段不会动到宿主状态。 */
+function authCopy(auth) {
+  if (!auth || typeof auth !== "object") return auth
+  try {
+    return JSON.parse(JSON.stringify(auth))
+  } catch {
+    return { ...auth }
+  }
+}
+
 function storeAuth(provider, account = "default", auth) {
   const key = account || "default"
   if (!authStore[provider] || typeof authStore[provider] !== "object"
       || Array.isArray(authStore[provider])) {
     authStore[provider] = {}
   }
+  // 鉴权变了，同一账号旧的 loader 结果（关闭里可能抓着旧 token）作废
+  const previous = authStore[provider][key]
   authStore[provider][key] = auth
   saveAuth()
+  if (JSON.stringify(previous) !== JSON.stringify(auth)) {
+    state.providers.get(provider)?.loaders?.clear()
+  }
 }
 
 function currentScope() {
@@ -190,8 +205,10 @@ async function ensureFreshAuth(provider, account = "default") {
   if (!needsRefresh(auth, provider)) return auth
   const work = (async () => {
     try {
+      // 与官方 renewLocked 同口径：refresh(auth, providerId)，第二个参数是
+      // provider id 字符串（不是 config 对象）。
       const patch = await withAuthScope(provider.id, account,
-        () => provider.hooks.auth.refresh({ ...auth }, provider.config))
+        () => provider.hooks.auth.refresh(authCopy(auth), provider.id))
       if (patch && typeof patch === "object" && !Array.isArray(patch)) {
         const next = { ...auth, ...patch, type: "oauth" }
         storeAuth(provider.id, account, next)
@@ -215,13 +232,57 @@ const state = {
   startedAt: Date.now(),
 }
 
+/** 官方 keptAs：OAuth 回调成功时必须带回可保存的凭证。 */
+function keptAs(result) {
+  if (!result || result.type !== "success") return null
+  if ("refresh" in result || "key" in result) return result
+  if (typeof result.access === "string" && result.access) return { ...result, refresh: "" }
+  return null
+}
+
+/** API 方法 prompt 里 select 类型的答案才进 metadata（避免把 Token 再抄一遍）。 */
+function plainAnswers(method, inputs) {
+  if (!inputs || typeof inputs !== "object") return {}
+  const prompts = Array.isArray(method?.prompts) ? method.prompts : []
+  const out = {}
+  for (const [k, v] of Object.entries(inputs)) {
+    if (prompts.some((p) => p?.key === k && p.type === "select")) out[k] = v
+  }
+  return out
+}
+
+/** 按官方 save() 的规则把一次成功登录落盘：带 refresh → oauth，带 key → api。 */
+function saveSignIn(provider, account, result, method, inputs = {}) {
+  const kept = keptAs(result)
+  if (!kept) return false
+  if ("refresh" in kept) {
+    const { type: _type, provider: _provider, ...fields } = kept
+    storeAuth(provider, account, { ...fields, type: "oauth" })
+    return true
+  }
+  if ("key" in kept) {
+    const extra = kept.metadata && typeof kept.metadata === "object" ? kept.metadata : {}
+    const md = { ...plainAnswers(method, inputs), ...extra }
+    storeAuth(provider, account, {
+      type: "api",
+      key: kept.key,
+      ...(Object.keys(md).length ? { metadata: md } : {}),
+    })
+    return true
+  }
+  return false
+}
+
 /** 收尾一次 OAuth flow：成功落鉴权，失败留原因。 */
 function finishFlow(record, result) {
   if (result?.type === "success") {
-    const auth = { ...result, type: "oauth" }
-    storeAuth(record.provider, record.account, auth)
+    if (!saveSignIn(record.provider, record.account, result, record.methodDef, record.inputs)) {
+      record.status = "failed"
+      record.error = "插件没有返回可保存的凭证"
+      return
+    }
     record.status = "success"
-    record.auth = publicAuth(auth)
+    record.auth = publicAuth(authFor(record.provider, record.account))
     record.error = ""
   } else {
     record.status = "failed"
@@ -256,39 +317,112 @@ function pluginFunctions(mod) {
   return out
 }
 
+// 账号续期锁（client.auth.lock，magpie 官方扩展）：同一账号的刷新串行化，
+// 避免一次性 refresh token 被两个刷新同时消费。
+const _renewLocks = new Map()
+
+function withRenewLock(lockKey, provider, account, fn) {
+  const previous = _renewLocks.get(lockKey) ?? Promise.resolve()
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const tail = previous.then(() => gate)
+  _renewLocks.set(lockKey, tail)
+  return previous.then(async () => {
+    try {
+      return await fn(authCopy(authFor(provider, account)))
+    } finally {
+      release()
+      if (_renewLocks.get(lockKey) === tail) _renewLocks.delete(lockKey)
+    }
+  })
+}
+
+// 官方 host.js 的 stub：插件访问宿主没有的能力（如 session.*）时返回
+// {data: undefined}，而不是抛 “is not a function” 把插件流程带崩。
+function clientStubMethod(name) {
+  return new Proxy(async () => ({ data: undefined }), {
+    get(_, key) {
+      if (key === "then") return undefined
+      return clientStubMethod(`${name}.${String(key)}`)
+    },
+    apply() {
+      return Promise.resolve({ data: undefined })
+    },
+  })
+}
+
 function clientStub(packageId) {
-  return {
+  const known = {
     app: {
-      log: ({ body } = {}) => {
-        const message = body?.message ?? body?.body ?? ""
-        log(`[plugin:${packageId}]`, String(message).slice(0, 500))
+      log: async (opts = {}) => {
+        const b = opts?.body ?? opts ?? {}
+        log(`[plugin:${packageId}]`, String(b.message ?? b.body ?? "").slice(0, 500))
+        return { data: true }
       },
     },
     auth: {
-      get: async ({ path } = {}) => {
+      // OpenCode SDK 形状统一返回 {data}；老代码把它当普通对象用也不影响真值判断。
+      get: async (opts = {}) => {
         const scope = currentScope()
-        const id = path?.id ?? scope.provider ?? ""
-        return authFor(id, scope.account)
+        const id = opts?.path?.id ?? opts?.id ?? scope.provider ?? ""
+        return { data: authCopy(authFor(id, scope.account)) }
       },
-      set: async ({ path, body } = {}) => {
+      set: async (opts = {}) => {
         const scope = currentScope()
-        const id = path?.id ?? scope.provider
-        if (!id) return false
-        storeAuth(id, scope.account, body)
-        return true
+        const id = opts?.path?.id ?? opts?.id ?? opts?.providerID ?? scope.provider
+        const body = opts?.body ?? opts?.auth
+        if (typeof id === "string" && body && typeof body === "object") {
+          storeAuth(id, scope.account, body)
+        }
+        return { data: true }
       },
-      remove: async ({ path } = {}) => {
+      remove: async (opts = {}) => {
         const scope = currentScope()
-        const id = path?.id ?? scope.provider
-        if (!id) return false
-        if (authStore[id] && typeof authStore[id] === "object") {
+        const id = opts?.path?.id ?? opts?.id ?? scope.provider
+        if (id && authStore[id] && typeof authStore[id] === "object") {
           delete authStore[id][scope.account]
           saveAuth()
+          state.providers.get(id)?.loaders?.clear()
         }
-        return true
+        return { data: true }
+      },
+      // magpie 官方扩展：lock({path:{id}}, fn) 持账号续期锁运行 fn(stored)，
+      // 返回 fn 的返回值；不支持锁的旧宿主不会调用 fn。
+      lock: async (opts, fn) => {
+        if (typeof fn !== "function") throw new TypeError("auth.lock takes a function to run")
+        const scope = currentScope()
+        const id = opts?.path?.id ?? opts?.id ?? scope.provider
+        if (typeof id !== "string") return fn(undefined)
+        return withRenewLock(`${id}\0${scope.account}`, id, scope.account, fn)
       },
     },
+    tui: {
+      showToast: async (opts = {}) => {
+        const b = opts?.body ?? opts ?? {}
+        log(`[plugin:${packageId}] toast:`, String(b.title ?? ""), String(b.message ?? "").slice(0, 300))
+        return { data: true }
+      },
+    },
+    config: {
+      get: async () => ({
+        data: {
+          provider: Object.fromEntries(
+            [...state.providers.values()].map((p) => [p.id, p.config])),
+        },
+      }),
+    },
   }
+  const wrap = (obj, name) => new Proxy(obj, {
+    get(target, key) {
+      if (key in target) {
+        const value = target[key]
+        return value && typeof value === "object" ? wrap(value, `${name}.${String(key)}`) : value
+      }
+      if (key === "then") return undefined
+      return clientStubMethod(`${name}.${String(key)}`)
+    },
+  })
+  return wrap(known, "client")
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +533,8 @@ function magpieEnv() {
       }))
       return true
     },
+    // 官方扩展：插件上报模型标签（如"限时免费"）；本宿主只做兼容占位，不展示。
+    tag: () => 0,
     maxConcurrency: 0,
   }
 }
@@ -529,6 +665,7 @@ async function loadProviders() {
         icon: iconOf(hooks, providerConfig),
         modelsCache: { at: 0, key: "", rows: [] },
         loads: new Map(),
+        loaders: new Map(),
       }
       state.providers.set(id, provider)
     }
@@ -561,6 +698,93 @@ function modelMeta(id, meta, loads) {
   return entry
 }
 
+/** 模型元数据里的上游地址：插件可按模型给出 api.url（动态模型）或
+    provider.api（config 静态模型）；空串表示沿用 provider 级 baseURL。 */
+function modelEndpointOf(meta) {
+  if (!meta || typeof meta !== "object") return { url: "", npm: "" }
+  const url = typeof meta.api?.url === "string" ? meta.api.url
+    : (typeof meta.provider?.api === "string" ? meta.provider.api : "")
+  const npm = typeof meta.api?.npm === "string" ? meta.api.npm
+    : (typeof meta.provider?.npm === "string" ? meta.provider.npm : "")
+  return {
+    url: String(url || "").trim().replace(/\/+$/, ""),
+    npm: String(npm || ""),
+    headers: modelHeadersOf(meta),
+  }
+}
+
+/** 模型级请求头（部分插件按模型带 beta/版本头）。 */
+function modelHeadersOf(meta) {
+  const headers = meta?.headers
+  if (!headers || typeof headers !== "object" || Array.isArray(headers)) return {}
+  const out = {}
+  for (const [key, value] of Object.entries(headers)) {
+    if (key && typeof value === "string") out[key] = value
+  }
+  return out
+}
+
+const DEFAULT_NPM = "@ai-sdk/openai-compatible"
+
+/** 与官方 host.js 的 info() 同形的模型描述。 */
+function modelInfoOf(provider, key, meta) {
+  const raw = meta && typeof meta === "object" ? meta : {}
+  const id = String(raw.id ?? key)
+  const ep = modelEndpointOf(raw)
+  const cfg = provider.config ?? {}
+  return {
+    ...raw,
+    id,
+    providerID: provider.id,
+    name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id,
+    api: {
+      id,
+      url: ep.url || cfg.api || "",
+      npm: ep.npm || raw.npm || cfg.npm || DEFAULT_NPM,
+    },
+    options: { ...(raw.options && typeof raw.options === "object" ? raw.options : {}) },
+    headers: { ...ep.headers },
+    limit: { context: 0, output: 0, ...(raw.limit && typeof raw.limit === "object" ? raw.limit : {}) },
+    cost: raw.cost ?? { input: 0, output: 0 },
+    capabilities: {
+      temperature: true,
+      toolcall: true,
+      input: { text: true },
+      output: { text: true },
+      ...(raw.capabilities && typeof raw.capabilities === "object" ? raw.capabilities : {}),
+    },
+  }
+}
+
+/** 与官方 host.js 的 info() 同形的 provider 描述（深拷贝后交给插件钩子）。
+    官方把这份 info（而不是 config 片段）传给 loader / provider.models /
+    usage / checkin 以及 chat.headers 的 context，不少插件依赖其中的
+    models[id].api / options / headers，只给 config 会让它们拿到 undefined。 */
+function providerInfo(provider) {
+  const cfg = provider.config ?? {}
+  const models = {}
+  const table = cfg.models && typeof cfg.models === "object" ? cfg.models : {}
+  for (const [key, meta] of Object.entries(table)) {
+    if (!key || key.startsWith("Symbol(")) continue
+    models[key] = modelInfoOf(provider, key, meta)
+  }
+  try {
+    return JSON.parse(JSON.stringify({
+      id: provider.id,
+      name: cfg.name ?? provider.name ?? provider.id,
+      source: "config",
+      env: cfg.env ?? [],
+      options: { ...(cfg.options && typeof cfg.options === "object" ? cfg.options : {}) },
+      npm: cfg.npm ?? DEFAULT_NPM,
+      api: cfg.api ?? "",
+      website: cfg.website ?? "",
+      models,
+    }))
+  } catch {
+    return { id: provider.id, name: provider.name ?? provider.id, options: {}, npm: cfg.npm ?? DEFAULT_NPM, api: cfg.api ?? "", models }
+  }
+}
+
 function staticModels(provider) {
   const models = provider.config?.models
   if (!models || typeof models !== "object") return []
@@ -577,12 +801,34 @@ async function providerModels(provider, force = false, account = "default") {
       && Date.now() - provider.modelsCache.at < 60_000) {
     return provider.modelsCache.rows
   }
+  // 每个模型的专属上游地址：部分插件（如 WorkBuddy）loader 不返回 provider
+  // 级 baseURL，而是让模型自己的 api.url 指明服务地址（/v2 或 /v1/messages）。
+  const endpoints = new Map()
+  const remember = (id, meta) => {
+    const ep = modelEndpointOf(meta)
+    if (ep.url || ep.npm) endpoints.set(String(id), ep)
+  }
+  const staticTable = provider.config?.models
+  if (staticTable && typeof staticTable === "object") {
+    for (const [id, meta] of Object.entries(staticTable)) {
+      if (id && !id.startsWith("Symbol(")) remember(id, meta)
+    }
+  }
   let rows = staticModels(provider)
   if (typeof provider.hooks?.provider?.models === "function") {
+    // 官方 models(providerInfo, { auth, signal })：第一个参数是完整 info，
+    // auth 给副本；超时/取消交给插件的 signal。
+    const ctl = new AbortController()
+    const timer = setTimeout(() => ctl.abort(), 30_000)
+    timer.unref?.()
     try {
+      const info = providerInfo(provider)
       const out = await withAuthScope(provider.id, account,
-        () => provider.hooks.provider.models(provider.config, { auth }))
+        () => provider.hooks.provider.models(info, { auth: authCopy(auth), signal: ctl.signal }))
       if (out && typeof out === "object") {
+        for (const [id, meta] of Object.entries(out)) {
+          if (id && !id.startsWith("Symbol(")) remember(id, meta)
+        }
         const dynamic = Object.entries(out)
           .filter(([id]) => id && !id.startsWith("Symbol("))
           .map(([id, meta]) => modelMeta(id, meta, provider.loads))
@@ -590,8 +836,11 @@ async function providerModels(provider, force = false, account = "default") {
       }
     } catch (e) {
       log(`provider ${provider.id} 动态模型失败`, e?.message ?? String(e))
+    } finally {
+      clearTimeout(timer)
     }
   }
+  provider.modelEndpoints = endpoints
   // 按 id 去重（静态表与动态表可能重叠，保留先出现的那份元数据）
   const seen = new Set()
   rows = rows.filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)))
@@ -864,25 +1113,46 @@ async function streamAnthropicToOpenAI(response, res, model) {
 // ---------------------------------------------------------------------------
 // 上游调用
 // ---------------------------------------------------------------------------
-function detectProtocol(provider, baseURL) {
+function detectProtocol(provider, baseURL, modelNpm = "") {
   const npm = lower(provider.config?.npm)
   const api = lower(provider.config?.api)
-  if (npm.includes("anthropic") || api.includes("anthropic") || lower(baseURL).includes("anthropic")) {
+  if (lower(modelNpm).includes("anthropic") || npm.includes("anthropic") || api.includes("anthropic")
+      || lower(baseURL).includes("anthropic") || lower(baseURL).endsWith("/messages")) {
     return "anthropic"
   }
   return "openai"
+}
+
+/** 模型专属上游地址（没有则返回空，由 provider 级 baseURL 兜底）。 */
+async function modelEndpoint(provider, modelId, account) {
+  let endpoints = provider.modelEndpoints
+  if (!endpoints || !endpoints.size) {
+    try {
+      await providerModels(provider, false, account)
+    } catch { /* 模型清单失败时退回 provider 级地址 */ }
+    endpoints = provider.modelEndpoints
+  }
+  const hit = endpoints?.get(String(modelId))
+  if (hit) return hit
+  return modelEndpointOf(provider.config?.models?.[String(modelId)])
 }
 
 async function loadUpstream(provider, account = "default") {
   // 续期要发生在 loader 之前：loader 通常把 auth 闭包进 fetch，拿到旧
   // access 后再续期，请求仍会带着过期 token 出去。
   const auth = await ensureFreshAuth(provider, account)
-  let loaded = {}
-  if (typeof provider.hooks?.auth?.loader === "function") {
-    // getAuth 每次都读最新槽位：插件内部 client.auth.set 续期后，
-    // 同一条流里的后续调用能看到新凭证。
-    loaded = await provider.hooks.auth.loader(
-      () => authFor(provider.id, account), provider.config) ?? {}
+  const cacheKey = `${account || "default"}\0${JSON.stringify(auth ?? null)}`
+  let loaded = provider.loaders?.get(cacheKey)
+  if (!loaded) {
+    loaded = {}
+    if (typeof provider.hooks?.auth?.loader === "function") {
+      // 官方约定 loader(getAuth, providerInfo)，getAuth 返回副本；loader 结果
+      // 按鉴权缓存（等价于 OpenCode/magpie 每次登录只跑一次 loader）。
+      loaded = await withAuthScope(provider.id, account,
+        () => provider.hooks.auth.loader(
+          () => authCopy(authFor(provider.id, account)), providerInfo(provider))) ?? {}
+      provider.loaders?.set(cacheKey, loaded)
+    }
   }
   return {
     auth,
@@ -910,16 +1180,25 @@ function resolveProvider(model) {
   return { provider: null, model: raw }
 }
 
-async function chatHeaders(provider, model, req) {
+async function chatHeaders(provider, model, req, account = "default") {
   const output = { headers: {} }
   const hook = provider.hooks?.["chat.headers"]
   if (typeof hook === "function") {
     try {
-      await hook({
-        model: { providerID: provider.id, id: model },
-        provider: { info: { id: provider.id } },
+      // 官方约定 context：model 是规范化后的模型对象，provider.info 是完整
+      // provider info；插件常读 model.providerID / model.capabilities 等字段。
+      const info = providerInfo(provider)
+      const modelInfo = info.models[model] ?? {
+        id: model,
+        providerID: provider.id,
+        api: { id: model, npm: info.npm ?? DEFAULT_NPM, url: info.api ?? "" },
+      }
+      await withAuthScope(provider.id, account, () => hook({
         sessionID: req.headers["x-session-id"] ?? "",
-      }, output)
+        agent: "build",
+        model: modelInfo,
+        provider: { source: "custom", info, options: info.options ?? {} },
+      }, output))
     } catch (e) {
       log(`chat.headers 钩子失败 ${provider.id}`, e?.message ?? String(e))
     }
@@ -937,12 +1216,19 @@ async function proxyChat(provider, model, body, req, res, account = "default") {
                type: "authentication_error" },
     })
   }
-  if (!upstream.baseURL) {
+  // 上游地址优先级：插件 loader 返回的 baseURL → 模型自己的 api.url →
+  // provider 级 config.api。WorkBuddy 的 loader 故意返回空 baseURL，
+  // 不同模型的地址不一样（聊天 /v2，Claude 原生模型 /v1/messages）。
+  const modelEp = await modelEndpoint(provider, model, account)
+  const baseURL = String(upstream.baseURL || modelEp.url || provider.config?.api || "")
+    .trim().replace(/\/+$/, "")
+  if (!baseURL) {
     return json(res, 400, { error: { message: `${provider.id} 没有可用的上游 baseURL`, type: "invalid_request" } })
   }
-  const protocol = detectProtocol(provider, upstream.baseURL)
-  const extraHeaders = await chatHeaders(provider, model, req)
-  const headers = { "content-type": "application/json", ...extraHeaders }
+  const protocol = detectProtocol(provider, baseURL, modelEp.npm)
+  const extraHeaders = await chatHeaders(provider, model, req, account)
+  // 请求头顺序与官方 fetchAs 一致：模型级 headers 先，chat.headers 钩子最后（覆盖前者）。
+  const headers = { "content-type": "application/json", ...(modelEp.headers ?? {}), ...extraHeaders }
   if (typeof upstream.loaded.fetch !== "function" && upstream.apiKey) {
     headers.authorization = `Bearer ${upstream.apiKey}`
     if (protocol === "anthropic") headers["x-api-key"] = upstream.apiKey
@@ -951,7 +1237,7 @@ async function proxyChat(provider, model, body, req, res, account = "default") {
 
   if (protocol === "openai") {
     const payload = { ...body, model, stream: wantStream }
-    const url = `${upstream.baseURL}/chat/completions`
+    const url = `${baseURL}/chat/completions`
     let response
     try {
       response = await upstream.fetch(url, {
@@ -976,8 +1262,8 @@ async function proxyChat(provider, model, body, req, res, account = "default") {
   }
 
   const payload = toAnthropic(body, model)
-  const url = upstream.baseURL.endsWith("/messages")
-    ? upstream.baseURL : `${upstream.baseURL}/messages`
+  const url = baseURL.endsWith("/messages")
+    ? baseURL : `${baseURL}/messages`
   const anthropicHeaders = {
     ...headers,
     "anthropic-version": "2023-06-01",
@@ -1173,11 +1459,32 @@ async function handle(req, res) {
       const inputs = body.inputs && typeof body.inputs === "object" ? body.inputs : {}
       if (type === "api") {
         const key = String(inputs.key ?? inputs.apiKey ?? "").trim()
+        // 官方 apiKey()：方法自带 authorize（如 keyless 公共凭证、临时换 key）
+        // 时先跑它，由插件给出 {type:"success", key|refresh|access} 或 failed。
+        if (typeof method.authorize === "function") {
+          let result
+          try {
+            result = await withAuthScope(provider.id, account, () => method.authorize(inputs, {}))
+          } catch (e) {
+            return json(res, 502, { error: { message: e?.message ?? String(e) } })
+          }
+          if (!result || result.type !== "success") {
+            return json(res, 400, { error: { message: String(result?.error ?? result?.message ?? "鉴权失败") } })
+          }
+          if (!("key" in result) && !("refresh" in result) && !key) {
+            return json(res, 400, { error: { message: "该鉴权方式没有返回凭证" } })
+          }
+          const merged = { ...result }
+          if (!("key" in merged) && !("refresh" in merged) && key) merged.key = key
+          if (!saveSignIn(provider.id, account, merged, method, inputs)) {
+            return json(res, 400, { error: { message: "该鉴权方式没有返回可保存的凭证" } })
+          }
+          return json(res, 200, { ok: true, provider: provider.id, account,
+            auth: publicAuth(authFor(provider.id, account)) })
+        }
         if (!key) return json(res, 400, { error: { message: "缺少 API Key" } })
-        const metadata = { ...inputs }
-        delete metadata.key
-        delete metadata.apiKey
-        const auth = { type: "api", key, metadata }
+        const metadata = plainAnswers(method, inputs)
+        const auth = { type: "api", key, ...(Object.keys(metadata).length ? { metadata } : {}) }
         storeAuth(provider.id, account, auth)
         return json(res, 200, { ok: true, provider: provider.id, account,
           auth: publicAuth(auth) })
@@ -1190,10 +1497,16 @@ async function handle(req, res) {
       }
       let flow
       try {
+        // 官方约定：只有声明了 prompts 的方式才收到 inputs，否则传 undefined
+        // （插件的 CLI 模式会据此决定是否在终端提问）。
+        const asked = Array.isArray(method.prompts) && method.prompts.length ? inputs : undefined
         flow = await withAuthScope(provider.id, account,
-          () => method.authorize(inputs))
+          () => method.authorize(asked, {}))
       } catch (e) {
         return json(res, 502, { error: { message: e?.message ?? String(e) } })
+      }
+      if (flow?.type === "failed") {
+        return json(res, 400, { error: { message: String(flow.error ?? flow.message ?? "OAuth 启动失败") } })
       }
       const flowId = randomUUID()
       const record = {
@@ -1207,6 +1520,8 @@ async function handle(req, res) {
         // "code"：插件要**用户把验证码/回调链接交给宿主**再完成登录
         //         （autoclaw/loomy 的短信验证码、raccoon 的粘贴回调）。
         method: String(flow?.method ?? "auto"),
+        methodDef: method,
+        inputs,
         createdAt: Date.now(),
         error: "",
       }
@@ -1225,7 +1540,7 @@ async function handle(req, res) {
         // 插件里 client.auth.set 才会写回正确账号，而不是默认槽位。
         withAuthScope(provider.id, account, async () => {
           try {
-            const result = await flow.callback()
+            const result = await flow.callback(undefined, {})
             finishFlow(record, result)
           } catch (e) {
             record.status = "failed"
@@ -1308,7 +1623,7 @@ async function handle(req, res) {
     record.submittedAt = Date.now()
     try {
       const result = await withAuthScope(record.provider, record.account,
-        () => callback(code))
+        () => callback(code, {}))
       finishFlow(record, result)
     } catch (e) {
       record.status = "failed"
@@ -1335,9 +1650,11 @@ async function handle(req, res) {
     }
     try {
       // 额度/签到也要用新 token：先续期，再让插件读 getAuth()。
+      // 与官方 usageOf/checkinOf 同口径：getAuth 返回副本，第二个参数是 providerInfo。
       await ensureFreshAuth(provider, account)
+      const info = providerInfo(provider)
       const result = await withAuthScope(provider.id, account,
-        () => hook(() => authFor(provider.id, account), provider.config))
+        () => hook(() => authCopy(authFor(provider.id, account)), info))
       return json(res, 200, { provider: provider.id, account, result })
     } catch (e) {
       return json(res, 502, { error: { message: e?.message ?? String(e) } })

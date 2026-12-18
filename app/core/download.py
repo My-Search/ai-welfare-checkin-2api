@@ -1,8 +1,7 @@
 """受控下载：https、可选域名白名单、逐跳重定向校验、流式大小上限。
 
-插件安装的各条路径（Python 插件 / Magpie 分发包 / WASM 发行包）与市场目录
-拉取共用这里，避免「某一路径没校验重定向」这类安全漂移。远程 zip 的分段读取
-也走这里。
+插件安装的各条路径（Python 插件 / Magpie 分发包）与市场目录拉取共用这里，
+避免「某一路径没校验重定向」这类安全漂移。
 
 HTTP 客户端与 SSL context 全局复用：构造 ``httpx.Client`` 会重新加载 CA
 证书，32 位 Python 上单次可达数秒；插件市场首屏有上百个请求，逐个新建会把
@@ -76,7 +75,7 @@ def check_url(url: str, *, trusted_hosts: set[str] | None = None,
         raise DownloadError("插件下载地址缺少主机名")
     if trusted_hosts is not None:
         trusted = host in trusted_hosts or host.endswith(
-            (".githubusercontent.com", ".agent2api.dev"))
+            (".githubusercontent.com",))
         if not trusted:
             raise DownloadError(f"插件下载地址不在受信域名内：{host}")
     return url

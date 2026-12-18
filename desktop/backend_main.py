@@ -11,7 +11,7 @@
    显式传进来，这里只做兜底。
 2. **监听地址**：只绑 ``127.0.0.1``，端口由 Tauri 选空闲端口注入，绝不对外。
 3. **插件运行时**：Tauri 把随包携带的 Node 可执行文件通过
-   ``MAGPIE_RUNTIME_BIN`` / ``WASM_RUNTIME_BIN`` / ``ZCODE_NODE_PATH`` 传入，
+   ``MAGPIE_RUNTIME_BIN`` / ``ZCODE_NODE_PATH`` 传入，
    插件行为与 Docker 内的 Node 运行时一致。
 
 优雅退出：Tauri 关闭窗口时关闭子进程 stdin，``_watch_stdin`` 读到 EOF 后

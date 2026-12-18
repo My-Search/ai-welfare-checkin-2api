@@ -4,6 +4,7 @@
 上层（``app.db`` 包在 ``__init__`` 汇总导出）。
 """
 import hashlib
+import threading
 
 from ..core import secrets as secret_store
 from .core import db, new_id, now_ts
@@ -118,12 +119,32 @@ def delete_api_key(kid: str, user_id: str) -> None:
         conn.execute("DELETE FROM api_keys WHERE id=? AND user_id=?", (kid, user_id))
 
 
+# 热路径用量回写节流：反代每个请求都调 touch_api_key，若每次都同步写库，
+# SQLite 写锁会被高频请求串成瓶颈。这里按 key 在内存累计，最多每 2 秒刷一次盘；
+# 首次使用（无缓存记录）立即写，进程退出时最多丢失最后 2 秒的计数（仅供展示）。
+_TOUCH_INTERVAL = 2.0
+_TOUCH_STATE: dict[str, tuple[float, int]] = {}
+_TOUCH_LOCK = threading.Lock()
+
+
 def touch_api_key(kid: str) -> None:
-    with db() as conn:
-        conn.execute(
-            "UPDATE api_keys SET last_used_at=?, request_count=request_count+1 "
-            "WHERE id=?",
-            (now_ts(), kid),
-        )
+    now = now_ts()
+    state = _TOUCH_STATE.get(kid)
+    if state is not None and now - state[0] < _TOUCH_INTERVAL:
+        _TOUCH_STATE[kid] = (state[0], state[1] + 1)
+        return
+    pending = (state[1] if state is not None else 0) + 1
+    _TOUCH_STATE[kid] = (now, 0)
+    with _TOUCH_LOCK:
+        try:
+            with db() as conn:
+                conn.execute(
+                    "UPDATE api_keys SET last_used_at=?, request_count=request_count+? "
+                    "WHERE id=?",
+                    (now, pending, kid),
+                )
+        except Exception:  # noqa: BLE001 - 统计回写失败不影响鉴权/转发
+            _TOUCH_STATE[kid] = (now, pending - 1)
+
 
 

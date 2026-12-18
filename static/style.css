@@ -920,23 +920,6 @@ img.platform-icon { display: block; object-fit: cover; }
 .oauth-manual-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
 /* class 里给了 display:flex 的元素，hidden 属性会被作者样式覆盖——必须显式让位 */
 .oauth-manual-actions[hidden] { display: none; }
-/* 插件声明的登录方式：「选择入口」的 tab 分段控件，不是提交动作。
-   必须和下方「开始网页登录」的动作按钮在视觉上区分开，否则两个同色按钮
-   会让人误以为都要点。 */
-.wasm-method-list {
-  display: flex; flex-wrap: wrap; gap: 4px; padding: 3px; margin: 6px 0 2px;
-  border: 1px solid var(--border); border-radius: 9px; background: var(--surface-5);
-}
-.wasm-method-tab {
-  flex: 0 0 auto; padding: 6px 12px; border: 0; border-radius: 7px;
-  background: transparent; font: inherit; font-size: 12.5px;
-  color: var(--muted); cursor: pointer; transition: background .15s, color .15s;
-}
-.wasm-method-tab:hover { color: var(--text); }
-.wasm-method-tab.is-active {
-  background: var(--card); color: var(--text); font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .06);
-}
 /* 登录方式切换：手机验证码 / Cookie·凭证 二选一（默认验证码） */
 .login-method-switch {
   display: flex; gap: 4px; padding: 3px; margin: 10px 0 2px;
@@ -1326,18 +1309,18 @@ img.platform-icon { display: block; object-fit: cover; }
    左侧客户端 → 入口模型 → 成员胶囊，中间两段虚线各带流动点。
    同一入口模型的并发请求聚合成一条泳道，点的个数表示并发、点的速度表示吞吐。 */
 .rt-card { margin-bottom: 16px; }
-.rt-flowcard { padding-bottom: 14px; }
-.rt-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.rt-flowcard { padding-bottom: 16px; }
+.rt-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .rt-head h3 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 7px; }
 .rt-head h3 .icon { color: var(--primary); width: 16px; height: 16px; }
-/* 配置区：左边编辑成员（主区，随内容伸缩），右边模型清单（拖拽源、固定宽度、
-   内部滚动）。清单比成员列表长得多，放右侧独立滚动就不会把左边顶得很高。 */
-/* 6:4 分栏（左：成员编辑 / 右：模型清单），minmax 下限保证窄屏下两边都还能用 */
-.rt-config {
-  display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 4fr);
-  gap: 16px; margin-bottom: 16px; align-items: start;
+.rt-count {
+  font-size: 11.5px; line-height: 1.6; padding: 1px 8px; border-radius: 999px;
+  background: var(--surface-2); color: var(--muted); white-space: nowrap;
 }
-.rt-detail-card { padding: 14px 16px 16px; }
+.rt-count:empty { display: none; }
+.rt-config-hint { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.rt-config-hint .icon { width: 13px; height: 13px; }
+.rt-head .rt-legend { margin: 0 0 0 auto; }
 .rt-idle { text-align: center; padding: 22px 12px; font-size: 12.5px; border: 1px dashed var(--border); border-radius: 10px; }
 
 /* 实时连接状态点：跟在标题后面，避免在移动端被按钮行的 flex 撑到最左侧 */
@@ -1370,7 +1353,18 @@ img.platform-icon { display: block; object-fit: cover; }
 }
 .rt-lane { cursor: pointer; container-type: inline-size; position: relative; }
 .rt-lane:hover { border-color: var(--border-hover); }
+.rt-lane:focus-visible { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(59, 110, 246, .16); }
 .rt-lane.active { border-color: var(--primary); }
+/* 泳道头部的「配置」提示：整条泳道可点，滑出右侧面板；悬停/打开时点亮 */
+.rt-lane-cfg {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  font-size: 11px; color: var(--muted); opacity: .72;
+  transition: color .18s, opacity .18s;
+}
+.rt-lane-cfg .icon { width: 13px; height: 13px; }
+.rt-lane:hover .rt-lane-cfg,
+.rt-lane:focus-visible .rt-lane-cfg,
+.rt-lane.active .rt-lane-cfg { opacity: 1; color: var(--primary); }
 .rt-lane.off { opacity: .62; }
 .rt-lane.dragging { opacity: .5; }
 .rt-lane.drop-into { outline: 1.5px dashed var(--primary); outline-offset: 2px; background: var(--drop-bg-2); }
@@ -1844,17 +1838,66 @@ img.platform-icon { display: block; object-fit: cover; }
 .rt-add-mobile { display: none; }
 .member-head > .rt-add-hint { display: none; }
 
-/* ---- 可拖拽模型清单（与反代页「可用模型」同款信息密度） ---- */
-.rt-palette-card { padding-bottom: 14px; margin-bottom: 0; }
-/* 右栏：整张卡限高 + 内部只有清单滚动，标题与说明始终可见 */
-.rt-config .rt-palette-card {
-  position: sticky; top: 16px; display: flex; flex-direction: column;
-  max-height: min(620px, calc(100vh - 200px));
+/* ---- 右侧配置抽屉：页面只展示聚合路由视图，点击泳道后从右侧滑出配置 ---- */
+body.rt-drawer-open { overflow: hidden; }
+.rt-drawer-mask {
+  position: fixed; inset: 0; z-index: 110; background: var(--mask-bg);
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity .22s ease, visibility 0s linear .22s;
 }
-.rt-config .rt-palette-card > .muted { flex: 0 0 auto; font-size: 12px; line-height: 1.55; }
-.rt-config .model-palette {
-  flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 4px;
+.rt-drawer-mask.open {
+  opacity: 1; visibility: visible; pointer-events: auto;
+  transition: opacity .22s ease;
 }
+.rt-drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 120;
+  width: min(720px, 100vw); max-width: 100vw;
+  display: flex; flex-direction: column;
+  background: var(--card); border-left: 1px solid var(--border);
+  box-shadow: -10px 0 36px rgba(15, 23, 42, .22);
+  transform: translateX(102%); visibility: hidden;
+  transition: transform .27s cubic-bezier(.22, .8, .32, 1), visibility 0s linear .27s;
+}
+.rt-drawer.open {
+  transform: translateX(0); visibility: visible;
+  transition: transform .27s cubic-bezier(.22, .8, .32, 1);
+}
+.rt-drawer-head {
+  flex: 0 0 auto; display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px; padding: 16px 20px 14px; border-bottom: 1px solid var(--border);
+}
+.rt-drawer-kicker {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted);
+}
+.rt-drawer-kicker .icon { width: 13px; height: 13px; color: var(--primary); }
+.rt-drawer-heading h3 {
+  margin: 4px 0 0; font-size: 17px; line-height: 1.35; overflow-wrap: anywhere;
+}
+.rt-drawer-head-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.rt-drawer-close {
+  width: 32px; height: 32px; padding: 0; border: none; border-radius: 8px;
+  background: transparent; color: var(--muted); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.rt-drawer-close:hover { background: var(--surface-2); color: var(--text); }
+.rt-drawer-close .icon { width: 18px; height: 18px; }
+.rt-drawer-body {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 16px 20px 28px;
+}
+
+/* ---- 抽屉内模型库（与反代页「可用模型」同款信息密度） ---- */
+.rt-drawer-palette { margin-top: 18px; padding-top: 16px; border-top: 1px dashed var(--border); }
+.rt-drawer-sec-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rt-drawer-sec-head h4 {
+  margin: 0; font-size: 13.5px; display: inline-flex; align-items: center; gap: 6px;
+}
+.rt-drawer-sec-head h4 .icon { width: 15px; height: 15px; color: var(--primary); }
+.rt-drawer-palette-tools { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rt-palette-hint { font-size: 12px; line-height: 1.55; margin: 6px 0 8px; }
+.rt-palette-search { margin-bottom: 10px; }
+.rt-palette-search .input { height: 32px; padding: 4px 10px; font-size: 12.5px; }
+.rt-drawer-palette .model-palette { margin-top: 0; }
 .model-palette { display: grid; gap: 12px; margin-top: 10px; }
 .palette-group { border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px 11px; background: var(--surface-4); }
 .palette-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
@@ -1864,6 +1907,26 @@ img.platform-icon { display: block; object-fit: cover; }
 .palette-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
 .palette-chip { cursor: grab; user-select: none; }
 .palette-chip.dragging { opacity: .45; }
+/* 聚合路由模型库：悬停时比反代页多一个「＋/－」按钮，操作区要更宽 */
+.rt-drawer-palette .palette-chip:hover .model-chip-actions,
+.rt-drawer-palette .palette-chip:focus-within .model-chip-actions { max-width: 56px; }
+/* 已在当前入口模型成员里的模型：整块置灰（虚线边 + 弱化文字），
+   悬停仍展开操作区，此时「＋」变为可点的「－」用于移除 */
+.rt-drawer-palette .palette-chip.is-added {
+  color: var(--muted); background: var(--surface-2); border-color: var(--border);
+  border-style: dashed;
+}
+.rt-drawer-palette .palette-chip.is-added .model-chip-label { color: var(--muted); }
+.rt-drawer-palette .palette-chip.is-added:hover,
+.rt-drawer-palette .palette-chip.is-added:focus-within {
+  color: var(--muted); background: var(--surface-2); border-color: var(--muted);
+}
+.rt-drawer-palette .chip-act-toggle { color: var(--muted); }
+.rt-drawer-palette .palette-chip:hover .chip-act-toggle { color: var(--primary); }
+.rt-drawer-palette .palette-chip.is-added:hover .chip-act-toggle.danger { color: var(--err); }
+.rt-drawer-palette .palette-chip.is-added:hover .chip-act-toggle.danger:hover {
+  background: var(--tint-red-bg);
+}
 /* 触摸拖拽：抓手必须自己吃掉手势，否则按住拖动会被浏览器当成页面滚动；
    跟随手指的幽灵标签固定定位、不接收事件。 */
 .member-grip, .rt-lane-grip, .palette-chip { touch-action: none; }
@@ -1892,12 +1955,6 @@ img.platform-icon { display: block; object-fit: cover; }
 }
 
 @media (max-width: 960px) {
-  /* 窄屏回到单栏，清单不再吸顶也不内部滚动 */
-  .rt-config { grid-template-columns: 1fr; }
-  /* 单栏时清单跟着页面一起滚，不要限高 + 内部滚动（否则内容会溢出卡片） */
-  .rt-config .rt-palette-card { position: static; max-height: none; }
-  .rt-config .model-palette { max-height: none; overflow: visible; padding-right: 0; }
-
   /* 横向连线在这种情况下会挤成一条缝，直接隐藏，
      由上下间距表达「谁流向谁」 */
   .rt-flow,
@@ -1917,7 +1974,8 @@ img.platform-icon { display: block; object-fit: cover; }
    拖拽源，改成「平台 → 模型」两级下拉 + 添加；成员顺序改用上下按钮。
    桌面端（有 hover 且宽度足够）不受影响，仍走拖拽。 */
 @media (max-width: 720px), (hover: none) {
-  .rt-config .rt-palette-card { display: none; }
+  .rt-drawer-palette { display: none; }
+  .rt-head .rt-legend { margin-left: 0; }
   .rt-add-mobile {
     display: flex; flex-direction: column; gap: 8px;
     margin: 0 0 10px; padding: 8px 10px;
@@ -1955,6 +2013,9 @@ img.platform-icon { display: block; object-fit: cover; }
   }
   .member-ops .icon-btn { padding: 4px 5px; }
   .member-ops .icon-btn .icon { width: 16px; height: 16px; }
+  /* 抽屉占满整屏时收紧内边距，把宽度留给成员行 */
+  .rt-drawer-head { padding: 12px 14px 10px; }
+  .rt-drawer-body { padding: 12px 14px 22px; }
 }
 
 /* 单列堆叠（.stacked 由 entries.js 的 paintRail 按真实几何判定）：
@@ -2026,6 +2087,42 @@ img.platform-icon { display: block; object-fit: cover; }
 .plugin-tab-count.is-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
 .plugin-tab-count.is-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
 .plugin-tab-pane .settings-card { margin-bottom: 0; }
+
+/* API 反代：Tab 分区（复用设置页的 tab 交互样式） */
+.proxy-tabs-bar {
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+  overflow-x: visible;
+  row-gap: 8px;
+}
+@media (max-width: 1080px) {
+  .settings-tabs-bar.proxy-tabs-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .proxy-tabs-bar .settings-tab-btn {
+    width: 100%;
+    min-width: 0;
+    justify-content: flex-start;
+  }
+}
+.proxy-tab-pane .settings-card { margin-bottom: 0; }
+/* 模型分区头部工具条：搜索框 / ID-名称切换 / 刷新按钮都不允许被压缩换行 */
+.proxy-tab-pane .users-head { flex-wrap: wrap; gap: 10px 16px; }
+.proxy-tab-pane .head-actions {
+  flex: 1 1 0;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.proxy-tab-pane .head-actions .input { flex: 0 0 160px; width: 160px; max-width: 160px; }
+.proxy-tab-pane .head-actions .btn,
+.proxy-tab-pane .head-actions .seg-btn { white-space: nowrap; }
+.proxy-tab-pane .head-actions .seg-toggle { flex-shrink: 0; }
+@media (max-width: 720px) {
+  .proxy-tab-pane .users-head .head-actions { flex-basis: 100%; justify-content: flex-start; }
+  .proxy-tab-pane .head-actions .input { flex: 1 1 140px; width: auto; max-width: none; }
+}
 
 /* 插件中心二级 Tab：运行环境 / 已安装来源共用 */
 .sub-tabs {
@@ -2178,7 +2275,7 @@ img.platform-icon { display: block; object-fit: cover; }
   0%, 100% { box-shadow: none; }
   30% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 38%, transparent); }
 }
-/* 插件声明的鉴权参数（Magpie / Agent2API） */
+/* 插件声明的鉴权参数（Magpie） */
 #add-magpie-prompts .field-label,
 #reauth-magpie-prompts .field-label { margin-top: 10px; }
 #add-magpie-prompts .input,
@@ -2255,8 +2352,6 @@ img.platform-icon { display: block; object-fit: cover; }
 .runtime-hint { margin-top: 8px; font-size: 12px; line-height: 1.6; }
 .err-text { color: var(--err); font-size: 12px; word-break: break-word; }
 .provider-list { display: flex; flex-direction: column; margin-top: 6px; }
-.wasm-pack-row .provider-meta code { font-size: 11px; padding: 1px 5px;
-  border-radius: 4px; background: var(--code-block-bg); color: var(--code-block-fg); }
 .provider-row { display: flex; align-items: flex-start; gap: 12px;
   padding: 12px 0; border-bottom: 1px dashed var(--border); flex-wrap: wrap; }
 .provider-row:last-child { border-bottom: none; }

@@ -142,8 +142,10 @@ async def create_account(body: dict, user=Depends(require_user)):
         max_concurrency=_concurrency_value(body.get("max_concurrency")))
 
     # 添加成功后立即触发一次首次签到（后台执行，失败不影响账号保存）；
-    # 自定义提供商无签到概念：改为后台刷新一次额度（尝试 one-api 余额接口）。
-    if providers.is_custom(platform):
+    # 无签到能力的平台（自定义提供商 / 没有 checkin 钩子的插件平台）不跑签到，
+    # 但必须后台刷新一次额度，否则新账号要等页面自动刷新才显示「未查询」。
+    p = platform_registry.get(platform)
+    if providers.is_custom(platform) or p is None or not p.spec.has_checkin:
         quota_service.refresh_account_async(aid, uid)
     else:
         checkin_service.run_account_async(aid, uid)

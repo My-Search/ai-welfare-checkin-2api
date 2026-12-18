@@ -1,4 +1,4 @@
-/* AI福利自动签到系统 前端逻辑：自定义提供商 + 插件中心 / 插件市场 / WASM 宿主。
+/* AI福利自动签到系统 前端逻辑：自定义提供商 + 插件中心 / 插件市场 / Magpie 运行时。
    以**经典脚本**加载（非 ES module），顶层 const/function 在全局词法作用域内
    互相可见。拆分的目的是按职责分文件，不引入打包/构建步骤。 */
 /* ---------- 自定义提供商管理（新建 / 编辑 / 删除） ---------- */
@@ -113,9 +113,7 @@ const ProviderModal = {
 /* ---------- 插件中心：Tab 分区 ---------- */
 const PluginTabs = {
   key: "plugins-tab",
-  runtimeKey: "plugins-runtime-tab",
   tabs: ["market", "installed", "runtime"],
-  runtimeTabs: ["wasm", "magpie"],
   init() {
     const tabs = this.tabs;
     let saved = "market";
@@ -144,41 +142,11 @@ const PluginTabs = {
       try { localStorage.setItem(this.key, tabId); } catch (e) {}
       try { history.replaceState(null, "", `#${tabId}`); } catch (e) {}
     }
-    if (tabId === "runtime") this.switchRuntime(this.runtimeTab(), false);
+    if (tabId === "runtime" && typeof PluginMarket !== "undefined") {
+      PluginMarket.loadProviders().catch(() => {});
+    }
     if (tabId === "installed" && typeof PluginMarket !== "undefined") {
       PluginMarket.renderInstalled();
-    }
-  },
-  /** 记住上次查看的运行时；默认 WASM（自研宿主，没有外部依赖） */
-  runtimeTab() {
-    try {
-      const saved = localStorage.getItem(this.runtimeKey);
-      return this.runtimeTabs.includes(saved) ? saved : "wasm";
-    } catch (e) {
-      return "wasm";
-    }
-  },
-  switchRuntime(tabId, save = true) {
-    if (!this.runtimeTabs.includes(tabId)) tabId = "wasm";
-    document.querySelectorAll(".runtime-subtabs .runtime-subtab-btn").forEach((btn) => {
-      const active = btn.dataset.runtimeTab === tabId;
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-selected", active ? "true" : "false");
-    });
-    document.querySelectorAll(".runtime-subpane").forEach((p) => {
-      const active = p.id === `runtime-subpane-${tabId}`;
-      p.hidden = !active;
-      p.classList.toggle("active", active);
-    });
-    if (save) {
-      try { localStorage.setItem(this.runtimeKey, tabId); } catch (e) {}
-    }
-    // 只刷新当前可见的运行时，另一套留在后台，切过去时再取。
-    if (tabId === "wasm" && typeof WasmPlugins !== "undefined") {
-      WasmPlugins.load();
-    }
-    if (tabId === "magpie" && typeof PluginMarket !== "undefined") {
-      PluginMarket.loadProviders().catch(() => {});
     }
   },
   count(tabId, text, tone = "") {
@@ -288,7 +256,7 @@ const PlatformCenter = {
   },
 };
 
-/* ---------- 插件市场（统一目录 + Magpie/WASM 运行时） ---------- */
+/* ---------- 插件市场（统一目录 + Magpie 运行时） ---------- */
 const PluginMarket = {
   data: null,
   entries: [],
@@ -303,7 +271,7 @@ const PluginMarket = {
   authFlowTimer: null,
   authFlowId: "",
   installedTabKey: "plugins-installed-tab",
-  installedTabs: ["native-python", "magpie", "wasm"],
+  installedTabs: ["native-python", "magpie"],
   _installedTab: "",
 
   async load(force = false) {
@@ -380,12 +348,12 @@ const PluginMarket = {
     const rs = this.runtimes || this.data?.runtimes || {};
     const total = c.total || 0;
     const shown = (this.filtered || []).length;
-    const labels = { magpie: "Magpie", wasm: "WASM" };
+    const labels = { magpie: "Magpie" };
     const states = Object.entries(rs).map(([key, rt]) =>
       `<span class="tag ${rt?.running ? "ok" : "warn"}">${esc(labels[key] || key)} ${rt?.running ? "运行中" : "未启动"}</span>`).join("");
     const anyRunning = Object.values(rs).some((rt) => rt?.running);
     el.innerHTML = `<span class="market-count">共 ${total} 个条目${shown !== total ? ` · 当前筛选 ${shown}` : ""} · 已安装 ${c.installed || 0}</span>
-      ${states}<span class="muted">目录源：本仓库 / Magpie / Agent2Providers WASM / GitHub</span>`;
+      ${states}<span class="muted">目录源：本仓库 / Magpie / GitHub</span>`;
     PluginTabs.count("market", total ? String(total) : "");
     PluginTabs.count("runtime", anyRunning ? "运行中" : "未启动", anyRunning ? "ok" : "warn");
     const warn = document.getElementById("market-warnings");
@@ -413,7 +381,7 @@ const PluginMarket = {
     }
   },
 
-  /** 已安装页的二级来源 tab：本仓库 / Magpie / WASM */
+  /** 已安装页的二级来源 tab：本仓库 / Magpie */
   installedTabId() {
     if (this.installedTabs.includes(this._installedTab)) return this._installedTab;
     try {
@@ -438,7 +406,7 @@ const PluginMarket = {
     if (!list) return;
     const active = this.installedTabId();
     const installed = (this.entries || []).filter((e) => e.installed);
-    const counts = { "native-python": 0, magpie: 0, wasm: 0 };
+    const counts = { "native-python": 0, magpie: 0 };
     for (const e of installed) {
       if (counts[e.runtime] !== undefined) counts[e.runtime] += 1;
     }
@@ -460,7 +428,7 @@ const PluginMarket = {
   renderRow(e) {
     const icon = this.iconMarkup(
       e.icon,
-      e.runtime === "native-python" ? "folder" : e.runtime === "wasm" ? "cpu" : "sparkle");
+      e.runtime === "native-python" ? "folder" : "sparkle");
     const compatClass = e.compatibility === "full" ? "ok"
       : e.compatibility === "partial" ? "warn" : "muted";
     const tags = [
@@ -528,8 +496,7 @@ const PluginMarket = {
 
   runtimeLabel(runtime) {
     return runtime === "native-python" ? "Python 进程内"
-      : runtime === "magpie" ? "Magpie sidecar"
-        : runtime === "wasm" ? "自研 WASM 宿主" : runtime;
+      : runtime === "magpie" ? "Magpie sidecar" : runtime;
   },
 
   find(id) {
@@ -1053,216 +1020,6 @@ const PluginMarket = {
     } catch (e) {
       toast(`鉴权已保存，但自动建账号失败：${e.message}`, "err");
     }
-  },
-};
-
-/* ---------- WASM 插件宿主（自研兼容层） ----------
- * 我们自己的宿主进程 + 我们自己的插件目录，不连任何外部进程。
- * 插件装好后会映射成 wasm-<provider> 平台。
- */
-const WasmPlugins = {
-  data: null,
-  runtime: null,
-  loading: false,
-
-  async load(force = false) {
-    const box = document.getElementById("wasm-plugin-list");
-    if (!box) return;
-    if (this.loading && !force) return;
-    this.loading = true;
-    try {
-      const res = await api("/api/plugin-market/wasm/providers");
-      this.data = res;
-      this.runtime = res.runtime || {};
-      this.renderRuntime();
-      this.renderList();
-    } catch (e) {
-      box.innerHTML = `<div class="notice notice-error">读取失败：${esc(e.message)}</div>`;
-      const badge = document.getElementById("wasm-runtime-badge");
-      if (badge) { badge.className = "tag warn"; badge.textContent = "不可用"; }
-    } finally {
-      this.loading = false;
-    }
-  },
-
-  renderRuntime() {
-    const rt = this.runtime || {};
-    const badge = document.getElementById("wasm-runtime-badge");
-    const status = document.getElementById("wasm-runtime-status");
-    if (badge) {
-      badge.className = `tag ${rt.running ? "ok" : rt.available ? "warn" : ""}`;
-      badge.textContent = rt.running
-        ? `运行中 · ${rt.ready}/${rt.providers} 就绪`
-        : ((rt.plugins || 0) === 0
-          ? "未启动（无插件）"
-          : (rt.available ? "未启动" : "未找到 Node"));
-    }
-    if (!status) return;
-    const bits = [
-      `<span class="tag">${esc(rt.version || "—")}</span>`,
-      rt.port ? `<span class="tag">127.0.0.1:${esc(rt.port)}</span>` : "",
-      `<span class="tag">${rt.plugins || 0} 个插件</span>`,
-    ].filter(Boolean);
-    const noPluginHint = (!rt.running && (rt.plugins || 0) === 0)
-      ? " —— 先点「导入本机官方插件」或从插件市场装一个 wasm 包，装好后宿主会自动启动。"
-      : "";
-    // 登记表与端口上跑着的插件集不一致 = 旧 sidecar 还在（换插件后没重启）。
-    // 如实指出，而不是让 provider 行一直显示「未就绪」却不知道为什么。
-    const stale = rt.running && (rt.plugins || 0) !== (rt.providers || 0)
-      ? `<div class="notice notice-warn">运行中的宿主只加载了 ${rt.providers || 0} 个插件，
-          登记表有 ${rt.plugins} 个。点「重载」让两者对齐。</div>` : "";
-    const err = rt.error
-      ? `<div class="notice notice-error">${esc(rt.error)}${esc(noPluginHint)}</div>` : "";
-    status.innerHTML = bits.join(" ") + stale + err;
-  },
-
-  renderList() {
-    const box = document.getElementById("wasm-plugin-list");
-    if (!box) return;
-    const rows = this.data?.providers || [];
-    if (!rows.length) {
-      box.innerHTML = `<div class="empty-market muted">还没有装任何 WASM 插件。点「导入本机官方插件」把
-        Agent2API 目录里的包复制过来（之后由我们自己的宿主执行），或上传本地 zip。</div>`;
-      return;
-    }
-    box.innerHTML = rows.map((row) => {
-      const caps = (row.capabilities || [])
-        .map((c) => `<span class="tag">${esc(c)}</span>`).join("");
-      const state = row.ready
-        ? '<span class="tag ok">就绪</span>'
-        : `<span class="tag warn">${esc(row.error || "未就绪")}</span>`;
-      // 包的可信度：官方目录装的带官方签名；本地上传 / 导入的可能没有签名。
-      const signature = row.signature === "verified"
-        ? '<span class="tag ok">官方签名</span>'
-        : row.signature === "unsigned" ? '<span class="tag warn">未签名</span>' : "";
-      const icon = pluginRowIcon(row, "wasm");
-      return `<div class="provider-row wasm-pack-row" data-provider="${esc(row.provider)}">
-        <div class="provider-main">
-          <div class="provider-name">${icon}${esc(row.label)}
-            <span class="tag">${esc(row.version || "—")}</span>
-            <span class="tag ${row.enabled ? "ok" : "warn"}">${row.enabled ? "已启用" : "已停用"}</span>
-            ${signature}
-            ${state}
-          </div>
-          <div class="provider-meta">
-            <code>${esc(row.platform)}</code>
-            <span class="muted">${row.accounts} 个账号</span>
-            ${caps}
-          </div>
-        </div>
-        <div class="provider-actions">
-          <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.toggle('${esc(row.provider)}', ${row.enabled ? "false" : "true"})">
-            ${row.enabled ? `${svgIcon("pause")} 停用` : `${svgIcon("play")} 启用`}</button>
-          <button class="btn btn-ghost btn-sm" onclick="WasmPlugins.uninstall('${esc(row.provider)}')">${svgIcon("trash")} 卸载</button>
-        </div>
-      </div>`;
-    }).join("");
-  },
-
-  row(provider) {
-    return (this.data?.providers || []).find((r) => r.provider === provider);
-  },
-
-  /** 往插件市场接口发一个动作；成功后刷新宿主面板，再让市场、平台清单、
-   *  账号树跟着同步。 */
-  async action(path, okText, body) {
-    try {
-      const res = await api(`/api/plugin-market/${path}`, { method: "POST", body });
-      // start/reload 在「没有已启用的 wasm 插件」时会按设计拒绝启动：
-      // 不能报成功，否则弹「已启动」而卡片仍是「未启动」，自相矛盾。
-      const wantsRunning = path === "wasm/start" || path === "wasm/reload";
-      if (wantsRunning && res && res.running === false) {
-        toast(res.error || "WASM 宿主未启动：还没有已启用的 wasm 插件", "err");
-      } else {
-        toast(okText, "ok");
-      }
-      await this.load(true);
-      await PluginMarket.refreshAfterChange();
-      return res;
-    } catch (e) {
-      toast(e.message, "err");
-      return null;
-    }
-  },
-
-  startHost() {
-    toast("正在启动 WASM 宿主…（首次会先从本机官方插件库采纳插件）");
-    return this.action("wasm/start", "WASM 宿主已启动");
-  },
-  reloadHost() {
-    toast("正在重载 WASM 宿主…");
-    return this.action("wasm/reload", "WASM 宿主已重载");
-  },
-  stopHost() { return this.action("wasm/stop", "WASM 宿主已停止"); },
-
-  /* 启停 / 卸载与市场里的条目走同一条路径：账号占用检查、平台映射同步、
-   * 反代入口摘除都在后端同一处，面板上不存在绕过守卫的入口。 */
-  toggle(provider, enabled) {
-    const row = this.row(provider);
-    if (!row) return Promise.resolve(null);
-    return this.action("enable", enabled ? "插件已启用" : "插件已停用",
-      { id: row.entryId, enabled });
-  },
-
-  async uninstall(provider) {
-    const row = this.row(provider);
-    if (!row) return;
-    if (!confirm(`确定卸载 ${row.label}？它映射的平台会从平台清单消失；若还有账号会拒绝，请先删除账号。`)) return;
-    try {
-      await PluginMarket.uninstallEntry(row.entryId);
-      toast("插件已卸载", "ok");
-      await this.load(true);
-      await PluginMarket.refreshAfterChange();
-    } catch (e) { toast(e.message, "err"); }
-  },
-
-  async discover() {
-    toast("正在扫描本机插件目录…");
-    try {
-      const res = await api("/api/plugin-market/wasm/plugins/discover",
-        { method: "POST", body: {} });
-      if (res.reason === "missing") {
-        toast(`没有找到本机插件目录：${res.source}。请用「本地 zip」安装，或到插件市场装一个 wasm 包。`, "err");
-      } else {
-        // 逐类说清楚：不支持的（采集 / 定时任务 / 旧版原生插件）是设计如此，
-        // 不是失败；失败的才是包本身有问题。
-        const kinds = [...new Set((res.unsupported || [])
-          .map((u) => (u.reason || "").split("：")[0]))];
-        const parts = [
-          res.added?.length ? `新导入 ${res.added.length} 个` : "",
-          res.skipped?.length ? `已装 ${res.skipped.length} 个` : "",
-          res.unsupported?.length
-            ? `不支持 ${res.unsupported.length} 个（${kinds.join("、")}）` : "",
-          res.failed?.length
-            ? `失败 ${res.failed.length} 个：${res.failed
-                .map((f) => `${f.id}（${f.error}）`).join("；")}` : "",
-        ].filter(Boolean);
-        toast(parts.length ? parts.join("，") : "没有新的插件可导入",
-          res.failed?.length ? "err" : "ok");
-      }
-      await this.load(true);
-      await PluginMarket.refreshAfterChange();
-    } catch (e) { toast(e.message, "err"); }
-  },
-
-  pickZip() {
-    const input = document.getElementById("wasm-plugin-zip");
-    if (input) input.click();
-  },
-
-  async onZip(input) {
-    const file = input?.files?.[0];
-    input.value = "";
-    if (!file) return;
-    const form = new FormData();
-    form.append("file", file);
-    try {
-      toast("正在安装插件包…");
-      await api("/api/plugin-market/wasm/plugins/upload", { method: "POST", form: form });
-      toast("插件已安装", "ok");
-      await this.load(true);
-      await PluginMarket.refreshAfterChange();
-    } catch (e) { toast(e.message, "err"); }
   },
 };
 

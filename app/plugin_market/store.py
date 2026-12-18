@@ -1,8 +1,7 @@
 """市场缓存与版本工具。
 
-已装 Magpie 插件记录在 ``plugin_runtime.magpie.registry``；WASM 记录在
-``plugin_runtime.wasm.registry``。本模块承载目录缓存、展示排序用的版本比较、
-完整性值判定与自动更新报告落盘。
+已装 Magpie 插件记录在 ``plugin_runtime.magpie.registry``。本模块承载目录缓存、
+展示排序用的版本比较、完整性值判定与自动更新报告落盘。
 """
 import re
 import time

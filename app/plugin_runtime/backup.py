@@ -1,6 +1,6 @@
-"""插件运行时（Magpie / WASM）的备份往返钩子。
+"""插件运行时（Magpie）的备份往返钩子。
 
-这两类平台的凭证不是「accessToken + refreshToken」的固定形状，而是各自的私有
+这类平台的凭证不是「accessToken + refreshToken」的固定形状，而是各自的私有
 结构。往返规则统一为：**完整凭证原样放进 ``wcCredentials``**，9router 的标准
 字段只做兼容占位；缺失 ``wcCredentials`` 时如实报不支持，绝不伪造可用凭证。
 
@@ -12,7 +12,6 @@ from __future__ import annotations
 #: 凭证里的运行时标记键 → 运行时名。
 _RUNTIME_MARKERS = (
     ("magpieProvider", "magpie"),
-    ("wasmProvider", "wasm"),
 )
 
 
@@ -33,8 +32,6 @@ def _uid_of(cred: dict) -> str:
     runtime = runtime_of(cred)
     if runtime == "magpie":
         return str(cred.get("magpieUid") or cred.get("magpieAccount") or "")
-    if runtime == "wasm":
-        return str(cred.get("wasmUid") or cred.get("wasmAccount") or "")
     return ""
 
 
@@ -45,13 +42,6 @@ def _primary_token(cred: dict) -> str:
         auth = cred.get("magpieAuth")
         if isinstance(auth, dict):
             token = auth.get("access") or auth.get("key")
-            if token:
-                return str(token)
-        return str(cred.get("accessToken") or "")
-    if runtime == "wasm":
-        secret = cred.get("wasmSecret")
-        if isinstance(secret, dict):
-            token = secret.get("access") or secret.get("accessToken")
             if token:
                 return str(token)
         return str(cred.get("accessToken") or "")
@@ -94,18 +84,16 @@ def guess(cred, hint: str = ""):
             from .magpie.dynamic import platform_key
             provider = str(cred.get("magpieProvider") or "").strip()
             return platform_key(provider) if provider else None
-        from .wasm.dynamic import platform_key
-        provider = str(cred.get("wasmProvider") or "").strip()
-        return platform_key(provider) if provider else None
     except Exception:  # noqa: BLE001 - 识别主流程不应被动态模块异常打断
-        return None
+        pass
+    return None
 
 
 def fingerprint(cred) -> str:
     """插件凭证指纹：整份私有结构规范化后哈希。
 
     不能用 ``accessToken|refreshToken``：Magpie 的 accessToken 只是槽位占位，
-    WASM 的真凭证在 ``wasmSecret`` 里——按标准字段哈希会退化成常量。
+    按标准字段哈希会退化成常量。
     """
     import hashlib
     import json as _json

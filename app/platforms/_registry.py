@@ -106,7 +106,7 @@ class PlatformSpec:
     credential_validator: str = ""   # (spec, credentials) -> bool
     credential_identity_keys: tuple[str, ...] = ()
     # 凭证指纹钩子：默认只哈希 accessToken|refreshToken；插件私有结构
-    # （Magpie / WASM）由平台自己生成稳定指纹，否则同步/失效重试会把
+    # （Magpie）由平台自己生成稳定指纹，否则同步/失效重试会把
     # 「换了凭证」误判成没变。
     credential_fingerprint: str = ""  # (credentials) -> str
     callback_route: CallbackRoute | None = None
@@ -251,7 +251,6 @@ def _load() -> dict[str, Platform]:
 #: 把 provider 映射成平台包的动态运行时模块（顺序即同 key 冲突时的优先级）。
 _DYNAMIC_MODULES = (
     ("app.plugin_runtime.magpie.dynamic", "magpie"),
-    ("app.plugin_runtime.wasm.dynamic", "wasm"),
 )
 
 

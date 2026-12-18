@@ -306,7 +306,6 @@ fn start_backend(app: &AppHandle) -> Result<String, String> {
     stop_backend(&state);
     let port = choose_app_port(&state.data_dir);
     let magpie_port = free_port()?;
-    let wasm_port = free_port()?;
     state.port.store(port, Ordering::SeqCst);
     if !state.backend_path.is_file() {
         return Err(format!(
@@ -323,7 +322,6 @@ fn start_backend(app: &AppHandle) -> Result<String, String> {
         .env("HOST", "127.0.0.1")
         .env("PORT", port.to_string())
         .env("MAGPIE_RUNTIME_PORT", magpie_port.to_string())
-        .env("WASM_RUNTIME_PORT", wasm_port.to_string())
         .env("TRAE_CALLBACK_HOST", "127.0.0.1")
         .env("PYTHONUTF8", "1")
         .env("PYTHONUNBUFFERED", "1")
@@ -333,7 +331,6 @@ fn start_backend(app: &AppHandle) -> Result<String, String> {
         .stderr(Stdio::piped());
     if !state.node.is_empty() {
         cmd.env("MAGPIE_RUNTIME_BIN", &state.node)
-            .env("WASM_RUNTIME_BIN", &state.node)
             .env("ZCODE_NODE_PATH", &state.node);
     }
     #[cfg(windows)]
@@ -346,7 +343,7 @@ fn start_backend(app: &AppHandle) -> Result<String, String> {
     write_log(
         &state,
         &format!(
-            "backend: {}  node: {}  data: {}  ports: app={} magpie={} wasm={}",
+            "backend: {}  node: {}  data: {}  ports: app={} magpie={}",
             state.backend_path.display(),
             if state.node.is_empty() {
                 "(none)"
@@ -355,8 +352,7 @@ fn start_backend(app: &AppHandle) -> Result<String, String> {
             },
             state.data_dir.display(),
             port,
-            magpie_port,
-            wasm_port
+            magpie_port
         ),
     );
 

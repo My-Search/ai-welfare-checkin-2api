@@ -172,6 +172,7 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
             "account": account,
             "at": time.time(),
         }
+    mode = str(result.get("method") or "auto")
     return {
         "ok": True,
         "oauth": True,
@@ -182,7 +183,37 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
         "url": result.get("url") or "",
         "instructions": result.get("instructions") or "",
         "status": result.get("status") or "pending",
+        # "code"：插件要用户把短信验证码 / 回调链接交给宿主才能完成登录
+        # （AutoClaw/Loomy 短信验证码、Raccoon 粘贴回调）；"auto" 由插件自己等回调
+        "method": mode,
+        "acceptsCode": mode == "code",
     }
+
+
+@router.post("/flows/{flow_id}/code")
+async def platform_flow_code(flow_id: str, body: dict, user=Depends(require_user)):
+    """method=code 的 OAuth 流程：提交短信验证码 / 授权回调链接。
+
+    插件（host.mjs）把 callback 留到用户提交后才调用、且只消费一次；成功后直接
+    复用 ``platform_flow`` 的收尾逻辑返回可入库凭证，失败则结束该 flow。
+    """
+    record = _flow_owned(flow_id, user["id"])
+    _runtime_ready()
+    code = str((body or {}).get("code") or "").strip()
+    if not code:
+        raise HTTPException(400, "请填写验证码或回调链接")
+    try:
+        data = await run_in_threadpool(runtime.oauth_code, flow_id, code)
+    except Exception as exc:  # noqa: BLE001 - 运行时/插件错误直接展示
+        raise HTTPException(400, f"提交失败：{exc}") from exc
+    status = str(data.get("status") or "pending")
+    if status == "failed":
+        with _FLOWS_LOCK:
+            _FLOWS.pop(flow_id, None)
+        return {"status": "failed", "error": data.get("error") or "验证码校验失败"}
+    if status == "success":
+        return await platform_flow(flow_id, user)
+    return {"status": "pending"}
 
 
 @router.get("/flows/{flow_id}")
@@ -192,7 +223,11 @@ async def platform_flow(flow_id: str, user=Depends(require_user)):
     data = await run_in_threadpool(runtime.flow, flow_id, True)
     status = str(data.get("status") or "pending")
     if status == "pending":
-        return {"status": "pending", "runtime": runtime_status}
+        return {"status": "pending",
+                "method": str(data.get("method") or "auto"),
+                "acceptsCode": bool(data.get("acceptsCode")),
+                "instructions": data.get("instructions") or "",
+                "runtime": runtime_status}
     if status != "success":
         with _FLOWS_LOCK:
             _FLOWS.pop(flow_id, None)

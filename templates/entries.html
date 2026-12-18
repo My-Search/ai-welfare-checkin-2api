@@ -12,7 +12,14 @@
 
 <div class="card rt-card rt-flowcard">
   <div class="rt-head">
-    <h3>{{ icon('zap') }} 实时流向</h3>
+    <h3>{{ icon('zap') }} 聚合路由视图</h3>
+    <span class="rt-count" id="rt-entry-count"></span>
+    <span class="rt-config-hint muted">{{ icon('pencil') }} 点击任意路由，在右侧面板配置</span>
+    <div class="rt-legend">
+      <span><i class="req"></i>请求 →</span>
+      <span><i class="ok"></i>响应成功 ←</span>
+      <span><i class="err"></i>响应失败 ←</span>
+    </div>
   </div>
   <div id="rt-stage" class="rt-stage">
     <div id="rt-lanes" class="rt-lanes">
@@ -20,40 +27,54 @@
     </div>
     <div id="rt-transient" class="rt-transient"></div>
   </div>
-  <div class="rt-legend">
-    <span><i class="req"></i>请求 →</span>
-    <span><i class="ok"></i>响应成功 ←</span>
-    <span><i class="err"></i>响应失败 ←</span>
-  </div>
 </div>
 
-<div class="rt-config">
-  <div class="card rt-detail-card">
+<!-- 右侧配置抽屉：点击泳道后从右侧滑出，编辑入口模型及其成员 -->
+<div class="rt-drawer-mask" id="entry-drawer-mask" onclick="Entries.closeDrawer()"></div>
+<aside class="rt-drawer" id="entry-drawer" role="dialog" aria-modal="true"
+       aria-label="入口模型配置" aria-hidden="true">
+  <div class="rt-drawer-head">
+    <div class="rt-drawer-heading">
+      <span class="rt-drawer-kicker">{{ icon('gateway') }} 入口模型配置</span>
+      <h3 id="entry-drawer-title">—</h3>
+    </div>
+    <div class="rt-drawer-head-actions">
+      <span id="entry-autosave" class="autosave-state" aria-live="polite"></span>
+      <button type="button" class="rt-drawer-close" onclick="Entries.closeDrawer()"
+              title="关闭（Esc）" aria-label="关闭配置">{{ icon('close') }}</button>
+    </div>
+  </div>
+  <div class="rt-drawer-body" id="entry-drawer-body">
     <div id="entry-detail" class="entry-detail">
-      <div class="muted">点击上方泳道选择入口模型，即可编辑成员</div>
+      <div class="muted">点击左侧任意路由查看与编辑配置</div>
     </div>
-  </div>
-
-  <div class="card rt-card rt-palette-card">
-    <div class="rt-head">
-      <h3>{{ icon('sparkle') }} 可拖拽的模型配置</h3>
-      <div class="seg-toggle" role="group" aria-label="模型显示方式">
-        <button type="button" class="seg-btn" id="entry-model-mode-id"
-                onclick="Entries.setModelMode('id')"
-                title="显示调用时实际填写的模型 ID">ID</button>
-        <button type="button" class="seg-btn" id="entry-model-mode-name"
-                onclick="Entries.setModelMode('name')"
-                title="显示上游的模型名称（无名称的模型仍显示 ID）">名称</button>
+    <div class="rt-drawer-palette">
+      <div class="rt-drawer-sec-head">
+        <h4>{{ icon('sparkle') }} 模型库</h4>
+        <span class="muted" id="palette-count"></span>
+        <div class="rt-drawer-palette-tools">
+          <div class="seg-toggle" role="group" aria-label="模型显示方式">
+            <button type="button" class="seg-btn" id="entry-model-mode-id"
+                    onclick="Entries.setModelMode('id')"
+                    title="显示调用时实际填写的模型 ID">ID</button>
+            <button type="button" class="seg-btn" id="entry-model-mode-name"
+                    onclick="Entries.setModelMode('name')"
+                    title="显示上游的模型名称（无名称的模型仍显示 ID）">名称</button>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="Entries.reloadSources(this)">{{ icon('refresh') }} 刷新模型</button>
+        </div>
       </div>
-      <button class="btn btn-ghost btn-sm" onclick="Entries.reloadSources(this)">{{ icon('refresh') }} 刷新模型</button>
+      <p class="muted rt-palette-hint" id="palette-hint">
+        把模型标签拖到上方成员列表，或悬停标签点 ＋ 添加；已添加的置灰，悬停点 － 移除。
+      </p>
+      <div class="rt-palette-search">
+        <input id="palette-search-input" class="input" placeholder="搜索平台或模型…"
+               autocomplete="off" oninput="Entries.filterPalette(this.value)">
+      </div>
+      <div id="model-palette" class="model-palette"><div class="muted">加载中…</div></div>
     </div>
-    <p class="muted" id="palette-hint">
-      手动方式：把模型标签拖到左侧成员列表即可加入；规则方式：按左侧规则从这份清单自动同步。
-      清单与「API 反代」页同源，并按账号管理里拖拽保存的平台顺序排列。
-    </p>
-    <div id="model-palette" class="model-palette"><div class="muted">加载中…</div></div>
   </div>
-</div>
+</aside>
 
 <!-- 新建入口模型弹窗 -->
 <div class="modal-mask" id="modal-entry" hidden>

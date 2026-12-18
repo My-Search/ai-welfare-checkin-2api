@@ -1,4 +1,7 @@
-/* 聚合路由：入口模型配置（拖拽）+ 反代实时流向可视化。
+/* 聚合路由：反代实时流向可视化 + 右侧配置抽屉。
+ *
+ * 页面主体只展示「聚合路由视图」（入口模型泳道 + 直连临时卡片）；
+ * 点击任意入口泳道时从右侧滑出配置抽屉，编辑入口模型、成员与模型库。
  *
  * 数据来源：
  *  - GET  /api/entries              入口模型列表 + 可拖拽的模型清单（按平台分组）
@@ -9,7 +12,7 @@
  *  - **入口模型常驻泳道**：每个入口模型固定一条泳道。同一入口模型上并发的多个
  *    请求**聚合到这一条泳道**里展示——泳道上的流动点数量 = 并发数，点速 =
  *    吞吐（并发越高越快），成员胶囊显示聚合后的状态与成功/失败次数。
- *    泳道常驻，所以点击泳道即等于选中该入口模型的配置。
+ *    泳道常驻，点击泳道即从右侧滑出该入口模型的配置抽屉。
  *  - **直连临时卡片**：客户端直接请求 平台/模型 时，按「平台/模型」聚合出一张
  *    临时卡片（同一个直连模型的多个并发请求也只占一张），处理完淡出并移除。
  */
@@ -33,7 +36,7 @@ const MEMBER_MODES = {
   manual: "手动（拖拽添加与排序）",
   rule: "规则（按规则自动同步）",
 };
-const MEMBER_MODE_NOTE = "手动：像现在一样从右侧清单拖入、拖拽或按 ↑↓ 排序。"
+const MEMBER_MODE_NOTE = "手动：从下方模型库拖入、拖拽或按 ↑↓ 排序。"
   + "规则：成员由规则决定——命中的模型自动加入、不再命中的自动移除；"
   + "成员顺序按「账号管理」里拖拽保存的平台顺序排列。"
   + "规则方式下点「保存并同步」手动触发，新平台 / 新账号加入时也会自动同步。";
@@ -97,12 +100,14 @@ const Entries = {
       }
       if (this.selectedId && !this.entries.some((e) => e.id === this.selectedId)) {
         this.selectedId = "";
+        this.closeDrawer(true);
       }
-      if (!this.selectedId && this.entries.length) this.selectedId = this.entries[0].id;
       this.renderLanes();
       this.renderDetail();
       this.renderPalette();
     } catch (e) {
+      const wrap = document.getElementById("rt-lanes");
+      if (wrap) wrap.innerHTML = `<div class="rt-idle muted">${esc(e.message)}</div>`;
       const el = document.getElementById("entry-detail");
       if (el) el.innerHTML = `<div class="muted">${esc(e.message)}</div>`;
     }
@@ -121,49 +126,95 @@ const Entries = {
   },
 
   select(id) {
-    if (this.selectedId === id) return;
+    if (!id) return;
+    if (this.selectedId !== id) {
+      const box = document.getElementById("entry-rule-text");
+      if (box && this.selectedId) this._ruleDrafts.set(this.selectedId, box.value);
+      this.selectedId = id;
+      this.renderLanes();
+      this.renderDetail();
+    }
+    this.openDrawer();
+  },
+
+  // --------------------------------------------------------- 右侧配置抽屉
+  openDrawer() {
+    const drawer = document.getElementById("entry-drawer");
+    const mask = document.getElementById("entry-drawer-mask");
+    if (!drawer || !mask) return;
+    drawer.classList.add("open");
+    drawer.setAttribute("aria-hidden", "false");
+    mask.classList.add("open");
+    document.body.classList.add("rt-drawer-open");
+    const body = document.getElementById("entry-drawer-body");
+    if (body) body.scrollTop = 0;
+    this.setAutosaveState("");
+    const closeBtn = drawer.querySelector(".rt-drawer-close");
+    if (closeBtn) closeBtn.focus({ preventScroll: true });
+  },
+  /** 关闭右侧抽屉；skipRender=true 用于 load()/删除后由调用方自行重绘。 */
+  closeDrawer(skipRender) {
+    const drawer = document.getElementById("entry-drawer");
+    const mask = document.getElementById("entry-drawer-mask");
+    if (!drawer) return;
+    // 关闭前把未保存的规则草稿存好，并让正在编辑的输入框失焦提交（自动保存）
     const box = document.getElementById("entry-rule-text");
     if (box && this.selectedId) this._ruleDrafts.set(this.selectedId, box.value);
-    this.selectedId = id;
+    const active = document.activeElement;
+    if (active && drawer.contains(active) && typeof active.blur === "function") active.blur();
+    drawer.classList.remove("open");
+    drawer.setAttribute("aria-hidden", "true");
+    if (mask) mask.classList.remove("open");
+    document.body.classList.remove("rt-drawer-open");
+    if (skipRender) return;
+    this.selectedId = "";
     this.renderLanes();
     this.renderDetail();
   },
+  bindDrawer() {
+    if (this._drawerBound) return;
+    this._drawerBound = true;
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape") return;
+      const modal = document.getElementById("modal-entry");
+      if (modal && !modal.hidden) return;   // 新建弹窗打开时 Esc 不关闭抽屉
+      const drawer = document.getElementById("entry-drawer");
+      if (drawer && drawer.classList.contains("open")) {
+        ev.preventDefault();
+        this.closeDrawer();
+      }
+    });
+  },
 
-  // ------------------------------------------------------- 拖拽时自动滚动页面
-  /* 模型清单在页面底部，入口模型在顶部；拖到窗口上下边缘时自动滚动，
-     否则跨屏拖放必须靠人手一边按住一边滚轮，实际不可用。 */
+  // ------------------------------------------------------- 拖拽时自动滚动
+  /* 抽屉打开时滚动抽屉内容区（模型库在下方、成员列表在上方），
+     平时滚动窗口；拖到可视区上下边缘时自动滚，否则跨屏拖放必须靠人手
+     一边按住一边滚轮，实际不可用。 */
   startDragScroll() {
     if (this._scrollRaf) return;
     const tick = () => {
       const y = this._dragY;
       this._scrollRaf = 0;
       if (y === null || y === undefined) return;
-      const h = window.innerHeight;
-      const edge = Math.min(140, Math.max(70, h * 0.16));
+      const drawer = document.getElementById("entry-drawer");
+      const drawerBody = document.getElementById("entry-drawer-body");
+      const inDrawer = Boolean(drawer && drawerBody && drawer.classList.contains("open"));
+      const rect = inDrawer
+        ? drawerBody.getBoundingClientRect()
+        : { top: 0, bottom: window.innerHeight };
+      const edge = inDrawer
+        ? Math.min(96, Math.max(56, (rect.bottom - rect.top) * 0.18))
+        : Math.min(140, Math.max(70, window.innerHeight * 0.16));
       let dy = 0;
-      if (y < edge) dy = -Math.ceil((edge - y) / 5) - 3;
-      else if (y > h - edge) dy = Math.ceil((y - (h - edge)) / 5) + 3;
+      if (y < rect.top + edge) dy = -Math.ceil((rect.top + edge - y) / 5) - 3;
+      else if (y > rect.bottom - edge) dy = Math.ceil((y - (rect.bottom - edge)) / 5) + 3;
       if (dy) {
-        window.scrollBy(0, dy);
+        if (inDrawer) drawerBody.scrollTop += dy;
+        else window.scrollBy(0, dy);
         this._scrollRaf = requestAnimationFrame(tick);
       }
     };
     this._scrollRaf = requestAnimationFrame(tick);
-  },
-  /** 右侧清单自身是可滚动的面板：拖拽到面板上下边缘时滚动它，
-      否则长清单里靠下的平台永远拖不到成员列表。 */
-  _scrollPalette(y) {
-    const box = document.querySelector(".rt-config .model-palette");
-    if (!box) return;
-    const rect = box.getBoundingClientRect();
-    if (!box.scrollHeight || box.scrollHeight <= box.clientHeight) return;
-    if (y < rect.top || y > rect.bottom) return;
-    const edge = 60;
-    if (y < rect.top + edge) {
-      box.scrollTop -= Math.ceil((rect.top + edge - y) / 3) + 2;
-    } else if (y > rect.bottom - edge) {
-      box.scrollTop += Math.ceil((y - (rect.bottom - edge)) / 3) + 2;
-    }
   },
 
   stopDragScroll() {
@@ -177,7 +228,6 @@ const Entries = {
     const track = (ev) => {
       if (ev.clientY === undefined) return;
       this._dragY = ev.clientY;
-      this._scrollPalette(ev.clientY);
       if (!this._scrollRaf) this.startDragScroll();
     };
     document.addEventListener("dragover", track, true);
@@ -305,9 +355,12 @@ const Entries = {
     if (!wrap) return;
     const alive = new Set(this.entries.map((e) => e.id));
     for (const id of [...this._lanes.keys()]) if (!alive.has(id)) this._lanes.delete(id);
+    const cnt = document.getElementById("rt-entry-count");
+    if (cnt) cnt.textContent = this.entries.length ? `${this.entries.length} 个入口模型` : "";
 
     if (!this.entries.length) {
-      wrap.innerHTML = `<div class="rt-idle muted">还没有入口模型。点右上角「新建入口模型」，再把右侧模型拖进来。</div>`;
+      wrap.dataset.layout = "";
+      wrap.innerHTML = `<div class="rt-idle muted">还没有入口模型。点右上角「新建入口模型」，点击任意泳道即可在右侧面板配置成员与路由方式。</div>`;
       return;
     }
     // 只重建骨架（entries 数量/顺序变化时）；同一入口模型的请求更新只改内容，
@@ -323,8 +376,10 @@ const Entries = {
       const lane = document.createElement("div");
       lane.className = "rt-lane";
       lane.dataset.entry = e.id;
-      // 泳道同时是入口模型的「配置卡」：可拖动排序、可拖入模型、点击选中
+      // 泳道同时是入口模型的「配置卡」：可拖动排序、可拖入模型、点击滑出右侧配置
       lane.draggable = true;
+      lane.tabIndex = 0;
+      lane.setAttribute("role", "button");
       lane.innerHTML = `
         <div class="rt-lane-top">
           <span class="rt-lane-grip" title="拖动排序">≡</span>
@@ -332,6 +387,7 @@ const Entries = {
           <span class="rt-lane-tags"></span>
           <span class="rt-lane-pills"></span>
           <span class="rt-lane-state"></span>
+          <span class="rt-lane-cfg" aria-hidden="true">${svgIcon("cog")}<span>配置</span></span>
         </div>
         <div class="rt-lane-body">
           <div class="rt-node rt-node-src">
@@ -391,6 +447,7 @@ const Entries = {
     lane.dataset.state = agg.state;
     lane.classList.toggle("active", e.id === this.selectedId);
     lane.classList.toggle("off", !e.enabled);
+    lane.setAttribute("aria-label", `入口模型 ${e.name}，点击在右侧面板配置`);
 
     lane.querySelector(".rt-lane-name").textContent = e.name;
     // 覆盖了思考强度时把目标档位也标在泳道头，一眼看出「这次不是客户端说了算」
@@ -491,7 +548,7 @@ const Entries = {
     if (agg.state === "running") return agg.running > 1 ? `处理中 ×${agg.running}` : "处理中";
     if (agg.state === "done") return agg.done > 1 ? `完成 ×${agg.done}` : "完成";
     if (agg.state === "failed") return agg.failed > 1 ? `失败 ×${agg.failed}` : "失败";
-    return selected ? "已选中" : "空闲";
+    return selected ? "配置中" : "空闲";
   },
 
   /** 分支树：入口模型向右分叉，每条分支指向一个真实模型（平台/模型）。
@@ -504,7 +561,7 @@ const Entries = {
       // 成员被删空时，旧的 branch 行也要一起清掉，否则会留下悬空的分支
       list.querySelectorAll(".rt-branch").forEach((r) => r.remove());
       if (!list.querySelector(".rt-lane-empty")) {
-        list.innerHTML = `<li class="rt-lane-empty">还没有成员，把右侧模型拖进来</li>`;
+        list.innerHTML = `<li class="rt-lane-empty">还没有成员，点击此泳道在右侧配置添加</li>`;
       }
       return;
     }
@@ -889,7 +946,6 @@ const Entries = {
         e.preventDefault();
         this.moveGhost(ghost, e.clientX, e.clientY);
         this._dragY = e.clientY;
-        this._scrollPalette(e.clientY);
         if (!this._scrollRaf) this.startDragScroll();
         this.highlightDropTarget(e.clientX, e.clientY);
       };
@@ -1040,6 +1096,11 @@ const Entries = {
     wrap.querySelectorAll(".rt-lane").forEach((lane) => {
       const id = lane.dataset.entry;
       lane.onclick = () => this.select(id);
+      lane.onkeydown = (ev) => {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        ev.preventDefault();
+        this.select(id);
+      };
 
       // 拖泳道 = 给入口模型排序；拖模型 chip 进来 = 加成员（两个来源靠
       // dataTransfer 的前缀区分，与之前入口卡片列表的约定一致）
@@ -1325,12 +1386,15 @@ const Entries = {
   // ---------------------------------------------------------------- 详情面板
   renderDetail() {
     const el = document.getElementById("entry-detail");
+    const titleEl = document.getElementById("entry-drawer-title");
     if (!el) return;
     const e = this.current();
     if (!e) {
-      el.innerHTML = `<div class="muted">选择左侧入口模型查看与编辑成员</div>`;
+      if (titleEl) titleEl.textContent = "—";
+      el.innerHTML = `<div class="muted">点击聚合路由视图中的任意路由，在这里查看与编辑配置</div>`;
       return;
     }
+    if (titleEl) titleEl.textContent = e.name || "入口模型";
     el.innerHTML = `
       <div class="detail-head">
         <div class="detail-title">
@@ -1347,7 +1411,6 @@ const Entries = {
             </label>
             ${helpTip("停用后该入口模型不再参与路由，使用该模型名的调用会直接失败。")}
           </span>
-          <span id="entry-autosave" class="autosave-state" aria-live="polite"></span>
           <button class="btn btn-danger-ghost btn-sm" onclick="Entries.deleteEntry()">删除</button>
         </div>
       </div>
@@ -1369,7 +1432,7 @@ const Entries = {
         ${e.members.length ? e.members.map((m, i) => this.memberRow(e, m, i)).join("")
           : `<div class="rt-idle muted">${this.ruleMode(e)
               ? "规则还没有同步出成员：填写规则后点「保存并同步」。"
-              : "还没有成员：从右侧清单拖入，或在上方下拉选择添加。"}</div>`}
+              : "还没有成员：从下方模型库拖入，或在上方下拉里选择添加。"}</div>`}
       </div>`;
     this.bindMembers(e);
     this.bindAddBar(e);
@@ -1379,15 +1442,18 @@ const Entries = {
     this.bindEffort(e);
     this.bindAutosave(e);
     this.refreshAvailabilitySoon(e.id);
-    // 右栏说明随模式切换：规则方式下拖拽不再添加成员，避免误操作
+    // 模型库说明随模式切换：规则方式下拖拽不再添加成员，避免误操作
     const hint = document.getElementById("palette-hint");
     if (hint) {
       hint.textContent = this.ruleMode(e)
-        ? "规则方式：成员由左侧规则自动同步；这里可点标签复制模型 ID 写进规则。"
-          + "清单与「API 反代」页同源，并按账号管理里拖拽保存的平台顺序排列。"
-        : "手动方式：把模型标签拖到左侧成员列表即可加入。"
+        ? "规则方式：成员由上方规则自动同步；悬停标签点 ＋/－ 增删成员时会先确认并切换为手动方式。"
+          + "也可以点标签复制模型 ID 写进规则。清单与「API 反代」页同源，并按账号管理里拖拽保存的平台顺序排列。"
+        : "手动方式：把下方模型标签拖到上方成员列表，或悬停标签点 ＋ 添加到列表末尾；已添加的置灰，悬停点 － 可移除。"
           + "清单与「API 反代」页同源，并按账号管理里拖拽保存的平台顺序排列。";
     }
+    // 模型库标签的「已添加置灰 / ＋－按钮」依赖当前入口模型的成员列表与成员方式，
+    // 每次切换入口或重绘详情后都要同步刷新，否则会残留上一个入口的状态。
+    this.renderPalette();
   },
 
   ruleMode(e) {
@@ -2160,11 +2226,19 @@ const Entries = {
         this.submitDetail(e, { [field]: value }).catch(() => {
           // 名称被后端拒绝（空 / 重名 / 含非法字符）时回填原值，
           // 免得输入框停在一个从未生效的名字上
-          if (field === "name") el.value = e.name;
+          if (field === "name") {
+            el.value = e.name;
+            const titleEl = document.getElementById("entry-drawer-title");
+            if (titleEl) titleEl.textContent = e.name || "入口模型";
+          }
         });
       };
       el.addEventListener("input", () => {
         if (this.current() !== e) return;
+        if (field === "name") {
+          const titleEl = document.getElementById("entry-drawer-title");
+          if (titleEl) titleEl.textContent = el.value.trim() || e.name || "入口模型";
+        }
         this.setAutosaveState("dirty");
         clearTimeout(timer);
         timer = setTimeout(commit, 600);
@@ -2196,6 +2270,7 @@ const Entries = {
       await api(`/api/entries/${e.id}`, { method: "DELETE" });
       this._ruleDrafts.delete(e.id);
       this.selectedId = "";
+      this.closeDrawer(true);
       toast("已删除", "ok");
       await this.load();
     } catch (err) { toast(err.message, "err"); }
@@ -2222,6 +2297,7 @@ const Entries = {
       this.closeCreate();
       toast("入口模型已创建", "ok");
       await this.load();
+      this.openDrawer();   // 创建后直接滑出右侧配置，接着添加成员即可
     } catch (e) { toast(e.message, "err"); }
   },
 
@@ -2244,11 +2320,39 @@ const Entries = {
              meta: "点「刷新模型」获取真实可用模型" };
   },
 
+  paletteKeyword: "",
+  filterPalette(kw) {
+    this.paletteKeyword = (kw || "").trim().toLowerCase();
+    this.renderPalette();
+  },
+
   renderPalette() {
     const el = document.getElementById("model-palette");
     if (!el) return;
-    if (!this.sources.length) { el.innerHTML = `<div class="muted">暂无模型信息。</div>`; return; }
-    el.innerHTML = this.sources.map((g) => {
+    const countEl = document.getElementById("palette-count");
+    if (!this.sources.length) {
+      if (countEl) countEl.textContent = "";
+      el.innerHTML = `<div class="muted">暂无模型信息。</div>`;
+      return;
+    }
+    const kw = this.paletteKeyword;
+    const groups = kw
+      ? this.sources.map((g) => ({
+          ...g,
+          models: (g.models || []).filter((m) =>
+            `${g.label || ""} ${m.id || ""} ${m.name || ""}`.toLowerCase().includes(kw)),
+        })).filter((g) => g.models.length > 0)
+      : this.sources;
+    const shown = groups.reduce((n, g) => n + (g.models || []).length, 0);
+    if (countEl) {
+      countEl.textContent = kw ? `匹配 ${shown} 个` : `共 ${shown} 个`;
+    }
+    this.syncModelMode();
+    if (!groups.length) {
+      el.innerHTML = `<div class="muted" style="padding:6px 0;">未找到匹配「${esc(this.paletteKeyword)}」的模型。</div>`;
+      return;
+    }
+    el.innerHTML = groups.map((g) => {
       const { badge, meta } = this.sourceMeta(g);
       return `<div class="palette-group">
         <div class="palette-head">
@@ -2263,7 +2367,6 @@ const Entries = {
         </div>
       </div>`;
     }).join("");
-    this.syncModelMode();
     this.bindPalette(el);
   },
 
@@ -2297,27 +2400,99 @@ const Entries = {
     return { text: name, isName: true };
   },
 
+  /** 在入口模型成员里找该模型库标签对应的成员：优先按完整 label 匹配
+      （别名前缀解析后的规范名），否则用组平台 + 去掉前缀的模型名匹配。 */
+  memberForChip(e, ref, platform) {
+    if (!e) return null;
+    const slash = String(ref).indexOf("/");
+    const model = slash >= 0 ? String(ref).slice(slash + 1) : String(ref);
+    return e.members.find((mb) =>
+      mb.label === ref || (mb.platform === platform && mb.model === model)) || null;
+  },
+
+  /** 点击模型库标签上的 ＋/－：把模型追加到当前入口模型成员列表末尾 / 移除成员。
+      规则方式的成员由规则自动同步，手动增删前先确认并切换为手动方式，
+      否则后端会直接拒绝（409）。 */
+  async togglePaletteMember(chip, act, btn) {
+    const e = this.current();
+    if (!e) return;
+    if (btn) btn.disabled = true;
+    if (this.ruleMode(e)) {
+      const verb = act === "remove" ? "移除" : "添加";
+      const ok = confirm(
+        `「${e.name}」当前为规则方式，成员由规则自动同步。\n\n`
+        + `手动${verb}成员会切换为「手动」方式（之后规则不再自动同步成员），是否继续？`);
+      if (!ok) {
+        if (btn) btn.disabled = false;
+        return;
+      }
+      // 切回手动前先保住规则输入框里的未保存草稿
+      const box = document.getElementById("entry-rule-text");
+      if (box) this._ruleDrafts.set(e.id, box.value);
+      try {
+        await this.submitDetail(e, { member_mode: "manual" });
+      } catch (err) {
+        if (btn) btn.disabled = false;
+        toast(err.message, "err");
+        return;
+      }
+      this.renderDetail();
+    }
+    if (act === "remove") {
+      const member = this.memberForChip(e, chip.dataset.ref, chip.dataset.platform)
+        || e.members.find((m) => m.id === chip.dataset.memberId);
+      if (!member) {
+        if (btn) btn.disabled = false;
+        return;
+      }
+      try {
+        await api(`/api/entries/${e.id}/members/${member.id}`, { method: "DELETE" });
+        toast(`已移除 ${member.model}`, "ok");
+        await this.load();
+      } catch (err) {
+        if (btn) btn.disabled = false;
+        toast(err.message, "err");
+      }
+      return;
+    }
+    await this.addMembers(e.id, [chip.dataset.ref]);
+    if (btn && btn.isConnected) btn.disabled = false;
+  },
+
   /** 单个模型标签。拖拽/复制始终使用真实 ID，显示文本随模式切换。
-      右侧带「复制 / 测试」两个操作按钮（悬停显示）：复制与整块点击等价，
-      测试直接带「平台/模型」打开在线测试台并预选。 */
+      右侧操作按钮（悬停显示）：已在当前路由列表中置灰，悬停显示「－」可移除；
+      未加入显示「＋」可添加到成员列表末尾；另有「复制 / 测试」按钮。 */
   paletteChip(m, g) {
     const ref = m.id;
     const rate = fmtRate(m.rate);
     const rateHtml = rate ? ` <span class="model-rate">(${esc(rate)})</span>` : "";
     const { text, isName } = this.modelLabel(m);
     const alt = isName ? `ID：${ref}` : (m.name && m.name !== m.id ? `名称：${m.name}` : "");
-    const title = [alt, rate ? `消耗倍率 ${rate}` : "", "点击复制模型 ID"]
-      .filter(Boolean).join(" · ");
+    const cur = this.current();
+    const member = this.memberForChip(cur, ref, g.platform);
+    const added = Boolean(member);
+    const rule = cur ? this.ruleMode(cur) : false;
+    const title = [alt, rate ? `消耗倍率 ${rate}` : "",
+      added ? (rule ? "已在路由列表中，悬停可移除（将切换为手动方式）" : "已在路由列表中，悬停可移除")
+            : (rule ? "悬停可添加到路由列表末尾（将切换为手动方式）" : "悬停可添加到路由列表末尾"),
+      "点击复制模型 ID"].filter(Boolean).join(" · ");
     // 目录快照里的 m.id 已是「平台/模型」完整调用名，提取测试台模型时
     // 不能再拼一次 g.platform（会变成 workbuddy/workbuddy/x，上游 11102）。
     const modelFull = esc(m.id);
-    return `<span class="model-chip palette-chip${isName ? " is-name" : ""}"
-                  draggable="true" data-ref="${esc(ref)}" data-model-full="${modelFull}"
+    const toggleTitle = added
+      ? (rule ? "从路由列表移除（将切换为手动方式）" : "从路由列表移除")
+      : (rule ? "添加到路由列表末尾（将切换为手动方式）" : "添加到路由列表末尾");
+    const toggleBtn = !cur ? "" : (added
+      ? `<button type="button" class="icon-btn chip-act chip-act-toggle danger" title="${toggleTitle}" aria-label="${toggleTitle}" data-act="remove" data-member-id="${esc(member.id)}" draggable="false">${svgIcon("minus")}</button>`
+      : `<button type="button" class="icon-btn chip-act chip-act-toggle" title="${toggleTitle}" aria-label="${toggleTitle}" data-act="add" draggable="false">${svgIcon("plus")}</button>`);
+    return `<span class="model-chip palette-chip${isName ? " is-name" : ""}${added ? " is-added" : ""}"
+                  draggable="true" data-ref="${esc(ref)}" data-platform="${esc(g.platform)}" data-model-full="${modelFull}"
                   title="${esc(title)}">
       <span class="model-chip-label">${esc(text)}${rateHtml}</span>
       <span class="model-chip-actions">
         <button type="button" class="icon-btn chip-act" title="复制模型 ID" aria-label="复制模型 ID" data-act="copy" draggable="false">${svgIcon("copy")}</button>
         <button type="button" class="icon-btn chip-act" title="在测试台测试该模型" aria-label="在测试台测试该模型" data-act="test" draggable="false">${svgIcon("play")}</button>
+        ${toggleBtn}
       </span>
     </span>`;
   },
@@ -2343,10 +2518,12 @@ const Entries = {
           .then(() => toast(`已复制 ${chip.dataset.ref}`, "ok")).catch(() => toast("复制失败", "err"));
       };
       chip.querySelectorAll("[data-act]").forEach((b) => {
-        b.onclick = (e) => {
+        b.onclick = async (e) => {
           e.stopPropagation();
           if (b.dataset.act === "test") {
             ProxyPlayground.openWith(chip.dataset.modelFull);
+          } else if (b.dataset.act === "add" || b.dataset.act === "remove") {
+            await this.togglePaletteMember(chip, b.dataset.act, b);
           } else {
             navigator.clipboard.writeText(chip.dataset.ref)
               .then(() => toast(`已复制 ${chip.dataset.ref}`, "ok")).catch(() => toast("复制失败", "err"));
@@ -2361,6 +2538,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (location.pathname !== "/entries-view") return;
   Entries.bindDragScroll();
   Entries.bindTouchDrag();
+  Entries.bindDrawer();
   Entries.load();
   Entries.connectFlow();
 });

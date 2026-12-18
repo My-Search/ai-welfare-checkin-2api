@@ -98,7 +98,7 @@
         <label class="field-label">所属分组</label>
         <select id="add-group" class="input"></select>
         <label class="field-label">账号备注名（添加后可修改，仅留前缀则自动补账号 ID）</label>
-        <input id="add-name" class="input" placeholder="例如：WorkBuddy-主号 / Trae-测试号 / Qoder-主号">
+        <input id="add-name" class="input" maxlength="64" placeholder="例如：WorkBuddy-主号 / Trae-测试号 / Qoder-主号">
         <div class="add-actions">
           <button class="btn btn-workbuddy" id="add-oauth-btn" onclick="AddModal.startOAuth()">{{ icon('plus') }} <span id="add-oauth-label">WorkBuddy 授权添加</span></button>
           <button class="btn btn-ghost btn-sm" id="add-paste-toggle" onclick="AddModal.togglePaste()" hidden>或粘贴凭证添加</button>
@@ -129,36 +129,18 @@
             <button class="btn btn-ghost btn-sm" id="add-magpie-import-btn" hidden
               onclick="AddModal.importMagpieAccount()">{{ icon('user-plus') }} 用已有授权直接添加</button>
           </div>
+          <!-- 插件 OAuth 声明 method=code（短信验证码 / 回调链接）时才显示 -->
+          <div id="add-magpie-code-wrap" hidden>
+            <label class="field-label" id="add-magpie-code-label">短信验证码</label>
+            <input id="add-magpie-code" class="input" type="text" autocomplete="one-time-code"
+              placeholder="输入收到的短信验证码">
+            <div class="oauth-manual-actions">
+              <button class="btn btn-primary btn-sm" id="add-magpie-code-btn" type="button"
+                onclick="AddModal.submitMagpieCode()">{{ icon('check-circle') }} 提交验证码</button>
+            </div>
+          </div>
           <div class="oauth-status" id="add-magpie-status" hidden>
             <span class="spinner"></span><span id="add-magpie-status-text"></span>
-          </div>
-        </div>
-        <!-- Agent2Providers WASM 平台：登录方式由插件 login_methods 声明 -->
-        <div class="oauth-manual" id="add-wasm" hidden>
-          <div class="oauth-manual-tip" id="add-wasm-tip"></div>
-          <label class="field-label">插件声明的登录方式</label>
-          <div class="wasm-method-list" id="add-wasm-methods"></div>
-          <div class="oauth-manual-actions">
-            <button class="btn btn-primary btn-sm" id="add-wasm-start"
-              onclick="AddModal.startWasmLogin()" hidden>开始网页登录</button>
-          </div>
-          <div id="add-wasm-flow" hidden>
-            <div class="oauth-manual-tip" id="add-wasm-flow-hint"></div>
-            <div class="oauth-link-row" id="add-wasm-link-row" hidden>
-              <a id="add-wasm-link" class="oauth-link" target="_blank" rel="noopener">打开授权页面</a>
-            </div>
-            <div class="oauth-status" id="add-wasm-status" hidden>
-              <span class="spinner"></span><span id="add-wasm-status-text"></span>
-            </div>
-            <div class="oauth-manual-actions" id="add-wasm-callback-row" hidden>
-              <input id="add-wasm-callback" class="input" autocomplete="off"
-                placeholder="粘贴授权完成后的完整回调地址 / Cookie">
-              <button class="btn btn-primary btn-sm" onclick="AddModal.submitWasmCallback()">
-                {{ icon('key') }} 提交回调</button>
-            </div>
-            <div class="oauth-manual-actions">
-              <button class="btn btn-ghost btn-sm" onclick="AddModal.cancelWasmLogin()">取消登录</button>
-            </div>
           </div>
         </div>
         <!-- 两种登录方式：默认手机验证码，可切换为粘贴 Cookie / 凭证 -->
@@ -295,6 +277,16 @@
         <div class="oauth-manual-actions">
           <button class="btn btn-primary btn-sm" id="reauth-magpie-btn"
             onclick="ReauthModal.startMagpie()">{{ icon('key') }} 鉴权并恢复该账号</button>
+        </div>
+        <!-- 插件 OAuth 声明 method=code（短信验证码 / 回调链接）时才显示 -->
+        <div id="reauth-magpie-code-wrap" hidden>
+          <label class="field-label" id="reauth-magpie-code-label">短信验证码</label>
+          <input id="reauth-magpie-code" class="input" type="text" autocomplete="one-time-code"
+            placeholder="输入收到的短信验证码">
+          <div class="oauth-manual-actions">
+            <button class="btn btn-primary btn-sm" id="reauth-magpie-code-btn" type="button"
+              onclick="ReauthModal.submitMagpieCode()">{{ icon('check-circle') }} 提交验证码</button>
+          </div>
         </div>
       </div>
       <!-- 两种登录方式：默认手机验证码，可切换为粘贴 Cookie / session -->

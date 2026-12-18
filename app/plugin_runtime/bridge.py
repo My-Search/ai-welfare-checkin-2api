@@ -1,12 +1,13 @@
 """插件运行时共享桥：凭证/额度/检查结果归一，以及 OpenAI 兼容网关对话转发。
 
-Magpie 与 WASM 的插件格式不同，但适配到本系统的这一层契约相同：
+Magpie 插件适配到本系统的这一层契约：
 - 凭证是运行时私有结构，本系统只额外存 provider / account 槽位；
 - 额度开窗统一归一到 ``credit_parse`` 的结构；
 - 签到/领取结果归一成 ``{ok, status, credits}``；
-- 对话走各自的本地网关，最终都是 OpenAI SSE。
+- 对话走本地网关，最终都是 OpenAI SSE。
 """
 import json
+import re
 import time
 from dataclasses import dataclass
 
@@ -16,12 +17,54 @@ from ..services.proxy import http
 
 
 class UpstreamError(Exception):
-    """插件网关返回错误（状态码 + 可展示正文）。"""
+    """插件网关返回错误（状态码 + 可分类正文 + 可展示文案）。
 
-    def __init__(self, status: int, body: str):
+    ``body`` 保留**原始错误帧**（含 ``providerCode`` / ``upstream_code``），
+    交给 ``pool.classify`` 按 provider 的业务码判定；``display`` 只放给人
+    看的 message，避免把整段 JSON 甩给客户端。两条信息必须分开：宿主把
+    所有失败包成 HTTP 200 SSE 错误帧时，若只留 message，果办的
+    ``APIG.1009``（套餐/积分不足）就会被当成未知错误或登录失效。
+    """
+
+    def __init__(self, status: int, body: str, *, display: str = "",
+                 code: str = "", upstream_code: int | None = None):
         self.status = int(status or 502)
         self.body = body
-        super().__init__(body)
+        self.display = display or body
+        self.code = code
+        self.upstream_code = upstream_code
+        super().__init__(self.display)
+
+
+def parse_error_frame(data: dict, default_status: int = 502) -> tuple[
+        int, str, str, str, int | None]:
+    """错误帧 → ``(状态码, 原始 JSON, 展示文案, 业务码, 上游数字码)``。
+
+    宿主/插件的错误信封是 ``{"error": {message, status, code,
+    upstream_code, credential_scope}}``。``status`` 缺失或不是 4xx/5xx 时
+    用 ``default_status``；``providerCode`` 优先于插件自己的 ``code``。
+    """
+    raw = data if isinstance(data, dict) else {}
+    error = raw.get("error")
+    if isinstance(error, str):
+        error = {"message": error}
+    if not isinstance(error, dict):
+        error = {}
+    try:
+        status = int(error.get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    if not 400 <= status < 600:
+        status = int(default_status or 502)
+    message = str(error.get("message") or "插件网关返回业务错误")
+    code = str(error.get("providerCode") or error.get("code") or "")
+    upstream = error.get("upstream_code")
+    try:
+        upstream_code = int(upstream) if upstream is not None else None
+    except (TypeError, ValueError):
+        upstream_code = None
+    return status, json.dumps(raw, ensure_ascii=False), message, code, \
+        upstream_code
 
 
 @dataclass(frozen=True)
@@ -62,8 +105,24 @@ def account_view_masked(cred: dict, keys: RuntimeKeys) -> dict:
 # ---------------------------------------------------------------------------
 # 额度归一
 # ---------------------------------------------------------------------------
+def _flex_num(value):
+    """数字，或带千分位/单位的余额文案（如 ``"6,300 积分"``）→ float。"""
+    n = _num(value)
+    if n is not None:
+        return n
+    if isinstance(value, str):
+        match = re.search(r"[-+]?\d[\d,]*(?:\.\d+)?", value)
+        if match:
+            return _num(match.group(0).replace(",", ""))
+    return None
+
+
 def _window_remaining(window: dict, *, used_is_percent: bool):
-    left = _num(window.get("remaining"))
+    left = _flex_num(window.get("remaining"))
+    if left is None:
+        # 预付余额型插件（AutoClaw 等）只给余额，没有总量/已用量：
+        # window.balance 就是剩余额度，不能因为没有 capacity 就整行丢掉。
+        left = _flex_num(window.get("balance"))
     capacity = _num(window.get("limit") or window.get("total")
                     or window.get("capacity"))
     amount = _num(window.get("amount"))
@@ -84,8 +143,8 @@ def normalize_usage(raw, *, used_is_percent: bool) -> dict:
     """插件额度应答 → 统一额度结构。
 
     ``used_is_percent`` 是运行时契约：Magpie 的窗口 ``used`` 常是百分比，
-    Agent2Providers 的 WASM 插件按已用单位数返回。两种口径都由这里显式表达，
-    不再是两份解析器各自实现。
+    按已用单位数返回的插件传 ``False``。两种口径都由这里显式表达，
+    不再由各解析器各自实现。
     """
     if not isinstance(raw, dict):
         return error_result("插件额度接口没有返回 JSON")
@@ -139,7 +198,7 @@ def normalize_usage(raw, *, used_is_percent: bool) -> dict:
 
     explicit = None
     for key in ("remaining", "balance", "credits", "available"):
-        explicit = _num(raw.get(key))
+        explicit = _flex_num(raw.get(key))
         if explicit is not None:
             break
     explicit_capacity = _num(raw.get("capacity") or raw.get("total")
@@ -213,21 +272,20 @@ def provider_payload(body: dict, provider: str) -> tuple[dict, str]:
     return payload, requested
 
 
-def error_text(raw: str, status: int, *, label: str) -> str:
-    text = (raw or "").strip()
+def _http_error(raw: str, status: int) -> UpstreamError:
+    """宿主非流式错误响应 → 带状态码/业务码的 UpstreamError。"""
     try:
-        data = json.loads(text)
+        data = json.loads(raw)
     except ValueError:
-        return text[:400] or f"{label} 网关返回 HTTP {status}"
-    if isinstance(data, dict):
-        err = data.get("error")
-        if isinstance(err, dict) and err.get("message"):
-            return str(err["message"])[:400]
-        if isinstance(err, str) and err:
-            return err[:400]
-        if data.get("message"):
-            return str(data["message"])[:400]
-    return text[:400] or f"{label} 网关返回 HTTP {status}"
+        data = {}
+    if not isinstance(data, dict) or not isinstance(data.get("error"),
+                                                   (dict, str)):
+        text = (raw or "").strip()[:400] or f"插件网关返回 HTTP {status}"
+        data = {"error": {"message": text}}
+    frame_status, payload, message, code, upstream = parse_error_frame(
+        data, default_status=status)
+    return UpstreamError(frame_status, payload, display=message, code=code,
+                         upstream_code=upstream)
 
 
 async def stream_gateway(*, base_url: str, headers: dict, payload: dict,
@@ -240,8 +298,7 @@ async def stream_gateway(*, base_url: str, headers: dict, payload: dict,
                              timeout=http.STREAM_TIMEOUT) as resp:
         if resp.status_code >= 400:
             raw = (await resp.aread()).decode("utf-8", errors="replace")
-            raise UpstreamError(resp.status_code, error_text(
-                raw, resp.status_code, label="插件"))
+            raise _http_error(raw, resp.status_code)
         async for _event, data in http.iter_sse(resp):
             if data == "[DONE]":
                 saw_done = True
@@ -250,9 +307,10 @@ async def stream_gateway(*, base_url: str, headers: dict, payload: dict,
             if not isinstance(data, dict):
                 continue
             if data.get("error"):
-                raw = json.dumps(data, ensure_ascii=False)
+                status, raw, message, code, upstream = parse_error_frame(data)
                 if not emitted:
-                    raise UpstreamError(200, error_text(raw, 200, label="插件"))
+                    raise UpstreamError(status, raw, display=message, code=code,
+                                        upstream_code=upstream)
                 account["_stream_error"] = raw[:300]
                 yield f"data: {raw}\n\n"
                 yield "data: [DONE]\n\n"
@@ -283,16 +341,16 @@ async def collect_gateway(*, base_url: str, headers: dict, payload: dict,
                              timeout=http.STREAM_TIMEOUT) as resp:
         if resp.status_code >= 400:
             raw = (await resp.aread()).decode("utf-8", errors="replace")
-            raise UpstreamError(resp.status_code, error_text(
-                raw, resp.status_code, label="插件"))
+            raise _http_error(raw, resp.status_code)
         async for _event, data in http.iter_sse(resp):
             if data == "[DONE]":
                 break
             if not isinstance(data, dict):
                 continue
             if data.get("error"):
-                raise UpstreamError(200, error_text(
-                    json.dumps(data, ensure_ascii=False), 200, label="插件"))
+                status, raw, message, code, upstream = parse_error_frame(data)
+                raise UpstreamError(status, raw, display=message, code=code,
+                                    upstream_code=upstream)
             if data.get("usage"):
                 usage = data["usage"]
             for choice in data.get("choices") or []:

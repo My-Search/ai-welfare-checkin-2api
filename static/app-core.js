@@ -54,7 +54,9 @@ function applyPlatformMeta(list) {
   const fixed = list.filter((p) => !isCustomPlatform(p.key));
   for (const p of fixed) {
     PLATFORM_LABEL[p.key] = p.label;
-    PLATFORM_NAME_PREFIX[p.key] = p.namePrefix || p.label;
+    // 插件平台用短 provider id 作备注名前缀：展示名很长（如
+    // "WorkBuddy · workbuddy（Magpie）"）再拼 36 位 UID 会超过后端 64 字符上限。
+    PLATFORM_NAME_PREFIX[p.key] = p.extra?.pluginProvider || p.namePrefix || p.label;
     if (p.logo) PLATFORM_LOGO[p.key] = logoUrl(`/static/logos/${p.logo}`, p.key);
     if (p.glyph) PLATFORM_GLYPH[p.key] = p.glyph;
     if (p.extra?.statLogo) {
@@ -75,12 +77,9 @@ function applyPlatformMeta(list) {
     const t = p.auth?.type;
     if (t === "url-poll" && p.paste) OAUTH_PASTE_FALLBACK.push(p.key);
     // paste-only（百度搭子）：无 OAuth 入口，凭证框常驻（同 sms/custom）
-    if (t === "sms" || t === "paste-only" || t === "wasm") MANUAL_PLATFORMS.push(p.key);
+    if (t === "sms" || t === "paste-only") MANUAL_PLATFORMS.push(p.key);
   }
 }
-
-/** 是否为自研 WASM 宿主执行的插件平台（凭证是插件原生 secret）。 */
-const isWasmPlatform = (platform) => platformMeta(platform)?.auth?.type === "wasm";
 
 /** 拉取平台 manifest（幂等）；页面初始化与各渲染入口 await 它。 */
 function ensurePlatformMeta() {
@@ -130,6 +129,7 @@ const ICONS = {
   cog: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.04.04a2 2 0 1 1-2.83 2.83l-.04-.04a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.98 19.4a1.7 1.7 0 0 0-1.87.34l-.04.04a2 2 0 1 1-2.83-2.83l.04-.04a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.98a1.7 1.7 0 0 0-.34-1.87l-.04-.04a2 2 0 1 1 2.83-2.83l.04.04a1.7 1.7 0 0 0 1.87.34h.08A1.7 1.7 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.04-.04a2 2 0 1 1 2.83 2.83l-.04.04a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.88z"/>',
   list: '<path d="M8.5 6.5h12M8.5 12h12M8.5 17.5h12"/><circle cx="4.5" cy="6.5" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="17.5" r="1"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
   refresh: '<path d="M20 11.5A8 8 0 0 0 6.3 6.3L4.5 8"/><path d="M4.5 4v4h4"/><path d="M4 12.5a8 8 0 0 0 13.7 5.2l1.8-1.7"/><path d="M19.5 20v-4h-4"/>',
   // 撤销上一轮删除（回溯到快照）：逆时针箭头 + 时钟指针
   history: '<path d="M4.2 11.5A8 8 0 1 1 6.4 17"/><path d="M4.2 5.5v6h6"/><path d="M12 7.8v4.6l3.4 2"/>',
@@ -265,7 +265,7 @@ function monoIconMarkup(src, cls) {
 
 /** 插件运行时列表的行图标：优先插件自带 favicon，其次平台品牌图；
     停用的插件不在平台 meta 里，则用后端附带的本机品牌图兜底。 */
-function pluginRowIcon(row, runtime = "wasm") {
+function pluginRowIcon(row, runtime = "magpie") {
   const platform = String(row?.platform || "");
   const icon = assetIconSrc(row?.icon);
   if (icon) {
@@ -279,7 +279,7 @@ function pluginRowIcon(row, runtime = "wasm") {
   if (logo) {
     return `<img class="provider-icon" src="${esc(logo)}" alt="" loading="lazy">`;
   }
-  return `<span class="platform-icon group provider-icon">${svgIcon(runtime === "wasm" ? "cpu" : "sparkle")}</span>`;
+  return `<span class="platform-icon group provider-icon">${svgIcon("sparkle")}</span>`;
 }
 
 /** 远程 favicon 加载失败 → 退回平台品牌图 / 运行时字形，避免破图。 */
@@ -289,7 +289,7 @@ window.pluginRowIconFallback = function (img) {
   tpl.innerHTML = pluginRowIcon({
     platform: img.dataset.platform || "",
     logo: img.dataset.logo || "",
-  }, img.dataset.runtime || "wasm");
+  }, img.dataset.runtime || "magpie");
   const node = tpl.content.firstElementChild;
   if (node) img.replaceWith(node);
 };

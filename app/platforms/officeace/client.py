@@ -455,9 +455,16 @@ def models_from_rates(secret: dict) -> list[dict]:
 
 
 def classify_extra(status: int, body: str):
-    lower = (body or "").lower()
+    text = body or ""
+    lower = text.lower()
     if "apig.1009" in lower or '"code":"1009"' in lower \
             or '"code":1009' in lower or '"error_code":1009' in lower:
+        return "plan_limit"
+    # 结构化错误帧（WASM 桥透传的 providerCode / upstream_code）：报文被截断
+    # 或改写时仍能判定为额度/套餐问题，不再依赖 message 里有没有原话。
+    code, upstream = _structured_error(text)
+    if upstream == 1009 or code in ("officeace_points_exhausted",
+                                     "officeace_subscription_required"):
         return "plan_limit"
     if status == 429 or any(code in lower for code in
                             ("81111", "81112", "81114", "apig.0308")):
@@ -466,6 +473,23 @@ def classify_extra(status: int, body: str):
             or '"finish_reason":"content_filter"' in lower:
         return "client"
     return None
+
+
+def _structured_error(text: str) -> tuple[str, int | None]:
+    """错误帧里的 (providerCode, upstream_code)；不是 JSON 时返回空。"""
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return "", None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return "", None
+    code = str(error.get("providerCode") or error.get("code") or "")
+    try:
+        upstream = error.get("upstream_code")
+        return code, int(upstream) if upstream is not None else None
+    except (TypeError, ValueError):
+        return code, None
 
 
 class OfficeAceClient(BaseClient):

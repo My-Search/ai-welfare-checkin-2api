@@ -124,7 +124,7 @@ def platform_from_provider(name: str) -> str | None:
 def credential_fingerprint(platform: str, credentials) -> str:
     """凭证指纹：平台声明了 ``credential_fingerprint`` 钩子就用它。
 
-    插件运行时（Magpie / WASM）的凭证是私有结构，标准 ``accessToken`` /
+    插件运行时（Magpie）的凭证是私有结构，标准 ``accessToken`` /
     ``refreshToken`` 槽位装不下真正的登录态；只按这两个字段哈希会让「换了
     凭证」看起来没变（额度失效重试、WebDAV 同步的凭证合并都会误判）。
     """

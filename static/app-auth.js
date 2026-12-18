@@ -638,29 +638,6 @@ async function verifyPastedCreds(platform, text, credentials) {
   }
 }
 
-/** WASM 插件平台：把录入的插件原生凭证交 `account.normalize`，一次性拿到
- *  可入库的 secret（插件在 normalize 里自己做校验/换 token）。裸文本（如整段
- *  Cookie 或 accessToken）与 JSON 凭据都按原文提交，不再强行包成对象。
- *  provider / 账号槽位由后端 `_decorate_platform_credentials` 统一补齐。 */
-async function buildWasmCredentials(platform, text) {
-  const raw = String(text || "").trim();
-  if (!raw) throw new Error("请先填写插件凭证");
-  let res;
-  try {
-    res = await api(`/api/wasm/platforms/${encodeURIComponent(platform)}/normalize`,
-      { method: "POST", body: { credentials: raw } });
-  } catch (e) {
-    throw new Error(e.message || "凭证校验失败");
-  }
-  const account = res && res.account;
-  const secret = account && account.secret;
-  if (secret == null || (typeof secret === "object" && !Object.keys(secret).length)) {
-    throw new Error("插件没有返回可用凭证");
-  }
-  const pub = (account && account.public) || {};
-  return { wasmSecret: secret, wasmLabel: pub.name || pub.nickname || "" };
-}
-
 /** 校验粘贴的是不是「回调链接」而不是授权页/登录页地址。返回错误文案，空串=通过。
 
     校验规则来自平台 manifest（auth.callbackPaste.validate：hosts/paths/schemes）。

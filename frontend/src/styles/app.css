@@ -1,0 +1,31 @@
+/* Vue 应用补充样式：只放新架构需要的过渡与通用工具类，视觉本体仍沿用 /static/style.css */
+#app { min-height: 100vh; }
+
+.fade-enter-active,
+.fade-leave-active { transition: opacity .16s ease; }
+.fade-enter-from,
+.fade-leave-to { opacity: 0; }
+
+.expand-enter-active,
+.expand-leave-active { transition: opacity .18s ease, transform .18s ease; }
+.expand-enter-from,
+.expand-leave-to { opacity: 0; transform: translateY(-4px); }
+
+.drawer-enter-active,
+.drawer-leave-active { transition: transform .22s ease; }
+.drawer-enter-from,
+.drawer-leave-to { transform: translateX(102%); }
+
+.v-spin { animation: v-spin 1s linear infinite; }
+@keyframes v-spin { to { transform: rotate(360deg); } }
+
+.text-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flex-1 { flex: 1 1 0; min-width: 0; }
+.row-gap-8 { display: flex; align-items: center; gap: 8px; }
+.w-full { width: 100%; }
+
+/* 通用可访问性焦点 */
+:focus-visible { outline: 2px solid var(--accent, #3b6ef6); outline-offset: 2px; }
+
+/* 位于聚合路由右侧抽屉（z-index: 120）之上的弹窗：确保抽屉内触发的确认框可见可点 */
+.modal-mask.modal-above { z-index: 130; }

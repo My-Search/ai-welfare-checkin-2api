@@ -25,15 +25,41 @@ from pathlib import Path
 import pytest
 
 TMP = Path(tempfile.mkdtemp(prefix="conc-test-"))
-os.environ["DATA_DIR"] = str(TMP)
-os.environ["DB_PATH"] = str(TMP / "t.db")
-os.environ["AUTHS_DIR"] = str(TMP / "auths")
-os.environ["LOG_DIR"] = str(TMP / "logs")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app import config as _config  # noqa: E402
 from app import db  # noqa: E402
+from app.db import core as _db_core  # noqa: E402
 
-db.init_db()
+
+def _close_thread_conn():
+    """断开当前线程缓存连接，下一次访问按当前 config.DB_PATH 重连。"""
+    conn = getattr(_db_core._local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        finally:
+            _db_core._local.conn = None
+
+
+@pytest.fixture(autouse=True)
+def _temp_db(monkeypatch):
+    """每个用例切到独立的临时 SQLite，测完还原 config 与连接。
+
+    tests/conftest.py 导入 app.platforms.base 时会先加载 app.config，模块顶部的
+    os.environ 此时已经太晚（config 在 import 时就把 DB_PATH 定死为真实
+    data/checkin.db）；之前因此在真实库里留下数百个 conc-* 测试用户
+    （2026-12-17 清理）。这里用 monkeypatch 逐用例切换，既不污染真实库，也不影响
+    其它依赖真实安装平台清单的测试模块。
+    """
+    monkeypatch.setattr(_config, "DATA_DIR", TMP)
+    monkeypatch.setattr(_config, "DB_PATH", TMP / "t.db")
+    monkeypatch.setattr(_config, "AUTHS_DIR", TMP / "auths")
+    monkeypatch.setattr(_config, "LOG_DIR", TMP / "logs")
+    _close_thread_conn()
+    db.init_db()
+    yield
+    _close_thread_conn()
 
 from app.platforms._registry import PlatformSpec  # noqa: E402
 from app.platforms import available  # noqa: E402

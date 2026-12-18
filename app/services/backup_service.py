@@ -53,7 +53,7 @@ def _supported_platforms() -> tuple[str, ...]:
 def _backup_hooks(platform: str) -> dict:
     """平台声明的备份钩子（export/import/bare/guess）；未声明返回空 dict。
 
-    挂钩子的平台（Magpie / WASM）凭证是运行时私有结构，
+    挂钩子的平台（Magpie）凭证是运行时私有结构，
     往返规则由钩子自己决定；未挂钩子的平台继续走本模块的固定分支。
     """
     from .. import platforms
@@ -75,7 +75,7 @@ def _platform_token_field(platform: str) -> str:
 def _credentials_usable(platform: str, cred: dict) -> bool:
     """导入前的凭证可用性兜底。
 
-    插件运行时（Magpie / WASM）的凭证由平台自身的备份钩子
+    插件运行时（Magpie）的凭证由平台自身的备份钩子
     校验与归一，没有统一的 token 字段；其余平台必须含 spec 声明的主字段。
     """
     if not isinstance(cred, dict) or not cred:
@@ -214,7 +214,7 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
         "wcUseFirst": bool(acct.get("use_first")),
     }
     if export_hook := _backup_hooks(platform).get("export"):
-        # 插件运行时（Magpie / WASM）：凭证是运行时私有结构，
+        # 插件运行时（Magpie）：凭证是运行时私有结构，
         # 由平台声明的钩子整份写进 wcCredentials（见 plugin_runtime/backup.py）。
         try:
             export_hook(cred, conn)
@@ -668,7 +668,7 @@ def _looks_intl(cred: dict, token: str = "") -> bool:
 
 def _guess_platform(cred: dict, hint: str = "") -> str | None:
     """识别裸凭证属于哪个平台（含文件名提示）。"""
-    # 插件运行时凭证（Magpie / WASM）带运行时标记，
+    # 插件运行时凭证（Magpie）带运行时标记，
     # 由平台声明的识别钩子先判，避免被下方固定字段规则误判成原生平台。
     if (hooked := _guess_by_hooks(cred, hint)):
         return hooked
@@ -883,7 +883,7 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
             continue
         bare_hook = _backup_hooks(platform).get("bare")
         if bare_hook:
-            # 插件运行时（Magpie / WASM）：凭证本身就是完整
+            # 插件运行时（Magpie）：凭证本身就是完整
             # 结构，原样归一（见 plugin_runtime/backup.py）。
             normalized, uid = bare_hook(cred, hint)
             if not normalized:

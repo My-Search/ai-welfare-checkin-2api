@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI福利自动签到系统</title>
+  <!--BOOT-->
+  <script>
+    /* 主题防闪烁：首次绘制前把持久化的主题写到 <html data-theme> */
+    (function () {
+      try {
+        var t = localStorage.getItem("theme-mode");
+        if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t);
+      } catch (e) { /* 隐私模式等场景忽略，保持默认深色 */ }
+    })();
+  </script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024' fill='%233b6ef6'%3E%3Cpath d='M770.795%20178.527v-66.5h-138.2v66.5h-246.8v-66.5h-136.2v66.5h-189.6v733.7h897v-733.7h-186.2z%20m-324.649%20588.8l-214.141-214.14%2087.956-87.852%20126.184%20126.184%20255.787-255.891%2087.853%207.956-343.639%20343.743z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

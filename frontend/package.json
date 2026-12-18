@@ -1,0 +1,24 @@
+{
+  "name": "ai-welfare-checkin-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "AI福利自动签到系统前端（Vue 3 + TypeScript + Vite）",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "pinia": "^3.0.4",
+    "vue": "^3.5.47",
+    "vue-router": "^4.6.5"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.4",
+    "typescript": "~5.9.3",
+    "vite": "^6.4.6",
+    "vue-tsc": "^2.2.12"
+  }
+}

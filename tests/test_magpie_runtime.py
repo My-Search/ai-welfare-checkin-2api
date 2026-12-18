@@ -257,6 +257,26 @@ def test_magpie_known_provider_has_brand_logo():
     assert brand_logo({"title": "Unknown"}, "unknown-provider") == ""
 
 
+def test_magpie_brand_logo_not_shadowed_by_opencode_package_name():
+    """社区插件包名统一是 @magpie-community/opencode-<品牌>-auth，
+    不能因为包名含 opencode 就把 autoclaw / workbuddy / deveco 都判成 opencode.svg。"""
+    from app.plugin_runtime.dynamic import brand_logo
+
+    autoclaw = {"title": "AutoClaw", "name": "@magpie-community/opencode-autoclaw-auth"}
+    assert brand_logo(autoclaw, "autoclaw") == "autoclaw.png"
+    assert brand_logo(autoclaw, "autoclaw-cn") == "autoclaw.png"
+
+    workbuddy = {"title": "WorkBuddy", "name": "@magpie-community/opencode-workbuddy-auth"}
+    assert brand_logo(workbuddy, "workbuddy") == "workbuddy.svg"
+    assert brand_logo(workbuddy, "workbuddy-ai") == "workbuddy.svg"
+
+    deveco = {"title": "DevEco Code", "name": "@magpie-community/opencode-deveco-auth"}
+    assert brand_logo(deveco, "deveco") == "deveco.svg"
+
+    opencode = {"title": "OpenCode", "name": "@magpie-community/opencode-auth"}
+    assert brand_logo(opencode, "opencode") == "opencode.svg"
+
+
 def test_magpie_auth_slots_import_idempotently(magpie_env):
     """授权槽位显式导入账号；重复导入不重复建，删号后需显式再导入。"""
     from app import platforms as registry

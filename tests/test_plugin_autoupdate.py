@@ -1,7 +1,7 @@
 """插件自动更新：设置默认值、按运行时选择更新范围、检测报告与版本判定。"""
 from app import runtime_settings
 from app.plugin_market import adapters, model, service, store
-from app.plugin_runtime.kinds import RUNTIME_MAGPIE, RUNTIME_WASM
+from app.plugin_runtime.kinds import RUNTIME_MAGPIE
 from app.plugin_runtime.magpie import registry as magpie_registry
 
 
@@ -11,29 +11,26 @@ def _no_save(monkeypatch):
 
 
 def test_plugin_autoupdate_defaults_on_and_saves(monkeypatch):
-    """两套外部插件系统默认全开；面板可分别关闭，缺省项保持原值。"""
+    """Magpie 插件默认开启自动更新；面板可关闭，缺省项保持原值。"""
     store: dict[str, str] = {}
     monkeypatch.setattr(runtime_settings, "_raw", lambda key: store.get(key, ""))
     monkeypatch.setattr(runtime_settings, "_store",
                         lambda key, value: store.__setitem__(key, value))
 
     assert runtime_settings.plugin_autoupdate(RUNTIME_MAGPIE) is True
-    assert runtime_settings.plugin_autoupdate(RUNTIME_WASM) is True
     assert runtime_settings.plugin_autoupdate("native-python") is False
 
     assert runtime_settings.save_plugin_autoupdate({"magpie": False}) == ""
     assert runtime_settings.plugin_autoupdate(RUNTIME_MAGPIE) is False
-    assert runtime_settings.plugin_autoupdate(RUNTIME_WASM) is True
 
     snapshot = runtime_settings.plugin_autoupdate_snapshot()
-    assert snapshot["autoupdate"] == {RUNTIME_MAGPIE: False, RUNTIME_WASM: True}
-    assert snapshot["overridden"] == {RUNTIME_MAGPIE: True, RUNTIME_WASM: False}
+    assert snapshot["autoupdate"] == {RUNTIME_MAGPIE: False}
+    assert snapshot["overridden"] == {RUNTIME_MAGPIE: True}
 
-    assert "布尔" in runtime_settings.save_plugin_autoupdate({"wasm": "off"})
+    assert "布尔" in runtime_settings.save_plugin_autoupdate({"magpie": "off"})
 
     runtime_settings.reset_plugin_autoupdate()
     assert runtime_settings.plugin_autoupdate(RUNTIME_MAGPIE) is True
-    assert runtime_settings.plugin_autoupdate(RUNTIME_WASM) is True
 
 
 def test_auto_update_only_selected_runtimes(monkeypatch):
@@ -53,13 +50,12 @@ def test_auto_update_only_selected_runtimes(monkeypatch):
             id=entry_id, name=entry_id, title=entry_id, runtime=runtime, **fields)
 
     magpie = make("magpie:new", RUNTIME_MAGPIE)
-    wasm = make("agent2api-wasm:new", RUNTIME_WASM)
     current = make("magpie:current", RUNTIME_MAGPIE, update_available=False)
     missing = make("magpie:missing", RUNTIME_MAGPIE, installable=False)
     not_installed = make("magpie:absent", RUNTIME_MAGPIE, installed=False)
 
     monkeypatch.setattr(service, "_all_entries",
-                        lambda force=False: ([magpie, wasm, current, missing,
+                        lambda force=False: ([magpie, current, missing,
                                               not_installed], []))
     monkeypatch.setattr(service, "_adapter_for", lambda entry: FakeAdapter())
     monkeypatch.setattr(service, "reconcile_plugin_platforms",
@@ -202,25 +198,6 @@ def test_magpie_annotate_integrity_change_counts_as_update(monkeypatch):
               "sourceRef": {"integrity": "sha512-OLD"}}
     monkeypatch.setattr(magpie_registry, "list_installed", lambda: [record])
     adapters.get(RUNTIME_MAGPIE).annotate([entry])
-    assert entry.update_available is True
-
-
-def test_wasm_annotate_integrity_change_counts_as_update(monkeypatch):
-    """WASM 包版本号没变但资产换了 sha256：annotate 要判为可更新。"""
-    entry = model.MarketEntry(
-        id="agent2api-wasm:pkg", name="pkg", title="Pkg", version="1.0.0",
-        source="agent2api-wasm", runtime=RUNTIME_WASM, kind="provider",
-        providers=["pkg"], installable=True,
-        source_ref={"kind": "agent2api-wasm", "plugin": "pkg",
-                    "sha256": "newhex"},
-    )
-    record = {"id": "pkg", "version": "1.0.0", "provider": "pkg",
-              "enabled": True,
-              "sourceRef": {"sha256": "oldhex"}}
-    monkeypatch.setattr(
-        "app.plugin_runtime.wasm.registry.list_installed",
-        lambda: [record])
-    adapters.get(RUNTIME_WASM).annotate([entry])
     assert entry.update_available is True
 
 

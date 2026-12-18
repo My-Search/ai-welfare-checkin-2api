@@ -1,7 +1,7 @@
 """插件自动更新后台线程。
 
-两套外部插件系统（Magpie / Agent2Providers WASM）默认都自动更新；设置页按系统
-分别开关。启动 60 秒后首检，之后按 ``PLUGIN_AUTOUPDATE_INTERVAL_HOURS`` 周期检查。
+Magpie 插件默认自动更新；设置页可开关。启动 60 秒后首检，之后按
+``PLUGIN_AUTOUPDATE_INTERVAL_HOURS`` 周期检查。
 只更新市场里「已安装 + 检测到新版本」的插件；失败保留旧版本并继续下一个。
 
 节奏策略：某轮出现更新失败或目录告警时，下一轮间隔按指数退避缩短（30 分钟起步，
@@ -12,10 +12,10 @@ import threading
 import time
 
 from .. import config, runtime_settings
-from ..plugin_runtime.kinds import RUNTIME_MAGPIE, RUNTIME_WASM
+from ..plugin_runtime.kinds import RUNTIME_MAGPIE
 from . import service, store
 
-_RUNTIMES = (RUNTIME_MAGPIE, RUNTIME_WASM)
+_RUNTIMES = (RUNTIME_MAGPIE,)
 _RUN_LOCK = threading.Lock()
 _START_LOCK = threading.Lock()
 _THREAD: threading.Thread | None = None

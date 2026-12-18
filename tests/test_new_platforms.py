@@ -981,7 +981,7 @@ def test_custom_provider_icon_candidates_parse_link_tags(monkeypatch):
 def _install_all_platforms(monkeypatch, tmp_path):
     """注册表测试前置：把安装清单落到 tmp 目录并安装全部内置平台。
 
-    同时隔离 ``PLUGIN_MARKET_DIR``：插件市场装的 Magpie/Agent2API 动态平台
+    同时隔离 ``PLUGIN_MARKET_DIR``：插件市场装的 Magpie 动态平台
     不应混进「内置平台」数量断言里。
     """
     from app import config

@@ -36,3 +36,15 @@ desktop/tauri-ui/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 build/
+
+# 前端工程：依赖与构建产物由镜像内 Node 阶段重建，不随上下文带入
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.log
+
+# 文档与测试不需要进镜像
+tests/
+docs/
+README.md
+后续维护参考.md

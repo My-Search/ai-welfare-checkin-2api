@@ -2,8 +2,8 @@
 
 不 import 应用代码（避免「在源码环境里能跑、冻结包缺资源」的假阳性），
 只通过 HTTP 判断：
-- ``/login`` 200；
-- 拆分后的 ``/static/app-core.js`` 200；
+- ``/login`` 200 且返回 SPA 入口（含 ``window.__BOOT__`` 注入）；
+- SPA 入口引用的 ``/app-assets/*.js`` 200（前端构建产物已打进冻结包）；
 - 数据目录里生成 ``checkin.db`` 与 ``secret.key``。
 
 退出方式与 Tauri 一致：关闭子进程 stdin → 后端优雅退出；超时才强杀。
@@ -29,9 +29,9 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def get(url: str):
+def get(url: str, n: int = 512):
     with urllib.request.urlopen(url, timeout=2) as resp:
-        return resp.status, resp.read(512)
+        return resp.status, resp.read(n)
 
 
 def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 120.0) -> None:
@@ -72,8 +72,13 @@ def main() -> None:
     failure = None
     try:
         wait_ready(port, proc)
-        status, body = get(f"http://127.0.0.1:{port}/static/app-core.js")
-        assert status == 200 and b"PLATFORM_LABEL" in body, "静态资源未打进冻结包"
+        status, body = get(f"http://127.0.0.1:{port}/login", 200000)
+        assert status == 200 and b"__BOOT__" in body, "SPA 入口未正确注入"
+        import re
+        m = re.search(rb'/app-assets/[A-Za-z0-9_./\-]+\.js', body)
+        assert m, "SPA 入口未引用 /app-assets 下的前端产物"
+        a_status, a_body = get(f"http://127.0.0.1:{port}{m.group(0).decode()}", 200000)
+        assert a_status == 200 and len(a_body) > 1000, "前端构建产物未打进冻结包"
         assert (data / "checkin.db").is_file(), "数据库未创建"
         assert (data / "secret.key").is_file(), "SECRET_KEY 未生成"
     except Exception as exc:  # noqa: BLE001 - 失败统一收集输出后退出

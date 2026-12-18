@@ -10,8 +10,6 @@ TRUSTED_HOSTS = {
     "github.com",
     "codeload.github.com",
     "api.github.com",
-    "cdn.agent2api.dev",
-    "agent2api.dev",
 }
 
 

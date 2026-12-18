@@ -6,84 +6,109 @@
   <h2>API 反代</h2>
   <div class="page-actions">
     <button class="btn btn-primary" onclick="ProxyPlayground.open()">{{ icon('sparkle') }} 在线测试台</button>
-    <button class="btn btn-ghost" onclick="ProxyLogs.load()">{{ icon('refresh') }} 刷新</button>
+    <button class="btn btn-ghost" onclick="ProxyTabs.refresh(this)">{{ icon('refresh') }} 刷新</button>
   </div>
 </div>
 
-<div class="card settings-card">
-  <h3>{{ icon('zap') }} 接入说明</h3>
-  <p class="muted">
-    将本系统账号反代为 <strong>OpenAI 兼容 API</strong>，可直接接入 Cline / Cursor / Continue 等工具。
-    模型名格式为 <code>平台/模型</code>，例如 <code>workbuddy/glm-5.2</code>、<code>workbuddy-intl/gpt-6-astra</code>、<code>trae/DeepSeek-V4-Pro</code>、<code>qoder/auto</code>、<code>zcode/GLM-5.3</code>、<code>raccoon/raccoon-8c4485</code>、<code>autoclaw/glm-5.3</code>、<code>autoclaw-intl/glm-5.3</code>、<code>opencode-zen/mimo-v2.6-flash-free</code>、<code>&lt;自定义前缀&gt;/&lt;模型&gt;</code>。
-  </p>
-  <div class="proxy-endpoint">
-    <div class="proxy-endpoint-row">
-      <span class="proxy-endpoint-label">Base URL</span>
-      <code id="proxy-base-url">{{ request.base_url }}v1</code>
-      <button class="btn btn-ghost btn-sm" onclick="ProxyLogs.copyBase()">{{ icon('copy') }} 复制</button>
-    </div>
-    <pre class="proxy-curl">curl <span class="hl" id="proxy-curl-url">{{ request.base_url }}v1/chat/completions</span> \
+<div class="settings-tabs-bar proxy-tabs-bar" role="tablist" aria-label="API 反代分区">
+  <button class="settings-tab-btn active" type="button" role="tab" aria-selected="true"
+          data-proxy-tab="guide" onclick="ProxyTabs.switch('guide')">{{ icon('zap') }} 接入说明</button>
+  <button class="settings-tab-btn" type="button" role="tab" aria-selected="false"
+          data-proxy-tab="keys" onclick="ProxyTabs.switch('keys')">{{ icon('key') }} API Key</button>
+  <button class="settings-tab-btn" type="button" role="tab" aria-selected="false"
+          data-proxy-tab="models" onclick="ProxyTabs.switch('models')">{{ icon('sparkle') }} 可用模型</button>
+  <button class="settings-tab-btn" type="button" role="tab" aria-selected="false"
+          data-proxy-tab="logs" onclick="ProxyTabs.switch('logs')">{{ icon('list') }} 最近调用</button>
+</div>
+
+<div class="settings-tab-pane proxy-tab-pane active" id="proxy-tab-pane-guide">
+  <div class="card settings-card">
+    <h3>{{ icon('zap') }} 接入说明</h3>
+    <p class="muted">
+      将本系统账号反代为 <strong>OpenAI 兼容 API</strong>，可直接接入 Cline / Cursor / Continue 等工具。
+      模型名格式为 <code>平台/模型</code>，例如 <code>workbuddy/glm-5.2</code>、<code>workbuddy-intl/gpt-6-astra</code>、<code>trae/DeepSeek-V4-Pro</code>、<code>qoder/auto</code>、<code>zcode/GLM-5.3</code>、<code>raccoon/raccoon-8c4485</code>、<code>autoclaw/glm-5.3</code>、<code>autoclaw-intl/glm-5.3</code>、<code>opencode-zen/mimo-v2.6-flash-free</code>、<code>&lt;自定义前缀&gt;/&lt;模型&gt;</code>。
+    </p>
+    <div class="proxy-endpoint">
+      <div class="proxy-endpoint-row">
+        <span class="proxy-endpoint-label">Base URL</span>
+        <code id="proxy-base-url">{{ request.base_url }}v1</code>
+        <button class="btn btn-ghost btn-sm" onclick="ProxyLogs.copyBase()">{{ icon('copy') }} 复制</button>
+      </div>
+      <pre class="proxy-curl">curl <span class="hl" id="proxy-curl-url">{{ request.base_url }}v1/chat/completions</span> \
   -H "Authorization: Bearer &lt;你的 API Key&gt;" \
   -H "Content-Type: application/json" \
   -d '{"model":"workbuddy/glm-5.2","messages":[{"role":"user","content":"你好"}],"stream":true}'</pre>
-  </div>
-</div>
-
-<div class="card settings-card">
-  <div class="users-head">
-    <h3>{{ icon('key') }} API Key</h3>
-    <button class="btn btn-primary btn-sm" onclick="ApiKeys.openCreate()">{{ icon('plus') }} 新建 Key</button>
-  </div>
-  <p class="muted">调用方使用 <code>Authorization: Bearer sk-...</code> 鉴权。Key 仅在创建后展示完整值，可随时停用或删除。</p>
-  <div class="table-wrapper">
-  <table class="table">
-    <thead><tr><th>名称</th><th>Key</th><th>调用次数</th><th>最近使用</th><th>状态</th><th class="th-actions">操作</th></tr></thead>
-    <tbody id="apikey-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
-  </table>
-  </div>
-</div>
-
-<div class="card settings-card">
-  <div class="users-head">
-    <h3>{{ icon('sparkle') }} 可用模型</h3>
-    <div class="head-actions">
-      <input id="model-search-input" class="input input-sm" placeholder="快速过滤模型..." style="max-width:160px;height:28px;padding:2px 8px;font-size:12px" oninput="ProxyLogs.filterModels(this.value)">
-      <div class="seg-toggle" role="group" aria-label="模型显示方式">
-        <button type="button" class="seg-btn" id="model-mode-id"
-                onclick="ProxyLogs.setModelMode('id')"
-                title="显示调用时实际填写的模型 ID">ID</button>
-        <button type="button" class="seg-btn" id="model-mode-name"
-                onclick="ProxyLogs.setModelMode('name')"
-                title="显示上游的模型名称（无名称的模型仍显示 ID）">名称</button>
-      </div>
-      <button class="btn btn-ghost btn-sm" onclick="ProxyLogs.reloadModels(this)">{{ icon('refresh') }} 刷新模型</button>
     </div>
   </div>
-  <p class="muted">
-    反代模型名格式为 <code>平台/模型</code>，可直接填入客户端。
-    也可以使用「聚合路由」页配置的<strong>入口模型</strong>（如 <code>my-router</code>）：
-    它把多个平台模型聚合成一个对外模型名，按顺序回退、可开启会话粘性。
-    WorkBuddy / Trae / ZCode <strong>从账号实时拉取</strong>可用模型，拉取失败或尚未拉取时回退默认列表（ZCode 走 Anthropic 协议上游，Plan 通道需先在「账号管理」页完成一次人机验证，见下方说明）；
-    OpenCode Zen <strong>无需添加账号</strong>（免费层按客户端指纹校验，由本系统代为注入），
-    清单实时拉取上游 <code>*-free</code> 模型，失败回退默认表。
-  </p>
-  <div id="model-catalog" class="model-catalog">
-    <div class="muted"><span class="spinner spinner-sm"></span> 加载中…</div>
+</div>
+
+<div class="settings-tab-pane proxy-tab-pane" id="proxy-tab-pane-keys" hidden>
+  <div class="card settings-card">
+    <div class="users-head">
+      <h3>{{ icon('key') }} API Key</h3>
+      <button class="btn btn-primary btn-sm" onclick="ApiKeys.openCreate()">{{ icon('plus') }} 新建 Key</button>
+    </div>
+    <p class="muted">调用方使用 <code>Authorization: Bearer sk-...</code> 鉴权。Key 仅在创建后展示完整值，可随时停用或删除。</p>
+    <div class="table-wrapper">
+    <table class="table">
+      <thead><tr><th>名称</th><th>Key</th><th>调用次数</th><th>最近使用</th><th>状态</th><th class="th-actions">操作</th></tr></thead>
+      <tbody id="apikey-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+    </table>
+    </div>
   </div>
 </div>
 
-<div class="card settings-card">
-  <div class="users-head">
-    <h3>{{ icon('list') }} 最近调用</h3>
-    <button class="btn btn-danger-ghost btn-sm" onclick="ProxyLogs.clear()">{{ icon('trash') }} 清空</button>
+<div class="settings-tab-pane proxy-tab-pane" id="proxy-tab-pane-models" hidden>
+  <div class="card settings-card">
+    <div class="users-head">
+      <h3>{{ icon('sparkle') }} 可用模型</h3>
+      <div class="head-actions">
+        <input id="model-search-input" class="input input-sm" type="search"
+               name="proxy-model-filter" autocomplete="off" autocapitalize="off"
+               autocorrect="off" spellcheck="false"
+               aria-label="快速过滤模型" placeholder="快速过滤模型..."
+               style="max-width:160px;height:28px;padding:2px 8px;font-size:12px"
+               readonly onfocus="this.removeAttribute('readonly')"
+               oninput="ProxyLogs.filterModels(this.value)">
+        <div class="seg-toggle" role="group" aria-label="模型显示方式">
+          <button type="button" class="seg-btn" id="model-mode-id"
+                  onclick="ProxyLogs.setModelMode('id')"
+                  title="显示调用时实际填写的模型 ID">ID</button>
+          <button type="button" class="seg-btn" id="model-mode-name"
+                  onclick="ProxyLogs.setModelMode('name')"
+                  title="显示上游的模型名称（无名称的模型仍显示 ID）">名称</button>
+        </div>
+        <button class="btn btn-ghost btn-sm" onclick="ProxyLogs.reloadModels(this)">{{ icon('refresh') }} 刷新模型</button>
+      </div>
+    </div>
+    <p class="muted">
+      反代模型名格式为 <code>平台/模型</code>，可直接填入客户端。
+      也可以使用「聚合路由」页配置的<strong>入口模型</strong>（如 <code>my-router</code>）：
+      它把多个平台模型聚合成一个对外模型名，按顺序回退、可开启会话粘性。
+      WorkBuddy / Trae / ZCode <strong>从账号实时拉取</strong>可用模型，拉取失败或尚未拉取时回退默认列表（ZCode 走 Anthropic 协议上游，Plan 通道需先在「账号管理」页完成一次人机验证，见下方说明）；
+      OpenCode Zen <strong>无需添加账号</strong>（免费层按客户端指纹校验，由本系统代为注入），
+      清单实时拉取上游 <code>*-free</code> 模型，失败回退默认表。
+    </p>
+    <div id="model-catalog" class="model-catalog">
+      <div class="muted"><span class="spinner spinner-sm"></span> 加载中…</div>
+    </div>
   </div>
-<div class="table-wrapper">
-  <table class="table">
-    <thead><tr><th>时间</th><th>Key</th><th>模型 / 路由</th><th>账号</th><th>模式</th><th>结果</th></tr></thead>
-    <tbody id="proxy-log-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
-  </table>
+</div>
+
+<div class="settings-tab-pane proxy-tab-pane" id="proxy-tab-pane-logs" hidden>
+  <div class="card settings-card">
+    <div class="users-head">
+      <h3>{{ icon('list') }} 最近调用</h3>
+      <button class="btn btn-danger-ghost btn-sm" onclick="ProxyLogs.clear()">{{ icon('trash') }} 清空</button>
+    </div>
+    <div class="table-wrapper">
+    <table class="table">
+      <thead><tr><th>时间</th><th>Key</th><th>模型 / 路由</th><th>账号</th><th>模式</th><th>结果</th></tr></thead>
+      <tbody id="proxy-log-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+    </table>
+    </div>
+    <div id="proxy-log-pagination" class="pagination-bar"></div>
   </div>
-  <div id="proxy-log-pagination" class="pagination-bar"></div>
 </div>
 
 <!-- 新建 Key 弹窗 -->
@@ -95,10 +120,10 @@
     </div>
     <div class="modal-body">
       <label class="field-label">名称</label>
-      <input id="apikey-name" class="input" maxlength="64" placeholder="例如：Cline / 我的笔记本">
+      <input id="apikey-name" class="input" maxlength="64" autocomplete="off" spellcheck="false" placeholder="例如：Cline / 我的笔记本">
       <div class="user-modal-hint">名称仅用于区分用途。</div>
       <label class="field-label" style="margin-top:12px">自定义 Key（可选）</label>
-      <input id="apikey-custom" class="input" maxlength="67" placeholder="留空自动生成，如 sk-my-cline-key">
+      <input id="apikey-custom" class="input" maxlength="67" autocomplete="off" spellcheck="false" placeholder="留空自动生成，如 sk-my-cline-key">
       <div class="user-modal-hint">需以 <code>sk-</code> 开头，后接 8~64 位字母、数字、<code>_</code> 或 <code>-</code>；全局不可重复。</div>
       <button class="btn btn-primary" style="margin-top:14px;width:100%" onclick="ApiKeys.save()">创建</button>
       <div id="apikey-created" hidden>
@@ -136,7 +161,7 @@
         </div>
       </div>
       <label class="field-label" style="margin-top:10px">测试提示词</label>
-      <textarea id="playground-prompt" class="input" rows="2" style="font-size:13px" placeholder="输入测试问题...">你好，请用一句话介绍你自己。</textarea>
+      <textarea id="playground-prompt" class="input" rows="2" autocomplete="off" style="font-size:13px" placeholder="输入测试问题...">你好，请用一句话介绍你自己。</textarea>
       <div class="settings-row" style="margin-top:10px;justify-content:space-between;align-items:center">
         <label class="checkbox-inline" style="font-size:12.5px">
           <input type="checkbox" id="playground-stream" checked> 流式传输 (SSE)

@@ -35,9 +35,19 @@ async def run_checkin_one(account_id: str, user=Depends(require_user)):
         raise HTTPException(404, "账号不存在")
     if checkin_service.account_checking(account_id):
         raise HTTPException(409, "该账号签到正在执行中")
-    # 单账号后台执行，前端轮询账号状态
+    # 单账号后台执行（只取该账号自己的锁，不排批量签到锁），前端轮询账号状态
     checkin_service.run_account_async(account_id, user["id"])
     return {"ok": True}
+
+
+@router.get("/checkin/progress")
+async def checkin_progress(user=Depends(require_user)):
+    """前端「全部签到」轮询：当前批量签到进度（只返回本用户自己的任务）。"""
+    st = checkin_service.batch_progress()
+    if st.get("running") and st.get("user_id") not in ("", user["id"]):
+        return {"running": False}
+    st.pop("user_id", None)
+    return st
 
 
 @router.get("/accounts/{account_id}/status")
@@ -194,7 +204,7 @@ async def save_cooldown_settings(body: dict, user=Depends(auth.require_admin)):
 
 @router.get("/settings/plugins")
 async def get_plugin_settings(user=Depends(auth.require_admin)):
-    """插件自动更新开关（管理员）：两套外部插件系统各自默认开启。"""
+    """插件自动更新开关（管理员）：Magpie 插件默认开启。"""
     return {"ok": True, **runtime_settings.plugin_autoupdate_snapshot()}
 
 
@@ -208,7 +218,7 @@ async def save_plugin_settings(body: dict, user=Depends(auth.require_admin)):
 
 @router.post("/settings/plugins/reset")
 async def reset_plugin_settings(user=Depends(auth.require_admin)):
-    """恢复默认：两套外部插件系统都自动更新。"""
+    """恢复默认：Magpie 插件自动更新开启。"""
     runtime_settings.reset_plugin_autoupdate()
     return {"ok": True, **runtime_settings.plugin_autoupdate_snapshot()}
 

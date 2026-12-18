@@ -29,6 +29,9 @@ ROOT = Path(SPECPATH).resolve().parent
 datas = [
     (str(ROOT / "static"), "static"),
     (str(ROOT / "templates"), "templates"),
+    # 主前端（Vue 3 + TS）生产构建产物：FastAPI 的 /app-assets 挂载目录与 SPA 入口。
+    # 构建前需先在 frontend/ 执行 `npm ci && npm run build`（CI 工作流已包含该步骤）。
+    (str(ROOT / "frontend" / "dist"), "frontend/dist"),
     # 验证码求解器：solver.js + page.html + puppeteer-core（不含浏览器本体，
     # 浏览器由 solver.js 在用户机器上找 Chrome/Edge/Chromium）
     (str(ROOT / "captcha_node"), "captcha_node"),
@@ -38,10 +41,6 @@ datas = [
      "app/plugin_runtime"),
     (str(ROOT / "app" / "plugin_runtime" / "magpie" / "host.mjs"),
      "app/plugin_runtime/magpie"),
-    (str(ROOT / "app" / "plugin_runtime" / "wasm" / "host.mjs"),
-     "app/plugin_runtime/wasm"),
-    (str(ROOT / "app" / "plugin_runtime" / "wasm" / "capabilities.json"),
-     "app/plugin_runtime/wasm"),
     # 平台协议模板 / 工具定义
     (str(ROOT / "app" / "platforms" / "qoder" / "protocol" / "baseprompt.json"),
      "app/platforms/qoder/protocol"),
@@ -59,6 +58,10 @@ hiddenimports = (
     + collect_submodules("app.plugin_runtime")
     + collect_submodules("app.routers")
     + [
+        # httpx 只在收到 Content-Encoding: zstd 时延迟导入；静态分析看不到，
+        # 漏掉会只剩 .pyd 而没有 __init__.py（变成空命名空间包）。
+        "zstandard",
+        "zstandard.backend_c",
         # uvicorn 按配置字符串动态导入 loop/protocol/lifespan 实现
         "uvicorn.logging",
         "uvicorn.loops",

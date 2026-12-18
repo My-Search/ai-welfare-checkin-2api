@@ -7,8 +7,7 @@
 用途划分：
 
 - ``account-credentials``：数据库里所有平台的账号凭证；
-- ``plugin-credentials``：Magpie / WASM 两个运行时写下的凭据缓存文件
-  （``magpie/auth.json``、``wasm/accounts.json``）。
+- ``plugin-credentials``：Magpie 运行时写下的凭据缓存文件（``magpie/auth.json``）。
 
 存盘形态是 ``atrest:v1:base64(nonce|密文|tag)``。没有前缀的值一律当作历史
 明文原样读出——升级后旧数据仍能读，下一次写入时自动变成密文。

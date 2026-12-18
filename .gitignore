@@ -69,3 +69,9 @@ desktop/src-tauri/target/
 desktop/src-tauri/gen/
 build/pyinstaller/
 desktop/.dev-data/
+
+# 新前端工程（Vue 3 + TS + Vite）：依赖与构建产物不入库，由 CI / Docker 多阶段构建生成
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.log

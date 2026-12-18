@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..plugin_runtime.kinds import (  # noqa: F401 - 市场侧从这里取运行时名
-    RUNTIME_MAGPIE, RUNTIME_NATIVE, RUNTIME_WASM,
+    RUNTIME_MAGPIE, RUNTIME_NATIVE,
 )
 from .icons import resolve_icon
 
@@ -141,7 +141,7 @@ class MarketEntry:
     name: str
     title: str
     version: str = ""
-    source: str = "native"           # native | magpie | github | agent2api-wasm
+    source: str = "native"           # native | magpie | github
     runtime: str = RUNTIME_NATIVE
     kind: str = "platform"           # platform | provider
     description: str = ""

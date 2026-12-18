@@ -83,6 +83,12 @@ jobs:
         working-directory: captcha_node
         run: npm ci --omit=dev --no-audit --no-fund
 
+      - name: 构建主前端（Vue 3 + TS，产物随冻结后端一起打包）
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
       - name: 构建冻结后端（PyInstaller）
         run: >-
           python -m PyInstaller --clean --noconfirm desktop/backend.spec

@@ -1,6 +1,51 @@
 /* AI福利自动签到系统 前端逻辑：调用日志 / 在线测试台 / 国际版设置 / 自动更新 / 同步 / 页面初始化。
    以**经典脚本**加载（非 ES module），顶层 const/function 在全局词法作用域内
    互相可见。拆分的目的是按职责分文件，不引入打包/构建步骤。 */
+/* ---------- API 反代：Tab 分区 ---------- */
+const ProxyTabs = {
+  key: "proxy-tab",
+  tabs: ["guide", "keys", "models", "logs"],
+  current: "guide",
+  init() {
+    let saved = "guide";
+    try {
+      const hash = (location.hash || "").replace(/^#/, "");
+      saved = this.tabs.includes(hash) ? hash : (localStorage.getItem(this.key) || "guide");
+    } catch (e) {}
+    this.switch(saved, false);
+  },
+  switch(tabId, save = true) {
+    if (!this.tabs.includes(tabId)) tabId = "guide";
+    const pane = document.getElementById(`proxy-tab-pane-${tabId}`);
+    if (!pane) return;
+    this.current = tabId;
+    document.querySelectorAll(".proxy-tabs-bar .settings-tab-btn").forEach((btn) => {
+      const active = btn.dataset.proxyTab === tabId;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.tabIndex = active ? 0 : -1;
+    });
+    document.querySelectorAll(".proxy-tab-pane").forEach((p) => {
+      const active = p.id === `proxy-tab-pane-${tabId}`;
+      p.hidden = !active;
+      p.classList.toggle("active", active);
+    });
+    if (save) {
+      try { localStorage.setItem(this.key, tabId); } catch (e) {}
+      try { history.replaceState(null, "", `#${tabId}`); } catch (e) {}
+    }
+  },
+  /** 顶部「刷新」：重新拉取本页数据（不强制打上游，强刷模型在「可用模型」分区内）。 */
+  async refresh(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      await Promise.allSettled([ApiKeys.load(), ProxyLogs.loadLogs(), ProxyLogs.loadModels(false)]);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+};
+
 /* ---------- 调用日志 ---------- */
 /** 模型显示模式的 localStorage 键（ProxyLogs 初始化时读取，故提到模块级）。 */
 const MODEL_MODE_KEY = "proxy-model-mode";
@@ -507,7 +552,7 @@ const WbIntl = {
 };
 
 /* ---------- 插件自动更新（仅管理员） ----------
- * 两套外部插件系统（Magpie / Agent2Providers WASM）默认全开；后台按间隔检查
+ * Magpie 插件默认自动更新；后台按间隔检查
  * 市场目录，只更新检测到新版本的已安装插件。开关存 meta，立即生效。
  * 支持「立即检查更新」与最近一轮报告展示（逐插件结果与目录告警）。 */
 const PluginAutoUpdate = {
@@ -522,7 +567,6 @@ const PluginAutoUpdate = {
     if (!res) return;
     const values = res.autoupdate || {};
     document.getElementById("plugin-autoupdate-magpie").checked = values.magpie !== false;
-    document.getElementById("plugin-autoupdate-wasm").checked = values.wasm !== false;
     this.renderStatus(res);
   },
   renderStatus(res) {
@@ -532,11 +576,9 @@ const PluginAutoUpdate = {
     const overridden = res.overridden || {};
     const state = [
       values.magpie === false ? "Magpie 已关闭" : "Magpie 自动更新",
-      values.wasm === false ? "WASM 已关闭" : "WASM 自动更新",
     ];
     const defaults = [];
     if (!overridden.magpie) defaults.push("Magpie");
-    if (!overridden.wasm) defaults.push("WASM");
     const interval = Number(res.interval_hours ?? 6);
     const timer = interval <= 0 ? "后台检查已关闭（环境变量）" : `每 ${interval} 小时检查`;
     el.textContent = state.join(" · ") + ` · ${timer}`
@@ -588,7 +630,6 @@ const PluginAutoUpdate = {
   payload() {
     return {
       magpie: document.getElementById("plugin-autoupdate-magpie").checked,
-      wasm: document.getElementById("plugin-autoupdate-wasm").checked,
     };
   },
   async save() {
@@ -605,11 +646,11 @@ const PluginAutoUpdate = {
     }
   },
   async reset() {
-    if (!confirm("把两套外部插件的自动更新都恢复为默认开启？")) return;
+    if (!confirm("把 Magpie 插件的自动更新恢复为默认开启？")) return;
     try {
       const res = await api("/api/settings/plugins/reset", { method: "POST", body: {} });
       this.apply(res);
-      toast("已恢复默认：两套插件均自动更新", "ok");
+      toast("已恢复默认：Magpie 插件自动更新", "ok");
     } catch (e) {
       toast(e.message, "err");
     }
@@ -882,9 +923,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const path = location.pathname;
   if (path === "/dashboard") Dashboard.init();
   else if (path === "/logs-view") Logs.load();
-  else if (path === "/proxy-view") { ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
+  else if (path === "/proxy-view") { ProxyTabs.init(); ApiKeys.load(); ProxyLogs.load(); ProxyLogs.loadModels(); }
   else if (path === "/settings-view") { SettingsTabs.init(); Settings.load(); Users.load(); WbIntl.load(); PluginAutoUpdate.load(); CooldownClear.load(); WebdavSync.load(); }
-  else if (path === "/plugins-view") { PluginTabs.init(); PlatformCenter.load(); PluginMarket.load(); WasmPlugins.load(); }
+  else if (path === "/plugins-view") { PluginTabs.init(); PlatformCenter.load(); PluginMarket.load(); }
 
   // 全局快捷键 Ctrl+K / Cmd+K 快速定位搜索框
   document.addEventListener("keydown", (e) => {
@@ -892,6 +933,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       const s = document.getElementById("tree-search") || document.getElementById("model-search-input");
       if (s) {
         e.preventDefault();
+        // 模型搜索框位于「可用模型」Tab 内：先切到该 Tab 再聚焦，隐藏元素无法获得焦点
+        const hiddenPane = s.closest && s.closest(".proxy-tab-pane[hidden]");
+        if (hiddenPane && typeof ProxyTabs !== "undefined") ProxyTabs.switch("models");
         s.focus();
         s.select();
       }
@@ -899,10 +943,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 });
 
-// 浏览器从 bfcache 恢复页面时可能还原表单值：市场搜索只是纯前端过滤，
-// 清掉它，避免把用户名等自动填充内容带回来。
+// 浏览器从 bfcache 恢复页面时可能还原表单值：搜索框只是纯前端过滤，
+// 清掉值并恢复 readonly（防浏览器自动填充后再触发一次过滤）。
 window.addEventListener("pageshow", (event) => {
   if (!event.persisted) return;
-  const q = document.getElementById("market-search");
-  if (q) q.value = "";
+  for (const id of ["market-search", "model-search-input"]) {
+    const q = document.getElementById(id);
+    if (!q) continue;
+    q.value = "";
+    q.setAttribute("readonly", "");
+  }
+  if (typeof PluginMarket !== "undefined" && document.getElementById("market-search")) {
+    PluginMarket.applyFilter();
+  }
+  if (typeof ProxyLogs !== "undefined") ProxyLogs.filterModels("");
 });

@@ -152,5 +152,45 @@ class MagpieRuntime(Sidecar):
         return self.request("POST", f"/api/oauth/{flow_id}/code",
                             {"code": code})
 
+    # ------------------------------------------------------------------
+    # 运行时能力 → 平台能力位
+    # ------------------------------------------------------------------
+    def start(self, force: bool = False) -> dict:
+        status = super().start(force=force)
+        if status.get("running"):
+            try:
+                self.sync_capabilities()
+            except Exception:  # noqa: BLE001 - 能力同步失败不影响启动
+                pass
+        return status
+
+    def sync_capabilities(self) -> bool:
+        """把运行时实际加载的 provider 能力并回安装记录并刷新平台缓存。
+
+        不主动拉起 sidecar：进程没跑（拿不到健康响应）就直接跳过，等 ``start()``
+        成功后再同步。返回安装记录是否发生变化。
+        """
+        try:
+            meta = self.gateway_meta()
+            if not self._health(meta["port"], timeout=0.5):
+                return False
+            items = self.providers()
+        except Exception:  # noqa: BLE001 - 运行时不可达时保持旧能力位
+            return False
+        caps: dict[str, list[str]] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            provider = str(item.get("id") or "").strip()
+            values = item.get("capabilities")
+            if provider and isinstance(values, list):
+                caps[provider] = [str(v) for v in values]
+        from . import registry
+        changed = registry.merge_capabilities(caps)
+        if changed:
+            from ... import platforms as platform_registry
+            platform_registry.reset_cache()
+        return changed
+
 
 runtime = MagpieRuntime()

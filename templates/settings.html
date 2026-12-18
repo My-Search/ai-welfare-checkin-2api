@@ -161,19 +161,16 @@
 <div class="card settings-card">
   <h3>{{ icon('refresh') }} 插件自动更新（全局设置）</h3>
   <p class="muted">
-    两套外部插件系统<strong>默认自动更新</strong>，可分别关闭。后台在启动约 1 分钟后首检，
+    Magpie 插件<strong>默认自动更新</strong>，可关闭。后台在启动约 1 分钟后首检，
     之后按固定间隔检查（默认 6 小时）：只更新已安装且目录里
-    检测到新版本的 <strong>Magpie</strong>（含 GitHub 来源的三方包）与
-    <strong>Agent2Providers WASM</strong> 插件；本仓库平台随应用升级，不参与市场自动更新。<br>
+    检测到新版本的 <strong>Magpie</strong> 插件（含 GitHub 来源的三方包）；
+    本仓库平台随应用升级，不参与市场自动更新。<br>
     更新失败或目录抓取异常时，下轮检查间隔自动缩短（30 分钟起退避），恢复正常后回到默认周期；
     已停用的插件更新后仍保持停用，账号数据不受影响。
   </p>
   <div class="settings-row" style="flex-wrap:wrap;gap:18px">
     <label class="checkbox-inline">
       <input type="checkbox" id="plugin-autoupdate-magpie"> Magpie 插件自动更新
-    </label>
-    <label class="checkbox-inline">
-      <input type="checkbox" id="plugin-autoupdate-wasm"> Agent2Providers WASM 插件自动更新
     </label>
   </div>
   <div class="settings-row">

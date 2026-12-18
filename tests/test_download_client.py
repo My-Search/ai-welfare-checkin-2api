@@ -6,8 +6,19 @@
 """
 import threading
 
+import httpx
+import zstandard
+
 from app.core import download
 from app.plugin_market import service
+
+
+def test_zstd_content_encoding_is_supported():
+    """上游目录返回 zstd；缺依赖时 httpx 解码会报 AttributeError/ImportError。"""
+    raw = zstandard.ZstdCompressor().compress(b"hello-zstd")
+    response = httpx.Response(
+        200, headers={"content-encoding": "zstd"}, content=raw)
+    assert response.read() == b"hello-zstd"
 
 
 def test_http_client_is_reused(monkeypatch):
@@ -49,8 +60,6 @@ def test_catalog_build_is_single_flight(monkeypatch):
     monkeypatch.setattr(service.sources, "magpie_entries",
                         lambda force=False: ([], []))
     monkeypatch.setattr(service.sources, "github_entries",
-                        lambda force=False: ([], []))
-    monkeypatch.setattr(service.sources, "agent2providers_entries",
                         lambda force=False: ([], []))
     monkeypatch.setattr(service, "_merge_github_repos",
                         lambda entries, force: (entries, []))

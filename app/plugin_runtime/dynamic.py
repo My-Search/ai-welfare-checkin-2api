@@ -1,7 +1,7 @@
-"""插件 provider → ``PlatformSpec`` 的共享构造器。
+"""插件 provider → ``PlatformSpec`` 构造器（Magpie 运行时）。
 
-两个运行时的差异只有：平台前缀、logo 判定文本、鉴权/粘贴文案、``extra`` 标记。
-其余字段与构造顺序完全一致，集中在这里避免两份 spec 漂移。
+各运行时之间的差异只有：平台前缀、logo 判定文本、鉴权/粘贴文案、``extra`` 标记。
+其余字段与构造顺序完全一致，集中在这里便于复用。
 """
 import re
 from dataclasses import dataclass
@@ -12,8 +12,8 @@ class ProviderPlatform:
     """一个运行时映射成平台时的静态描述。"""
 
     runtime: str
-    prefix: str               # "magpie-" / "wasm-"
-    key_initial: str          # provider 以数字开头时的合法前缀（"p" / "w"）
+    prefix: str               # "magpie-"
+    key_initial: str          # provider 以数字开头时的合法前缀（"p"）
     add_order: int
     client_class: str
     proxy_module: str
@@ -35,6 +35,7 @@ BRAND_LOGOS = (
     ("zcode", "zcode.svg"),
     ("opencode", "opencode.svg"),
     ("autoclaw", "autoclaw.png"),
+    ("deveco", "deveco.svg"),
     ("qoder", "qoder.svg"),
     ("raccoon", "raccoon.png"),
     ("workbuddy-intl", "workbuddy-intl.svg"),
@@ -47,15 +48,23 @@ BRAND_LOGOS = (
 
 
 def brand_logo(record: dict, provider: str) -> str:
-    """按 provider / 标题关键字匹配已有品牌图标；未命中用 glyph 兜底。"""
-    haystack = " ".join((
-        str(provider or ""),
+    """按 provider / 标题关键字匹配已有品牌图标；未命中用 glyph 兜底。
+
+    先只按 provider id 匹配，再用插件显示标题（title / label）兜底；
+    不能把包名（record["name"]）纳入匹配——社区插件包名统一是
+    ``@magpie-community/opencode-<品牌>-auth``，含 "opencode" 字样，
+    会让排在后面的 autoclaw / workbuddy 等全被误判成 opencode.svg。
+    """
+    provider_text = str(provider or "").lower()
+    for needle, logo in BRAND_LOGOS:
+        if needle in provider_text:
+            return logo
+    title_text = " ".join((
         str(record.get("title") or ""),
         str(record.get("label") or ""),
-        str(record.get("name") or ""),
     )).lower()
     for needle, logo in BRAND_LOGOS:
-        if needle in haystack:
+        if needle in title_text:
             return logo
     return ""
 
@@ -88,7 +97,7 @@ def spec_fields(descriptor: ProviderPlatform, *, provider: str, plugin_id: str,
                 plugin_title: str, label: str, has_checkin: bool,
                 has_claims: bool, logo: str, auth_hint: str, reauth_hint: str,
                 paste_tip: str, paste_placeholder: str, paste_check: str,
-                extra: dict) -> dict:
+                extra: dict, name_prefix: str = "") -> dict:
     """构造 ``PlatformSpec`` 的关键字参数（与运行时无关的部分）。"""
     from ..platforms._registry import AuthFlow, PasteSpec, QuotaSpec
 
@@ -103,7 +112,7 @@ def spec_fields(descriptor: ProviderPlatform, *, provider: str, plugin_id: str,
     return {
         "key": "",  # 调用方填
         "label": label,
-        "name_prefix": label,
+        "name_prefix": name_prefix or label,
         "add_order": descriptor.add_order,
         "addable": True,
         "has_checkin": has_checkin,

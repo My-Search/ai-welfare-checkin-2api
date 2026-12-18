@@ -380,7 +380,7 @@ const Quota = {
     /* 水印字形（stat-*）优先：它带平台配色（.stat-<key> .stat-bg 上色），
        logo 图只给没有字形的项目（raccoon/autoclaw/qoder——CSS 对它们的
        .stat-logo 有尺寸约束）。两者都用会把 trae/zcode 的无约束 svg 撑爆卡片。
-       插件平台（Magpie / WASM）的 glyph 只是通用占位（sparkle / cpu），
+       插件平台（Magpie）的 glyph 只是通用占位（sparkle），
        有插件品牌图时优先用图，避免所有三方平台统计块长得一模一样。 */
     const pluginRuntime = (key) => platformMeta(key)?.extra?.pluginRuntime || "";
     const statIcon = (key, kind) => {

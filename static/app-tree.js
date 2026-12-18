@@ -180,7 +180,7 @@ const Tree = {
         <span class="tree-actions">
           ${(platformMeta(a.platform)?.hasCheckin === false) ? "" : `<button class="icon-btn" title="立即签到" data-checkin="${a.id}">${svgIcon("play")}</button>`}
           ${platformMeta(a.platform)?.extra?.claims ? `<button class="icon-btn claim-btn" title="领取活动福利" data-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
-          ${(a.platform === "officeace" || a.platform === "wasm-officeace") ? `<button class="icon-btn" title="免费体验套餐：查询状态 / 开通（0 元，不自动续费）" data-officeace-trial="${a.id}">${svgIcon("gift")}</button>` : ""}
+          ${(a.platform === "officeace") ? `<button class="icon-btn" title="免费体验套餐：查询状态 / 开通（0 元，不自动续费）" data-officeace-trial="${a.id}">${svgIcon("gift")}</button>` : ""}
           ${quotaExpired ? `<button class="icon-btn reauth-quick" title="登录已失效：重新登录（默认手机验证码，也可切换 Cookie / 凭证；名称与分组保持不变）" data-reauth="${a.id}">${svgIcon("key")}</button>` : ""}
           ${platformMeta(a.platform)?.extra?.claimGift ? `<button class="icon-btn claim-btn" title="领取活动套餐（需人机验证）" data-zcode-claim="${a.id}">${svgIcon("gift")}</button>` : ""}
           <button class="icon-btn" title="编辑（改名 / 移动）" data-edit="${a.id}" data-type="account">${svgIcon("pencil")}</button>
@@ -604,14 +604,33 @@ const Tree = {
     const label = btn.querySelector("span");
     const oldText = label ? label.textContent : "";
     if (label) label.textContent = "签到中…";
+    // 批量签到走后台队列，账号多时要跑一会儿：轮询进度更新文案，避免看起来卡死
+    const started = Date.now();
+    let timer = null;
+    if (label) {
+      timer = setInterval(async () => {
+        try {
+          const p = await api("/api/checkin/progress");
+          if (p && p.running && p.total) {
+            const sec = Math.max(0, Math.floor((Date.now() - started) / 1000));
+            const mm = Math.floor(sec / 60);
+            const ss = String(sec % 60).padStart(2, "0");
+            label.textContent = `签到中… ${p.done}/${p.total}（${mm}:${ss}）`;
+          }
+        } catch (e) { /* 忽略轮询失败 */ }
+      }, 2000);
+    }
     try {
       const res = await api("/api/checkin/run", { method: "POST", body: {} });
       const okCount = res.results.filter((r) => r.ok).length;
       toast(`签到完成：${okCount}/${res.results.length} 成功`, okCount === res.results.length ? "ok" : "");
       this.load();
     } catch (e) { toast(e.message, "err"); }
-    btn.disabled = false;
-    if (label) label.textContent = oldText || "全部签到";
+    finally {
+      if (timer) clearInterval(timer);
+      btn.disabled = false;
+      if (label) label.textContent = oldText || "全部签到";
+    }
   },
 };
 

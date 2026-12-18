@@ -30,59 +30,9 @@ def _clear_rotation_cache():
         base._ROTATIONS.clear()
 
 
-@pytest.fixture(autouse=True)
-def _isolate_local_wasm_library(monkeypatch, tmp_path):
-    """测试绝不能去读开发者本机 ``~/.agent2api/plugins``。
-
-    首次启动会从那里采纳官方 wasm 插件；若指向真实目录，跑一次测试就会把
-    十几套插件复制进测试数据卷、并真的把宿主拉起来。
-    """
-    from app import config
-
-    monkeypatch.setattr(config, "WASM_LOCAL_PLUGIN_DIR",
-                        tmp_path / "no-local-wasm-library")
-
-
-# ---------------------------------------------------------------------------
-# 真实官方插件包（固定版本，见 plugin_fixtures.py）
-# ---------------------------------------------------------------------------
 def _need_node() -> None:
     if shutil.which("node") is None:
         pytest.skip("需要 Node 才能运行插件宿主")
-
-
-@pytest.fixture(scope="session")
-def wasm_packs() -> dict[str, Path | None]:
-    """固定版本的官方 wasm 插件包目录，按插件 id 取；取不到的是 None。
-
-    整个会话只解析一次（首次可能要下载），各用例按需取、取不到就跳过。
-    """
-    return {plugin_id: plugin_fixtures.wasm_pack(plugin_id)
-            for plugin_id in plugin_fixtures.WASM_PINS}
-
-
-def _pinned_pack(packs: dict[str, Path | None], plugin_id: str) -> Path:
-    _need_node()
-    pack = packs.get(plugin_id)
-    if pack is None:
-        pytest.skip(f"取不到固定版本的官方 {plugin_id} 包（离线且无缓存，"
-                    "见 tests/plugin_fixtures.py）")
-    return pack
-
-
-@pytest.fixture
-def zcode_pack(wasm_packs) -> Path:
-    return _pinned_pack(wasm_packs, "agent2api-wasm-zcode")
-
-
-@pytest.fixture
-def trae_pack(wasm_packs) -> Path:
-    return _pinned_pack(wasm_packs, "agent2api-wasm-trae")
-
-
-@pytest.fixture
-def officeace_pack(wasm_packs) -> Path:
-    return _pinned_pack(wasm_packs, "agent2api-wasm-officeace")
 
 
 @pytest.fixture

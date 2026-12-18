@@ -3,10 +3,7 @@
 前端只经这里与市场交互；动作按 ``MarketEntry.runtime`` 分派给适配器：
 
 - ``native-python`` → 写平台启用清单（代码随进程加载）；
-- ``magpie`` → ``installer`` 落盘 + sidecar 重载，每个 provider 映射成平台；
-- ``wasm`` → 自研 WASM 宿主落盘 + 重载，每个 provider 映射成平台。
-
-**不连任何外部 Agent2API 进程**：provider 插件只有两条本地执行路径。
+- ``magpie`` → ``installer`` 落盘 + sidecar 重载，每个 provider 映射成平台。
 """
 import threading
 import time
@@ -35,8 +32,7 @@ _ACTION_LOCK = threading.RLock()
 
 
 def _sort(entries: list[model.MarketEntry]) -> list[model.MarketEntry]:
-    runtime_rank = {model.RUNTIME_NATIVE: 0, model.RUNTIME_MAGPIE: 1,
-                    model.RUNTIME_WASM: 2}
+    runtime_rank = {model.RUNTIME_NATIVE: 0, model.RUNTIME_MAGPIE: 1}
     publisher_rank = {"official": 0, "recommended": 1, "community": 2,
                       "third-party": 3, "local": 4}
     return sorted(entries, key=lambda e: (
@@ -77,24 +73,20 @@ def _all_entries(force: bool = False) -> tuple[list[model.MarketEntry], list[str
                 return cached
         warnings: list[str] = []
         entries: list[model.MarketEntry] = sources.native_entries()
-        # 三个远程源互不依赖：并发抓，首屏等待取最大值而不是相加。
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        # 两个远程源互不依赖：并发抓，首屏等待取最大值而不是相加。
+        with ThreadPoolExecutor(max_workers=2) as pool:
             magpie_future = pool.submit(sources.magpie_entries, force)
             github_future = pool.submit(sources.github_entries, force)
-            a2p_future = pool.submit(sources.agent2providers_entries, force)
             magpie_list, w = magpie_future.result()
             github_list, w2 = github_future.result()
-            a2p_list, w3 = a2p_future.result()
         warnings.extend(w)
         warnings.extend(w2)
-        warnings.extend(w3)
         # 已装的 GitHub 三方包再逐仓库直查 API：不受 topic 榜单前 30 限制，
         # 跌出榜单的包也能拿到最新 pushed_at 判断更新；按 id 合并，直查结果优先。
         github_list, extra_w = _merge_github_repos(github_list, force)
         warnings.extend(extra_w)
         entries.extend(magpie_list)
         entries.extend(github_list)
-        entries.extend(a2p_list)
         entries = adapters.annotate(entries)
         with _ENTRY_LOCK:
             _ENTRY_CACHE.update({"at": time.time(), "entries": entries,
@@ -154,7 +146,6 @@ def catalog(force: bool = False, query: str = "", source: str = "") -> dict:
             "total": len(entries),
             "installed": sum(1 for e in entries if e.installed),
             "magpie": sum(1 for e in entries if e.runtime == model.RUNTIME_MAGPIE),
-            "wasm": sum(1 for e in entries if e.runtime == model.RUNTIME_WASM),
         },
     }
 
@@ -253,7 +244,7 @@ def detect_updates(runtimes) -> dict:
     只读目录不落盘，供自动更新与设置页「立即检查更新」共用。
     """
     wanted = {str(r) for r in (runtimes or ())}
-    wanted &= {model.RUNTIME_MAGPIE, model.RUNTIME_WASM}
+    wanted &= {model.RUNTIME_MAGPIE}
     report = {
         "checked_at": time.time(),
         "runtimes": sorted(wanted),
@@ -294,7 +285,7 @@ def auto_update(runtimes, user_id: str = "") -> list[dict]:
     单个插件失败保留旧版本并继续下一个；检测与执行结果落盘为报告，供设置页展示。
     """
     wanted = {str(r) for r in (runtimes or ())}
-    wanted &= {model.RUNTIME_MAGPIE, model.RUNTIME_WASM}
+    wanted &= {model.RUNTIME_MAGPIE}
     report = detect_updates(wanted)
     results: list[dict] = []
     if wanted:
@@ -346,7 +337,7 @@ def _installed_entries() -> list[model.MarketEntry]:
     """已安装插件的本地清单：只读登记表与启用清单，不抓远程目录。
 
     清理是维护动作，离线可用、即时返回；每条记录带卸载所需的
-    ``source_ref``（native key / wasm plugin id / magpie entry id）。
+    ``source_ref``（native key / magpie entry id）。
     """
     entries: list[model.MarketEntry] = []
     chosen = set(installed_store.load_installed() or [])
@@ -395,7 +386,7 @@ def _plugin_idle(adapter, entry: model.MarketEntry,
 
 
 def cleanup_unused(dry_run: bool = False) -> dict:
-    """卸载所有没有任何账号的已安装插件（native / Magpie / WASM 统一处理）。
+    """卸载所有没有任何账号的已安装插件（native / Magpie 统一处理）。
 
     ``dry_run=True`` 只返回候选清单不落盘；执行时重新计算候选，预览与执行
     之间账号/插件的变化自动被吸收。单个失败保留现场并继续下一个；卸载走
@@ -429,8 +420,8 @@ def cleanup_unused(dry_run: bool = False) -> dict:
 def reconcile_plugin_platforms() -> None:
     """启动期把「已启用插件」与平台启用清单对齐。
 
-    覆盖升级场景：插件早已装好、启用清单里还没有对应的 ``magpie-*`` /
-    ``wasm-*`` key；同时清掉已不存在/已停用插件留下的陈旧 key（账号数据保留，
+    覆盖升级场景：插件早已装好、启用清单里还没有对应的 ``magpie-*``
+    key；同时清掉已不存在/已停用插件留下的陈旧 key（账号数据保留，
     重新启用后自动挂回）。
     """
     with _ACTION_LOCK:

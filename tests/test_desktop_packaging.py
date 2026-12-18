@@ -53,9 +53,10 @@ def test_pyinstaller_spec_bundles_runtime_assets():
     spec = (ROOT / "desktop" / "backend.spec").read_text(encoding="utf-8")
     for needed in (
         '"static"', '"templates"', '"captcha_node"', '"update.sql"',
-        '"capabilities.json"', '"host.mjs"', '"secret-store.mjs"',
+        '"host.mjs"', '"secret-store.mjs"',
         '"baseprompt.json"', '"uvicorn.protocols.http.h11_impl"',
-        'collect_submodules("app.platforms")',
+        'collect_submodules("app.platforms")', '"zstandard"',
+        '"zstandard.backend_c"',
     ):
         assert needed in spec, f"PyInstaller spec 缺少 {needed}"
     # 32 位后端会让 SSL/CA 加载慢两个数量级，插件市场首屏打满 CPU。
@@ -89,7 +90,7 @@ def test_vue_typescript_ui_is_the_frontend_dist():
 def test_rust_shell_stops_backend_gracefully():
     src = (ROOT / "desktop/src-tauri/src/main.rs").read_text(encoding="utf-8")
     for needed in (
-        "CREATE_NO_WINDOW", "MAGPIE_RUNTIME_BIN", "WASM_RUNTIME_BIN",
+        "CREATE_NO_WINDOW", "MAGPIE_RUNTIME_BIN",
         "ZCODE_NODE_PATH", "drop(child.stdin.take())", "CloseRequested",
         "choose_app_port", "desktop.json", "open_app",
         "restart_backend", "backend_status", "RunEvent::Exit",

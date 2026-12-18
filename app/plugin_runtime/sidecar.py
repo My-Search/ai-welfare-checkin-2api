@@ -1,10 +1,10 @@
 """本机 sidecar 进程基类：端口/Key、健康检查、启停、鉴权请求。
 
-Magpie（ESM 插件）与 WASM（wasm32 provider）各有自己的宿主脚本与插件登记表，
-但对外都是同一套契约：``127.0.0.1:<port>`` 上跑一个 HTTP 服务，``/health``
-返回当前插件集的 ``configHash``，其余管理接口要网关 Key。
+Magpie（ESM 插件）有自己的宿主脚本与插件登记表，对外是一套契约：
+``127.0.0.1:<port>`` 上跑一个 HTTP 服务，``/health`` 返回当前插件集的
+``configHash``，其余管理接口要网关 Key。
 
-这里只抽象控制面，不碰执行格式；两个运行时子类只提供：
+这里只抽象控制面，不碰执行格式；运行时子类只提供：
 - 宿主脚本、端口、日志与配置落盘位置；
 - ``host_config()``（插件清单与宿主参数）和 ``status_extra()``（运行时特有指标）。
 """
@@ -292,7 +292,7 @@ class Sidecar:
         """应用启动钩子：只在「自启 + 有已启用插件」时拉起，默认不阻塞就绪。
 
         ``on_ready`` 在启动流程结束后调用（成功或失败），用于刷新依赖运行时
-        握手结果的派生状态（如 WASM provider 的能力位 → 平台 spec）。
+        握手结果的派生状态（如 Magpie provider 的能力位 → 平台 spec）。
         """
         if not self.autostart() or not self.host_config().get("plugins"):
             return

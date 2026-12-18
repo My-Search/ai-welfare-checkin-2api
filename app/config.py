@@ -109,6 +109,15 @@ except ValueError:
 # 前端会误以为"额度刷不出来"；提高到 4 并发可在不触发平台风控的前提下大幅缩短耗时。
 QUOTA_REFRESH_WORKERS = int(os.environ.get("QUOTA_REFRESH_WORKERS", "4"))
 
+# 批量签到的并发数（ZCode 账号仍先串行跑完抢名额，其余账号走该并发）。
+# 串行 + 每账号 1s 错峰在 400+ 账号时一轮要 8 分钟，期间「全部签到」按钮
+# 一直转、单账号签到也被挡在全局锁后面；默认 4 与额度刷新同量级。设为 1
+# 可退回完全串行。
+try:
+    CHECKIN_WORKERS = int(os.environ.get("CHECKIN_WORKERS", "4"))
+except ValueError:
+    CHECKIN_WORKERS = 4
+
 # Trae OAuth 本地回调服务。
 # Trae 授权页校验回调地址，必须与官方客户端/auto-checkin-master 相同：
 # http://127.0.0.1:18080/authorize 。Docker 部署时 HOST 设 0.0.0.0 并映射端口。
@@ -241,7 +250,7 @@ if ZCODE_TOKENS_PER_CREDIT <= 0:
 # ---------------------------------------------------------------------------
 # 插件市场（统一目录 + 运行时适配）
 # ---------------------------------------------------------------------------
-# 插件子系统数据（市场目录、Magpie 运行时、WASM 宿主）都落 DATA_DIR 下，
+# 插件子系统数据（市场目录、Magpie 运行时）都落 DATA_DIR 下，
 # 随数据卷持久化。目录名沿用 plugin_market，避免已有本机数据搬迁。
 PLUGIN_MARKET_DIR = Path(os.environ.get("PLUGIN_MARKET_DIR",
                                         DATA_DIR / "plugin_market"))
@@ -264,35 +273,10 @@ PLUGIN_MARKET_MAGPIE_REGISTRY = os.environ.get(
     "PLUGIN_MARKET_MAGPIE_REGISTRY",
     "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json"
 ).strip()
-# CDN 兜底：raw.githubusercontent 在部分网络不可达时改走 Agent2API 的社区镜像。
-PLUGIN_MARKET_MAGPIE_INDEX_FALLBACK = os.environ.get(
-    "PLUGIN_MARKET_MAGPIE_INDEX_FALLBACK",
-    "https://cdn.agent2api.dev/agent2api/feeds/community/distribution.json"
-).strip()
-PLUGIN_MARKET_MAGPIE_REGISTRY_FALLBACK = os.environ.get(
-    "PLUGIN_MARKET_MAGPIE_REGISTRY_FALLBACK",
-    "https://cdn.agent2api.dev/agent2api/feeds/community/registry.json"
-).strip()
 PLUGIN_MARKET_MAGPIE_DIST_BASE = os.environ.get(
     "PLUGIN_MARKET_MAGPIE_DIST_BASE",
     "https://raw.githubusercontent.com/magpie-community/plugins/dist"
 ).strip().rstrip("/")
-
-# Agent2Providers 官方商店目录（WASM provider 插件）。
-#
-# 我们**只读它的目录与发行包**，插件由本仓库自研的 wasm 宿主执行：
-# 不要求本机装 Agent2API，也不连它的 3065。目录结构见官方
-# ``plugin_host::update::read_index_result``：``{schema:1, plugins:[...]}``，
-# 每项带 ``releases[0].assets[].browser_download_url``，其中
-# ``*-wasm32-unknown-unknown.zip`` 就是可直接安装的插件包。
-PLUGIN_MARKET_AGENT2PROVIDERS_INDEX = os.environ.get(
-    "PLUGIN_MARKET_AGENT2PROVIDERS_INDEX",
-    "https://cdn.agent2api.dev/agent2api/feeds/plugins/catalog.json"
-).strip()
-PLUGIN_MARKET_AGENT2PROVIDERS_INDEX_FALLBACK = os.environ.get(
-    "PLUGIN_MARKET_AGENT2PROVIDERS_INDEX_FALLBACK",
-    "https://agent2api.dev/api/plugins/catalog"
-).strip()
 
 # GitHub 上的第三方 Magpie 包（topic:magpie-plugin）。匿名 Search API 限流
 # 严格，默认开启但失败静默；配置 GITHUB_TOKEN 可放宽。
@@ -306,7 +290,7 @@ PLUGIN_MARKET_NPM_REGISTRY = (
     os.environ.get("PLUGIN_MARKET_NPM_REGISTRY", "").strip().rstrip("/")
     or "https://registry.npmjs.org")
 
-# 单包/解压/下载上限（三类插件共用；见 app/core/archive.py、download.py）。
+# 单包/解压/下载上限（本仓库平台 / Magpie 插件共用；见 app/core/archive.py、download.py）。
 PLUGIN_PACKAGE_MAX = int(
     os.environ.get("PLUGIN_PACKAGE_MAX", str(20 * 1024 * 1024)))
 PLUGIN_UNPACK_MAX = int(
@@ -331,21 +315,4 @@ except ValueError:
 MAGPIE_RUNTIME_AUTOSTART = _env_bool("MAGPIE_RUNTIME_AUTOSTART", True)
 # 显式指定运行时二进制；留空则依次找 node（≥18）、bun。
 MAGPIE_RUNTIME_BIN = os.environ.get("MAGPIE_RUNTIME_BIN", "").strip()
-
-# Agent2API WASM 插件运行时（我们自己的 Node 宿主，见 plugin_runtime/wasm/host.mjs）。
-# 与 Magpie 并列：Magpie 跑 ESM 插件，这里跑 wasm32 provider 插件。
-try:
-    WASM_RUNTIME_PORT = int(os.environ.get("WASM_RUNTIME_PORT", "18766"))
-except ValueError:
-    WASM_RUNTIME_PORT = 18766
-WASM_RUNTIME_AUTOSTART = _env_bool("WASM_RUNTIME_AUTOSTART", True)
-# 留空自动找 node（Worker + Atomics 需要 node 18+）。
-WASM_RUNTIME_BIN = os.environ.get("WASM_RUNTIME_BIN", "").strip()
-# 本机官方 wasm 插件库（Agent2API 桌面端的安装目录）。首次启动会从这里**复制**
-# 一份到我们自己的数据卷；只读文件、不连接其进程，也不需要它保持运行。
-WASM_LOCAL_PLUGIN_DIR = Path(
-    os.environ.get("WASM_LOCAL_PLUGIN_DIR", "").strip()
-    or (Path.home() / ".agent2api" / "plugins"))
-# 打开后把每次宿主调用打进 wasm-runtime.log（排障用，默认关）。
-WASM_RUNTIME_DEBUG = _env_bool("WASM_RUNTIME_DEBUG", False)
 

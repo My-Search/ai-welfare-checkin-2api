@@ -1,23 +1,17 @@
-"""市场目录源：本仓库平台、Magpie 官方分发 + npm、GitHub topic、Agent2Providers WASM。
+"""市场目录源：本仓库平台、Magpie 官方分发 + npm、GitHub topic。
 
 设计要点：
 - **网络失败不阻塞页面**：优先用 TTL 内缓存；失败回退旧缓存并给出 warning；
   本地源（本仓库平台）永不失败。
 - **目录只读元数据，不执行包代码**：权限/能力按包自述文本推断，页面标注
   「按包描述推断」；真正的执行边界在运行时与管理员安装门。
-- **只读公开发行索引，不连任何外部 Agent2API 进程**：Agent2Providers 目录只
-  提供 wasm 发行包的下载地址，插件最终由本仓库自研的 wasm 宿主执行。
-- **WASM 条目的兼容性按插件声明的能力实算**：同一个发行包地址的内容不会变，
-  所以按地址缓存每个包的 wasm.json，只为目录里新出现的版本再读一次。
 """
 import json
-import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 from .. import config
-from ..core import download, remote_zip
-from ..plugin_runtime.wasm import capabilities as wasm_capabilities
+from ..core import download
 from . import model, security, store
 from .store import cache_get, cache_put, version_key
 
@@ -28,15 +22,11 @@ _CATALOG_MAX = 32 * 1024 * 1024
 _NPM_REGISTRY = config.PLUGIN_MARKET_NPM_REGISTRY
 #: npm 精简元数据：只有版本、tarball 地址与完整性值，体积比完整文档小一个量级。
 _NPM_ACCEPT = "application/vnd.npm.install-v1+json"
-_MANIFEST_CACHE = "agent2providers-manifests"
-#: 发行包读不到时多久之内不再重试：目录刷新失败不该每次打开页面都等一轮超时。
-_MANIFEST_RETRY_SECONDS = 30 * 60
 
 _SOURCE_LABELS = {
     "native": "本仓库",
     "magpie": "Magpie",
     "github": "GitHub",
-    "agent2api-wasm": "Agent2Providers",
 }
 
 
@@ -88,7 +78,7 @@ def native_entries() -> list[model.MarketEntry]:
     out = []
     for p in registry.available_platforms():
         spec = p.spec
-        # 动态插件平台（Magpie / WASM）由插件市场映射出来，
+        # 动态插件平台（Magpie）由插件市场映射出来，
         # 市场里已有各自的条目；再把它们伪装成 native 平台会重复一条目录项。
         if (spec.extra or {}).get("pluginRuntime"):
             continue
@@ -333,13 +323,11 @@ def magpie_entries(force: bool = False) -> tuple[list[model.MarketEntry], list[s
     with ThreadPoolExecutor(max_workers=2) as pool:
         dist_future = pool.submit(
             _fetch_json,
-            [config.PLUGIN_MARKET_MAGPIE_INDEX,
-             config.PLUGIN_MARKET_MAGPIE_INDEX_FALLBACK],
+            [config.PLUGIN_MARKET_MAGPIE_INDEX],
             "magpie-index", force)
         reg_future = pool.submit(
             _fetch_json,
-            [config.PLUGIN_MARKET_MAGPIE_REGISTRY,
-             config.PLUGIN_MARKET_MAGPIE_REGISTRY_FALLBACK],
+            [config.PLUGIN_MARKET_MAGPIE_REGISTRY],
             "magpie-registry", force)
         dist, warnings = dist_future.result()
         reg, reg_warnings = reg_future.result()
@@ -453,243 +441,3 @@ def github_repo_entries(repos: list[str],
         if entry is not None:
             out.append(entry)
     return out, warnings
-
-
-# ---------------------------------------------------------------------------
-# Agent2Providers 官方商店（WASM provider 插件）
-# ---------------------------------------------------------------------------
-# 只读它的**目录与发行包**，插件装进我们自己的数据卷，由自研 wasm 宿主执行；
-# 不连任何 Agent2API 进程。装完就是一个 wasm-<provider> 平台，和本仓库平台同源。
-#
-# 目录格式（官方 plugin_host::update::read_index_result）：
-#   {schema: 1, plugins: [{id, name, description, category, requireSigned,
-#     repository, homepage, icon, releases: [{tag_name, published_at,
-#     prerelease, assets: [{name, browser_download_url, digest?}]}]}]}
-#
-# 目录里除提供商（agent / web）还并列着本机采集插件和定时任务脚本：它们也叫
-# wasm32 / 也带发行包，必须按 category 分流，不能一律当成提供商展示。
-#: 官方归一口径：缺省与 "provider" 都算 agent。
-_PROVIDER_CATEGORIES = ("agent", "web")
-#: 其余两类本系统不执行，如实说明原因。
-_OTHER_KINDS = {
-    "local_collector": "本机采集插件：它读取本机 IDE / CLI 的用量数据库，不是提供商插件，本系统不支持。",
-    "scheduled_task": "定时任务脚本插件：它运行在官方的脚本沙箱里，本系统不支持。",
-}
-_HOST_NOTE = "由本仓库自研 WASM 宿主执行（不依赖 Agent2API 进程）。"
-
-
-def _category_of(item: dict) -> str:
-    category = str(item.get("category") or "").strip().lower()
-    return "agent" if category in ("", "provider") else category
-
-
-def _stable_release(item: dict) -> dict | None:
-    """跳过 prerelease/draft 取最新正式版；目录里的 releases 顺序不保证，按发布时间排。"""
-    releases = item.get("releases")
-    if not isinstance(releases, list):
-        return None
-    rows = [r for r in releases if isinstance(r, dict)]
-    stable = [r for r in rows if not r.get("prerelease") and not r.get("draft")]
-    return max(stable or rows, key=lambda r: str(r.get("published_at") or ""),
-               default=None)
-
-
-def _wasm_asset(release: dict | None) -> dict | None:
-    """从 release 资产里挑 wasm32 包；摘要有就用目录自带的，否则用旁挂的 .sha256。"""
-    assets = release.get("assets") if isinstance(release, dict) else None
-    if not isinstance(assets, list):
-        return None
-    wasm = None
-    sidecar = ""
-    for asset in assets:
-        if not isinstance(asset, dict):
-            continue
-        name = str(asset.get("name") or "")
-        url = str(asset.get("browser_download_url") or "")
-        if not url:
-            continue
-        if name.endswith(".zip") and "wasm32" in name:
-            digest = str(asset.get("digest") or "").strip()
-            wasm = {"name": name, "url": url,
-                    "sha256": digest.removeprefix("sha256:")}
-        elif name.endswith(".zip.sha256"):
-            sidecar = url
-    if wasm is None:
-        return None
-    # 摘要留空时退回校验文件地址：安装器两种形态都认。
-    wasm["sha256"] = wasm["sha256"] or sidecar
-    return wasm
-
-
-def _compatibility(asset: dict | None, requires: list[str] | None,
-                   ) -> tuple[str, str, bool]:
-    """(兼容性, 说明, 可否安装)——按插件声明的宿主能力实算。"""
-    if asset is None:
-        return (model.COMPAT_UNSUPPORTED,
-                "该条目没有 wasm32 发行包（多为原生多平台二进制），"
-                "本仓库宿主只能执行 WASM 插件，故不提供安装。",
-                False)
-    if requires is None:
-        return (model.COMPAT_PARTIAL,
-                _HOST_NOTE + "尚未读到该插件声明的宿主能力，兼容性待分析。", True)
-    unknown = [cap for cap in requires
-               if cap not in wasm_capabilities.official()]
-    if unknown:
-        return (model.COMPAT_UNSUPPORTED,
-                "插件与当前软件版本不兼容（不支持能力 "
-                + "、".join(unknown) + "），请先更新插件或升级本系统。", False)
-    level = (model.COMPAT_FULL
-             if wasm_capabilities.analyze(requires)["level"] == "full"
-             else model.COMPAT_PARTIAL)
-    return level, _HOST_NOTE + wasm_capabilities.compat_note(requires), True
-
-
-def parse_agent2providers(payload, manifests: dict[str, list[str]] | None = None
-                          ) -> list[model.MarketEntry]:
-    """把官方 plugins/catalog.json 归一成 MarketEntry（纯函数，便于测试）。
-
-    ``manifests`` 是各发行包的能力声明（``{发行包地址: requires}``），由
-    ``agent2providers_entries`` 预取；缺了它条目仍可安装，只是兼容性待分析。
-    """
-    if not isinstance(payload, dict):
-        return []
-    items = payload.get("plugins")
-    if not isinstance(items, list):
-        return []
-    manifests = manifests or {}
-    out: list[model.MarketEntry] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        plugin_id = str(item.get("id") or "").strip()
-        category = _category_of(item)
-        if not plugin_id or item.get("enabled") is False \
-                or category not in (*_PROVIDER_CATEGORIES, *_OTHER_KINDS):
-            continue  # 未知类别整条丢弃（官方同口径）
-        description = str(item.get("description") or "").strip()[:1500]
-        icon = str(item.get("icon") or "").strip()
-        if icon.startswith("/"):
-            icon = "https://agent2api.dev" + icon
-        repository = str(item.get("repository") or "").strip()
-        common = dict(
-            id=f"agent2api-wasm:{plugin_id}", name=plugin_id,
-            title=str(item.get("name") or plugin_id).strip(),
-            source="agent2api-wasm", runtime=model.RUNTIME_WASM,
-            description=description, publisher="official", permissions=["network"],
-            homepage=str(item.get("homepage") or "").strip(),
-            repository=f"https://github.com/{repository}" if repository else "",
-            icon=icon,
-        )
-        meta = {"category": category, "downloads": item.get("downloads") or 0}
-        if category in _OTHER_KINDS:
-            out.append(model.MarketEntry(
-                **common, kind="plugin", providers=[], capabilities=[],
-                compatibility=model.COMPAT_UNSUPPORTED,
-                compatibility_note=_OTHER_KINDS[category], installable=False,
-                source_ref={"kind": "agent2api-wasm", "plugin": plugin_id},
-                meta=meta))
-            continue
-        release = _stable_release(item)
-        if release is None:
-            continue
-        asset = _wasm_asset(release)
-        url = str((asset or {}).get("url") or "")
-        requires = manifests.get(url)
-        compatibility, note, installable = _compatibility(asset, requires)
-        tag = str(release.get("tag_name") or "").strip()
-        version = tag.rsplit("-v", 1)[-1] if "-v" in tag else ""
-        analysis = (wasm_capabilities.analyze(requires)
-                    if requires is not None else {})
-        out.append(model.MarketEntry(
-            **common,
-            version=version,
-            kind="provider",
-            providers=[plugin_id.removeprefix("agent2api-wasm-")],
-            capabilities=model.infer_capabilities(description, "", [plugin_id]),
-            compatibility=compatibility, compatibility_note=note,
-            installable=installable,
-            source_ref={
-                "kind": "agent2api-wasm", "plugin": plugin_id, "version": version,
-                "tag": tag, "asset": url,
-                "assetName": (asset or {}).get("name", ""),
-                "sha256": (asset or {}).get("sha256", ""),
-                "requireSigned": bool(item.get("requireSigned")),
-            },
-            meta={**meta,
-                  "requires": list(requires or []),
-                  "capabilityAnalyzed": requires is not None,
-                  "missingCapabilities": wasm_capabilities.labels(analysis.get("missing", [])),
-                  "degradedCapabilities": wasm_capabilities.labels(analysis.get("degraded", [])),
-                  "releaseNotes": str(release.get("body") or "")[:1600],
-                  "publishedAt": release.get("published_at") or ""},
-        ))
-    out.sort(key=lambda e: (-int(e.meta.get("downloads") or 0), e.title.lower()))
-    return out
-
-
-def _provider_assets(payload) -> list[str]:
-    """目录里全部提供商条目的发行包地址（去重，保持目录顺序）。"""
-    items = payload.get("plugins") if isinstance(payload, dict) else None
-    out = []
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict) or _category_of(item) not in _PROVIDER_CATEGORIES:
-            continue
-        url = str((_wasm_asset(_stable_release(item)) or {}).get("url") or "")
-        if url and url not in out:
-            out.append(url)
-    return out
-
-
-def _read_requires(url: str) -> list[str] | None:
-    """只读取发行包里的 wasm.json，拿插件声明的宿主能力。"""
-    try:
-        raw = remote_zip.read_member_fallback(
-            url, "wasm.json", user_agent=UA,
-            trusted_hosts=security.trusted_hosts(), timeout=8.0)
-        spec = json.loads(raw.decode("utf-8"))
-    except (ValueError, OSError):
-        return None
-    requires = spec.get("requires") if isinstance(spec, dict) else None
-    if not isinstance(requires, list):
-        return None
-    return [str(cap) for cap in requires if isinstance(cap, str)]
-
-
-def _wasm_manifests(payload) -> dict[str, list[str]]:
-    """目录里各发行包的能力声明，按发行包地址缓存（地址不变内容就不变，不过期）。
-
-    读不到的记一笔 30 分钟内不重试：目录刷新失败时，不该每次打开页面都把
-    每个包的超时重走一遍。缓存只保留当前目录里还存在的发行包。
-    """
-    cached, _fresh = cache_get(_MANIFEST_CACHE, ttl=0)
-    known = {url: row for url, row in (cached or {}).items()
-             if isinstance(row, dict)} if isinstance(cached, dict) else {}
-    urls = _provider_assets(payload)
-    now = time.time()
-    wanted = [url for url in urls
-              if "requires" not in known.get(url, {})
-              and known.get(url, {}).get("retryAt", 0) <= now]
-    if wanted:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            found = dict(zip(wanted, pool.map(_read_requires, wanted)))
-        for url in wanted:
-            requires = found.get(url)
-            known[url] = ({"requires": requires} if requires is not None
-                          else {"retryAt": now + _MANIFEST_RETRY_SECONDS})
-    known = {url: row for url, row in known.items() if url in urls}
-    if wanted:
-        cache_put(_MANIFEST_CACHE, known)
-    return {url: row["requires"] for url, row in known.items()
-            if isinstance(row.get("requires"), list)}
-
-
-def agent2providers_entries(
-        force: bool = False) -> tuple[list[model.MarketEntry], list[str]]:
-    """拉 Agent2Providers 官方目录（CDN 优先，官网接口兜底）。"""
-    payload, warnings = _fetch_json(
-        [config.PLUGIN_MARKET_AGENT2PROVIDERS_INDEX,
-         config.PLUGIN_MARKET_AGENT2PROVIDERS_INDEX_FALLBACK],
-        "agent2providers-index", force=force, ttl=6 * 3600, timeout=12.0)
-    if not isinstance(payload, dict):
-        return [], warnings
-    return parse_agent2providers(payload, _wasm_manifests(payload)), warnings
