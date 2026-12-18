@@ -508,6 +508,12 @@ def test_checkin_account_feeds_note_zcode_recheck(monkeypatch):
     from app.services import checkin_service, scheduler
 
     acct = _zcode_account()
+    # 平台注册表按「已安装平台」过滤：不依赖本机插件中心是否勾选了 zcode。
+    from app import platforms
+    zcode_platform = platforms.available("zcode")
+    assert zcode_platform is not None and zcode_platform.spec.has_checkin
+    monkeypatch.setattr(checkin_service.platforms, "get",
+                        lambda key: zcode_platform if key == "zcode" else None)
 
     class _FakeClient:
         def run_checkin(self):

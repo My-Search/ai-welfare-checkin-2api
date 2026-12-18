@@ -28,6 +28,14 @@ def _clean_flows(monkeypatch):
     monkeypatch.setattr(r, "run_in_threadpool", _direct)
     monkeypatch.setattr(r, "_platform", lambda platform, uid: (object(), "autoclaw-cn"))
     monkeypatch.setattr(r, "_runtime_ready", lambda: {"running": True})
+    # 默认桩掉 runtime.provider：不依赖本机 Magpie 网关是否在运行。
+    monkeypatch.setattr(
+        r.runtime, "provider",
+        lambda provider, account="default": {
+            "id": provider,
+            "auth": {"methods": [{"index": 0, "type": "oauth",
+                                  "label": "手机验证码登录"}]},
+        })
     yield
     with r._FLOWS_LOCK:
         r._FLOWS.clear()
