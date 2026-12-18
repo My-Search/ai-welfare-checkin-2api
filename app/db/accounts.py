@@ -67,7 +67,8 @@ def create_account(user_id: str, platform: str, name: str, uid: str,
         )
     # 账号复活（重新添加 / 同步拉回 / 撤销快照）：作废同键的旧删除意图
     _clear_deletes(user_id, [_account_row_key({"id": aid, "platform": platform,
-                                               "uid": uid, "credentials": credentials})])
+                                               "uid": uid, "credentials": credentials},
+                                              user_id)])
     return aid
 
 
@@ -80,7 +81,7 @@ def wipe_accounts_and_groups(user_id: str) -> None:
     groups = list_groups(user_id)
     keys = _group_keys_of(user_id, groups)
     for a in list_accounts(user_id):
-        keys.append(_account_row_key(a))
+        keys.append(_account_row_key(a, user_id))
     _record_deletes(user_id, keys)
     with db() as conn:
         conn.execute("DELETE FROM accounts WHERE user_id=?", (user_id,))
@@ -144,7 +145,7 @@ def delete_account(aid: str, user_id: str) -> None:
         row = _account_row(r)
     if row is None:
         return
-    _record_deletes(user_id, [_account_row_key(row)])
+    _record_deletes(user_id, [_account_row_key(row, user_id)])
     with db() as conn:
         conn.execute("DELETE FROM accounts WHERE id=? AND user_id=?", (aid, user_id))
         conn.execute("DELETE FROM checkin_logs WHERE account_id=? AND user_id=?",
@@ -216,7 +217,7 @@ def delete_orphan_accounts(user_id: str, supported: tuple[str, ...]) -> list[dic
     orphans = list_orphan_accounts(user_id, supported)
     if not orphans:
         return []
-    _record_deletes(user_id, [_account_row_key(a) for a in orphans])
+    _record_deletes(user_id, [_account_row_key(a, user_id) for a in orphans])
     ids = [a["id"] for a in orphans]
     marks = ",".join("?" * len(ids))
     with db() as conn:
@@ -249,7 +250,8 @@ def delete_platform_data(platform: str) -> int:
         conn.execute("DELETE FROM groups_ WHERE platform=?", (platform,))
     keys_by_user: dict[str, list[str]] = {}
     for a in acct_rows:
-        keys_by_user.setdefault(a["user_id"], []).append(_account_row_key(a))
+        keys_by_user.setdefault(a["user_id"], []).append(
+            _account_row_key(a, a["user_id"]))
     for user_id in {g["user_id"] for g in group_rows}:
         keys_by_user.setdefault(user_id, []).extend(_group_keys_of(
             user_id, [g for g in group_rows if g["user_id"] == user_id]))

@@ -5,7 +5,7 @@
 """
 from ..core import sync_keys
 from .core import db, new_id, now_ts
-from .sync import _clear_deletes, _record_deletes
+from .sync import _clear_deletes, _record_deletes, provider_slug_map
 
 
 # ---------------------------------------------------------------------------
@@ -41,20 +41,45 @@ def create_group(user_id: str, name: str, parent_id: str | None,
     groups = list_groups(user_id)
     g = next((x for x in groups if x["id"] == gid), None)
     if g:
-        _clear_deletes(user_id, [sync_keys.group_key(g, {x["id"]: x for x in groups})])
+        slug_by_pid = provider_slug_map(user_id)
+        _clear_deletes(user_id, [sync_keys.group_key(
+            g, {x["id"]: x for x in groups}, slug_by_pid=slug_by_pid)])
     return get_group(gid, user_id)
 
 
+def _group_key_of(gid: str, user_id: str) -> str | None:
+    groups = list_groups(user_id)
+    g = next((x for x in groups if x["id"] == gid), None)
+    if not g:
+        return None
+    return sync_keys.group_key(
+        g, {x["id"]: x for x in groups},
+        slug_by_pid=provider_slug_map(user_id))
+
+
 def rename_group(gid: str, user_id: str, name: str) -> None:
+    old_key = _group_key_of(gid, user_id)
     with db() as conn:
         conn.execute("UPDATE groups_ SET name=? WHERE id=? AND user_id=?",
                      (name, gid, user_id))
+    # 分组按路径对齐：改名 = 旧路径删除 + 新路径新增，旧路径记意图便于同步传播
+    new_key = _group_key_of(gid, user_id)
+    if old_key and old_key != new_key:
+        _record_deletes(user_id, [old_key])
+        if new_key:
+            _clear_deletes(user_id, [new_key])
 
 
 def move_group(gid: str, user_id: str, parent_id: str | None) -> None:
+    old_key = _group_key_of(gid, user_id)
     with db() as conn:
         conn.execute("UPDATE groups_ SET parent_id=? WHERE id=? AND user_id=?",
                      (parent_id, gid, user_id))
+    new_key = _group_key_of(gid, user_id)
+    if old_key and old_key != new_key:
+        _record_deletes(user_id, [old_key])
+        if new_key:
+            _clear_deletes(user_id, [new_key])
 
 
 def delete_group(gid: str, user_id: str) -> None:
@@ -64,7 +89,9 @@ def delete_group(gid: str, user_id: str) -> None:
         return
     # 删除意图：分组按路径对齐，记录被删分组（含已随树变化的路径语义）
     groups = list_groups(user_id)
-    _record_deletes(user_id, [sync_keys.group_key(g, {x["id"]: x for x in groups})])
+    _record_deletes(user_id, [sync_keys.group_key(
+        g, {x["id"]: x for x in groups},
+        slug_by_pid=provider_slug_map(user_id))])
     parent = g["parent_id"]
     with db() as conn:
         conn.execute("UPDATE groups_ SET parent_id=? WHERE parent_id=? AND user_id=?",

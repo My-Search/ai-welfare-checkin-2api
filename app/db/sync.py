@@ -171,15 +171,29 @@ def prune_sync_deletes(user_id: str, older_than: float) -> None:
                      "WHERE user_id=? AND deleted_at<?", (user_id, older_than))
 
 
-def _account_row_key(row: dict) -> str:
+def provider_slug_map(user_id: str) -> dict[str, str]:
+    """本用户自定义提供商的 ``本机 id → slug`` 映射（同步平台串归一化用）。"""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, slug FROM custom_providers WHERE user_id=?",
+            (user_id,)).fetchall()
+    return {str(r["id"]): str(r["slug"] or "") for r in rows if r["slug"]}
+
+
+def _account_row_key(row: dict, user_id: str = "",
+                     slug_by_pid: dict[str, str] | None = None) -> str:
     # 防御：万一有调用方递进来的是原始库行（密文），也按明文算自然键——
     # 密文每次写入都不同，拿它当身份会让删除意图和同步对不上号。
+    if slug_by_pid is None and user_id:
+        slug_by_pid = provider_slug_map(user_id)
     return sync_keys.account_key(
         row.get("platform"), row.get("uid"),
         sync_keys.credentials_of(_open_credentials(row.get("credentials"))),
-        fallback_id=row.get("id"))
+        fallback_id=row.get("id"), slug_by_pid=slug_by_pid)
 
 
-def _group_keys_of(user_id: str, groups: list) -> list[str]:
+def _group_keys_of(user_id: str, groups: list, slug_by_pid=None) -> list[str]:
+    if slug_by_pid is None:
+        slug_by_pid = provider_slug_map(user_id)
     by_id = {g["id"]: g for g in groups}
-    return [sync_keys.group_key(g, by_id) for g in groups]
+    return [sync_keys.group_key(g, by_id, slug_by_pid=slug_by_pid) for g in groups]

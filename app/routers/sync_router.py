@@ -79,7 +79,8 @@ def _validate(body: dict, *, has_password: bool, has_passphrase: bool) -> None:
     if body.get("enabled") and not has_passphrase and not str(passphrase or ""):
         raise HTTPException(400, "启用同步前请先设置同步口令")
     try:
-        interval = int(body.get("interval_minutes") or 5)
+        raw_interval = body.get("interval_minutes")
+        interval = 5 if raw_interval in (None, "") else int(raw_interval)
     except (TypeError, ValueError):
         raise HTTPException(400, "同步间隔应为整数分钟") from None
     if not (MIN_INTERVAL <= interval <= MAX_INTERVAL):
@@ -107,7 +108,8 @@ def _save(user_id: str, body: dict) -> dict:
         "ca_bundle": str(body.get("ca_bundle") or "").strip(),
         "allow_plain_http": 1 if body.get("allow_plain_http") else 0,
         "allow_insecure_tls": 1 if body.get("allow_insecure_tls") else 0,
-        "interval_minutes": int(body.get("interval_minutes") or 5),
+        "interval_minutes": (5 if body.get("interval_minutes") in (None, "")
+                             else int(body.get("interval_minutes"))),
         "enabled": 1 if body.get("enabled") else 0,
     }
     # 口令：留空/未传 = 保持原值（前端不回显，不能因为「没填」就把已存的清掉）

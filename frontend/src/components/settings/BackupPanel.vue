@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 
 import { ApiError, downloadBlob, http } from "@/api/http";
 import AppIcon from "@/components/common/AppIcon.vue";
@@ -86,7 +86,20 @@ function applySync(res: SyncState): void {
   sync.allow_plain_http = !!res.allow_plain_http;
   sync.password = "";
   sync.passphrase = "";
-  renderSyncStatus(res, "");
+}
+
+// 操作结果摘要（如「✓ 同步完成：新增…」）短暂保留，避免被紧随其后的状态刷新冲掉
+let syncSummary = "";
+let syncSummaryAt = 0;
+
+function showSyncSummary(text: string): void {
+  syncSummary = text;
+  syncSummaryAt = Date.now();
+  renderSyncStatus(syncState.value || {}, text);
+}
+
+function freshSummary(): string {
+  return syncSummary && Date.now() - syncSummaryAt < 60_000 ? syncSummary : "";
 }
 
 function renderSyncStatus(res: SyncState, extra: string): void {
@@ -129,13 +142,39 @@ function syncPayload(): Record<string, unknown> {
 }
 
 async function loadSync(): Promise<void> {
-  try { applySync(await http.get<SyncState>("/api/sync/settings")); } catch { /* 静默 */ }
+  try {
+    applySync(await http.get<SyncState>("/api/sync/settings"));
+    syncSummary = "";
+    syncSummaryAt = 0;
+    renderSyncStatus(syncState.value || {}, "");
+  } catch { /* 静默 */ }
 }
+
+/** 仅刷新状态（不动表单输入，也不覆盖操作摘要）。 */
+async function refreshSyncState(): Promise<void> {
+  try {
+    syncState.value = await http.get<SyncState>("/api/sync/status");
+  } catch { /* 静默 */ }
+}
+
+async function pollSync(): Promise<void> {
+  if (syncBusy.save || syncBusy.test || syncBusy.run || syncBusy.undo) return;
+  try {
+    const res = await http.get<SyncState>("/api/sync/status");
+    syncState.value = res;
+    // 摘要有效期内保留摘要，其余情况按最新状态重绘（后台自动同步结果无需刷新页面即可看到）
+    renderSyncStatus(res, freshSummary());
+  } catch { /* 静默 */ }
+}
+
+let syncPollTimer: number | undefined;
 
 async function saveSync(): Promise<void> {
   syncBusy.save = true;
   try {
     applySync(await http.post<SyncState>("/api/sync/settings", syncPayload()));
+    syncSummary = "";
+    renderSyncStatus(syncState.value || {}, "");
     ui.toast("同步设置已保存", "ok");
   } catch (e) {
     ui.toast((e as Error).message, "err");
@@ -151,9 +190,10 @@ async function testSync(): Promise<void> {
     const bits = [`✓ 连接成功（${res.tls ? "TLS 加密链路" : "明文链路"}）`];
     bits.push(res.file_exists ? "远端已有同步文件" : "远端尚无同步文件（首次同步将创建）");
     if (res.passphrase_ok === false) bits.push("⚠️ " + (res.warning || "同步口令与远端文件不匹配"));
-    renderSyncStatus(syncState.value || {}, bits.join(" · "));
+    showSyncSummary(bits.join(" · "));
     ui.toast("WebDAV 连接正常", "ok");
   } catch (e) {
+    syncSummary = "";
     renderSyncStatus(syncState.value || {}, "⚠️ " + (e as Error).message);
     ui.toast((e as Error).message, "err");
   } finally {
@@ -182,10 +222,12 @@ async function runSync(): Promise<void> {
     if (s.healed_remote) parts.push(`修复远端 ${s.healed_remote} 条`);
     if (s.deleted_remote || s.deleted_local) parts.push(`传播删除 ${res.deleted ?? (s.deleted_remote + s.deleted_local)} 条`);
     const msg = parts.length ? parts.join("，") : "两边数据已一致，无需改动";
-    renderSyncStatus(syncState.value || {}, `✓ 同步完成：${msg}（共 ${res.records} 条记录）`);
     ui.toast("同步完成", "ok");
-    await loadSync();
+    // 先刷新状态（不覆盖摘要），再把本轮同步明细展示出来
+    await refreshSyncState();
+    showSyncSummary(`✓ 同步完成：${msg}（共 ${res.records} 条记录）`);
   } catch (e) {
+    syncSummary = "";
     renderSyncStatus(syncState.value || {}, "⚠️ " + (e as Error).message);
     ui.toast((e as Error).message, "err");
   } finally {
@@ -204,9 +246,11 @@ async function restoreSnapshot(): Promise<void> {
     const res = await http.post<{ keys?: unknown[]; applied?: { accounts_created?: number } }>("/api/sync/restore-snapshot", { confirm: true });
     const n = (res.keys || []).length || res.applied?.accounts_created || 0;
     ui.toast("已撤销上一轮删除", "ok");
-    renderSyncStatus(syncState.value || {}, `✓ 已回滚到删除前快照（本轮涉及 ${n} 条删除）`);
-    await loadSync();
+    await refreshSyncState();
+    showSyncSummary(`✓ 已回滚到删除前快照（本轮涉及 ${n} 条删除）`);
   } catch (e) {
+    syncSummary = "";
+    renderSyncStatus(syncState.value || {}, "⚠️ " + (e as Error).message);
     ui.toast((e as Error).message, "err");
   } finally {
     syncBusy.undo = false;
@@ -441,6 +485,11 @@ onMounted(async () => {
     transportOk.value = res.backup_transport_ok !== false;
   } catch { /* 保持默认可点 */ }
   await loadSync();
+  syncPollTimer = window.setInterval(() => { void pollSync(); }, 20_000);
+});
+
+onUnmounted(() => {
+  if (syncPollTimer !== undefined) window.clearInterval(syncPollTimer);
 });
 
 defineExpose({ load: loadSync });

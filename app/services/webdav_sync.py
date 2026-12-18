@@ -11,12 +11,15 @@
 
 两端各自生成的数据库 id 必然不同，所以不能用 id 对齐：
 
-- 账号：``账号:<platform>|<uid>``；无 uid 时退化为 ``账号:<platform>|id:<id>``
-  （自定义提供商账号本来就没有 uid，靠 id 只在本机内唯一——但这类账号
-  两端各自独立添加时本就不该被合并）。
+- 账号：``账号:<platform>|<uid>``；无 uid 时退化为按密钥哈希
+  ``账号:<platform>|key:<sha256[:16]>``（自定义提供商账号两端各自添加时 id
+  必然不同，按 API Key 才能认出同一个账号），两者皆无才用 ``id:<id>``。
 - 分组：``分组:<platform>|<父路径>/<名称>``（用路径而非 id，两端分组树
   结构相同即视为同一分组）。
 - 自定义提供商：``提供商:<slug>``（slug 每用户唯一且是路由前缀，天然稳定）。
+- 自定义提供商的账号/分组：平台串在本地是 ``custom:<本机提供商 id>``（各端
+  随机生成、跨端不同），同步时统一归一化为 ``custom-slug:<slug>`` 再参与键
+  计算、opaque 判定与远端记录；写回本地时按 slug 还原为各自的 ``custom:<id>``。
 
 ## 冲突与删除
 
@@ -57,9 +60,10 @@ from .webdav_client import WebDAVClient, WebDAVError
 SYNC_VERSION = 1
 
 # 墓碑保留期（天）：删除标记要留够「另一台机器离线多久回来也不会复活」的窗口。
-# 超过这个时间的墓碑在写远端前剔除，避免同步文件无限增长。若对端离线更久，
-# 它那边仍把记录当活的、本地已无 → 下一轮会重新打墓碑（删除再次传播），
-# 所以剔除是安全的。删除意图日志与之同窗清理。
+# 超过这个时间的墓碑在写远端前剔除，避免同步文件无限增长。注意：剔除之后删除
+# 信息在该键上就彻底消失了——若对端离线超过 TTL 且仍持有活记录，它会按「远端
+# 缺少该无基线条目」把活记录推回，另一端再按「远端新增」复活它。这是为限制文件
+# 体积接受的权衡；需要更长离线窗口时应调大 TTL，而不是假设墓碑永远有效。
 TOMBSTONE_TTL_DAYS = 90
 
 AT_REST_PURPOSE_PASSWORD = "webdav-password"
@@ -87,16 +91,17 @@ def _cred(acct: dict) -> dict:
     return sync_keys.credentials_of(acct.get("credentials"))
 
 
-def _account_key(acct: dict) -> str:
+def _account_key(acct: dict, slug_by_pid: dict[str, str] | None = None) -> str:
     """账号自然键（规则见 ``core/sync_keys``）。"""
     return sync_keys.account_key(
         acct.get("platform"), acct.get("uid"), _cred(acct),
-        fallback_id=acct.get("id"))
+        fallback_id=acct.get("id"), slug_by_pid=slug_by_pid)
 
 
-def _group_key(group: dict, groups_by_id: dict) -> str:
+def _group_key(group: dict, groups_by_id: dict,
+               slug_by_pid: dict[str, str] | None = None) -> str:
     """分组自然键：平台 + 从根到本分组的名称路径。"""
-    return sync_keys.group_key(group, groups_by_id)
+    return sync_keys.group_key(group, groups_by_id, slug_by_pid=slug_by_pid)
 
 
 def _provider_key(p: dict) -> str:
@@ -110,11 +115,11 @@ def _expires(cred: dict) -> float:
         return 0.0
 
 
-def _account_record(acct: dict, group_key: str) -> dict:
+def _account_record(acct: dict, group_key: str, platform: str | None = None) -> dict:
     cred = _cred(acct)
     return {
         "name": acct.get("name") or "",
-        "platform": acct.get("platform") or "",
+        "platform": platform if platform is not None else (acct.get("platform") or ""),
         "uid": acct.get("uid") or "",
         "group": group_key,
         "enabled": int(acct.get("enabled") or 0),
@@ -129,10 +134,10 @@ def _account_record(acct: dict, group_key: str) -> dict:
     }
 
 
-def _group_record(group: dict, parent_key: str) -> dict:
+def _group_record(group: dict, parent_key: str, platform: str | None = None) -> dict:
     return {
         "name": group.get("name") or "",
-        "platform": group.get("platform") or "group",
+        "platform": platform if platform is not None else (group.get("platform") or "group"),
         "parent": parent_key,
         "sort_order": int(group.get("sort_order") or 0),
         "created_at": group.get("created_at"),
@@ -155,9 +160,12 @@ def _provider_record(p: dict) -> dict:
 
 def collect_local(user_id: str) -> dict:
     """把该用户的本地数据拍平成 ``{键: 记录}``。"""
+    providers_ = providers.list_providers(user_id)
+    slug_by_pid = {str(p.get("id") or ""): str(p.get("slug") or "")
+                   for p in providers_ if p.get("slug")}
     groups = db.list_groups(user_id)
     groups_by_id = {g["id"]: g for g in groups}
-    group_keys = {g["id"]: _group_key(g, groups_by_id) for g in groups}
+    group_keys = {g["id"]: _group_key(g, groups_by_id, slug_by_pid) for g in groups}
 
     def parent_key(g: dict) -> str:
         parent = g.get("parent_id")
@@ -167,12 +175,15 @@ def collect_local(user_id: str) -> dict:
 
     out: dict[str, dict] = {}
     for g in groups:
-        out[group_keys[g["id"]]] = _group_record(g, parent_key(g))
+        out[group_keys[g["id"]]] = _group_record(
+            g, parent_key(g),
+            platform=sync_keys.sync_platform(g.get("platform") or "group", slug_by_pid))
     for a in db.list_accounts(user_id):
         gid = a.get("group_id")
         gk = group_keys.get(gid, "") if gid and not str(gid).startswith("root:") else ""
-        out[_account_key(a)] = _account_record(a, gk)
-    for p in providers.list_providers(user_id):
+        out[_account_key(a, slug_by_pid)] = _account_record(
+            a, gk, platform=sync_keys.sync_platform(a.get("platform") or "", slug_by_pid))
+    for p in providers_:
         out[_provider_key(p)] = _provider_record(p)
     return out
 
@@ -477,22 +488,42 @@ def apply_to_local(user_id: str, merged: dict, local: dict) -> dict:
             applied["providers_created"] += 1
 
     # --- 分组（按路径深度升序，保证父级先建） -----------------------------
+    # 提供商已落库：按 slug 建出「同步平台串 → 本机平台串」映射，供账号/分组还原
+    # 各自的 custom:<本机 id>（两端 id 必然不同，slug 才是跨端稳定标识）。
+    local_providers = providers.list_providers(user_id)
+    slug_by_pid = {str(p.get("id") or ""): str(p.get("slug") or "")
+                   for p in local_providers if p.get("slug")}
+    platform_by_slug = {
+        slug: f"custom:{pid}" for pid, slug in slug_by_pid.items()}
+
+    def local_platform_of(platform: str) -> str:
+        if sync_keys.is_sync_custom(platform):
+            slug = platform[len(sync_keys.CUSTOM_SYNC_PREFIX):]
+            return platform_by_slug.get(slug, "")
+        return platform
+
     groups = db.list_groups(user_id)
     groups_by_id = {g["id"]: g for g in groups}
-    key_by_gid = {g["id"]: _group_key(g, groups_by_id) for g in groups}
+    key_by_gid = {g["id"]: _group_key(g, groups_by_id, slug_by_pid) for g in groups}
     gid_by_key = {k: gid for gid, k in key_by_gid.items()}
 
-    def ensure_group_path(platform: str, path: str, sort_order: int = 0) -> str:
-        """按 ``a/b/c`` 建/复用分组，返回最深层分组 id。"""
-        parent = f"root:{platform}"
+    def ensure_group_path(platform: str, path: str,
+                          sort_order: int = 0) -> str | None:
+        """按 ``a/b/c`` 建/复用分组，返回最深层分组 id；平台不可用返回 None。"""
+        lp = local_platform_of(platform)
+        if not lp:
+            return None
+        parent = f"root:{lp}"
         cur_path = ""
         for name in [s for s in path.split("/") if s]:
             cur_path = f"{cur_path}/{name}" if cur_path else name
             gk = f"分组:{platform}|{cur_path}"
             gid = gid_by_key.get(gk)
             if not gid:
-                row = db.create_group(user_id, name, parent, platform=platform,
+                row = db.create_group(user_id, name, parent, platform=lp,
                                       sort_order=sort_order)
+                if not row:
+                    return None
                 gid = row["id"]
                 gid_by_key[gk] = gid
                 applied["groups_created"] += 1
@@ -517,27 +548,31 @@ def apply_to_local(user_id: str, merged: dict, local: dict) -> dict:
     for a in db.list_accounts(user_id):
         gid = a.get("group_id")
         gk = key_by_gid.get(gid, "") if gid else ""
-        acct_by_key[_account_key(a)] = (a, gk)
+        acct_by_key[_account_key(a, slug_by_pid)] = (a, gk)
 
+    local_supported = set(_supported_platforms(user_id))
     for key, rec in merged.items():
         kind, rest = _split_key(key)
         if kind != "账号":
             continue
-        platform = rec.get("platform") or rest.split("|", 1)[0]
+        rec_platform = rec.get("platform") or rest.split("|", 1)[0]
+        platform = local_platform_of(rec_platform)
         current = acct_by_key.get(key)
         if rec.get("deleted_at"):
             if current:
                 db.delete_account(current[0]["id"], user_id)
                 applied["accounts_deleted"] += 1
             continue
-        if platform not in _supported_platforms(user_id):
-            continue      # 本机不支持的平台（插件未装）：跳过，不报错也不删
+        if not platform or platform not in local_supported:
+            continue      # 本机不支持的平台（插件未装/提供商不存在）：跳过、不删
         group_id = None
         gkey = rec.get("group") or ""
         if gkey:
-            _, _, gpath = gkey.partition("|")
-            if gpath:
-                group_id = ensure_group_path(platform, gpath)
+            head, sep, gpath = gkey.partition("|")
+            gkey_platform = (head.partition(":")[2]
+                             if head.startswith("分组:") else rec_platform)
+            if sep and gpath:
+                group_id = ensure_group_path(gkey_platform, gpath)
         if not group_id:
             group_id = f"root:{platform}"
         cred = rec.get("credentials") or {}
@@ -596,9 +631,20 @@ def apply_to_local(user_id: str, merged: dict, local: dict) -> dict:
 
 
 def _supported_platforms(user_id: str) -> tuple[str, ...]:
+    """本机落库可用的平台串（``custom:<本机 pid>`` 形式）。"""
     from .. import platforms
     return tuple(p.key for p in platforms.available_platforms()) + \
         tuple(providers.user_platform_ids(user_id))
+
+
+def _supported_sync_platforms(user_id: str) -> tuple[str, ...]:
+    """同步视角下支持的平台串：内置平台 + 归一化后的 ``custom-slug:<slug>``。"""
+    from .. import platforms
+    slug_by_pid = {str(p.get("id") or ""): str(p.get("slug") or "")
+                   for p in providers.list_providers(user_id) if p.get("slug")}
+    return tuple(p.key for p in platforms.available_platforms()) + tuple(
+        sync_keys.sync_platform(p, slug_by_pid)
+        for p in providers.user_platform_ids(user_id))
 
 
 # ---------------------------------------------------------------------------
@@ -729,9 +775,16 @@ def run_sync(user_id: str, *, manual: bool = False) -> dict:
     local_records = collect_local(user_id)
 
     # 本机没有该平台的插件：不参与合并（远端记录原样保留，不被清空/覆盖）。
-    supported = set(_supported_platforms(user_id))
+    # 注意只对「带平台归属」的记录生效：提供商记录没有 platform 字段
+    # （平台归属为空），若一并按 opaque 处理会导致提供商删除无法同步、反被复活。
+    supported = set(_supported_sync_platforms(user_id))
+
+    def _is_opaque(rec) -> bool:
+        platform = str((rec or {}).get("platform") or "") if isinstance(rec, dict) else ""
+        return bool(platform) and platform not in supported
+
     opaque = {k for k, r in list(local_records.items()) + list(remote_records.items()) + list(base_records.items())
-              if r and str(r.get("platform") or "") not in supported}
+              if _is_opaque(r)}
 
     # 首次同步（远端文件不存在）：以本地为种子，不判任何删除
     if not remote_exists:
@@ -763,9 +816,9 @@ def run_sync(user_id: str, *, manual: bool = False) -> dict:
     with db.deletion_origin("sync"):
         applied = apply_to_local(user_id, merged, local_records)
 
-    # 剔除过老的墓碑：否则同步文件会随删除操作无限增长。剔除是安全的——
-    # 对端若离线超过 TTL 且仍持有活记录，下一轮会因「本地无、远端有、base 无」
-    # 重新打墓碑（删除再次传播），不会复活。
+    # 剔除过老的墓碑：否则同步文件会随删除操作无限增长。注意剔除之后删除信息
+    # 在该键上不再保留：对端若离线超过 TTL 且仍持有活记录，会被当作新增带回并
+    # 复活（见 TOMBSTONE_TTL_DAYS 说明），这是为限制同步文件体积接受的权衡。
     cutoff = time.time() - TOMBSTONE_TTL_DAYS * 86400
     for key in [k for k, v in merged.items()
                 if v.get("deleted_at") and float(v["deleted_at"]) < cutoff]:

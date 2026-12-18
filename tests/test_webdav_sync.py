@@ -751,3 +751,152 @@ def test_at_rest_roundtrip_and_purpose_isolation():
 def test_at_rest_passes_through_plaintext():
     assert at_rest.decrypt("legacy-plain", "p") == "legacy-plain"
     assert at_rest.encrypt("", "p") == ""
+
+
+# ---------------------------------------------------------------------------
+# 自定义提供商（提供商记录 + 旗下账号/分组）跨部署同步回归
+# ---------------------------------------------------------------------------
+def _custom_provider_deployment(root, fake_dav, name):
+    """建立一套部署：同 slug 的提供商 + 其下一个分组、一个按 API Key 对齐的账号。"""
+    from app.services import providers
+    t = TwoDeployments(root, fake_dav)
+    uid = t.deploy(name)
+    _configure(uid)
+    p = providers.create_provider(uid, "我的中转", "https://relay.example.com/v1",
+                                  slug="myrelay")
+    platform = f"custom:{p['id']}"
+    g = db.create_group(uid, "生产", f"root:{platform}", platform=platform)
+    db.create_account(uid, platform, "中转账号", "",
+                      {"apiKey": "sk-test-123",
+                       "baseUrl": "https://relay.example.com/v1"}, g["id"])
+    return t, uid, p, g
+
+
+def test_custom_provider_accounts_and_groups_sync(tmp_path, fake_dav):
+    """提供商下的账号/分组必须跨部署对齐（平台串按 slug 归一化，两端 id 不同）。"""
+    root = tmp_path / "dbs-custom"
+    root.mkdir()
+    t, a, p, g = _custom_provider_deployment(root, fake_dav, "A")
+    webdav_sync.run_sync(a, manual=True)
+
+    b = t.deploy("B")
+    _configure(b)
+    webdav_sync.run_sync(b, manual=True)
+    from app.services import providers
+    provs = {x["slug"]: x for x in providers.list_providers(b)}
+    assert "myrelay" in provs
+    pb = provs["myrelay"]
+    assert pb["id"] != p["id"], "两端的提供商 id 本就不同"
+    accts = db.list_accounts(b)
+    assert len(accts) == 1, "提供商下的账号应同步到另一部署"
+    assert accts[0]["platform"] == f"custom:{pb['id']}", "平台串应还原为本机提供商 id"
+    assert accts[0]["name"] == "中转账号"
+    groups = [x for x in db.list_groups(b) if x["platform"] == f"custom:{pb['id']}"]
+    assert [x["name"] for x in groups] == ["生产"]
+    assert accts[0]["group_id"] == groups[0]["id"]
+
+    # B 新增同提供商下另一个 Key 的账号 → 回传 A，A 按本机 provider id 落库
+    db.create_account(b, f"custom:{pb['id']}", "B端账号", "",
+                      {"apiKey": "sk-test-456",
+                       "baseUrl": "https://relay.example.com/v1"},
+                      f"root:custom:{pb['id']}")
+    webdav_sync.run_sync(b, manual=True)
+    t.deploy("A")
+    t.dbs["A"] = a
+    # 重新切到 A 的库并同步
+    import pathlib
+    db.reset_connections()
+    config.DB_PATH = pathlib.Path(root / "A.db")
+    db.init_db()
+    r = webdav_sync.run_sync(a, manual=True)
+    names = {x["name"] for x in db.list_accounts(a)}
+    assert names == {"中转账号", "B端账号"}, f"A 应拿到 B 新增的账号，实际 {names}"
+    for x in db.list_accounts(a):
+        assert x["platform"] == f"custom:{p['id']}"
+
+
+def test_custom_provider_delete_propagates(tmp_path, fake_dav):
+    """删除自定义提供商应同步到另一端；本地也不应被同步「复活」。"""
+    from app.services import providers
+    root = tmp_path / "dbs-custom-del"
+    root.mkdir()
+    t, a, p, g = _custom_provider_deployment(root, fake_dav, "A")
+    webdav_sync.run_sync(a, manual=True)
+    b = t.deploy("B")
+    _configure(b)
+    webdav_sync.run_sync(b, manual=True)
+    assert providers.list_providers(b)
+
+    # 回 A 删提供商，再同步
+    import pathlib
+    db.reset_connections()
+    config.DB_PATH = pathlib.Path(root / "A.db")
+    db.init_db()
+    providers.delete_provider(a, p["id"])
+    r1 = webdav_sync.run_sync(a, manual=True)
+    assert r1["ok"]
+    assert providers.list_providers(a) == [], "删除提供商后同步不应把它复活"
+    assert db.list_accounts(a) == []
+
+    # B 同步后也删除提供商及旗下账号/分组
+    db.reset_connections()
+    config.DB_PATH = pathlib.Path(root / "B.db")
+    db.init_db()
+    webdav_sync.run_sync(b, manual=True)
+    assert providers.list_providers(b) == [], "提供商删除应传播到 B"
+    assert db.list_accounts(b) == []
+
+
+def test_custom_provider_account_delete_propagates(tmp_path, fake_dav):
+    """单独删除提供商下的某个账号（保留提供商）也要能传播到另一部署。"""
+    from app.services import providers
+    root = tmp_path / "dbs-custom-acct-del"
+    root.mkdir()
+    t, a, p, g = _custom_provider_deployment(root, fake_dav, "A")
+    webdav_sync.run_sync(a, manual=True)
+    b = t.deploy("B")
+    _configure(b)
+    webdav_sync.run_sync(b, manual=True)
+    assert len(db.list_accounts(b)) == 1
+
+    import pathlib
+    db.reset_connections()
+    config.DB_PATH = pathlib.Path(root / "A.db")
+    db.init_db()
+    aid = db.list_accounts(a)[0]["id"]
+    db.delete_account(aid, a)
+    res = webdav_sync.run_sync(a, manual=True)
+    assert res["ok"]
+
+    db.reset_connections()
+    config.DB_PATH = pathlib.Path(root / "B.db")
+    db.init_db()
+    webdav_sync.run_sync(b, manual=True)
+    assert db.list_accounts(b) == [], "单独删账号应传播"
+    assert [x["slug"] for x in providers.list_providers(b)] == ["myrelay"]
+
+
+def test_ttl_pruned_tombstone_resurrection_is_documented():
+    """墓碑被 TTL 剔除后，离线对端带回的活记录会按新增复活（现状与注释一致）。"""
+    alive = _acct("U1")
+    merged, stats = webdav_sync.merge_states({}, {"账号:workbuddy|U1": alive}, {})
+    assert merged["账号:workbuddy|U1"]["deleted_at"] is None
+    assert stats["added_remote"] == 1
+
+
+def test_sync_record_platform_normalized_for_custom_provider(tmp_env, fake_dav):
+    """collect_local 产出的记录与键都使用 custom-slug:<slug> 归一化平台串。"""
+    from app.services import providers
+    u = _new_user("alice")
+    _configure(u)
+    p = providers.create_provider(u, "中转", "https://r.example.com/v1", slug="relay1")
+    platform = f"custom:{p['id']}"
+    g = db.create_group(u, "分组", f"root:{platform}", platform=platform)
+    db.create_account(u, platform, "A", "", {"apiKey": "sk-key-1"}, g["id"])
+    recs = webdav_sync.collect_local(u)
+    acct_keys = [k for k in recs if k.startswith("账号:")]
+    group_keys = [k for k in recs if k.startswith("分组:")]
+    assert acct_keys == [f"账号:custom-slug:relay1|key:{__import__('hashlib').sha256(b'sk-key-1').hexdigest()[:16]}"]
+    assert group_keys == ["分组:custom-slug:relay1|分组"]
+    assert recs[acct_keys[0]]["platform"] == "custom-slug:relay1"
+    assert recs[group_keys[0]]["platform"] == "custom-slug:relay1"

@@ -6,7 +6,8 @@
 from ..core import sync_keys
 from .core import _account_row, db, new_id, now_ts
 from .groups import list_groups
-from .sync import _account_row_key, _clear_deletes, _record_deletes
+from .sync import (_account_row_key, _clear_deletes, _record_deletes,
+                   provider_slug_map)
 
 
 # ---------------------------------------------------------------------------
@@ -76,16 +77,18 @@ def delete_custom_provider(pid: str, user_id: str) -> None:
     同步据此把整棵提供商子树传播到远端。
     """
     platform = f"custom:{pid}"
+    slug_by_pid = provider_slug_map(user_id)
     keys = [sync_keys.provider_key({"id": pid,
                                     "slug": (get_custom_provider(pid, user_id)
                                              or {}).get("slug")})]
     with db() as conn:
         for r in conn.execute("SELECT * FROM accounts WHERE user_id=? AND platform=?",
                               (user_id, platform)).fetchall():
-            keys.append(_account_row_key(_account_row(r)))
+            keys.append(_account_row_key(_account_row(r), user_id, slug_by_pid))
     groups = [g for g in list_groups(user_id) if g.get("platform") == platform]
     by_id = {g["id"]: g for g in groups}
-    keys.extend(sync_keys.group_key(g, by_id) for g in groups)
+    keys.extend(sync_keys.group_key(g, by_id, slug_by_pid=slug_by_pid)
+                for g in groups)
     _record_deletes(user_id, keys)
     with db() as conn:
         acc_ids = [r["id"] for r in conn.execute(
