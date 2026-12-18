@@ -49,6 +49,30 @@ docker compose up -d --build
 >
 > 镜像为**单容器多阶段构建**：`node:20` 阶段执行 `npm ci && npm run build` 产出 `frontend/dist`，运行时镜像再把产物复制到 `/app/frontend/dist`，由 FastAPI 直接托管（`/app-assets/*` + 页面路由）。不需要单独的 nginx / 前端容器。
 
+#### 面板内版本更新（参考 ZJPanel 的做法）
+
+管理员在「设置 → 版本更新」里可以：
+
+1. **检查更新**：读取 GitHub 最新 Release，展示当前版本、最新版本与「更新了啥」（当前版本到最新版本之间每个 Release 的分类更新说明；多个版本可逐个展开）。
+2. **一键更新**（仅 Docker Compose 部署可用）：拉取 `ghcr.io/my-search/ai-welfare-checkin-2api:vX.Y.Z` → 把本目录 `docker-compose.yml` 里的 `image:` 原地固定到该版本（保留 `docker-compose.yml.bak` 以便回滚）→ 用一次性 helper 容器执行 `docker compose up -d --no-build --remove-orphans` 重建服务。更新期间页面短暂断连属正常，新版本启动后会自动收敛状态并刷新页面；数据卷（`./data`）不受影响。
+
+前提条件（`docker-compose.yml` 已默认配好，仍是**单容器**运行）：
+
+- 挂载 `/var/run/docker.sock:/var/run/docker.sock`（镜像内只带了 docker CLI + compose 插件，不运行 dockerd；不额外启动常驻容器）
+- 挂载部署目录 `.:/deploy`，并设置 `UPDATE_COMPOSE_FILE=/deploy/docker-compose.yml` 与 `UPDATE_CONTAINER_NAME=web-checkin`
+
+> ⚠️ 挂载 docker.sock 等价于把宿主机 Docker 控制权交给本容器（更新接口仅管理员可调用）。不需要面板内更新时，可删掉 compose 里这两处挂载与 `UPDATE_*` 环境变量。
+>
+> 本机源码运行（非容器）只支持查看更新内容，不支持一键更新：请 `git pull` 并重启后端，或执行 `bash scripts/update.sh [vX.Y.Z]` 在宿主机侧等价更新。
+>
+> 宿主机探测不到部署目录时，在 compose 里显式设置 `UPDATE_HOST_DEPLOY_DIR=/宿主机/部署目录`。
+
+#### 发布新版本
+
+1. 修改 `app/version.py` 的 `DEFAULT_VERSION`（例如 `1.7.0`）；
+2. 提交并打注记标签：`git tag -a v1.7.0 -m "v1.7.0：一句话版本概述" && git push origin v1.7.0`；
+3. GitHub Actions 的 `Release` 工作流会校验 tag 与 `DEFAULT_VERSION` 一致 → 构建并推送 `linux/amd64` + `linux/arm64` 镜像到 GHCR（`:v1.7.0` 与 `:latest`）→ 用 `scripts/release-notes.sh` 按 Conventional Commits 生成分类 Release 说明并创建 GitHub Release。面板的「更新了啥」展示的就是这些说明。
+
 ### 本地开发
 
 后端（热重载）：
@@ -95,6 +119,10 @@ Tauri + Vue3 + 内置 Python 3.12 / Node 22，与 Docker 版是同一套后端�
 | `CHECKIN_WORKERS` | `4` | 批量签到并发数（ZCode 账号仍先串行；设 `1` 退回完全串行） |
 | `TOKEN_KEEPALIVE_HOURS` | `6` | token 保活巡检最大间隔（小时），`0` 关闭 |
 | `LOG_RETENTION_DAYS` | `1` | 日志保留天数默认值，`0` 永不清理 |
+| `UPDATE_IMAGE_REPO` | `ghcr.io/my-search/ai-welfare-checkin-2api` | 面板一键更新拉取的镜像仓库 |
+| `UPDATE_COMPOSE_FILE` / `UPDATE_CONTAINER_NAME` | `/deploy/docker-compose.yml` / `web-checkin` | 容器内 compose 文件路径与自身容器名 |
+| `UPDATE_HOST_DEPLOY_DIR` | 自动探测 | 宿主机部署目录（可选兜底） |
+| `UPDATE_URL` / `UPDATE_GITHUB_TOKEN` | 见 `app/config.py` | 更新检查接口（GitHub Release）与可选限流令牌 |
 | `COOKIE_SECURE` / `HSTS_ENABLED` / `HTTPS_REDIRECT` | `auto` / `false` / `false` | HTTPS 相关，全站 HTTPS 时再开 |
 | `TLS_CERTFILE` / `TLS_KEYFILE` | 空 | uvicorn 直接起 HTTPS（生产推荐前置反代） |
 | `BACKUP_REQUIRE_TLS` | `false` | 导入/导出是否强制 HTTPS 或回环直连 |

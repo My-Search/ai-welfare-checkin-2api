@@ -1,0 +1,103 @@
+name: Release
+
+# 发布流程（参考 ZJPanel）：
+#   打 vX.Y.Z 标签 → 校验 app/version.py 与标签一致 → 构建并推送多架构镜像到
+#   GHCR（:vX.Y.Z 与 :latest）→ 生成分类版 Release 说明并创建 GitHub Release。
+# 面板「设置 → 版本更新」检查的就是这个 Release：标题/时间来自 Release 元数据，
+# 「更新了啥」由 scripts/release-notes.sh 按 Conventional Commits 生成。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# 同 tag / 同分支的新 run 自动取消旧的，避免并发多架构构建挤占同一个 :latest
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  # ghcr 镜像名必须全小写；与 app/config.py 的 UPDATE_IMAGE_REPO 默认值保持一致
+  IMAGE: ghcr.io/my-search/ai-welfare-checkin-2api
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version tag matches app/version.py
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          FILE_VERSION="$(sed -nE 's/^DEFAULT_VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/version.py | head -n1)"
+          echo "tag=$TAG_VERSION file=$FILE_VERSION"
+          if [ "$TAG_VERSION" != "$FILE_VERSION" ]; then
+            echo "::error::tag v$TAG_VERSION 与 app/version.py 的 DEFAULT_VERSION=$FILE_VERSION 不一致，请先同步版本号再打标签"
+            exit 1
+          fi
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: meta
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            {
+              echo "tags<<EOF"
+              echo "${{ env.IMAGE }}:${GITHUB_REF_NAME}"
+              echo "${{ env.IMAGE }}:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=${{ env.IMAGE }}:dev" >> "$GITHUB_OUTPUT"
+            echo "version=dev" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.version }}
+            DOCKER_MIRROR=${{ vars.DOCKER_MIRROR || 'https://download.docker.com' }}
+            COMPOSE_MIRROR=${{ vars.COMPOSE_MIRROR || 'https://github.com/docker/compose/releases/download' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [docker]
+    runs-on: ubuntu-latest
+    steps:
+      # 需要完整提交历史与 tags 才能生成「上一版..当前版」的分类更新内容
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      # checkout 在 tag 事件下可能把 ref 落成轻量标签，显式按注记对象强拉一次，
+      # 保证 release-notes.sh 能读到 tag message（版本概述）
+      - name: Fetch tag annotation
+        run: git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" || true
+      - name: Generate release notes
+        run: bash scripts/release-notes.sh "${GITHUB_REF_NAME}" > release-notes.md
+      - name: Show release notes
+        run: cat release-notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          make_latest: true

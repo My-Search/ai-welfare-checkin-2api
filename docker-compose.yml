@@ -3,6 +3,10 @@
 # 只需 `docker compose up -d --build`，不额外起前端/nginx 容器。
 services:
   web-checkin:
+    # 面板「版本更新」拉取的镜像与发布流水线推送的 GHCR 镜像同名；本地
+    # `docker compose up -d --build` 会构建并打上这个标签（首次构建后
+    # 面板一键更新即可直接 docker pull 新版本并原地改写下面这行 image 标签）。
+    image: ghcr.io/my-search/ai-welfare-checkin-2api:latest
     build:
       context: .
       # 构建期借用宿主机网络/解析器：Docker 内嵌 DNS 异常导致 apt 报
@@ -13,6 +17,8 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
         # 可选 npm 镜像源（前端构建阶段）：在 .env 写 NPM_REGISTRY=https://registry.npmmirror.com
         NPM_REGISTRY: ${NPM_REGISTRY:-}
+        # 应用版本号（发布流水线通过 --build-arg 传入；本地构建留空用 app/version.py 默认值）
+        APP_VERSION: ${APP_VERSION:-}
     container_name: web-checkin
     restart: unless-stopped
     # 运行期不强制指定 DNS：容器继承 Docker 宿主解析设置。
@@ -68,9 +74,27 @@ services:
       # 注意每日活跃模型应保持上游免费档（credits x0.00）：账号额度耗尽后只有
       # 免费档还能调通，换成收费模型会让没额度的账号连每日活跃都跑不动。
       # WBINTL_DAILY_MODEL: "deepseek-v4.1-flash"
+      # ── 面板一键更新（设置 → 版本更新）─────────────────────────────────
+      # 镜像仓库：面板更新时拉取 <UPDATE_IMAGE_REPO>:<Release tag>（自建镜像可改）
+      UPDATE_IMAGE_REPO: ${UPDATE_IMAGE_REPO:-ghcr.io/my-search/ai-welfare-checkin-2api}
+      # 容器内可见的 compose 文件（对应下面把部署目录挂载到 /deploy）
+      UPDATE_COMPOSE_FILE: /deploy/docker-compose.yml
+      # 用于 docker inspect 自身取镜像 id / compose 标签；与 container_name 一致
+      UPDATE_CONTAINER_NAME: web-checkin
+      # 可选：宿主机部署目录。留空自动从 compose 标签 working_dir 探测；
+      # 若用非 compose 方式启动或探测不到，取消注释并填宿主机绝对路径：
+      # UPDATE_HOST_DEPLOY_DIR: /opt/ai-welfare-checkin
     volumes:
       # SQLite 数据库、自动生成的 SECRET_KEY 都在这里，务必持久化
       - ./data:/app/data
       # 兼容 auto-checkin-master 的 auths 目录（可选）
       - ./auths:/app/auths
       - ./logs:/app/logs
+      # ── 面板一键更新所需（仍是单容器部署）──────────────────────────────
+      # 仅挂载 docker 客户端通信用的 socket：用于 docker pull / 启动一次性
+      # helper 容器执行 `docker compose up -d --no-build`；不额外运行任何常驻容器。
+      # ⚠️ 挂载 docker.sock 等价于把宿主机 Docker 控制权交给本容器（仅管理员可用
+      # 面板更新接口）；不需要面板内更新时，可删除本行与下面 :/deploy 挂载。
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 部署目录：面板更新时原地改写 docker-compose.yml 的 image 标签（保留 .bak）
+      - .:/deploy

@@ -316,3 +316,35 @@ MAGPIE_RUNTIME_AUTOSTART = _env_bool("MAGPIE_RUNTIME_AUTOSTART", True)
 # 显式指定运行时二进制；留空则依次找 node（≥18）、bun。
 MAGPIE_RUNTIME_BIN = os.environ.get("MAGPIE_RUNTIME_BIN", "").strip()
 
+
+# ---------------------------------------------------------------------------
+# 版本更新（检查 GitHub Release / 容器内面板一键更新）
+# ---------------------------------------------------------------------------
+# 应用版本号：发布流水线构建镜像时通过构建参数 APP_VERSION 写入（见 Dockerfile）。
+# 本机源码运行时留空则回退 app/version.py 的 DEFAULT_VERSION。
+UPDATE_GITHUB_REPO = os.environ.get(
+    "UPDATE_GITHUB_REPO", "My-Search/ai-welfare-checkin-2api").strip()
+# 固定为发布 API（latest 接口与 releases 列表都从它派生）
+UPDATE_URL = os.environ.get(
+    "UPDATE_URL",
+    f"https://api.github.com/repos/{UPDATE_GITHUB_REPO}/releases/latest",
+).strip()
+# 可选 GitHub token（匿名 API 限流 60 次/小时；配置后放宽）
+UPDATE_GITHUB_TOKEN = os.environ.get("UPDATE_GITHUB_TOKEN", "").strip()
+# 容器镜像仓库（发布流水线推送到 GHCR；可改自建镜像仓库）
+UPDATE_IMAGE_REPO = os.environ.get(
+    "UPDATE_IMAGE_REPO", "ghcr.io/my-search/ai-welfare-checkin-2api").strip()
+# 容器内可见的 compose 文件路径。docker-compose.yml 把部署目录挂到 /deploy，
+# 更新时可原地改写 image 标签（必须原地写、不能 rename，否则破坏 bind mount）。
+UPDATE_COMPOSE_FILE = os.environ.get("UPDATE_COMPOSE_FILE", "").strip()
+# 宿主机部署目录（compose 所在目录的宿主机绝对路径）。留空则从当前容器
+# 标签 com.docker.compose.project.working_dir 自动探测；再留空用环境变量兜底。
+UPDATE_HOST_DEPLOY_DIR = os.environ.get("UPDATE_HOST_DEPLOY_DIR", "").strip()
+# 容器名：用于 docker inspect 自身（镜像 id / compose 标签）；与 compose 保持一致
+UPDATE_CONTAINER_NAME = os.environ.get("UPDATE_CONTAINER_NAME", "web-checkin").strip()
+# 检查更新的缓存时间（秒）
+try:
+    UPDATE_CHECK_TTL = int(os.environ.get("UPDATE_CHECK_TTL", "120"))
+except ValueError:
+    UPDATE_CHECK_TTL = 120
+

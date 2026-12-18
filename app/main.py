@@ -14,9 +14,9 @@ from .routers import (accounts_router, apikey_router, auth_router, backup_router
                       checkin_router, entry_router, magpie_accounts_router,
                       platforms_router, plugin_market_router, proxy_router,
                       providers_router, quota_router, sync_router, tree_router,
-                      usage_router)
+                      update_router, usage_router)
 from .routers.trae_callback_server import ensure_callback_server
-from .services import quota_service
+from .services import quota_service, updater
 from .services.scheduler import start_scheduler
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -44,6 +44,7 @@ app.include_router(checkin_router.router)
 app.include_router(quota_router.router)
 app.include_router(backup_router.router)
 app.include_router(sync_router.router)
+app.include_router(update_router.router)
 app.include_router(apikey_router.router)
 app.include_router(entry_router.router)
 app.include_router(usage_router.router)
@@ -194,6 +195,11 @@ def _encrypt_secrets_at_rest() -> None:
 async def on_startup():
     db.init_db()
     _encrypt_secrets_at_rest()
+    # 面板更新：启动时收敛上次更新状态（版本已变=更新成功）
+    try:
+        updater.on_boot()
+    except Exception as exc:  # noqa: BLE001 - 更新状态判断失败不能阻止服务启动
+        print(f"[更新] 启动状态检查失败：{exc}")
     from .platforms import installed as platform_installed
     platform_installed.ensure_baseline()
     # 已启用的 Magpie 插件 → 平台启用清单
