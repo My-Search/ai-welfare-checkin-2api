@@ -138,6 +138,9 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           # 不剥离随包 Python 的动态库，剥离后会启动即崩。
           NO_STRIP: "true"
+          # linuxdeploy 失败时把打包器自己的日志打出来，否则只有一句
+          # "failed to run linuxdeploy"。
+          RUST_LOG: "tauri_bundler=debug,tauri_cli=info"
         run: ${{ matrix.dist }}
 
       - name: 上传安装包
