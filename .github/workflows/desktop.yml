@@ -161,13 +161,22 @@ jobs:
           APPDIR=$(ls -d src-tauri/target/release/bundle/appimage/*.AppDir | head -n1)
           LD=$(ls "$HOME"/.cache/tauri/linuxdeploy-*-x86_64/*.AppImage | head -n1)
           export APPIMAGE_EXTRACT_AND_RUN=1
-          echo "== 1) 原始 CJK AppDir =="
-          "$LD" --appimage-extract-and-run --verbosity 3 \
-            --appdir "$APPDIR" --plugin gtk --output appimage 2>&1 | tail -n 60 || true
-          echo "== 2) ASCII AppDir 副本 =="
+          echo "== 需要 libm.so 的 ELF =="
+          find "$APPDIR" -type f -size -300M | while read -r f; do
+            [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
+            patchelf --print-needed "$f" 2>/dev/null | grep -qx 'libm.so' && echo "NEEDS: $f"
+          done
+          echo "== 2) ASCII 副本 + patchelf 替换后重试 =="
+          rm -rf /tmp/app.AppDir
           cp -a "$APPDIR" /tmp/app.AppDir
+          find /tmp/app.AppDir -type f -size -300M | while read -r f; do
+            [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
+            patchelf --print-needed "$f" 2>/dev/null | grep -qx 'libm.so' || continue
+            patchelf --replace-needed libm.so libm.so.6 "$f" && echo "PATCHED: $f"
+          done
           "$LD" --appimage-extract-and-run --verbosity 3 \
-            --appdir /tmp/app.AppDir --plugin gtk --output appimage 2>&1 | tail -n 60 || true
+            --appdir /tmp/app.AppDir --plugin gtk --output appimage 2>&1 | tail -n 40 || true
+          ls -la /tmp/*.AppImage 2>/dev/null || true
           exit 1
         working-directory: desktop
 
