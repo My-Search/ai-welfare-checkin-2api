@@ -152,23 +152,15 @@ jobs:
         run: |
           set -x
           APPDIR=$(ls -d src-tauri/target/release/bundle/appimage/*.AppDir | head -n1)
-          echo "== cache tree =="
-          find "$HOME/.cache/tauri" -maxdepth 3 | head -n 60
-          echo "== appdir top =="
-          ls -la "$APPDIR"
-          LD_BIN=""
-          for cand in \
-            "$HOME"/.cache/tauri/linuxdeploy-*-x86_64/AppRun \
-            "$HOME"/.cache/tauri/linuxdeploy-*-x86_64/usr/bin/linuxdeploy \
-            "$HOME"/.cache/tauri/linuxdeploy-*-x86_64/squashfs-root/AppRun; do
-            if [ -x "$cand" ]; then LD_BIN="$cand"; break; fi
-          done
-          echo "LD_BIN=$LD_BIN"
-          if [ -n "$LD_BIN" ]; then
-            "$LD_BIN" --version || true
-            APPIMAGE_EXTRACT_AND_RUN=1 "$LD_BIN" --appimage-extract-and-run --verbosity 3 \
-              --appdir "$APPDIR" --plugin gtk --output appimage 2>&1 | tail -n 150 || true
-          fi
+          LD=$(ls "$HOME"/.cache/tauri/linuxdeploy-*-x86_64/*.AppImage | head -n1)
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          echo "== 1) 原始 CJK AppDir =="
+          "$LD" --appimage-extract-and-run --verbosity 3 \
+            --appdir "$APPDIR" --plugin gtk --output appimage 2>&1 | tail -n 60 || true
+          echo "== 2) ASCII AppDir 副本 =="
+          cp -a "$APPDIR" /tmp/app.AppDir
+          "$LD" --appimage-extract-and-run --verbosity 3 \
+            --appdir /tmp/app.AppDir --plugin gtk --output appimage 2>&1 | tail -n 60 || true
           exit 1
         working-directory: desktop
 
