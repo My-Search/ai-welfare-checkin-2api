@@ -55,6 +55,7 @@ export interface AuthMethod {
   type: string;
   prompts?: AuthPrompt[];
   keyless?: boolean;
+  keyAsked?: boolean;
   customAuthorize?: boolean;
 }
 

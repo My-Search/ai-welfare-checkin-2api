@@ -865,7 +865,8 @@ const PluginMarket = {
       }).join("");
     }
     const isApi = method.type === "api";
-    if (keyWrap) keyWrap.hidden = !isApi;
+    const needsKey = isApi && !method.keyless && !method.keyAsked;
+    if (keyWrap) keyWrap.hidden = !needsKey;
     if (oauth) oauth.hidden = isApi;
   },
 
@@ -883,18 +884,17 @@ const PluginMarket = {
     const err = document.getElementById("magpie-auth-error");
     if (!provider || !method) return;
     const inputs = this.collectAuthInputs();
-    if (method.type === "api") {
-      inputs.key = (document.getElementById("magpie-auth-key")?.value || "").trim();
-      if (!inputs.key) {
-        err.textContent = "请填写 API Key";
-        err.hidden = false;
-        return;
-      }
+    for (const k of Object.keys(inputs)) inputs[k] = String(inputs[k] ?? "").trim();
+    const apiKey = (document.getElementById("magpie-auth-key")?.value || "").trim();
+    if (method.type === "api" && !method.keyless && !method.keyAsked && !apiKey) {
+      err.textContent = "请填写 API Key";
+      err.hidden = false;
+      return;
     }
     try {
       const res = await api("/api/plugin-market/magpie/auth/method", {
         method: "POST",
-        body: { provider: provider.id, index: method.index, inputs },
+        body: { provider: provider.id, index: method.index, inputs, key: apiKey },
       });
       err.hidden = true;
       if (method.type === "api") {
@@ -908,18 +908,33 @@ const PluginMarket = {
       const link = document.getElementById("magpie-auth-url");
       if (res.url && link) { link.href = res.url; link.style.display = "inline-flex"; }
       const instructions = document.getElementById("magpie-auth-instructions");
-      if (instructions) instructions.textContent = res.instructions || "在浏览器完成登录后，本页会自动轮询结果。";
-      // method=code（短信验证码 / 粘贴回调）：插件要用户输入才能完成，
-      // 显示输入框；其余流程由插件自己等浏览器回调。
+      const baseInstr = res.instructions || "在浏览器完成登录后，本页会自动轮询结果。";
+      // method=code（短信验证码 / 粘贴回调）：插件要用户输入才能完成；
+      // method=auto 且授权页回调到本机回环端口（manualCallback）：远程/容器
+      // 部署可粘贴浏览器最终地址，由服务端重放到插件本地监听端口。
       this.authFlowId = flowId;
       const codeWrap = document.getElementById("magpie-auth-code-wrap");
       const codeInput = document.getElementById("magpie-auth-code");
-      const needsCode = String(res.method || "").toLowerCase() === "code";
+      const codeLabel = document.getElementById("magpie-auth-code-label");
+      const isCode = String(res.method || "").toLowerCase() === "code" || !!res.acceptsCode;
+      const ports = Array.isArray(res.loopbackPorts) ? res.loopbackPorts : [];
+      const manual = !isCode && (!!res.manualCallback || ports.length > 0);
+      const needsCode = isCode || manual;
+      this.authManualCallback = manual;
+      if (instructions) {
+        instructions.textContent = manual
+          ? `${baseInstr}\n若浏览器打不开 127.0.0.1 页面：复制浏览器地址栏完整地址粘贴到下方提交，由服务器本机重放给插件完成登录。`
+          : baseInstr;
+      }
       if (codeWrap) codeWrap.hidden = !needsCode;
-      if (codeInput) codeInput.value = "";
-      if (needsCode) {
-        const label = document.getElementById("magpie-auth-code-label");
-        if (label) label.textContent = "验证码 / 回调链接";
+      if (codeInput) {
+        codeInput.value = "";
+        codeInput.placeholder = manual && ports.length
+          ? `浏览器地址栏里 127.0.0.1:${ports[0]}/callback?... 的完整地址`
+          : "";
+      }
+      if (needsCode && codeLabel) {
+        codeLabel.textContent = manual ? "服务器部署：粘贴浏览器回调地址" : "验证码 / 回调链接";
       }
       this.pollAuthFlow(provider.id, flowId);
     } catch (e) {
@@ -936,7 +951,7 @@ const PluginMarket = {
     const code = (input?.value || "").trim();
     if (!flowId) return;
     if (!code) {
-      if (err) { err.textContent = "请填写验证码或回调链接"; err.hidden = false; }
+      if (err) { err.textContent = this.authManualCallback ? "请粘贴浏览器最终停留的完整回调地址" : "请填写验证码或回调链接"; err.hidden = false; }
       return;
     }
     try {
@@ -954,7 +969,25 @@ const PluginMarket = {
         setTimeout(() => this.closeAuth(), 800);
         return;
       }
-      if (err) { err.textContent = res.error || "验证码未通过"; err.hidden = false; }
+      if (res.status === "failed") {
+        if (err) { err.textContent = res.error || "授权未完成"; err.hidden = false; }
+        return;
+      }
+      if (res.nextUrl) {
+        const link = document.getElementById("magpie-auth-url");
+        if (link) { link.href = res.nextUrl; link.style.display = "inline-flex"; }
+        window.open(res.nextUrl, "_blank", "noopener");
+        if (input) input.value = "";
+        const box = document.getElementById("magpie-auth-flow");
+        if (box) box.textContent = res.hint || "还需继续授权，请打开下一步授权页并回填新的回调地址。";
+        return;
+      }
+      if (res.error) {
+        if (err) { err.textContent = res.error; err.hidden = false; }
+      } else if (res.hint) {
+        const box = document.getElementById("magpie-auth-flow");
+        if (box) box.textContent = res.hint;
+      }
     } catch (e) {
       if (err) { err.textContent = e.message; err.hidden = false; }
     }

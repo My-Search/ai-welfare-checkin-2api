@@ -270,8 +270,9 @@ const AddModal = {
         <input class="input" data-magpie-key="${key}" type="${secret ? "password" : "text"}"
           autocomplete="off"${hint}>`;
     }).join("");
-    if (keyWrap) keyWrap.hidden = !isApi;
-    if (btn) btn.textContent = isApi ? "鉴权并添加" : "打开授权页并添加";
+    const needsKey = isApi && !method.keyless && !method.keyAsked;
+    if (keyWrap) keyWrap.hidden = !needsKey;
+    if (btn) btn.textContent = isApi ? (needsKey ? "鉴权并添加" : "保存凭证并添加") : "打开授权页并添加";
   },
   /** 用插件声明的鉴权方式添加账号：API 直接入库，OAuth 轮询 flow。 */
   async startMagpieAuth() {
@@ -286,10 +287,10 @@ const AddModal = {
     document.querySelectorAll("#add-magpie-prompts [data-magpie-key]")
       .forEach((el) => { inputs[el.dataset.magpieKey] = el.value.trim(); });
     const isApi = String(method.type || "").toLowerCase() === "api";
-    if (isApi) {
-      const key = document.getElementById("add-magpie-key").value.trim();
-      if (!key) { toast("请填写 API Key", "err"); return; }
-      inputs.key = key;
+    let apiKey = "";
+    if (isApi && !method.keyless && !method.keyAsked) {
+      apiKey = document.getElementById("add-magpie-key").value.trim();
+      if (!apiKey) { toast("请填写 API Key", "err"); return; }
     }
     const { name } = this.groupName();
     this.flow = { platform, name, group: this.groupForPlatform(platform) };
@@ -303,7 +304,7 @@ const AddModal = {
     try {
       const res = await api(`/api/magpie/platforms/${encodeURIComponent(platform)}/auth`, {
         method: "POST",
-        body: { index, inputs, account_id: state.accountId || "" },
+        body: { index, inputs, key: apiKey, account_id: state.accountId || "" },
       });
       if (!res.oauth) {
         toast("鉴权通过，正在保存账号…", "ok");
@@ -322,21 +323,35 @@ const AddModal = {
       const token = { done: false };
       state.flowId = res.flowId;
       state.flowToken = token;
-      const needsCode = String(res.method || "").toLowerCase() === "code"
+      const isCode = String(res.method || "").toLowerCase() === "code"
         || !!res.acceptsCode;
+      const ports = Array.isArray(res.loopbackPorts) ? res.loopbackPorts : [];
+      const manual = !isCode && (!!res.manualCallback || ports.length > 0);
+      const needsCode = isCode || manual;
       if (needsCode && codeWrap) {
         const codeLabel = document.getElementById("add-magpie-code-label");
         const codeInput = document.getElementById("add-magpie-code");
-        const isLink = /回调|链接|callback|url/i.test(String(res.instructions || ""));
-        if (codeLabel) codeLabel.textContent = isLink ? "授权回调链接 / Code" : "短信验证码";
+        const codeBtn = document.getElementById("add-magpie-code-btn");
+        if (isCode) {
+          const isLink = /回调|链接|callback|url/i.test(String(res.instructions || ""));
+          if (codeLabel) codeLabel.textContent = isLink ? "授权回调链接 / Code" : "短信验证码";
+          if (codeInput) codeInput.placeholder = isLink ? "粘贴回调地址或授权码" : "输入收到的短信验证码";
+          if (codeBtn) codeBtn.textContent = "提交验证码 / 回调";
+        } else {
+          if (codeLabel) codeLabel.textContent = "服务器部署：粘贴浏览器回调地址";
+          if (codeInput) codeInput.placeholder = `浏览器地址栏里 127.0.0.1:${ports[0] || "端口"}/callback?... 的完整地址`;
+          if (codeBtn) codeBtn.textContent = "提交回调地址";
+        }
         if (codeInput) {
-          codeInput.placeholder = isLink ? "粘贴回调地址或授权码" : "输入收到的短信验证码";
           codeInput.value = "";
           codeInput.focus();
         }
         codeWrap.hidden = false;
       }
-      this.magpieStatus(res.instructions || "请在打开的授权页完成登录，完成后会自动继续…");
+      const instr = String(res.instructions || "请在打开的授权页完成登录，完成后会自动继续…");
+      this.magpieStatus(manual
+        ? `${instr}\n若浏览器打不开 127.0.0.1 页面：复制浏览器地址栏完整地址粘贴到下方提交，由服务器本机重放给插件完成登录。`
+        : instr);
       const deadline = Date.now() + 15 * 60 * 1000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 2500));
@@ -396,8 +411,18 @@ const AddModal = {
         toast("授权完成，正在保存账号…", "ok");
         this.magpieStatus("授权完成，正在保存账号…");
         await this.saveAccount(platform, r.credentials?.magpieUid || r.uid || "", r.credentials);
+      } else if (r.nextUrl) {
+        const linkRow = document.getElementById("add-magpie-link-row");
+        const link = document.getElementById("add-magpie-link");
+        if (link) link.href = r.nextUrl;
+        if (linkRow) linkRow.hidden = false;
+        window.open(r.nextUrl, "_blank", "noopener");
+        if (input) input.value = "";
+        this.magpieStatus(r.hint || "还需继续授权，请打开下一步授权页并回填新的回调地址。");
+      } else if (r.error) {
+        this.magpieStatus(r.error, true);
       } else {
-        this.magpieStatus("验证码已提交，等待授权完成…");
+        this.magpieStatus(r.hint || "已提交，等待授权完成…");
       }
     } catch (e) {
       this.magpieStatus(`提交失败：${e.message}`, true);
@@ -1027,8 +1052,9 @@ const ReauthModal = {
         <input class="input" data-magpie-key="${key}" type="${secret ? "password" : "text"}"
           autocomplete="off"${hint}>`;
     }).join("");
-    if (keyWrap) keyWrap.hidden = !isApi;
-    if (btn) btn.textContent = isApi ? "鉴权并恢复该账号" : "打开授权页并恢复";
+    const needsKey = isApi && !method.keyless && !method.keyAsked;
+    if (keyWrap) keyWrap.hidden = !needsKey;
+    if (btn) btn.textContent = isApi ? (needsKey ? "鉴权并恢复该账号" : "保存凭证并恢复") : "打开授权页并恢复";
   },
   /** 用插件声明的方式重新鉴权：覆盖当前账号，不新建。 */
   async startMagpie() {
@@ -1045,10 +1071,10 @@ const ReauthModal = {
     document.querySelectorAll("#reauth-magpie-prompts [data-magpie-key]")
       .forEach((el) => { inputs[el.dataset.magpieKey] = el.value.trim(); });
     const isApi = String(method.type || "").toLowerCase() === "api";
-    if (isApi) {
-      const key = document.getElementById("reauth-magpie-key").value.trim();
-      if (!key) { toast("请填写 API Key", "err"); return; }
-      inputs.key = key;
+    let apiKey = "";
+    if (isApi && !method.keyless && !method.keyAsked) {
+      apiKey = document.getElementById("reauth-magpie-key").value.trim();
+      if (!apiKey) { toast("请填写 API Key", "err"); return; }
     }
     const btn = document.getElementById("reauth-magpie-btn");
     btn.disabled = true;
@@ -1064,7 +1090,7 @@ const ReauthModal = {
     try {
       const res = await api(`/api/magpie/platforms/${encodeURIComponent(a.platform)}/auth`, {
         method: "POST",
-        body: { index, inputs, account_id: state.accountId || "" },
+        body: { index, inputs, key: apiKey, account_id: state.accountId || "" },
       });
       if (!res.oauth) {
         toast("鉴权通过，正在覆盖该账号…", "ok");
@@ -1082,21 +1108,35 @@ const ReauthModal = {
       const token = { done: false };
       state.flowId = res.flowId;
       state.flowToken = token;
-      const needsCode = String(res.method || "").toLowerCase() === "code"
+      const isCode = String(res.method || "").toLowerCase() === "code"
         || !!res.acceptsCode;
+      const ports = Array.isArray(res.loopbackPorts) ? res.loopbackPorts : [];
+      const manual = !isCode && (!!res.manualCallback || ports.length > 0);
+      const needsCode = isCode || manual;
       if (needsCode && codeWrap) {
         const codeLabel = document.getElementById("reauth-magpie-code-label");
         const codeInput = document.getElementById("reauth-magpie-code");
-        const isLink = /回调|链接|callback|url/i.test(String(res.instructions || ""));
-        if (codeLabel) codeLabel.textContent = isLink ? "授权回调链接 / Code" : "短信验证码";
+        const codeBtn = document.getElementById("reauth-magpie-code-btn");
+        if (isCode) {
+          const isLink = /回调|链接|callback|url/i.test(String(res.instructions || ""));
+          if (codeLabel) codeLabel.textContent = isLink ? "授权回调链接 / Code" : "短信验证码";
+          if (codeInput) codeInput.placeholder = isLink ? "粘贴回调地址或授权码" : "输入收到的短信验证码";
+          if (codeBtn) codeBtn.textContent = "提交验证码 / 回调";
+        } else {
+          if (codeLabel) codeLabel.textContent = "服务器部署：粘贴浏览器回调地址";
+          if (codeInput) codeInput.placeholder = `浏览器地址栏里 127.0.0.1:${ports[0] || "端口"}/callback?... 的完整地址`;
+          if (codeBtn) codeBtn.textContent = "提交回调地址";
+        }
         if (codeInput) {
-          codeInput.placeholder = isLink ? "粘贴回调地址或授权码" : "输入收到的短信验证码";
           codeInput.value = "";
           codeInput.focus();
         }
         codeWrap.hidden = false;
       }
-      statusText.textContent = res.instructions || "请在打开的授权页完成登录，完成后会自动继续…";
+      const instr = String(res.instructions || "请在打开的授权页完成登录，完成后会自动继续…");
+      statusText.textContent = manual
+        ? `${instr}\n若浏览器打不开 127.0.0.1 页面：复制浏览器地址栏完整地址粘贴到下方提交，由服务器本机重放给插件完成登录。`
+        : instr;
       const deadline = Date.now() + 15 * 60 * 1000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 2500));
@@ -1159,8 +1199,18 @@ const ReauthModal = {
         toast("授权完成，正在覆盖该账号…", "ok");
         statusText.textContent = "授权完成，正在覆盖该账号…";
         await this.apply(a.platform, r.credentials?.magpieUid || r.uid || "", r.credentials);
+      } else if (r.nextUrl) {
+        const linkRow = document.getElementById("reauth-magpie-link-row");
+        const link = document.getElementById("reauth-magpie-link");
+        if (link) link.href = r.nextUrl;
+        if (linkRow) linkRow.hidden = false;
+        window.open(r.nextUrl, "_blank", "noopener");
+        if (input) input.value = "";
+        statusText.textContent = r.hint || "还需继续授权，请打开下一步授权页并回填新的回调地址。";
+      } else if (r.error) {
+        this.fail(r.error);
       } else {
-        statusText.textContent = "验证码已提交，等待授权完成…";
+        statusText.textContent = r.hint || "已提交，等待授权完成…";
       }
     } catch (e) {
       this.fail(`提交失败：${e.message}`);

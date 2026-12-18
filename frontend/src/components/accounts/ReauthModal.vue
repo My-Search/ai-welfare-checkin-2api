@@ -43,6 +43,7 @@ const {
   currentMethod: mgMethod,
   isApi: mgIsApi,
   needsKey: mgNeedsKey,
+  submitCodeText: mgSubmitCodeText,
   methodLabel: mgMethodLabel,
   secretPrompt: mgSecretPrompt,
   loadContext: mgLoadContext,
@@ -539,7 +540,7 @@ onBeforeUnmount(stopPoll);
               <a class="oauth-link" :href="mg.flowUrl" target="_blank" rel="noopener">打开授权页面</a>
               <button class="btn btn-ghost btn-sm" type="button" @click="copyMagpieLink"><AppIcon name="copy" /> 复制链接</button>
             </div>
-            <div v-if="mg.status" class="oauth-status">
+            <div v-if="mg.status" class="oauth-status" style="white-space: pre-line">
               <span v-if="mg.busy" class="spinner"></span><span>{{ mg.status }}</span>
             </div>
             <template v-if="mg.needsCode">
@@ -547,7 +548,7 @@ onBeforeUnmount(stopPoll);
               <input v-model="mg.code" class="input" type="text" autocomplete="one-time-code" :placeholder="mg.codePlaceholder">
               <div class="oauth-manual-actions">
                 <button class="btn btn-primary btn-sm" type="button" :disabled="mg.submittingCode" @click="mgSubmitCode">
-                  提交验证码 / 回调
+                  {{ mgSubmitCodeText }}
                 </button>
               </div>
             </template>

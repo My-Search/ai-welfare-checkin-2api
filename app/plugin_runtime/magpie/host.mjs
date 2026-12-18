@@ -14,8 +14,9 @@
 //   GET  /api/providers
 //   GET  /api/providers/:id/models
 //   POST /api/auth/:id                 {auth}
-//   POST /api/auth/:id/method          {index,inputs}
+//   POST /api/auth/:id/method          {index,inputs,key}
 //   GET  /api/oauth/:flow
+//   POST /api/oauth/:flow/code         {code|url}（method=code 或回环回调地址重放）
 //   POST /api/usage/:id
 //   POST /api/checkin/:id
 //   GET  /v1/models
@@ -249,6 +250,118 @@ function plainAnswers(method, inputs) {
     if (prompts.some((p) => p?.key === k && p.type === "select")) out[k] = v
   }
   return out
+}
+
+/** 官方 keyAsked：api 方式自带 authorize 且含 password prompt 时，
+ *  prompt 的答案本身就是密钥，界面不应再要求单独的 API Key。 */
+function keyAskedOf(m) {
+  return lower(m?.type) === "api"
+    && Array.isArray(m?.prompts)
+    && m.prompts.some((p) => p?.type === "password")
+    && typeof m?.authorize === "function"
+}
+
+function isLoopbackHost(host) {
+  return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1"
+}
+
+function isValidPort(value) {
+  if (typeof value !== "string" || !/^\d{1,5}$/.test(value)) return false
+  const n = Number(value)
+  return Number.isInteger(n) && n >= 1 && n <= 65535
+}
+
+/** 从授权页 URL（含嵌套查询参数 / hash 路由查询）里解析本机回环回调端口。
+ *  对齐 magpie 的 loopbackPorts 与 Agent2API 的 readLoopbackTargets：
+ *  DevEco 的授权页是 ?port=10101，其它插件常见 redirect_uri=http://127.0.0.1:xxxx/callback。 */
+function readLoopbackQuery(params, depth, add) {
+  for (const [key, value] of params.entries()) {
+    if (!value) continue
+    let nested = null
+    try { nested = new URL(value) } catch {}
+    if (nested && nested.protocol === "http:" && isLoopbackHost(nested.hostname)
+        && !nested.username && !nested.password) {
+      const port = nested.port || "80"
+      if (isValidPort(port)) { add(port); continue }
+    }
+    if (String(key).toLowerCase().includes("port") && isValidPort(String(value))) {
+      add(String(Number(value)))
+      continue
+    }
+    if (nested && depth > 1 && (nested.protocol === "https:" || nested.protocol === "http:") && nested.host) {
+      readLoopbackTargets(value, depth - 1, add)
+    }
+  }
+}
+
+function readLoopbackTargets(rawUrl, depth, add) {
+  let parsed
+  try { parsed = new URL(rawUrl) } catch { return }
+  readLoopbackQuery(parsed.searchParams, depth, add)
+  const hash = parsed.hash ? parsed.hash.slice(1) : ""
+  const queryStart = hash.indexOf("?")
+  if (queryStart >= 0) readLoopbackQuery(new URLSearchParams(hash.slice(queryStart + 1)), depth, add)
+}
+
+function loopbackPorts(rawUrl) {
+  const ports = []
+  readLoopbackTargets(String(rawUrl || ""), 2, (port) => {
+    if (!ports.includes(port) && ports.length < 8) ports.push(port)
+  })
+  return ports
+}
+
+function waitFlowSettled(record, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (record.status !== "pending" || Date.now() >= deadline) return resolve(record)
+      setTimeout(tick, 150)
+    }
+    tick()
+  })
+}
+
+/** 远程/容器部署的浏览器回环回调：把用户粘贴的 127.0.0.1:port/callback?... 地址
+ *  在本机重放给插件自己的本地监听服务（对齐 magpie pluginCallback / Agent2API callback）。 */
+async function relayLoopbackCallback(record, rawUrl) {
+  const text = String(rawUrl || "").trim()
+  let u
+  try { u = new URL(text) } catch {
+    return { status: "pending", retryable: true, error: "请粘贴浏览器最终停留的完整回调地址（以 http:// 开头）" }
+  }
+  if (u.protocol !== "http:" || !u.hostname || u.username || u.password) {
+    return { status: "pending", retryable: true, error: "请粘贴浏览器最终停留的完整回调地址（以 http:// 开头）" }
+  }
+  const port = u.port || "80"
+  if (!isLoopbackHost(u.hostname) || !record.ports.includes(port)) {
+    return { status: "pending", retryable: true, error: "回调地址不属于本次登录的本机接收端，请确认复制的是本次授权跳转后的完整地址" }
+  }
+  const reqUrl = `http://127.0.0.1:${port}${u.pathname}${u.search}`
+  let resp
+  try {
+    resp = await fetch(reqUrl, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    })
+    await resp.arrayBuffer().catch(() => {})
+  } catch {
+    return { status: "pending", retryable: true, error: "本机回调接收端无响应；请确认粘贴的是本次登录的完整回调地址，如已超时请取消后重新发起" }
+  }
+  const location = resp.headers.get("location") || ""
+  if (resp.status >= 300 && resp.status < 400 && location.startsWith("https://")) {
+    const nextPorts = loopbackPorts(location)
+    if (nextPorts.some((p) => record.ports.includes(p))) {
+      record.url = location
+      return { status: "pending", nextUrl: location, hint: "还需继续授权，请打开下一步授权页，完成后回填新的完整回调地址。" }
+    }
+  }
+  if (resp.status === 404 || resp.status >= 400) {
+    return { status: "pending", retryable: true, error: "回调地址未被当前登录接受，请确认复制的是本次授权跳转后的完整地址" }
+  }
+  // 插件收到回调后还要用 tempToken 换 JWT / 读取账号，稍等它收尾
+  return await waitFlowSettled(record, 10_000)
 }
 
 /** 按官方 save() 的规则把一次成功登录落盘：带 refresh → oauth，带 key → api。 */
@@ -585,11 +698,12 @@ function authMethodsOf(hooks) {
     type: lower(m?.type) || "oauth",
     label: String(m?.label ?? m?.type ?? `method ${index}`),
     prompts: Array.isArray(m?.prompts) ? m.prompts : [],
-    // keyless：不需要 API Key 的方式（如 zen-free 的 public 凭证），
-    // 前端据此隐藏 Key 输入框。
-    keyless: m?.keyless === true,
-    // customAuthorize：插件自带 authorize（如 DevEco 的「粘贴 JWT」也声明为
-    // api 方式）——不能按普通 API Key 直接入库，要交给 /method 让插件自己校验。
+    // 官方 methods() 规则：keyless 只对带 authorize 的 api 方式生效；
+    // keyAsked 表示 api 方式的 password prompt 已经承担密钥输入（如 DevEco
+    // 的「Paste a JWT token」），界面不再额外要 API Key。
+    keyless: lower(m?.type) === "api" && m?.keyless === true && typeof m?.authorize === "function",
+    keyAsked: keyAskedOf(m),
+    // 插件自带 authorize：宿主 /method 必须委托插件校验而不是直接当普通 Key 入库。
     customAuthorize: typeof m?.authorize === "function",
   }))
 }
@@ -1461,8 +1575,8 @@ async function handle(req, res) {
       const type = lower(method.type)
       const inputs = body.inputs && typeof body.inputs === "object" ? body.inputs : {}
       if (type === "api") {
-        const key = String(inputs.key ?? inputs.apiKey ?? "").trim()
-        // 官方 apiKey()：方法自带 authorize（如 keyless 公共凭证、临时换 key）
+        const key = String(body.key ?? inputs.key ?? inputs.apiKey ?? "").trim()
+        // 官方 apiKey()：方法自带 authorize（如 keyless 公共凭证、粘贴 JWT）
         // 时先跑它，由插件给出 {type:"success", key|refresh|access} 或 failed。
         if (typeof method.authorize === "function") {
           let result
@@ -1512,6 +1626,8 @@ async function handle(req, res) {
         return json(res, 400, { error: { message: String(flow.error ?? flow.message ?? "OAuth 启动失败") } })
       }
       const flowId = randomUUID()
+      const methodMode = String(flow?.method ?? "auto")
+      const ports = methodMode === "auto" ? loopbackPorts(String(flow?.url ?? "")) : []
       const record = {
         id: flowId,
         provider: provider.id,
@@ -1520,13 +1636,21 @@ async function handle(req, res) {
         url: String(flow?.url ?? ""),
         instructions: String(flow?.instructions ?? ""),
         // "auto"：插件自己等回调（浏览器/本地服务），宿主只轮询；
+        //   - 授权页指向本机回环端口（如 DevEco ?port=10101）时，远程部署可
+        //     把浏览器最终地址粘贴回来，由宿主在本机重放（manualCallback）。
         // "code"：插件要**用户把验证码/回调链接交给宿主**再完成登录
         //         （autoclaw/loomy 的短信验证码、raccoon 的粘贴回调）。
-        method: String(flow?.method ?? "auto"),
+        method: methodMode,
+        ports,
+        manualCallback: ports.length > 0,
         methodDef: method,
         inputs,
         createdAt: Date.now(),
         error: "",
+      }
+      // 顺手回收超过 TTL 的旧 flow，避免长时间运行堆积。
+      for (const [oldId, old] of state.flows) {
+        if (Date.now() - old.createdAt > 15 * 60_000) state.flows.delete(oldId)
       }
       state.flows.set(flowId, record)
       const needsCode = record.method === "code"
@@ -1559,6 +1683,10 @@ async function handle(req, res) {
         url: record.url,
         instructions: record.instructions,
         method: record.method,
+        acceptsCode: needsCode,
+        manualCallback: record.manualCallback,
+        loopbackPorts: record.ports,
+        error: record.error,
       })
     }
     const auth = body.auth
@@ -1595,27 +1723,55 @@ async function handle(req, res) {
       instructions: record.instructions,
       method: record.method,
       acceptsCode: Boolean(record.acceptsCode),
+      manualCallback: Boolean(record.manualCallback),
+      loopbackPorts: record.ports || [],
       createdAt: record.createdAt,
       error: record.error,
       auth: record.auth ?? null,
       authFull: full,
     })
   }
-  // method=code 的提交入口：短信验证码 / 粘贴的授权回调链接。
+  // 用户提交入口：
+  // - method=code：短信验证码 / 插件约定的回调链接；
+  // - method=auto 且授权页指向本机回环端口：粘贴浏览器最终回调地址，由宿主重放给插件。
   if (parts[0] === "api" && parts[1] === "oauth" && parts[2] && parts[3] === "code"
       && req.method === "POST") {
     const record = state.flows.get(parts[2])
     if (!record) return json(res, 404, { error: { message: "没有这个 OAuth 流程" } })
-    if (typeof record.callback !== "function") {
-      return json(res, 400, {
-        error: { message: record.method === "code"
-          ? "该流程不能提交验证码" : "该流程由插件自行等待回调，不需要提交" },
-      })
-    }
     if (record.status !== "pending") {
       return json(res, 409, { error: { message: `该流程已结束（${record.status}）` } })
     }
     const body = await readBody(req)
+    if (record.method === "auto") {
+      if (!record.manualCallback || !Array.isArray(record.ports) || !record.ports.length) {
+        return json(res, 400, {
+          error: { message: "该流程由插件自行等待回调，不需要提交" },
+        })
+      }
+      const rawUrl = String(body.url ?? body.code ?? body.value ?? "").trim()
+      if (!rawUrl) {
+        return json(res, 400, { error: { message: "请粘贴浏览器最终停留的完整回调地址" } })
+      }
+      const relayed = await relayLoopbackCallback(record, rawUrl)
+      return json(res, 200, {
+        id: record.id,
+        provider: record.provider,
+        account: record.account,
+        status: record.status,
+        url: record.url,
+        error: relayed?.status === "pending" && relayed?.error ? relayed.error : record.error,
+        hint: relayed?.hint || "",
+        nextUrl: relayed?.nextUrl || "",
+        retryable: Boolean(relayed?.retryable),
+        acceptsCode: Boolean(record.acceptsCode),
+        manualCallback: Boolean(record.manualCallback),
+        loopbackPorts: record.ports || [],
+        auth: record.auth ?? null,
+      })
+    }
+    if (typeof record.callback !== "function") {
+      return json(res, 400, { error: { message: "该流程不能提交验证码" } })
+    }
     const code = String(body.code ?? body.value ?? body.url ?? "").trim()
     if (!code) return json(res, 400, { error: { message: "请填写验证码或回调链接" } })
     const callback = record.callback

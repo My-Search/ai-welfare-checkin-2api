@@ -427,6 +427,46 @@ export async function RefreshPlugin({ client, magpie } = {}) {
             }
           },
         },
+        {
+          type: "api", label: "Paste JWT",
+          prompts: [{ type: "password", key: "jwt", message: "JWT" }],
+          async authorize(inputs = {}) {
+            if (!String(inputs.jwt || "").startsWith("eyJ")) {
+              return { type: "failed", error: "bad jwt" }
+            }
+            return { type: "success", refresh: inputs.jwt, access: "jwt-access",
+                     expires: Date.now() + 3600_000, accountId: "jwt@example.com" }
+          },
+        },
+        {
+          type: "oauth", label: "Loopback OAuth",
+          async authorize() {
+            const http = await import("node:http")
+            let resolveWait
+            const waiting = new Promise((resolve) => { resolveWait = resolve })
+            const server = http.createServer((req, res) => {
+              const u = new URL(req.url ?? "/", "http://127.0.0.1")
+              if (u.pathname !== "/callback" || u.searchParams.get("code") !== "state-1") {
+                res.writeHead(404); res.end("no"); return
+              }
+              res.writeHead(302, { Location: "https://example.com/success" }); res.end()
+              resolveWait()
+            })
+            await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+            const port = server.address().port
+            return {
+              url: `https://example.com/apply?port=${port}&code=state-1`,
+              instructions: "loopback login",
+              method: "auto",
+              async callback() {
+                await waiting
+                try { server.close() } catch {}
+                return { type: "success", refresh: "loop-refresh", access: "loop-access",
+                         expires: Date.now() + 3600_000, accountId: "loop@example.com" }
+              },
+            }
+          },
+        },
       ],
     },
   }
@@ -524,6 +564,52 @@ def test_magpie_code_method_accepts_submission(refresh_env):
     assert ok["status"] == "success"
     stored = secrets.read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["acc2"]
     assert stored["access"] == "code-access"
+
+
+def test_magpie_key_asked_and_loopback_callback_relay(refresh_env):
+    """对齐官方 Magpie：
+    - api + password prompt + authorize → keyAsked，密钥由 prompt 提供并委托插件校验；
+    - auto OAuth 回调到本机回环端口 → manualCallback/loopbackPorts，可粘贴浏览器地址由宿主重放。
+    """
+    assert runtime.start()["running"] is True
+    methods = runtime.provider("refresher")["auth"]["methods"]
+    assert methods[0]["keyAsked"] is False
+    assert methods[1]["keyAsked"] is True
+    assert any(m.get("label") == "Loopback OAuth" and m.get("type") == "oauth" for m in methods)
+
+    # keyAsked：不额外传 API Key，插件 authorize 返回的 refresh/access 保存为 oauth
+    saved = runtime.auth_method("refresher", 1, {"jwt": "eyJ.abc.def"}, account="acc-jwt")
+    assert saved["ok"] is True
+    stored = secrets.read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["acc-jwt"]
+    assert stored["type"] == "oauth"
+    assert stored["refresh"] == "eyJ.abc.def"
+
+    # 错误 JWT 由插件返回 failed → 400
+    with pytest.raises(PluginRuntimeError) as ei:
+        runtime.auth_method("refresher", 1, {"jwt": "not-a-jwt"}, account="acc-bad")
+    assert "bad jwt" in str(ei.value)
+
+    # loopback OAuth：授权 URL 里的 port= 被解析成可粘贴回调端口
+    loop = runtime.auth_method("refresher", 2, {}, account="acc-loop")
+    assert loop["method"] == "auto"
+    assert loop["manualCallback"] is True
+    assert len(loop["loopbackPorts"]) == 1
+    port = loop["loopbackPorts"][0]
+    flow_id = loop["flowId"]
+
+    # 不属于本次登录的地址：保持 pending 并返回可重试原因
+    bad = runtime.oauth_code(flow_id, "http://127.0.0.1:1/callback?code=state-1")
+    assert bad["status"] == "pending"
+    assert bad.get("retryable") is True
+    assert "不属于本次登录" in bad.get("error", "")
+
+    # 粘贴浏览器最终地址 → 宿主重放到本机端口 → 插件回调成功
+    ok = runtime.oauth_code(
+        flow_id, f"http://127.0.0.1:{port}/callback?code=state-1&tempToken=t")
+    assert ok["status"] == "success", ok
+    stored_loop = secrets.read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["acc-loop"]
+    assert stored_loop["type"] == "oauth"
+    assert stored_loop["access"] == "loop-access"
 
 
 def test_magpie_provider_options_roundtrip(refresh_env):

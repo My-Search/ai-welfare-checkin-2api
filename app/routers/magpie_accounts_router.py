@@ -138,16 +138,17 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
     if method is None:
         raise HTTPException(400, "鉴权方式不存在")
     if str(method.get("type") or "").lower() == "api":
-        # 统一交给宿主 /method 处理：
+        # 统一交给宿主 /method 处理（对齐官方 Magpie apiKey()）：
         # - 普通 API Key 方式由宿主登记 key + select 型 metadata；
-        # - 带自定义 authorize 的方式（如 DevEco 的「粘贴 JWT」也声明为 api）
-        #   必须让插件自己校验，不能把 JWT 当 API Key 直接入库。
-        key = str(inputs.get("key") or inputs.get("apiKey") or "").strip()
-        if not key and not method.get("keyless") and not method.get("customAuthorize"):
+        # - keyless / keyAsked（password prompt 自带密钥）/ 带自定义 authorize
+        #   的方式不再额外要求 API Key，由插件自己校验并返回可保存凭证。
+        inputs = dict(inputs or {})
+        key = str(body.get("key") or inputs.get("key") or inputs.get("apiKey") or "").strip()
+        if not key and not method.get("keyless") and not method.get("keyAsked"):
             raise HTTPException(400, "缺少 API Key")
         try:
             await run_in_threadpool(
-                runtime.auth_method, provider, index, inputs, account)
+                runtime.auth_method, provider, index, inputs, account, key=key)
         except Exception as exc:  # noqa: BLE001 - 上游/运行时错误直接展示
             raise HTTPException(400, f"鉴权未通过：{exc}") from exc
         slots = accounts.auth_slots(provider)
@@ -172,7 +173,9 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
         result = await run_in_threadpool(
             runtime.auth_method, provider, index, inputs, account)
     except Exception as exc:  # noqa: BLE001 - 例如服务器缺少 DevEco 协议记录
-        raise HTTPException(502, str(exc)) from exc
+        # 用 400 而不是 502：插件启动失败的说明（如需要本机协议记录）应原样
+        # 穿过 Cloudflare 等反代展示给用户，避免被替换成通用 502 错误页。
+        raise HTTPException(400, str(exc)) from exc
     flow_id = str(result.get("flowId") or "").strip()
     if not flow_id:
         raise HTTPException(502, "插件没有返回 OAuth flow")
@@ -185,6 +188,8 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
             "at": time.time(),
         }
     mode = str(result.get("method") or "auto")
+    manual = bool(result.get("manualCallback"))
+    ports = result.get("loopbackPorts") if isinstance(result.get("loopbackPorts"), list) else []
     return {
         "ok": True,
         "oauth": True,
@@ -196,9 +201,13 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
         "instructions": result.get("instructions") or "",
         "status": result.get("status") or "pending",
         # "code"：插件要用户把短信验证码 / 回调链接交给宿主才能完成登录
-        # （AutoClaw/Loomy 短信验证码、Raccoon 粘贴回调）；"auto" 由插件自己等回调
+        # （AutoClaw/Loomy 短信验证码、Raccoon 粘贴回调）；"auto" 由插件自己等回调。
+        # manualCallback：auto 方式，但授权页回调到本机回环端口（如 DevEco ?port=10101），
+        # 远程/容器部署可粘贴浏览器最终地址，由宿主重放到本机端口。
         "method": mode,
         "acceptsCode": mode == "code",
+        "manualCallback": manual,
+        "loopbackPorts": [str(p) for p in ports],
     }
 
 
@@ -225,7 +234,13 @@ async def platform_flow_code(flow_id: str, body: dict, user=Depends(require_user
         return {"status": "failed", "error": data.get("error") or "验证码校验失败"}
     if status == "success":
         return await platform_flow(flow_id, user)
-    return {"status": "pending"}
+    return {
+        "status": "pending",
+        "error": str(data.get("error") or ""),
+        "hint": str(data.get("hint") or ""),
+        "nextUrl": str(data.get("nextUrl") or ""),
+        "retryable": bool(data.get("retryable")),
+    }
 
 
 @router.get("/flows/{flow_id}")
@@ -235,9 +250,13 @@ async def platform_flow(flow_id: str, user=Depends(require_user)):
     data = await run_in_threadpool(runtime.flow, flow_id, True)
     status = str(data.get("status") or "pending")
     if status == "pending":
+        ports = data.get("loopbackPorts") if isinstance(data.get("loopbackPorts"), list) else []
         return {"status": "pending",
                 "method": str(data.get("method") or "auto"),
                 "acceptsCode": bool(data.get("acceptsCode")),
+                "manualCallback": bool(data.get("manualCallback")),
+                "loopbackPorts": [str(p) for p in ports],
+                "url": str(data.get("url") or ""),
                 "instructions": data.get("instructions") or "",
                 "runtime": runtime_status}
     if status != "success":

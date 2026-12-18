@@ -92,17 +92,28 @@ const authUrl = ref("");
 const authFlowText = ref("");
 const authCode = ref("");
 const authNeedsCode = ref(false);
+const authManualCallback = ref(false);
+const authCodeLabel = ref("验证码 / 回调链接");
+const authCodePlaceholder = ref("短信验证码，或授权后回调地址");
 const authFlowId = ref("");
 let authTimer: number | null = null;
 
 const authMethods = computed<AuthMethod[]>(() => authProvider.value?.auth?.methods || []);
 const currentMethod = computed<AuthMethod | null>(() =>
   authMethods.value.find((m) => m.index === authMethodIndex.value) || authMethods.value[0] || null);
-/** 普通 API Key 方式才显示/要求 Key；keyless 与带自定义 authorize（如粘贴 JWT）不需要。 */
+/** 官方规则：api 方式只有既非 keyless 也非 keyAsked 时才显示/要求单独的 API Key。 */
 const needsApiKey = computed(() => {
   const m = currentMethod.value;
-  return !!m && m.type === "api" && !m.keyless && !m.customAuthorize;
+  return !!m && m.type === "api" && !m.keyless && !m.keyAsked;
 });
+
+function resetCodeState(): void {
+  authNeedsCode.value = false;
+  authManualCallback.value = false;
+  authCodeLabel.value = "验证码 / 回调链接";
+  authCodePlaceholder.value = "短信验证码，或授权后回调地址";
+  authCode.value = "";
+}
 
 function initAuthInputs(): void {
   const values: Record<string, string> = {};
@@ -122,14 +133,14 @@ watch(authMethodIndex, () => {
   authError.value = "";
   authFlowText.value = "";
   authUrl.value = "";
-  authNeedsCode.value = false;
+  resetCodeState();
   initAuthInputs();
 });
 
 function friendlyAuthError(message: string): string {
   const msg = String(message || "");
   if (/product agreements|accept its product agreements/i.test(msg)) {
-    return `${msg}\n提示：浏览器授权依赖本机的浏览器回调与插件协议记录；部署在服务器/容器时请改选「Paste a JWT token (headless / remote)」等免回调方式。`;
+    return `${msg}\n提示：这是插件本机的前置检查（读取 $XDG_STATE_HOME/deveco/product-agreement.json 或 DevEco Studio 缓存）。服务器/容器上可改选「Paste a JWT token (headless / remote)」直接粘贴 JWT，或把本机已同意协议的记录放到运行时 HOME/XDG_STATE_HOME 对应目录后再用浏览器授权。`;
   }
   return msg;
 }
@@ -148,8 +159,7 @@ function openAuth(p: MagpieProvider): void {
   authError.value = "";
   authInputs.value = {};
   authKey.value = "";
-  authCode.value = "";
-  authNeedsCode.value = false;
+  resetCodeState();
   authFlowText.value = "";
   authUrl.value = "";
   authInstructions.value = "浏览器完成登录后，本页会自动轮询结果。";
@@ -211,15 +221,16 @@ async function submitAuth(): Promise<void> {
   authError.value = "";
   const inputs: Record<string, string> = { ...authInputs.value };
   for (const k of Object.keys(inputs)) inputs[k] = String(inputs[k] ?? "").trim();
-  if (needsApiKey.value) {
-    inputs.key = authKey.value.trim();
-    if (!inputs.key) { authError.value = "请填写 API Key"; return; }
-  }
+  const apiKey = authKey.value.trim();
+  if (needsApiKey.value && !apiKey) { authError.value = "请填写 API Key"; return; }
   try {
     const { http } = await import("@/api/http");
-    const res = await http.post<{ flowId?: string; url?: string; instructions?: string; method?: string }>(
+    const res = await http.post<{
+      flowId?: string; url?: string; instructions?: string; method?: string;
+      acceptsCode?: boolean; manualCallback?: boolean; loopbackPorts?: string[];
+    }>(
       "/api/plugin-market/magpie/auth/method",
-      { provider: p.id, index: method.index, inputs },
+      { provider: p.id, index: method.index, inputs, key: apiKey },
     );
     if (method.type === "api") {
       ui.toast("鉴权已保存", "ok");
@@ -228,10 +239,23 @@ async function submitAuth(): Promise<void> {
       await loadProviders();
       return;
     }
+    const isCode = String(res.method || "").toLowerCase() === "code" || !!res.acceptsCode;
+    const ports = Array.isArray(res.loopbackPorts) ? res.loopbackPorts : [];
+    const manual = !isCode && (!!res.manualCallback || ports.length > 0);
     authUrl.value = res.url || "";
     authInstructions.value = res.instructions || authInstructions.value;
-    authNeedsCode.value = String(res.method || "").toLowerCase() === "code";
-    authCode.value = "";
+    resetCodeState();
+    authManualCallback.value = manual;
+    authNeedsCode.value = isCode || manual;
+    if (isCode) {
+      authCodeLabel.value = "验证码 / 回调链接";
+      authCodePlaceholder.value = "短信验证码，或授权后回调地址";
+    } else if (manual) {
+      authCodeLabel.value = "服务器部署：粘贴浏览器回调地址";
+      authCodePlaceholder.value = `浏览器地址栏里 127.0.0.1:${ports[0] || "端口"}/callback?... 的完整地址`;
+      authInstructions.value = `${authInstructions.value}\n若浏览器打不开 127.0.0.1 页面：复制浏览器地址栏完整地址粘贴到下方提交，由服务器本机重放给插件完成登录。`;
+    }
+    if (authUrl.value) window.open(authUrl.value, "_blank", "noopener");
     if (res.flowId) pollAuthFlow(p.id, res.flowId);
   } catch (e) {
     authError.value = friendlyAuthError((e as Error).message);
@@ -241,10 +265,10 @@ async function submitAuth(): Promise<void> {
 async function submitAuthCode(): Promise<void> {
   const code = authCode.value.trim();
   if (!authFlowId.value) return;
-  if (!code) { authError.value = "请填写验证码或回调链接"; return; }
+  if (!code) { authError.value = authManualCallback.value ? "请粘贴浏览器最终停留的完整回调地址" : "请填写验证码或回调链接"; return; }
   try {
     const { http } = await import("@/api/http");
-    const res = await http.post<{ status: string; error?: string }>(
+    const res = await http.post<{ status: string; error?: string; hint?: string; nextUrl?: string }>(
       `/api/plugin-market/magpie/oauth/${encodeURIComponent(authFlowId.value)}/code`,
       { code },
     );
@@ -255,8 +279,17 @@ async function submitAuthCode(): Promise<void> {
       await importAfterAuth(authProvider.value);
       await loadProviders();
       window.setTimeout(closeAuth, 800);
+    } else if (res.status === "failed") {
+      authError.value = res.error || "授权未完成";
+    } else if (res.nextUrl) {
+      authUrl.value = res.nextUrl;
+      authFlowText.value = res.hint || "还需继续授权，请打开下一步授权页并回填新的回调地址。";
+      authCode.value = "";
+      window.open(res.nextUrl, "_blank", "noopener");
+    } else if (res.error) {
+      authError.value = res.error;
     } else {
-      authError.value = res.error || "验证码未通过";
+      authFlowText.value = res.hint || "已提交，等待授权完成…";
     }
   } catch (e) {
     authError.value = (e as Error).message;
@@ -371,12 +404,12 @@ onBeforeUnmount(stopPolling);
         </template>
         <template v-else>
           <div class="auth-oauth">
-            <p class="muted">{{ authInstructions }}</p>
+            <p class="muted" style="white-space: pre-line">{{ authInstructions }}</p>
             <a v-if="authUrl" class="btn btn-ghost btn-sm" target="_blank" rel="noopener" :href="authUrl">打开登录页</a>
             <div v-if="authNeedsCode" style="margin-top:10px">
-              <label class="field-label">验证码 / 回调链接</label>
-              <input v-model="authCode" class="input" autocomplete="one-time-code" spellcheck="false" placeholder="短信验证码，或授权后回调地址">
-              <button class="btn btn-ghost btn-sm" style="margin-top:8px" type="button" @click="submitAuthCode"><AppIcon name="check-circle" /> 提交</button>
+              <label class="field-label">{{ authCodeLabel }}</label>
+              <input v-model="authCode" class="input" autocomplete="one-time-code" spellcheck="false" :placeholder="authCodePlaceholder">
+              <button class="btn btn-ghost btn-sm" style="margin-top:8px" type="button" @click="submitAuthCode"><AppIcon name="check-circle" /> {{ authManualCallback ? "提交回调地址" : "提交" }}</button>
             </div>
             <div class="auth-flow muted">{{ authFlowText }}</div>
           </div>

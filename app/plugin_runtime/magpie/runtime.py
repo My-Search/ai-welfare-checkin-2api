@@ -120,10 +120,11 @@ class MagpieRuntime(Sidecar):
                              "replace": bool(replace)})
 
     def auth_method(self, provider: str, index: int, inputs: dict,
-                    account: str = "default") -> dict:
-        return self.request("POST", f"/api/auth/{provider}/method",
-                            {"index": index, "inputs": inputs,
-                             "account": account})
+                    account: str = "default", key: str = "") -> dict:
+        payload = {"index": index, "inputs": inputs, "account": account}
+        if key:
+            payload["key"] = key
+        return self.request("POST", f"/api/auth/{provider}/method", payload)
 
     def flow(self, flow_id: str, include_auth: bool = False) -> dict:
         suffix = "?includeAuth=1" if include_auth else ""

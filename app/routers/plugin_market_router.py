@@ -211,14 +211,19 @@ async def magpie_auth_method(body: dict, user=Depends(require_admin)):
     except (TypeError, ValueError):
         raise HTTPException(400, "index 必须是整数") from None
     inputs = body.get("inputs") if isinstance(body.get("inputs"), dict) else {}
+    key = str(body.get("key") or inputs.get("key") or inputs.get("apiKey") or "").strip()
     if not provider:
         raise HTTPException(400, "缺少 provider")
     try:
         result = await run_in_threadpool(
-            magpie_runtime.auth_method, provider, index, inputs)
+            magpie_runtime.auth_method, provider, index, inputs, key=key)
         if isinstance(result, dict) and result.get("auth"):
             await run_in_threadpool(_import_provider_safe, provider, user["id"])
         return result
+    except PluginRuntimeError as exc:
+        # 插件启动授权失败的说明（如需要本机协议记录）用 400 原样返回，
+        # 避免被 Cloudflare 等反代替换成通用 502 页面。
+        raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
         raise _market_error(exc) from exc
 

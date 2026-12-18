@@ -28,7 +28,9 @@ export interface MagpieMethod {
   label?: string;
   prompts?: MagpiePrompt[];
   keyless?: boolean;
-  /** 插件为该 method 实现了自定义 authorize（如 DevEco 的粘贴 JWT），不是普通 API Key。 */
+  /** 官方 keyAsked：api 方式自带 authorize 且含 password prompt，prompt 即密钥输入。 */
+  keyAsked?: boolean;
+  /** 插件为该 method 实现了自定义 authorize（不是普通 API Key）。 */
   customAuthorize?: boolean;
 }
 
@@ -48,11 +50,11 @@ function secretPrompt(p: MagpiePrompt): boolean {
   return /key|jwt|token|secret|password|cookie/i.test(`${p.key || ""} ${p.message || ""}`);
 }
 
-/** 服务器/容器里插件面板的 502（如 DevEco 要求本机接受协议）补一句可操作的提示。 */
+/** 服务器/容器里插件授权失败的说明（如 DevEco 要求本机接受协议）补一句可操作的提示。 */
 function friendlyError(message: string): string {
   const msg = String(message || "鉴权失败");
   if (/product agreements|accept its product agreements/i.test(msg)) {
-    return `${msg}\n提示：浏览器授权依赖服务器本机的浏览器回调与插件协议记录；部署在服务器/容器时请改选插件提供的免回调方式（例如「Paste a JWT token (headless / remote)」）。`;
+    return `${msg}\n提示：这是插件本机的前置检查（读取 $XDG_STATE_HOME/deveco/product-agreement.json 或 DevEco Studio 缓存）。服务器/容器上可改选「Paste a JWT token (headless / remote)」直接粘贴 JWT，或把本机已同意协议的记录放到运行时 HOME/XDG_STATE_HOME 对应目录后再用浏览器授权。`;
   }
   return msg;
 }
@@ -76,6 +78,7 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     flowUrl: "",
     status: "",
     needsCode: false,
+    manualCallback: false,
     codeLabel: "短信验证码",
     codePlaceholder: "输入收到的短信验证码",
     code: "",
@@ -91,13 +94,14 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
   });
   const isApi = computed(() => String(currentMethod.value?.type || "").toLowerCase() === "api");
   const needsKey = computed(
-    () => isApi.value && !currentMethod.value?.keyless && !currentMethod.value?.customAuthorize,
+    () => isApi.value && !currentMethod.value?.keyless && !currentMethod.value?.keyAsked,
   );
   const hasPrompts = computed(() => (currentMethod.value?.prompts || []).length > 0);
   const startText = computed(() => {
     if (!isApi.value) return "打开授权页并继续";
     return needsKey.value ? "鉴权并继续" : "保存凭证并继续";
   });
+  const submitCodeText = computed(() => (st.manualCallback ? "提交回调地址" : "提交验证码 / 回调"));
 
   function closePopup(): void {
     try { if (popup && !popup.closed) popup.close(); } catch { /* 忽略 */ }
@@ -113,6 +117,7 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     st.flowUrl = "";
     st.status = "";
     st.needsCode = false;
+    st.manualCallback = false;
     st.code = "";
     st.submittingCode = false;
   }
@@ -235,10 +240,10 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
       const key = p.key || `p${i}`;
       inputs[key] = String(st.prompts[key] ?? "").trim();
     });
+    let apiKey = "";
     if (isApiMethod && needsKey.value) {
-      const key = st.key.trim();
-      if (!key) { st.error = "请填写 API Key"; return; }
-      inputs.key = key;
+      apiKey = st.key.trim();
+      if (!apiKey) { st.error = "请填写 API Key"; return; }
     }
 
     resetFlow();
@@ -248,7 +253,12 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     try {
       const res = await http.post<Record<string, any>>(
         `/api/magpie/platforms/${encodeURIComponent(st.platform)}/auth`,
-        { index: Number(method.index ?? st.methodIndex), inputs, account_id: st.accountId || "" },
+        {
+          index: Number(method.index ?? st.methodIndex),
+          inputs,
+          key: apiKey,
+          account_id: st.accountId || "",
+        },
       );
       if (!res.oauth) {
         st.status = isApiMethod ? "鉴权通过，正在保存…" : "授权完成，正在保存…";
@@ -262,12 +272,21 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
       st.flowStarted = true;
       st.flowUrl = String(res.url || "");
       st.status = String(res.instructions || "请在打开的授权页完成登录，完成后会自动继续…");
-      st.needsCode = String(res.method || "").toLowerCase() === "code" || !!res.acceptsCode;
-      if (st.needsCode) {
+      const isCode = String(res.method || "").toLowerCase() === "code" || !!res.acceptsCode;
+      const ports = Array.isArray(res.loopbackPorts) ? res.loopbackPorts : [];
+      const manual = !isCode && (!!res.manualCallback || ports.length > 0);
+      st.manualCallback = manual;
+      st.needsCode = isCode || manual;
+      if (isCode) {
         const isLink = /回调|链接|callback|url/i.test(st.status);
         st.codeLabel = isLink ? "授权回调链接 / Code" : "短信验证码";
         st.codePlaceholder = isLink ? "粘贴回调地址或授权码" : "输入收到的短信验证码";
         st.code = "";
+      } else if (manual) {
+        st.codeLabel = "服务器部署：粘贴浏览器回调地址";
+        st.codePlaceholder = `浏览器地址栏里 127.0.0.1:${ports[0] || "端口"}/callback?... 的完整地址`;
+        st.code = "";
+        st.status = `${st.status}\n若浏览器在另一台电脑打不开 127.0.0.1 页面：复制浏览器地址栏中的完整地址粘贴到下方并提交，由服务器本机重放给插件完成登录。`;
       }
       if (st.flowUrl) window.open(st.flowUrl, "_blank", "noopener");
       const deadline = Date.now() + FLOW_TTL_MS;
@@ -319,13 +338,23 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
       );
       if (res.status === "failed") {
         current.done = true;
-        st.error = `验证失败：${res.error || "验证码错误或已过期"}`;
+        st.error = `授权失败：${res.error || "验证码错误或已过期"}`;
       } else if (res.status === "done") {
         current.done = true;
         st.status = "授权完成，正在保存…";
         await options.onCredentials(String(res.credentials?.magpieUid || res.uid || ""), res.credentials || {});
+      } else if (res.nextUrl) {
+        st.error = "";
+        st.flowUrl = String(res.nextUrl);
+        st.status = String(res.hint || "还需继续授权，请打开下一步授权页，完成后回填新的完整回调地址。");
+        st.code = "";
+        window.open(st.flowUrl, "_blank", "noopener");
+      } else if (res.error) {
+        st.error = String(res.error);
+        st.status = "回调地址未完成登录，请核对后重新粘贴。";
       } else {
-        st.status = "已提交，等待授权完成…";
+        st.error = "";
+        st.status = String(res.hint || "已提交，等待授权完成…");
       }
     } catch (e) {
       st.error = `提交失败：${(e as Error).message}`;
@@ -360,6 +389,7 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     needsKey,
     hasPrompts,
     startText,
+    submitCodeText,
     methodLabel,
     secretPrompt,
     loadPlatform,
