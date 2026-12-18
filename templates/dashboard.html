@@ -114,7 +114,13 @@
           <div class="oauth-manual-tip" id="add-magpie-tip"></div>
           <label class="field-label">插件鉴权方式</label>
           <select id="add-magpie-method" class="input" onchange="AddModal.magpieMethodChanged()"></select>
+          <div class="oauth-manual-tip" id="add-magpie-method-tip" hidden></div>
           <div id="add-magpie-prompts"></div>
+          <div id="add-magpie-file-wrap" hidden>
+            <label class="field-label">或选择凭据文件</label>
+            <input id="add-magpie-file" class="input" type="file" accept=".json,application/json"
+              onchange="AddModal.readMagpieFile(this, 'add-magpie-prompts')">
+          </div>
           <div id="add-magpie-key-wrap">
             <label class="field-label">API Key / Token</label>
             <input id="add-magpie-key" class="input" type="password" autocomplete="off"
@@ -265,7 +271,13 @@
       <div class="oauth-manual" id="reauth-magpie" hidden>
         <label class="field-label">插件鉴权方式</label>
         <select id="reauth-magpie-method" class="input" onchange="ReauthModal.magpieMethodChanged()"></select>
+        <div class="oauth-manual-tip" id="reauth-magpie-method-tip" hidden></div>
         <div id="reauth-magpie-prompts"></div>
+        <div id="reauth-magpie-file-wrap" hidden>
+          <label class="field-label">或选择凭据文件</label>
+          <input id="reauth-magpie-file" class="input" type="file" accept=".json,application/json"
+            onchange="ReauthModal.readMagpieFile(this, 'reauth-magpie-prompts')">
+        </div>
         <div id="reauth-magpie-key-wrap">
           <label class="field-label">API Key / Token</label>
           <input id="reauth-magpie-key" class="input" type="password" autocomplete="off"

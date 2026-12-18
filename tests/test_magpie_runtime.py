@@ -405,6 +405,15 @@ export async function RefreshPlugin({ client, magpie } = {}) {
           },
         }
       },
+      async import(text) {
+        let parsed
+        try { parsed = JSON.parse(text) } catch { return { type: "failed", error: "not json" } }
+        const token = parsed.accessToken || parsed.access_token
+        if (!token) return { type: "failed", error: "no token" }
+        return { type: "success", key: token, access: token,
+                 expires: Number(parsed.expiresIn || 3600) * 1000 + Date.now(),
+                 accountId: parsed.email || "import@example.com" }
+      },
       async usage() {
         const a = await client.auth.get({ path: { id: "refresher" } })
         return { plan: "fixture", windows: [{ name: "d", used: 1, limit: 10 }],
@@ -465,6 +474,12 @@ export async function RefreshPlugin({ client, magpie } = {}) {
                          expires: Date.now() + 3600_000, accountId: "loop@example.com" }
               },
             }
+          },
+        },
+      {
+          type: "oauth", label: "Desktop client",
+          async authorize() {
+            throw new Error("Open Fixture Desktop on this computer, sign in first.")
           },
         },
       ],
@@ -610,6 +625,41 @@ def test_magpie_key_asked_and_loopback_callback_relay(refresh_env):
     stored_loop = secrets.read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["acc-loop"]
     assert stored_loop["type"] == "oauth"
     assert stored_loop["access"] == "loop-access"
+
+
+def test_magpie_import_credential_and_local_precondition(refresh_env):
+    """对齐 Agent2API：
+    - auth.import 暴露虚拟「导入凭据」方式，粘贴 JSON 直接解析成凭证；
+    - 插件声明「本机客户端未就绪」→ 错误带中文提示，并标记该方式 localOnly。
+    """
+    assert runtime.start()["running"] is True
+    methods = runtime.provider("refresher")["auth"]["methods"]
+    imported = next(m for m in methods if m.get("import"))
+    assert imported["needsKey"] is False
+    assert imported["type"] == "api"
+    # api + password prompt + authorize：密钥来自 prompt，不需要单独 Key 框
+    assert methods[1]["needsKey"] is False
+
+    saved = runtime.auth_method(
+        "refresher", imported["index"],
+        {"key": '{"accessToken":"tok-1","expiresIn":3600,"email":"me@example.com"}'},
+        account="acc-import")
+    assert saved["ok"] is True
+    stored = secrets.read_json(plugin_paths.magpie_auth_path(), {})["refresher"]["acc-import"]
+    assert stored["key"] == "tok-1"
+    assert stored["accountId"] == "me@example.com"
+
+    # 非 JSON 文本按 API Key 处理（插件 import 报错后再按纯文本兜底）
+    plain = runtime.auth_method("refresher", imported["index"], {"key": "sk-plain"},
+                                account="acc-plain")
+    assert plain["ok"] is True
+
+    local = next(m for m in methods if m.get("label") == "Desktop client")
+    with pytest.raises(PluginRuntimeError) as ei:
+        runtime.auth_method("refresher", local["index"], {}, account="acc-local")
+    assert "提示：" in str(ei.value)
+    after = runtime.provider("refresher")["auth"]["methods"]
+    assert next(m for m in after if m.get("label") == "Desktop client")["localOnly"] is True
 
 
 def test_magpie_provider_options_roundtrip(refresh_env):

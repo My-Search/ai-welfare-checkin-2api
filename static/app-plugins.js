@@ -854,20 +854,62 @@ const PluginMarket = {
     if (prompts) {
       prompts.innerHTML = (method.prompts || []).map((p) => {
         const key = esc(p.key || "value");
+        const label = esc(p.message || p.label || p.key);
         if (p.type === "select") {
           const opts = (p.options || []).map((o) =>
             `<option value="${esc(o.value ?? "")}">${esc(o.label ?? o.value ?? "")}</option>`).join("");
-          return `<label class="field-label" style="margin-top:10px">${esc(p.message || p.key)}</label>
+          return `<label class="field-label" style="margin-top:10px">${label}</label>
             <select class="input" data-key="${key}">${opts}</select>`;
         }
-        return `<label class="field-label" style="margin-top:10px">${esc(p.message || p.key)}</label>
+        if ((method.import || method.file?.field === p.key) && p.key === "key") {
+          return `<label class="field-label" style="margin-top:10px">${label}</label>
+            <textarea class="input" rows="4" data-key="${key}"
+              placeholder="${esc(p.placeholder || "粘贴导出的 JSON / JWT.json 内容")}"></textarea>`;
+        }
+        return `<label class="field-label" style="margin-top:10px">${label}</label>
           <input class="input" data-key="${key}" placeholder="${esc(p.message || p.key)}">`;
       }).join("");
     }
     const isApi = method.type === "api";
-    const needsKey = isApi && !method.keyless && !method.keyAsked;
+    const needsKey = magpieNeedsKey(method);
     if (keyWrap) keyWrap.hidden = !needsKey;
     if (oauth) oauth.hidden = isApi;
+    const fileWrap = document.getElementById("magpie-auth-file-wrap");
+    const fileInput = document.getElementById("magpie-auth-file");
+    if (method.file && fileInput) {
+      fileInput.accept = method.file.accept || ".json,application/json";
+      fileInput.dataset.field = method.file.field || "key";
+      fileInput.dataset.max = String(method.file.maxBytes || 262144);
+    }
+    if (fileWrap) fileWrap.hidden = !method.file;
+    const tip = document.getElementById("magpie-auth-method-tip");
+    if (tip) {
+      const notes = [];
+      if (method.instructions) notes.push(String(method.instructions));
+      if (method.localOnly) notes.push("这种方式读取的是运行 Magpie 那台机器上的本机客户端与回调端口，不是打开面板的这台电脑。服务器/容器部署请改用「粘贴 Token / 导入凭据」方式。");
+      tip.textContent = notes.join("\n");
+      tip.style.whiteSpace = "pre-line";
+      tip.hidden = !notes.length;
+    }
+  },
+
+  /** 选择凭据文件后读成文本填进对应输入框。 */
+  readAuthFile(input) {
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    const method = this.currentAuthMethod();
+    const field = input.dataset.field || method?.file?.field || method?.prompts?.[0]?.key || "key";
+    const max = Number(input.dataset.max || method?.file?.maxBytes || 262144);
+    if (file.size > max) {
+      toast(`文件太大（上限 ${Math.max(1, Math.round(max / 1024))} KB）`, "err");
+      return;
+    }
+    file.text().then((text) => {
+      const target = document.querySelector(`#magpie-auth-prompts [data-key="${field}"]`);
+      if (!target) { toast("当前鉴权方式没有可粘贴的输入框", "err"); return; }
+      target.value = text;
+      toast(`已读取 ${file.name}`, "ok");
+    }).catch((e) => toast(`读取文件失败：${e.message}`, "err"));
   },
 
   collectAuthInputs() {
@@ -886,7 +928,7 @@ const PluginMarket = {
     const inputs = this.collectAuthInputs();
     for (const k of Object.keys(inputs)) inputs[k] = String(inputs[k] ?? "").trim();
     const apiKey = (document.getElementById("magpie-auth-key")?.value || "").trim();
-    if (method.type === "api" && !method.keyless && !method.keyAsked && !apiKey) {
+    if (magpieNeedsKey(method) && !apiKey) {
       err.textContent = "请填写 API Key";
       err.hidden = false;
       return;

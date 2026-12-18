@@ -138,13 +138,16 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
     if method is None:
         raise HTTPException(400, "鉴权方式不存在")
     if str(method.get("type") or "").lower() == "api":
-        # 统一交给宿主 /method 处理（对齐官方 Magpie apiKey()）：
-        # - 普通 API Key 方式由宿主登记 key + select 型 metadata；
-        # - keyless / keyAsked（password prompt 自带密钥）/ 带自定义 authorize
-        #   的方式不再额外要求 API Key，由插件自己校验并返回可保存凭证。
+        # 统一交给宿主 /method 处理（对齐 Agent2API provider.mjs 的 normalize）：
+        # - needsKey 为真才要单独的 API Key；
+        # - 粘贴的 JSON（插件导出的账号文件 / JWT.json）直接走凭据解析；
+        # - 其余交给插件自己的 authorize 校验。
         inputs = dict(inputs or {})
         key = str(body.get("key") or inputs.get("key") or inputs.get("apiKey") or "").strip()
-        if not key and not method.get("keyless") and not method.get("keyAsked"):
+        needs_key = method.get("needsKey")
+        if needs_key is None:
+            needs_key = not method.get("keyless") and not method.get("keyAsked")
+        if needs_key and not key:
             raise HTTPException(400, "缺少 API Key")
         try:
             await run_in_threadpool(
@@ -207,6 +210,10 @@ async def platform_auth(platform: str, body: dict, user=Depends(require_user)):
         "method": mode,
         "acceptsCode": mode == "code",
         "manualCallback": manual,
+        # callbackInput：让用户提交「回调地址」还是「验证码」；
+        # browserMode：宿主开页 / 插件自己开 / 不能开页（本机客户端方式）。
+        "callbackInput": str(result.get("callbackInput") or "url"),
+        "browserMode": str(result.get("browserMode") or "choice"),
         "loopbackPorts": [str(p) for p in ports],
     }
 
@@ -255,6 +262,8 @@ async def platform_flow(flow_id: str, user=Depends(require_user)):
                 "method": str(data.get("method") or "auto"),
                 "acceptsCode": bool(data.get("acceptsCode")),
                 "manualCallback": bool(data.get("manualCallback")),
+                "callbackInput": str(data.get("callbackInput") or "url"),
+                "browserMode": str(data.get("browserMode") or "choice"),
                 "loopbackPorts": [str(p) for p in ports],
                 "url": str(data.get("url") or ""),
                 "instructions": data.get("instructions") or "",

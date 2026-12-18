@@ -1,8 +1,41 @@
 /* AI福利自动签到系统 前端逻辑：添加账号 / 重新授权 / ZCode 活动领取。
    以**经典脚本**加载（非 ES module），顶层 const/function 在全局词法作用域内
    互相可见。拆分的目的是按职责分文件，不引入打包/构建步骤。 */
+/* ---------- Magpie 鉴权方式辅助（对齐宿主 authMethodsOf / Agent2API keyPrompt） ---------- */
+/** 该方法是否还需要单独的 API Key 输入框。 */
+function magpieNeedsKey(method) {
+  if (!method) return false;
+  if (typeof method.needsKey === "boolean") return method.needsKey;
+  return String(method.type || "").toLowerCase() === "api" && !method.keyless && !method.keyAsked;
+}
+/** 回环回调 / 验证码提示文案按宿主声明选择。 */
+function magpieCodeLabel(callbackInput, fallback) {
+  if (callbackInput === "code") return "验证码";
+  if (callbackInput && callbackInput !== "url") return fallback || "授权回调链接 / Code";
+  return fallback || "授权回调链接 / Code";
+}
+/** 把选中的凭据文件文本填进对应输入框（插件导出的 JSON / JWT.json）。 */
+function readMagpieCredentialFile(input, promptsId) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const field = input.dataset.field || "key";
+  const max = Number(input.dataset.max || 262144);
+  if (file.size > max) {
+    toast(`文件太大（上限 ${Math.max(1, Math.round(max / 1024))} KB）`, "err");
+    return;
+  }
+  file.text().then((text) => {
+    const box = document.getElementById(promptsId);
+    const target = box && box.querySelector(`[data-magpie-key="${field}"]`);
+    if (!target) { toast("当前鉴权方式没有可粘贴的输入框", "err"); return; }
+    target.value = text;
+    toast(`已读取 ${file.name}`, "ok");
+  }).catch((e) => toast(`读取文件失败：${e.message}`, "err"));
+}
 /* ---------- 添加账号弹窗 ---------- */
 const AddModal = {
+  /** 选择凭据文件后读成文本填进输入框。 */
+  readMagpieFile(input, promptsId) { readMagpieCredentialFile(input, promptsId); },
   flow: null, timer: null, groups: [], tree: null,
   smsDeviceId: "", smsMsgId: "",
   magpie: null,    // 当前 Magpie 插件平台声明的鉴权方法
@@ -270,9 +303,26 @@ const AddModal = {
         <input class="input" data-magpie-key="${key}" type="${secret ? "password" : "text"}"
           autocomplete="off"${hint}>`;
     }).join("");
-    const needsKey = isApi && !method.keyless && !method.keyAsked;
+    const needsKey = magpieNeedsKey(method);
     if (keyWrap) keyWrap.hidden = !needsKey;
     if (btn) btn.textContent = isApi ? (needsKey ? "鉴权并添加" : "保存凭证并添加") : "打开授权页并添加";
+    const tip = document.getElementById("add-magpie-method-tip");
+    if (tip) {
+      const notes = [];
+      if (method.instructions) notes.push(String(method.instructions));
+      if (method.localOnly) notes.push("这种方式读取的是运行 Magpie 那台机器上的本机客户端与回调端口，不是打开面板的这台电脑。服务器/容器部署请改用「粘贴 Token / 导入凭据」方式。");
+      tip.textContent = notes.join("\n");
+      tip.style.whiteSpace = "pre-line";
+      tip.hidden = !notes.length;
+    }
+    const fileWrap = document.getElementById("add-magpie-file-wrap");
+    const fileInput = document.getElementById("add-magpie-file");
+    if (method.file && fileInput) {
+      fileInput.accept = method.file.accept || ".json,application/json";
+      fileInput.dataset.field = method.file.field || "key";
+      fileInput.dataset.max = String(method.file.maxBytes || 262144);
+    }
+    if (fileWrap) fileWrap.hidden = !method.file;
   },
   /** 用插件声明的鉴权方式添加账号：API 直接入库，OAuth 轮询 flow。 */
   async startMagpieAuth() {
@@ -288,7 +338,7 @@ const AddModal = {
       .forEach((el) => { inputs[el.dataset.magpieKey] = el.value.trim(); });
     const isApi = String(method.type || "").toLowerCase() === "api";
     let apiKey = "";
-    if (isApi && !method.keyless && !method.keyAsked) {
+    if (isApi && magpieNeedsKey(method)) {
       apiKey = document.getElementById("add-magpie-key").value.trim();
       if (!apiKey) { toast("请填写 API Key", "err"); return; }
     }
@@ -851,6 +901,8 @@ const AddModal = {
 
 /* ---------- 重新授权弹窗（编辑账号时凭证失效） ---------- */
 const ReauthModal = {
+  /** 选择凭据文件后读成文本填进输入框。 */
+  readMagpieFile(input, promptsId) { readMagpieCredentialFile(input, promptsId); },
   account: null,
   smsSession: "",
   magpie: null,    // 当前 Magpie 账号的 provider/槽位/鉴权方法
@@ -1052,9 +1104,26 @@ const ReauthModal = {
         <input class="input" data-magpie-key="${key}" type="${secret ? "password" : "text"}"
           autocomplete="off"${hint}>`;
     }).join("");
-    const needsKey = isApi && !method.keyless && !method.keyAsked;
+    const needsKey = magpieNeedsKey(method);
     if (keyWrap) keyWrap.hidden = !needsKey;
     if (btn) btn.textContent = isApi ? (needsKey ? "鉴权并恢复该账号" : "保存凭证并恢复") : "打开授权页并恢复";
+    const tip = document.getElementById("reauth-magpie-method-tip");
+    if (tip) {
+      const notes = [];
+      if (method.instructions) notes.push(String(method.instructions));
+      if (method.localOnly) notes.push("这种方式读取的是运行 Magpie 那台机器上的本机客户端与回调端口，不是打开面板的这台电脑。服务器/容器部署请改用「粘贴 Token / 导入凭据」方式。");
+      tip.textContent = notes.join("\n");
+      tip.style.whiteSpace = "pre-line";
+      tip.hidden = !notes.length;
+    }
+    const fileWrap = document.getElementById("reauth-magpie-file-wrap");
+    const fileInput = document.getElementById("reauth-magpie-file");
+    if (method.file && fileInput) {
+      fileInput.accept = method.file.accept || ".json,application/json";
+      fileInput.dataset.field = method.file.field || "key";
+      fileInput.dataset.max = String(method.file.maxBytes || 262144);
+    }
+    if (fileWrap) fileWrap.hidden = !method.file;
   },
   /** 用插件声明的方式重新鉴权：覆盖当前账号，不新建。 */
   async startMagpie() {
@@ -1072,7 +1141,7 @@ const ReauthModal = {
       .forEach((el) => { inputs[el.dataset.magpieKey] = el.value.trim(); });
     const isApi = String(method.type || "").toLowerCase() === "api";
     let apiKey = "";
-    if (isApi && !method.keyless && !method.keyAsked) {
+    if (isApi && magpieNeedsKey(method)) {
       apiKey = document.getElementById("reauth-magpie-key").value.trim();
       if (!apiKey) { toast("请填写 API Key", "err"); return; }
     }

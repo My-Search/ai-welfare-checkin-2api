@@ -252,13 +252,272 @@ function plainAnswers(method, inputs) {
   return out
 }
 
-/** 官方 keyAsked：api 方式自带 authorize 且含 password prompt 时，
- *  prompt 的答案本身就是密钥，界面不应再要求单独的 API Key。 */
-function keyAskedOf(m) {
-  return lower(m?.type) === "api"
-    && Array.isArray(m?.prompts)
-    && m.prompts.some((p) => p?.type === "password")
-    && typeof m?.authorize === "function"
+/** 对齐 Agent2API host/login-prompts.mjs 的 keyPrompt()：api 方式要不要单独的
+ *  API Key 输入框。
+ *  - keyless / 自带 file 导入 → 不要；
+ *  - prompt 里已经有 key 字段 → 不要（插件自己收）；
+ *  - 插件带 placeholder（只接受用户粘贴的密钥）→ 要；
+ *  - 插件没有 authorize（纯 Key 方式）→ 要；
+ *  - 插件没有 ask，且 prompts 为空或全是 select（只需要选选项）→ 要。 */
+function needsKeyOf(method) {
+  if (lower(method?.type) !== "api" || method?.keyless === true || method?.file) return false
+  const prompts = Array.isArray(method?.prompts) ? method.prompts : []
+  if (prompts.some((p) => p?.key === "key")) return false
+  const placeholder = typeof method?.placeholder === "string" && method.placeholder.trim().length > 0
+  return typeof method.authorize !== "function"
+    || placeholder
+    || (typeof method.ask !== "function"
+        && (!prompts.length
+            || prompts.every((p) => lower(p?.type) === "select")))
+}
+
+/** keyAsked：api 方式内部已用 prompt 收密钥（不需要额外的 Key 输入框）。 */
+function keyAskedOf(method) {
+  return lower(method?.type) === "api" && !needsKeyOf(method)
+    && typeof method?.authorize === "function"
+}
+
+/** prompt 归一化（对齐 Agent2API promptView）：旧前端只认 message/type/options，
+ *  这里同时保留 message 与 label，选项统一成 {value,label}。 */
+function promptViewOf(prompt) {
+  const key = String(prompt?.key ?? "").trim()
+  if (!key) return null
+  const raw = lower(prompt?.type)
+  const type = raw === "select" ? "select" : "text"
+  const options = (Array.isArray(prompt?.options) ? prompt.options : []).map((o) => {
+    if (o && typeof o === "object") {
+      return { value: String(o.value ?? o.label ?? ""), label: String(o.label ?? o.value ?? "") }
+    }
+    return { value: String(o ?? ""), label: String(o ?? "") }
+  })
+  const secret = raw === "password" || prompt?.secret === true
+    || (type !== "select" && /key|token|secret|password|cookie|credential|sid|jwt/i.test(key))
+  const optional = typeof prompt?.optional === "boolean" ? prompt.optional
+    : typeof prompt?.required === "boolean" ? !prompt.required
+      : /^(username|tenant)$/i.test(key)
+  const when = prompt?.when && typeof prompt.when === "object" && !Array.isArray(prompt.when)
+    ? { key: String(prompt.when.key ?? ""), value: prompt.when.value, op: prompt.when.op === "eq" ? "eq" : "ne" }
+    : undefined
+  const view = {
+    key,
+    type,
+    message: String(prompt?.message ?? prompt?.label ?? key),
+    label: String(prompt?.label ?? prompt?.message ?? key),
+    placeholder: String(prompt?.placeholder ?? ""),
+    secret,
+    optional,
+    options,
+  }
+  if (!secret && typeof prompt?.default === "string") view.default = prompt.default
+  if (when) view.when = when
+  return view
+}
+
+/** 只让非密钥、非条件字段进 metadata（对齐 Agent2API 的 cleanInputs 口径）。 */
+function methodFileOf(method, prompts) {
+  if (lower(method?.type) !== "api" || !method?.file) return null
+  if (typeof method?.ask === "function" || prompts.some((p) => p?.when)) return null
+  const raw = typeof method.file === "object" && !Array.isArray(method.file) ? method.file : {}
+  const wanted = typeof raw.field === "string" ? raw.field.trim() : ""
+  const hit = prompts.find((p) => p.type !== "select" && !p.when && (!wanted || p.key === wanted))
+    || prompts.find((p) => p.type !== "select" && !p.when)
+  if (!hit) return null
+  return {
+    field: hit.key,
+    accept: typeof raw.accept === "string" && raw.accept.length <= 512 ? raw.accept : ".json,.info,application/json,text/plain",
+    maxBytes: Number.isSafeInteger(raw.maxBytes) && raw.maxBytes > 0 && raw.maxBytes <= 262144
+      ? raw.maxBytes : 262144,
+  }
+}
+
+/** 凭据 JSON 里找 token（对齐 Agent2API findCredentialObject）：
+ *  DevEco 的 JWT.json、各家导出的账号文件都长这样，深度优先取第一个像凭据的对象。 */
+function findCredentialObject(root) {
+  const seen = new Set()
+  const queue = [{ node: root, depth: 0, parent: null }]
+  while (queue.length) {
+    const { node, depth, parent } = queue.shift()
+    if (!node || typeof node !== "object" || seen.has(node)) continue
+    seen.add(node)
+    if (Array.isArray(node)) {
+      if (depth < 4) for (const item of node) queue.push({ node: item, depth: depth + 1, parent })
+      continue
+    }
+    if (node.auth && typeof node.auth === "object"
+        && ("accessToken" in node.auth || "refreshToken" in node.auth || "access_token" in node.auth)) {
+      return { node: node.auth, account: node.account && typeof node.account === "object" ? node.account : node }
+    }
+    const hasToken = ["access", "accessToken", "access_token", "refresh", "refreshToken",
+      "refresh_token", "apiKey", "key", "ptKey", "token", "jwtToken", "jwt"]
+      .some((name) => textOf(node[name], 8192).length > 0)
+    if (hasToken) return { node, account: parent && !Array.isArray(parent) ? parent : null }
+    if (depth < 4) {
+      for (const name of ["pluginSecret", "data", "accounts", "account", ...Object.keys(node)]) {
+        if (name in node) queue.push({ node: node[name], depth: depth + 1, parent: node })
+      }
+    }
+  }
+  return null
+}
+
+function jwtExpMs(token) {
+  const parts = String(token ?? "").trim().split(".")
+  if (parts.length !== 3) return 0
+  try {
+    const exp = Number(JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"))?.exp)
+    return Number.isFinite(exp) && exp > 0 ? (exp < 1e11 ? exp * 1000 : exp) : 0
+  } catch { return 0 }
+}
+
+/** 从粘贴的凭据文本里解析出可保存的鉴权（对齐 Agent2API importCredential）：
+ *  - 插件声明 auth.import → 交给插件自己的解析；
+ *  - JSON（JWT.json / 导出账号文件 / pluginSecret 备份）→ 提取 access/refresh/expires/key；
+ *  - 其它文本 → 当 API Key / 裸 JWT。 */
+async function importCredential(provider, rawText, inputs = {}) {
+  const text = String(rawText ?? "").trim()
+  if (!text) throw new Error("请提供有效的凭据内容")
+  const hooks = provider?.hooks
+  if (typeof hooks?.auth?.import === "function") {
+    const looksJson = text.startsWith("{") || text.startsWith("[")
+    let list = []
+    try {
+      const imported = await hooks.auth.import([text], {})
+      list = Array.isArray(imported) ? imported : imported ? [imported] : []
+    } catch (error) {
+      // 插件 import 只认自己的导出格式：非 JSON 的裸 JWT / API Key 继续往下走纯文本分支
+      if (looksJson) throw error
+    }
+    const hit = list.find((item) => item?.type === "success")
+    if (hit) return hit
+    const failed = list.find((item) => textOf(item?.error, 500))
+    // 插件不认这段文本时，只有看起来是 JSON 才当作「导入失败」报错；
+    // 裸 JWT / API Key 继续走下面的纯文本分支（对齐 Agent2API 的兜底顺序）。
+    if (looksJson) {
+      throw new Error(textOf(failed?.error, 500) || "未能从凭据里解析出有效账号")
+    }
+  }
+  if (text.startsWith("{") || text.startsWith("[")) {
+    let parsed
+    try { parsed = JSON.parse(text) } catch { throw new Error("凭据 JSON 格式无效，请检查内容是否完整") }
+    const secret = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      && parsed.pluginSecret && typeof parsed.pluginSecret === "object"
+      && !Array.isArray(parsed.pluginSecret) ? parsed.pluginSecret : null
+    if (secret) {
+      if ("refresh" in secret && typeof secret.access === "string" && Number.isFinite(secret.expires)) {
+        return { ...secret, type: "success" }
+      }
+      if (typeof secret.key === "string" && secret.key.trim()) return { ...secret, type: "success" }
+    }
+    const hit = findCredentialObject(parsed)
+    if (!hit) throw new Error("凭据 JSON 里没有找到有效的 Token 或 API Key")
+    const { node, account } = hit
+    const root = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
+    const metadata = {
+      ...(root.metadata && typeof root.metadata === "object" ? root.metadata : {}),
+      ...(node.metadata && typeof node.metadata === "object" ? node.metadata : {}),
+    }
+    const pub = root.pluginPublic && typeof root.pluginPublic === "object" ? root.pluginPublic : {}
+    const access = textOf(node.access ?? node.accessToken ?? node.access_token, 8192)
+    const refresh = textOf(node.refresh ?? node.refreshToken ?? node.refresh_token
+      ?? node.jwtToken ?? node.jwt, 8192)
+    const uid = textOf(node.uid ?? node.userId ?? node.user_id ?? metadata.userId
+      ?? account?.uid ?? account?.userId ?? pub.uid ?? root.uid, 200)
+    const email = textOf(node.email ?? metadata.email ?? account?.email ?? pub.email ?? root.email, 200)
+    const name = textOf(node.name ?? node.userName ?? node.userName ?? node.nickname
+      ?? metadata.name ?? metadata.email ?? account?.nickname ?? account?.name ?? pub.name, 200)
+    const apiKey = textOf(node.apiKey ?? node.key ?? node.ptKey
+      ?? (!refresh ? (node.token ?? access) : ""), 8192)
+    if (!refresh && (apiKey || access)) {
+      return {
+        type: "success", key: apiKey || access,
+        ...(uid ? { uid } : {}), ...(name ? { name, accountId: name } : {}),
+        ...(email ? { email } : {}),
+        ...(Object.keys(metadata).length ? { metadata } : {}),
+      }
+    }
+    if (access || refresh) {
+      const expires = (Number.isFinite(Number(node.expires)) ? Number(node.expires) : 0)
+        || (Number.isFinite(Number(node.expiresAt)) ? Number(node.expiresAt) : 0)
+        || jwtExpMs(access) || 0
+      return {
+        type: "success", access, refresh, expires,
+        ...(uid ? { uid } : {}), ...(name ? { name, accountId: name } : {}),
+        ...(email ? { email } : {}),
+        ...(Object.keys(metadata).length ? { metadata } : {}),
+      }
+    }
+    throw new Error("凭据 JSON 里没有找到有效的 Token 或 API Key")
+  }
+  // 纯文本：裸 JWT 或 API Key，交给插件自己判断
+  return { type: "success", key: text, ...(Object.keys(inputs).length ? { metadata: inputs } : {}) }
+}
+
+/** 校验插件返回的凭据形状（对齐 Agent2API normalized）。 */
+function assertSignIn(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new Error("插件没有返回凭据")
+  }
+  if (result.type === "failed") throw new Error(textOf(result.error, 1000) || "插件拒绝了该凭据")
+  if (result.type !== "success") throw new Error("插件没有返回凭据")
+  if ("refresh" in result) {
+    if (typeof result.refresh !== "string") throw new Error("插件返回的 OAuth 凭据不完整（缺少 refresh）")
+    if (typeof result.access !== "string") throw new Error("插件返回的 OAuth 凭据不完整（缺少 access）")
+    if (!Number.isFinite(result.expires) || result.expires < 0) {
+      // 没有 expires 就按 JWT 的 exp 推，推不出来按 30 分钟
+      result.expires = jwtExpMs(result.access) || Date.now() + 30 * 60_000
+    }
+    return result
+  }
+  if (typeof result.key !== "string" || !result.key.trim()) throw new Error("插件没有返回 API Key")
+  return result
+}
+
+/** api 方式落库（对齐 Agent2API provider.mjs 的 normalize）：
+ *  needsKey 才要单独的 Key；粘贴 JSON 走凭据解析；其余交给插件 authorize。 */
+async function apiSignIn(provider, view, inputs, key) {
+  if (view.import) {
+    const raw = String(inputs.key ?? inputs.file ?? key ?? "").trim()
+    return assertSignIn(await importCredential(provider, raw))
+  }
+  const method = view.raw
+  if (view.needsKey && !key) throw new Error("请填写 API Key")
+  const isJson = /^[[{]/.test(key)
+  const cleanInputs = { ...inputs }
+  if (view.file?.field) delete cleanInputs[view.file.field]
+  if (view.needsKey || isJson) delete cleanInputs.key
+  const hasPrompts = Array.isArray(method?.prompts) && method.prompts.length > 0
+  const authorizeInputs = view.needsKey && (hasPrompts || typeof method?.ask === "function")
+    ? Object.fromEntries(Object.entries(inputs).filter(([name]) => name !== "key"))
+    : inputs
+  let result
+  if (typeof method?.authorize === "function") {
+    result = await method.authorize(authorizeInputs, {})
+  } else if (isJson) {
+    result = await importCredential(provider, key)
+  } else {
+    result = { type: "success", key, metadata: cleanInputs }
+  }
+  if (result?.type === "failed") throw new Error(textOf(result.error, 1000) || "插件拒绝了该凭据")
+  if (result && result.type === "success" && !("refresh" in result)) {
+    const extra = result.metadata && typeof result.metadata === "object" ? result.metadata : {}
+    result.metadata = { ...cleanInputs, ...extra }
+    if (!("key" in result) && key && !isJson) result.key = key
+  }
+  return assertSignIn(result)
+}
+
+/** 运行 Magpie 的机器上的本机前置条件（对齐 Agent2API 的 local_precondition）。 */
+const LOCAL_CLIENT_HINT = "这一步依赖运行 Magpie 的这台机器（本机已登录的客户端、本机回调端口），不是打开面板的电脑。"
+  + "服务器/容器里通常没有这些记录：可在这台机器上先完成一次官方客户端登录，或改选插件提供的「粘贴 Token / 导入凭据」方式。"
+
+function describeAuthError(error) {
+  const message = String(error?.message ?? error ?? "")
+  const local = error?.code === "local_precondition"
+    || /accept its product agreements|on this computer, sign in|local precondition|client is not running|not signed in on this computer/i.test(message)
+  return {
+    code: local ? "local_precondition" : "auth_failed",
+    message: local ? `${message}\n提示：${LOCAL_CLIENT_HINT}` : message,
+  }
 }
 
 function isLoopbackHost(host) {
@@ -271,9 +530,10 @@ function isValidPort(value) {
   return Number.isInteger(n) && n >= 1 && n <= 65535
 }
 
-/** 从授权页 URL（含嵌套查询参数 / hash 路由查询）里解析本机回环回调端口。
+/** 从授权页 URL（含嵌套查询参数 / hash 路由查询）里解析本机回环回调目标。
  *  对齐 magpie 的 loopbackPorts 与 Agent2API 的 readLoopbackTargets：
- *  DevEco 的授权页是 ?port=10101，其它插件常见 redirect_uri=http://127.0.0.1:xxxx/callback。 */
+ *  DevEco 的授权页是 ?port=10101，其它插件常见 redirect_uri=http://127.0.0.1:xxxx/callback。
+ *  entry = { port, pathname, anyPath }。 */
 function readLoopbackQuery(params, depth, add) {
   for (const [key, value] of params.entries()) {
     if (!value) continue
@@ -282,10 +542,14 @@ function readLoopbackQuery(params, depth, add) {
     if (nested && nested.protocol === "http:" && isLoopbackHost(nested.hostname)
         && !nested.username && !nested.password) {
       const port = nested.port || "80"
-      if (isValidPort(port)) { add(port); continue }
+      if (isValidPort(port)) {
+        add({ port, pathname: nested.pathname || "/", anyPath: false })
+        continue
+      }
     }
     if (String(key).toLowerCase().includes("port") && isValidPort(String(value))) {
-      add(String(Number(value)))
+      const port = String(Number(value))
+      add({ port, pathname: "/", anyPath: true })
       continue
     }
     if (nested && depth > 1 && (nested.protocol === "https:" || nested.protocol === "http:") && nested.host) {
@@ -305,10 +569,52 @@ function readLoopbackTargets(rawUrl, depth, add) {
 
 function loopbackPorts(rawUrl) {
   const ports = []
-  readLoopbackTargets(String(rawUrl || ""), 2, (port) => {
-    if (!ports.includes(port) && ports.length < 8) ports.push(port)
+  readLoopbackTargets(String(rawUrl || ""), 2, (entry) => {
+    if (!ports.includes(entry.port) && ports.length < 8) ports.push(entry.port)
   })
   return ports
+}
+
+/** 一次登录的窗口策略（对齐 Agent2API authorizationPolicy）：
+ *  - ports / targets：本次登录认哪些本机回环端口、哪些路径；
+ *  - manualCallback：code 方式，或授权页回调到本机端口（远程部署可粘贴浏览器地址）；
+ *  - callbackInput：用户该提交「回调地址」还是「验证码」；
+ *  - browserMode：choice（宿主开页）/ external（插件外部浏览器）/ plugin（插件自己开）/ none。 */
+function authorizationPolicy(view, method, authorization) {
+  const mode = lower(authorization?.method) === "code" ? "code" : "auto"
+  const targets = []
+  const ports = []
+  if (mode === "auto" && authorization?.url) {
+    readLoopbackTargets(String(authorization.url), 2, (entry) => {
+      if (!ports.includes(entry.port) && ports.length < 8) ports.push(entry.port)
+      const key = `${entry.port}:${entry.anyPath ? "*" : entry.pathname}`
+      if (!targets.some((item) => `${item.port}:${item.anyPath ? "*" : item.pathname}` === key)
+          && targets.length < 8) {
+        targets.push(entry)
+      }
+    })
+  }
+  const localPage = (() => {
+    try {
+      const url = new URL(String(authorization?.url ?? ""))
+      if (url.protocol !== "http:" || !isLoopbackHost(url.hostname) || !url.port) return ""
+      if (url.username || url.password) return ""
+      return `${url.hostname}:${url.port}`
+    } catch { return "" }
+  })()
+  return {
+    method: mode,
+    ports,
+    targets,
+    localPage,
+    manualCallback: mode === "code" || ports.length > 0,
+    callbackInput: mode === "code" ? "code" : "url",
+    browserMode: authorization?.opened === true ? "plugin"
+      : (typeof method?.browserMode === "string" && method.browserMode
+        ? method.browserMode
+        : (lower(method?.type) === "oauth" ? "choice" : "none")),
+    view,
+  }
 }
 
 function waitFlowSettled(record, timeoutMs) {
@@ -323,36 +629,50 @@ function waitFlowSettled(record, timeoutMs) {
 }
 
 /** 远程/容器部署的浏览器回环回调：把用户粘贴的 127.0.0.1:port/callback?... 地址
- *  在本机重放给插件自己的本地监听服务（对齐 magpie pluginCallback / Agent2API callback）。 */
+ *  在本机重放给插件自己的本地监听服务（对齐 Agent2API host/login.mjs 的 callback）。
+ *  统一打到 127.0.0.1（规避容器里 localhost 解析偏差），失败再试 [::1]。 */
 async function relayLoopbackCallback(record, rawUrl) {
   const text = String(rawUrl || "").trim()
-  let u
-  try { u = new URL(text) } catch {
+  let parsed
+  try { parsed = new URL(text) } catch {
     return { status: "pending", retryable: true, error: "请粘贴浏览器最终停留的完整回调地址（以 http:// 开头）" }
   }
-  if (u.protocol !== "http:" || !u.hostname || u.username || u.password) {
+  if (parsed.protocol !== "http:" || !parsed.hostname || parsed.username || parsed.password) {
     return { status: "pending", retryable: true, error: "请粘贴浏览器最终停留的完整回调地址（以 http:// 开头）" }
   }
-  const port = u.port || "80"
-  if (!isLoopbackHost(u.hostname) || !record.ports.includes(port)) {
+  const port = parsed.port || "80"
+  const ports = Array.isArray(record.policy?.ports) ? record.policy.ports : []
+  if (!isLoopbackHost(parsed.hostname) || !ports.includes(port)) {
     return { status: "pending", retryable: true, error: "回调地址不属于本次登录的本机接收端，请确认复制的是本次授权跳转后的完整地址" }
   }
-  const reqUrl = `http://127.0.0.1:${port}${u.pathname}${u.search}`
+  const primary = new URL(parsed.href)
+  primary.hostname = "127.0.0.1"
+  const fallback = new URL(parsed.href)
+  fallback.hostname = "[::1]"
   let resp
-  try {
-    resp = await fetch(reqUrl, {
+  const send2 = async (target) => {
+    const r = await fetch(target.href, {
       method: "GET",
       redirect: "manual",
       signal: AbortSignal.timeout(15_000),
     })
-    await resp.arrayBuffer().catch(() => {})
+    await r.body?.cancel().catch(() => {})
+    return r
+  }
+  try {
+    resp = await send2(primary)
   } catch {
-    return { status: "pending", retryable: true, error: "本机回调接收端无响应；请确认粘贴的是本次登录的完整回调地址，如已超时请取消后重新发起" }
+    if (record.status !== "pending") return { status: record.status }
+    try {
+      resp = await send2(fallback)
+    } catch {
+      return { status: "pending", retryable: true, error: "本机回调接收端无响应；请确认粘贴的是本次登录的完整回调地址，如已超时请取消后重新发起。" }
+    }
   }
   const location = resp.headers.get("location") || ""
   if (resp.status >= 300 && resp.status < 400 && location.startsWith("https://")) {
     const nextPorts = loopbackPorts(location)
-    if (nextPorts.some((p) => record.ports.includes(p))) {
+    if (nextPorts.some((p) => ports.includes(p))) {
       record.url = location
       return { status: "pending", nextUrl: location, hint: "还需继续授权，请打开下一步授权页，完成后回填新的完整回调地址。" }
     }
@@ -376,9 +696,15 @@ function saveSignIn(provider, account, result, method, inputs = {}) {
   if ("key" in kept) {
     const extra = kept.metadata && typeof kept.metadata === "object" ? kept.metadata : {}
     const md = { ...plainAnswers(method, inputs), ...extra }
+    // 导入凭据时插件会顺带给 uid / 邮箱 / 账号名，一并存下来做账号标识。
+    const identity = {}
+    for (const name of ["uid", "accountId", "email", "name"]) {
+      if (typeof kept[name] === "string" && kept[name].trim()) identity[name] = kept[name].trim()
+    }
     storeAuth(provider, account, {
       type: "api",
       key: kept.key,
+      ...identity,
       ...(Object.keys(md).length ? { metadata: md } : {}),
     })
     return true
@@ -690,22 +1016,66 @@ function capabilitiesOf(hooks, providerConfig) {
   return [...new Set(out)]
 }
 
-function authMethodsOf(hooks) {
+/** provider 的鉴权方式视图（对齐 Agent2API methods()）：
+ *  除了 type/label/prompts，还带上插件声明的 instructions、浏览器模式、
+ *  是否需要单独 Key、是否读本机客户端（localOnly），以及插件 auth.import
+ *  提供的「导入凭据」方式。 */
+function authMethodsOf(provider) {
+  const hooks = provider?.hooks
   const methods = hooks?.auth?.methods
-  if (!Array.isArray(methods)) return []
-  return methods.map((m, index) => ({
-    index,
-    type: lower(m?.type) || "oauth",
-    label: String(m?.label ?? m?.type ?? `method ${index}`),
-    prompts: Array.isArray(m?.prompts) ? m.prompts : [],
-    // 官方 methods() 规则：keyless 只对带 authorize 的 api 方式生效；
-    // keyAsked 表示 api 方式的 password prompt 已经承担密钥输入（如 DevEco
-    // 的「Paste a JWT token」），界面不再额外要 API Key。
-    keyless: lower(m?.type) === "api" && m?.keyless === true && typeof m?.authorize === "function",
-    keyAsked: keyAskedOf(m),
-    // 插件自带 authorize：宿主 /method 必须委托插件校验而不是直接当普通 Key 入库。
-    customAuthorize: typeof m?.authorize === "function",
-  }))
+  const rows = Array.isArray(methods) ? methods.map((m, index) => {
+    const type = lower(m?.type) || "oauth"
+    const prompts = (Array.isArray(m?.prompts) ? m.prompts : [])
+      .map((p) => promptViewOf(p)).filter(Boolean)
+    const localOnly = m?.localOnly === true
+      || (provider?.localOnlyMethods instanceof Set && provider.localOnlyMethods.has(index))
+    return {
+      index,
+      type,
+      label: String(m?.label ?? m?.type ?? `method ${index}`),
+      prompts,
+      instructions: textOf(m?.instructions, 1000),
+      // 官方 methods() 规则：keyless 只对带 authorize 的 api 方式生效。
+      keyless: type === "api" && m?.keyless === true && typeof m?.authorize === "function",
+      needsKey: needsKeyOf(m),
+      keyAsked: keyAskedOf(m),
+      // 插件自带 authorize：宿主 /method 必须委托插件校验而不是直接当普通 Key 入库。
+      customAuthorize: typeof m?.authorize === "function",
+      file: methodFileOf(m, prompts),
+      localOnly,
+      manualCallback: m?.manualCallback === true,
+      callbackInput: m?.callbackInput === "code" ? "code" : "url",
+      browserMode: localOnly ? "none"
+        : (typeof m?.browserMode === "string" && m.browserMode
+          ? m.browserMode : (type === "oauth" ? "choice" : "none")),
+      raw: m,
+    }
+  }) : []
+  // 插件声明 auth.import：补一个「导入凭据」api 方式，服务器/远程部署可直接
+  // 粘贴导出文件（对齐 Agent2API 给带 import 钩子的插件加的办法）。
+  if (typeof hooks?.auth?.import === "function") {
+    rows.push({
+      index: rows.length,
+      type: "api",
+      label: "导入凭据（粘贴导出文件）",
+      prompts: [{
+        key: "key", type: "text", message: "凭据内容", label: "凭据内容",
+        placeholder: "粘贴插件导出的账号 JSON 或凭据内容", secret: true, optional: false, options: [],
+      }],
+      instructions: "把插件导出的账号文件/凭据内容整段粘贴进来，由插件自己解析。",
+      keyless: false,
+      needsKey: false,
+      keyAsked: true,
+      customAuthorize: false,
+      file: { field: "key", accept: ".json,.info,application/json,text/plain", maxBytes: 262144 },
+      localOnly: false,
+      manualCallback: false,
+      callbackInput: "url",
+      browserMode: "none",
+      import: true,
+    })
+  }
+  return rows
 }
 
 /** 插件声明的 provider 图标（auth.icon，可为 URL / data URI / 文件名）。 */
@@ -777,13 +1147,16 @@ async function loadProviders() {
         hooks,
         config: providerConfig,
         capabilities: capabilitiesOf(hooks, providerConfig),
-        authMethods: authMethodsOf(hooks),
+        authMethods: [],
         authOptions: optionDefinitions(hooks),
         icon: iconOf(hooks, providerConfig),
         modelsCache: { at: 0, key: "", rows: [] },
         loads: new Map(),
         loaders: new Map(),
+        // 授权时确认「必须读本机客户端」的方式：之后在界面标成本机前置条件。
+        localOnlyMethods: new Set(),
       }
+      provider.authMethods = authMethodsOf(provider)
       state.providers.set(id, provider)
     }
   }
@@ -988,7 +1361,7 @@ function providerView(provider, account = "default") {
     auth: {
       configured: Boolean(auth),
       current: publicAuth(auth),
-      methods: provider.authMethods,
+      methods: provider.authMethods.map(({ raw: _raw, ...rest }) => rest),
       // 插件声明的开关（free_first 等）+ 当前生效值；前端按它渲染 provider 设置。
       options: optionViews(provider),
     },
@@ -1570,46 +1943,34 @@ async function handle(req, res) {
     const body = await readBody(req)
     const account = accountOf(body.account)
     if (parts[3] === "method") {
-      const method = provider.hooks?.auth?.methods?.[Number(body.index)]
-      if (!method) return json(res, 400, { error: { message: "鉴权方式不存在" } })
-      const type = lower(method.type)
+      const index = Number(body.index)
+      const view = provider.authMethods.find((m) => m.index === index) || provider.authMethods[0]
+      if (!view) return json(res, 400, { error: { message: "鉴权方式不存在" } })
+      const method = view.raw ?? null
+      const type = lower(view.type)
       const inputs = body.inputs && typeof body.inputs === "object" ? body.inputs : {}
       if (type === "api") {
         const key = String(body.key ?? inputs.key ?? inputs.apiKey ?? "").trim()
-        // 官方 apiKey()：方法自带 authorize（如 keyless 公共凭证、粘贴 JWT）
-        // 时先跑它，由插件给出 {type:"success", key|refresh|access} 或 failed。
-        if (typeof method.authorize === "function") {
-          let result
-          try {
-            result = await withAuthScope(provider.id, account, () => method.authorize(inputs, {}))
-          } catch (e) {
-            return json(res, 502, { error: { message: e?.message ?? String(e) } })
-          }
-          if (!result || result.type !== "success") {
-            return json(res, 400, { error: { message: String(result?.error ?? result?.message ?? "鉴权失败") } })
-          }
-          if (!("key" in result) && !("refresh" in result) && !key) {
-            return json(res, 400, { error: { message: "该鉴权方式没有返回凭证" } })
-          }
-          const merged = { ...result }
-          if (!("key" in merged) && !("refresh" in merged) && key) merged.key = key
-          if (!saveSignIn(provider.id, account, merged, method, inputs)) {
-            return json(res, 400, { error: { message: "该鉴权方式没有返回可保存的凭证" } })
-          }
-          return json(res, 200, { ok: true, provider: provider.id, account,
-            auth: publicAuth(authFor(provider.id, account)) })
+        let result
+        try {
+          result = await withAuthScope(provider.id, account,
+            () => apiSignIn(provider, view, inputs, key))
+        } catch (e) {
+          const info = describeAuthError(e)
+          return json(res, 400, { error: info })
         }
-        if (!key) return json(res, 400, { error: { message: "缺少 API Key" } })
-        const metadata = plainAnswers(method, inputs)
-        const auth = { type: "api", key, ...(Object.keys(metadata).length ? { metadata } : {}) }
-        storeAuth(provider.id, account, auth)
-        return json(res, 200, { ok: true, provider: provider.id, account,
-          auth: publicAuth(auth) })
+        if (!saveSignIn(provider.id, account, result, method ?? { type: "api" }, inputs)) {
+          return json(res, 400, { error: { message: "该鉴权方式没有返回可保存的凭证" } })
+        }
+        return json(res, 200, {
+          ok: true, provider: provider.id, account,
+          auth: publicAuth(authFor(provider.id, account)),
+        })
       }
       if (type !== "oauth") {
         return json(res, 400, { error: { message: `暂不支持鉴权方式 ${type}` } })
       }
-      if (typeof method.authorize !== "function") {
+      if (typeof method?.authorize !== "function") {
         return json(res, 400, { error: { message: "该 OAuth 方式没有 authorize" } })
       }
       let flow
@@ -1620,30 +1981,41 @@ async function handle(req, res) {
         flow = await withAuthScope(provider.id, account,
           () => method.authorize(asked, {}))
       } catch (e) {
-        return json(res, 502, { error: { message: e?.message ?? String(e) } })
+        const info = describeAuthError(e)
+        // 确认是「必须读本机客户端」的方式后，下次把它标成本机前置条件
+        if (info.code === "local_precondition") {
+          provider.localOnlyMethods.add(view.index)
+          provider.authMethods = authMethodsOf(provider)
+        }
+        return json(res, 400, { error: info })
       }
       if (flow?.type === "failed") {
-        return json(res, 400, { error: { message: String(flow.error ?? flow.message ?? "OAuth 启动失败") } })
+        return json(res, 400, {
+          error: { message: String(flow.error ?? flow.message ?? "OAuth 启动失败") },
+        })
       }
+      const policy = authorizationPolicy(view, method, flow)
       const flowId = randomUUID()
-      const methodMode = String(flow?.method ?? "auto")
-      const ports = methodMode === "auto" ? loopbackPorts(String(flow?.url ?? "")) : []
       const record = {
         id: flowId,
         provider: provider.id,
         account,
         status: "pending",
         url: String(flow?.url ?? ""),
-        instructions: String(flow?.instructions ?? ""),
+        instructions: textOf(flow?.instructions, 2000),
         // "auto"：插件自己等回调（浏览器/本地服务），宿主只轮询；
         //   - 授权页指向本机回环端口（如 DevEco ?port=10101）时，远程部署可
         //     把浏览器最终地址粘贴回来，由宿主在本机重放（manualCallback）。
         // "code"：插件要**用户把验证码/回调链接交给宿主**再完成登录
         //         （autoclaw/loomy 的短信验证码、raccoon 的粘贴回调）。
-        method: methodMode,
-        ports,
-        manualCallback: ports.length > 0,
+        method: policy.method,
+        policy,
+        ports: policy.ports,
+        manualCallback: policy.manualCallback,
+        callbackInput: policy.callbackInput,
+        browserMode: policy.browserMode,
         methodDef: method,
+        methodIndex: view.index,
         inputs,
         createdAt: Date.now(),
         error: "",
@@ -1671,7 +2043,7 @@ async function handle(req, res) {
             finishFlow(record, result)
           } catch (e) {
             record.status = "failed"
-            record.error = String(e?.message ?? e)
+            record.error = describeAuthError(e).message
           }
         })
       }
@@ -1685,6 +2057,8 @@ async function handle(req, res) {
         method: record.method,
         acceptsCode: needsCode,
         manualCallback: record.manualCallback,
+        callbackInput: record.callbackInput,
+        browserMode: record.browserMode,
         loopbackPorts: record.ports,
         error: record.error,
       })
@@ -1724,6 +2098,8 @@ async function handle(req, res) {
       method: record.method,
       acceptsCode: Boolean(record.acceptsCode),
       manualCallback: Boolean(record.manualCallback),
+      callbackInput: record.callbackInput || "url",
+      browserMode: record.browserMode || "choice",
       loopbackPorts: record.ports || [],
       createdAt: record.createdAt,
       error: record.error,
@@ -1750,7 +2126,7 @@ async function handle(req, res) {
       }
       const rawUrl = String(body.url ?? body.code ?? body.value ?? "").trim()
       if (!rawUrl) {
-        return json(res, 400, { error: { message: "请粘贴浏览器最终停留的完整回调地址" } })
+        return json(res, 400, { error: { message: "请粘贴浏览器最终停留的完整回调地址（以 http:// 开头）" } })
       }
       const relayed = await relayLoopbackCallback(record, rawUrl)
       return json(res, 200, {
@@ -1765,6 +2141,7 @@ async function handle(req, res) {
         retryable: Boolean(relayed?.retryable),
         acceptsCode: Boolean(record.acceptsCode),
         manualCallback: Boolean(record.manualCallback),
+        callbackInput: record.callbackInput || "url",
         loopbackPorts: record.ports || [],
         auth: record.auth ?? null,
       })
@@ -1786,7 +2163,7 @@ async function handle(req, res) {
       finishFlow(record, result)
     } catch (e) {
       record.status = "failed"
-      record.error = String(e?.message ?? e)
+      record.error = describeAuthError(e).message
     }
     return json(res, 200, {
       id: record.id,

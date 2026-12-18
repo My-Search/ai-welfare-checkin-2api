@@ -43,11 +43,13 @@ const {
   currentMethod: mgMethod,
   isApi: mgIsApi,
   needsKey: mgNeedsKey,
+  canPickFile: mgCanPickFile,
   submitCodeText: mgSubmitCodeText,
   methodLabel: mgMethodLabel,
   secretPrompt: mgSecretPrompt,
   loadContext: mgLoadContext,
   setMethod: mgSetMethod,
+  readFile: mgReadFile,
   start: mgStart,
   submitCode: mgSubmitCode,
   reset: mgReset,
@@ -492,6 +494,11 @@ onBeforeUnmount(stopPoll);
             <option v-for="m in mg.methods" :key="Number(m.index)" :value="Number(m.index)">{{ mgMethodLabel(m) }}</option>
           </select>
 
+          <div v-if="mgMethod?.instructions" class="oauth-manual-tip" style="white-space: pre-line">{{ mgMethod.instructions }}</div>
+          <div v-if="mgMethod?.localOnly" class="notice" style="border-color: var(--warn, #d97706); white-space: pre-line">
+            这种方式读取的是<strong>运行 Magpie 那台机器</strong>上的本机客户端与回调端口，不是打开面板的这台电脑。远程/容器部署请改用插件提供的「粘贴 Token / 导入凭据」方式。
+          </div>
+
           <template v-for="(p, i) in (mgMethod?.prompts || [])" :key="p.key || i">
             <label class="field-label">{{ p.message || p.label || p.key || "参数" }}</label>
             <select
@@ -504,6 +511,14 @@ onBeforeUnmount(stopPoll);
                 {{ o.label ?? o.value }}<template v-if="o.hint">（{{ o.hint }}）</template>
               </option>
             </select>
+            <textarea
+              v-else-if="(mgMethod?.import || mgMethod?.file?.field === p.key) && p.key === 'key'"
+              v-model="mg.prompts[p.key || `p${i}`]"
+              class="input"
+              rows="4"
+              :placeholder="p.placeholder || '粘贴导出的 JSON / JWT.json 内容'"
+              :disabled="mg.busy"
+            ></textarea>
             <input
               v-else
               v-model="mg.prompts[p.key || `p${i}`]"
@@ -512,6 +527,17 @@ onBeforeUnmount(stopPoll);
               :placeholder="p.placeholder || ''"
               autocomplete="off"
               :disabled="mg.busy"
+            >
+          </template>
+
+          <template v-if="mgCanPickFile">
+            <label class="field-label">或选择凭据文件</label>
+            <input
+              class="input"
+              type="file"
+              :accept="mgMethod?.file?.accept || '.json,application/json'"
+              :disabled="mg.busy"
+              @change="mgReadFile(($event.target as HTMLInputElement).files?.[0])"
             >
           </template>
 

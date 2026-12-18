@@ -19,7 +19,11 @@ export interface MagpiePrompt {
   message?: string;
   label?: string;
   placeholder?: string;
+  secret?: boolean;
+  optional?: boolean;
   options?: MagpieSelectOption[];
+  default?: string;
+  when?: { key?: string; value?: unknown; op?: string };
 }
 
 export interface MagpieMethod {
@@ -27,11 +31,22 @@ export interface MagpieMethod {
   type?: string;
   label?: string;
   prompts?: MagpiePrompt[];
+  /** 插件自己写的说明（如「用大陆账号登录」「需要本机客户端」）。 */
+  instructions?: string;
   keyless?: boolean;
-  /** 官方 keyAsked：api 方式自带 authorize 且含 password prompt，prompt 即密钥输入。 */
+  /** 宿主按官方 keyPrompt 规则算出的「是否还要单独的 API Key 框」。 */
+  needsKey?: boolean;
   keyAsked?: boolean;
-  /** 插件为该 method 实现了自定义 authorize（不是普通 API Key）。 */
   customAuthorize?: boolean;
+  /** 该方式可以先选一个凭据文件（浏览器里读成文本再提交）。 */
+  file?: { field?: string; accept?: string; maxBytes?: number } | null;
+  /** 插件/宿主确认这种方式要读运行 Magpie 那台机器上的本机客户端。 */
+  localOnly?: boolean;
+  manualCallback?: boolean;
+  callbackInput?: string;
+  browserMode?: string;
+  /** 插件 auth.import 提供的「导入凭据」方式。 */
+  import?: boolean;
 }
 
 export interface MagpieAuthOptions {
@@ -50,11 +65,12 @@ function secretPrompt(p: MagpiePrompt): boolean {
   return /key|jwt|token|secret|password|cookie/i.test(`${p.key || ""} ${p.message || ""}`);
 }
 
-/** 服务器/容器里插件授权失败的说明（如 DevEco 要求本机接受协议）补一句可操作的提示。 */
+/** 服务器/容器里插件授权失败的说明（宿主已附中文提示，这里只兜底补一句）。 */
 function friendlyError(message: string): string {
   const msg = String(message || "鉴权失败");
+  if (msg.includes("提示：")) return msg;
   if (/product agreements|accept its product agreements/i.test(msg)) {
-    return `${msg}\n提示：这是插件本机的前置检查（读取 $XDG_STATE_HOME/deveco/product-agreement.json 或 DevEco Studio 缓存）。服务器/容器上可改选「Paste a JWT token (headless / remote)」直接粘贴 JWT，或把本机已同意协议的记录放到运行时 HOME/XDG_STATE_HOME 对应目录后再用浏览器授权。`;
+    return `${msg}\n提示：这一步依赖运行 Magpie 的这台机器（本机客户端与本机回调端口），不是打开面板的电脑；服务器上请改选插件提供的「粘贴 Token / 导入凭据」方式。`;
   }
   return msg;
 }
@@ -79,6 +95,7 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     status: "",
     needsCode: false,
     manualCallback: false,
+    callbackInput: "url",
     codeLabel: "短信验证码",
     codePlaceholder: "输入收到的短信验证码",
     code: "",
@@ -93,12 +110,18 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     return list.find((m) => Number(m.index) === Number(st.methodIndex)) || list[0] || null;
   });
   const isApi = computed(() => String(currentMethod.value?.type || "").toLowerCase() === "api");
-  const needsKey = computed(
-    () => isApi.value && !currentMethod.value?.keyless && !currentMethod.value?.keyAsked,
-  );
+  const needsKey = computed(() => {
+    const m = currentMethod.value;
+    if (!m) return false;
+    if (typeof m.needsKey === "boolean") return m.needsKey;
+    return String(m.type || "").toLowerCase() === "api" && !m.keyless && !m.keyAsked;
+  });
   const hasPrompts = computed(() => (currentMethod.value?.prompts || []).length > 0);
+  /** 需要单独 Key 框、且没有可读的凭据文件时才提示必填。 */
+  const canPickFile = computed(() => !!currentMethod.value?.file);
   const startText = computed(() => {
     if (!isApi.value) return "打开授权页并继续";
+    if (currentMethod.value?.import) return "导入并继续";
     return needsKey.value ? "鉴权并继续" : "保存凭证并继续";
   });
   const submitCodeText = computed(() => (st.manualCallback ? "提交回调地址" : "提交验证码 / 回调"));
@@ -275,12 +298,13 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
       const isCode = String(res.method || "").toLowerCase() === "code" || !!res.acceptsCode;
       const ports = Array.isArray(res.loopbackPorts) ? res.loopbackPorts : [];
       const manual = !isCode && (!!res.manualCallback || ports.length > 0);
+      const callbackInput = String(res.callbackInput || (isCode ? "code" : "url"));
+      st.callbackInput = callbackInput;
       st.manualCallback = manual;
       st.needsCode = isCode || manual;
       if (isCode) {
-        const isLink = /回调|链接|callback|url/i.test(st.status);
-        st.codeLabel = isLink ? "授权回调链接 / Code" : "短信验证码";
-        st.codePlaceholder = isLink ? "粘贴回调地址或授权码" : "输入收到的短信验证码";
+        st.codeLabel = callbackInput === "code" ? "验证码" : "授权回调链接 / Code";
+        st.codePlaceholder = callbackInput === "code" ? "输入收到的验证码" : "粘贴回调地址或授权码";
         st.code = "";
       } else if (manual) {
         st.codeLabel = "服务器部署：粘贴浏览器回调地址";
@@ -363,6 +387,26 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     }
   }
 
+  /** 选一个凭据文件（插件导出的 JSON / JWT.json），读成文本填进对应输入框。 */
+  async function readFile(file: File | null | undefined): Promise<void> {
+    const method = currentMethod.value;
+    if (!file || !method) return;
+    const field = method.file?.field || method.prompts?.[0]?.key || "key";
+    const max = Number(method.file?.maxBytes || 262144);
+    if (file.size > max) {
+      st.error = `文件太大（上限 ${Math.max(1, Math.round(max / 1024))} KB）`;
+      return;
+    }
+    try {
+      const text = await file.text();
+      st.prompts = { ...st.prompts, [field]: text };
+      st.error = "";
+      st.status = `已读取 ${file.name}`;
+    } catch (e) {
+      st.error = `读取文件失败：${(e as Error).message}`;
+    }
+  }
+
   /** 把插件市场里已经鉴权好的凭证直接落成账号。 */
   async function importCurrent(groupId: string, name: string): Promise<{ created?: boolean; uid?: string } | null> {
     st.busy = true;
@@ -388,6 +432,7 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     isApi,
     needsKey,
     hasPrompts,
+    canPickFile,
     startText,
     submitCodeText,
     methodLabel,
@@ -395,6 +440,7 @@ export function useMagpieAuth(options: MagpieAuthOptions) {
     loadPlatform,
     loadContext,
     setMethod,
+    readFile,
     start,
     submitCode,
     importCurrent,

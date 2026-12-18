@@ -137,6 +137,13 @@
       <label class="field-label">鉴权方式</label>
       <select id="magpie-auth-method" class="input" onchange="PluginMarket.authMethodChanged()"></select>
       <div id="magpie-auth-prompts" class="auth-prompts"></div>
+      <div class="notice" id="magpie-auth-method-tip" hidden
+           style="border-color:var(--warn,#d97706);white-space:pre-line"></div>
+      <div id="magpie-auth-file-wrap" hidden style="margin-top:10px">
+        <label class="field-label">或选择凭据文件</label>
+        <input id="magpie-auth-file" class="input" type="file" accept=".json,application/json"
+               onchange="PluginMarket.readAuthFile(this)">
+      </div>
       <div id="magpie-auth-key-wrap" class="auth-key-wrap">
         <label class="field-label">API Key / Token</label>
         <input id="magpie-auth-key" class="input" type="password" autocomplete="off" spellcheck="false"

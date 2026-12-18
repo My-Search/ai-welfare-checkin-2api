@@ -46,7 +46,9 @@ export interface AuthPrompt {
   key?: string;
   type?: string;
   message?: string;
-  options?: Array<{ value?: string; label?: string }>;
+  label?: string;
+  placeholder?: string;
+  options?: Array<{ value?: string; label?: string; hint?: string }>;
 }
 
 export interface AuthMethod {
@@ -56,7 +58,15 @@ export interface AuthMethod {
   prompts?: AuthPrompt[];
   keyless?: boolean;
   keyAsked?: boolean;
+  /** 宿主按官方 keyPrompt 规则算好的「是否还要单独的 Key 框」。 */
+  needsKey?: boolean;
   customAuthorize?: boolean;
+  /** 插件自己写的说明。 */
+  instructions?: string;
+  /** 要读运行 Magpie 那台机器上的本机客户端。 */
+  localOnly?: boolean;
+  file?: { field?: string; accept?: string; maxBytes?: number } | null;
+  import?: boolean;
 }
 
 export interface AuthOption {

@@ -101,10 +101,23 @@ let authTimer: number | null = null;
 const authMethods = computed<AuthMethod[]>(() => authProvider.value?.auth?.methods || []);
 const currentMethod = computed<AuthMethod | null>(() =>
   authMethods.value.find((m) => m.index === authMethodIndex.value) || authMethods.value[0] || null);
-/** 官方规则：api 方式只有既非 keyless 也非 keyAsked 时才显示/要求单独的 API Key。 */
+/** 官方规则：api 方式只有既非 keyless 也非 keyAsked（宿主给 needsKey）时才要单独的 API Key。 */
 const needsApiKey = computed(() => {
   const m = currentMethod.value;
-  return !!m && m.type === "api" && !m.keyless && !m.keyAsked;
+  if (!m) return false;
+  if (typeof m.needsKey === "boolean") return m.needsKey;
+  return m.type === "api" && !m.keyless && !m.keyAsked;
+});
+/** 插件声明的说明 + 本机客户端限制。 */
+const methodNotes = computed(() => {
+  const m = currentMethod.value;
+  if (!m) return "";
+  const notes: string[] = [];
+  if (m.instructions) notes.push(String(m.instructions));
+  if (m.localOnly) {
+    notes.push("这种方式读取的是运行 Magpie 那台机器上的本机客户端与回调端口，不是打开面板的这台电脑。服务器/容器部署请改用「粘贴 Token / 导入凭据」方式。");
+  }
+  return notes.join("\n");
 });
 
 function resetCodeState(): void {
@@ -383,12 +396,20 @@ onBeforeUnmount(stopPolling);
         <div class="notice notice-error">该 provider 没有可用的鉴权方式。</div>
       </template>
       <template v-else>
+        <p v-if="methodNotes" class="muted" style="white-space: pre-line">{{ methodNotes }}</p>
         <template v-for="(pr, i) in currentMethod.prompts || []" :key="i">
-          <label class="field-label" style="margin-top:10px">{{ pr.message || pr.key }}</label>
+          <label class="field-label" style="margin-top:10px">{{ pr.message || pr.label || pr.key }}</label>
           <select v-if="pr.type === 'select'" v-model="authInputs[pr.key || 'value']" class="input">
             <option v-for="o in pr.options || []" :key="o.value ?? ''" :value="o.value ?? ''">{{ o.label ?? o.value ?? "" }}</option>
           </select>
-          <input v-else v-model="authInputs[pr.key || 'value']" class="input" :placeholder="pr.message || pr.key">
+          <textarea
+            v-else-if="(currentMethod.import || currentMethod.file?.field === pr.key) && pr.key === 'key'"
+            v-model="authInputs[pr.key || 'value']"
+            class="input"
+            rows="4"
+            :placeholder="pr.placeholder || '粘贴导出的 JSON / JWT.json 内容'"
+          ></textarea>
+          <input v-else v-model="authInputs[pr.key || 'value']" class="input" :placeholder="pr.placeholder || pr.message || pr.key">
         </template>
         <template v-if="needsApiKey">
           <label class="field-label">API Key / Token</label>
