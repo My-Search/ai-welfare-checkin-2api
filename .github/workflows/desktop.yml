@@ -97,6 +97,30 @@ jobs:
       - name: 冻结后端冒烟（启动/建库/静态资源）
         run: python desktop/smoke_backend.py
 
+      - name: 修正随包 ELF 的未版本化依赖（仅 Linux）
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          fixed=0
+          while IFS= read -r -d '' f; do
+            [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
+            needed=$(patchelf --print-needed "$f" 2>/dev/null || true)
+            for pair in "libm.so:libm.so.6" "libdl.so:libdl.so.2" \
+                        "libpthread.so:libpthread.so.0" "librt.so:librt.so.1" \
+                        "libc.so:libc.so.6"; do
+              old=${pair%%:*}; new=${pair##*:}
+              if printf '%s\n' "$needed" | grep -qx "$old"; then
+                patchelf --replace-needed "$old" "$new" "$f"
+                fixed=$((fixed + 1))
+                echo "patched $(basename "$f"): $old -> $new"
+              fi
+            done
+          done < <(find desktop/resources desktop/vendor -type f -size -300M -print0)
+          # PyInstaller 打进来的部分 .so 只记 libm.so/libdl.so 这类没有版本号的
+          # 名字，linuxdeploy 按路径解析不到就中止 AppImage 打包。这里就地改成
+          # 带 soname 的名字（等价库）。
+          echo "patched entries: $fixed"
+
       - name: 安装桌面构建依赖（Tauri CLI / Vue / Vite）
         working-directory: desktop
         run: npm ci --no-audit --no-fund
@@ -171,8 +195,13 @@ jobs:
           cp -a "$APPDIR" /tmp/app.AppDir
           find /tmp/app.AppDir -type f -size -300M | while read -r f; do
             [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
-            patchelf --print-needed "$f" 2>/dev/null | grep -qx 'libm.so' || continue
-            patchelf --replace-needed libm.so libm.so.6 "$f" && echo "PATCHED: $f"
+            for pair in "libm.so:libm.so.6" "libdl.so:libdl.so.2" \
+                        "libpthread.so:libpthread.so.0" "librt.so:librt.so.1" \
+                        "libc.so:libc.so.6"; do
+              old=${pair%%:*}; new=${pair##*:}
+              patchelf --print-needed "$f" 2>/dev/null | grep -qx "$old" || continue
+              patchelf --replace-needed "$old" "$new" "$f" && echo "PATCHED: $f ($old)"
+            done
           done
           "$LD" --appimage-extract-and-run --verbosity 3 \
             --appdir /tmp/app.AppDir --plugin gtk --output appimage 2>&1 | tail -n 40 || true
