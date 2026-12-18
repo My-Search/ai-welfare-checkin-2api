@@ -240,11 +240,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          # download-artifact 保留了上传时的目录层级（如 release/bundle/dmg/x.dmg），
-          # 直接传 artifacts/* 会把目录也交给 gh，报 "is a directory"。
-          mapfile -t files < <(find artifacts -type f -print)
-          printf '待上传 %s 个文件\n' "${files[@]+"${#files[@]}"}"
-          printf ' - %s\n' "${files[@]+"${files[@]}"}"
+          # 1) download-artifact 保留了上传时的目录层级（如 release/bundle/dmg/x.dmg），
+          #    直接传 artifacts/* 会把目录交给 gh，报 "is a directory"；
+          # 2) 中文产品名会被 GitHub 清洗成 "AI._1.0.0_x64-setup.exe"，所以统一
+          #    改名为 ASCII 且带平台的固定格式。
+          rm -rf upload && mkdir -p upload
+          while IFS= read -r f; do
+            base=$(basename "$f")
+            ext="${base##*.}"
+            case "$base" in
+              *.exe) plat=windows-x64 ;;
+              *aarch64.dmg) plat=macos-arm64 ;;
+              *x64.dmg) plat=macos-x64 ;;
+              *.AppImage) plat=linux-x64 ;;
+              *.deb) plat=linux-x64 ;;
+              *) continue ;;
+            esac
+            cp "$f" "upload/AI-Welfare-Checkin-${tag}-${plat}.${ext}"
+          done < <(find artifacts -type f -print)
+          ls -l upload
+          files=()
+          while IFS= read -r f; do files+=("$f"); done < <(find upload -type f -print)
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber
           else
