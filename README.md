@@ -1,6 +1,6 @@
-# Web Auto Checkin — 多平台自动签到与 API 反代平台
+# Web Auto Checkin — 基于 Magpie 插件生态的 AI 福利签到与 API 反代平台
 
-参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**：在网页上统一管理 WorkBuddy（国内版 / 国际版）、Trae、Qoder、ZCode、商汤小浣熊、AutoClaw（国内 / 国际）、OfficeAce 果办、CodeArts、Loomy、MiniMax Code（国内 / 国际）、DuMate、OpenCode Zen（无账号免费层）以及自定义提供商（任意 OpenAI 兼容中转，每个 API Key 一个账号）的账号，支持树状分组、手动/定时签到、活动福利领取、额度可视化与 OpenAI 兼容 API 反代。
+参考 [auto-checkin](https://github.com/iicookies/auto-checkin) 移植的 **Web 多账号版**，支持 **Magpie 插件生态**：在网页上统一管理插件账号，支持树状分组、手动/定时签到、活动福利领取、额度可视化与 OpenAI 兼容 API 反代。
 
 > ⚠️ 第三方逆向接口，与官方无关，可能违反服务条款，接口随时可能失效，请自行评估风险。
 >
@@ -10,12 +10,10 @@
 
 - **多用户**：首次访问自动创建管理员，管理员在「设置 → 用户管理」添加普通账号；账号、分组、日志、反代 Key 严格按用户隔离，管理员也只能看到自己的数据
 - **平台插件化**：每个平台是 `app/platforms/<key>/` 下的一个包（`spec.py` 声明标签/别名/鉴权流/凭证字段，client / oauth / proxy / credit 钩子同包）；新增平台 = 写一个目录并注册
-- **插件中心**：管理员可上传 zip / 填 GitHub 仓库地址安装第三方平台；插件市场聚合本仓库平台、Magpie / OpenCode 社区包与 GitHub 第三方包（见 [docs/plugins.md](docs/plugins.md)、[docs/plugin-market.md](docs/plugin-market.md)）
+- **插件中心**：内置插件市场，支持安装与管理 Magpie 插件生态的插件，也可上传 zip / 填 GitHub 仓库地址安装第三方插件（见 [docs/plugins.md](docs/plugins.md)、[docs/plugin-market.md](docs/plugin-market.md)）
 - **账号管理**：平台根 → 任意层级分组 → 账号，可命名标记、拖拽移动（不能跨平台）、启停、重新授权；停用仅表示不参与 API 反代，签到/续期/额度刷新照常执行
 - **签到与调度**：手动单号/全部签到，内置 cron 定时调度（默认每天 7:00 / 14:00 / 18:00 各提前 0~30 分钟随机触发），每个用户可在「设置」页配置自己的时间
-  - WorkBuddy 国际版「签到」= 每日活跃：驱动网页端云 agent 会话跑完一轮才计入
-  - ZCode「签到」= 发现并领取活动套餐（自动过阿里云无痕验证；缺浏览器依赖时降级为页面过码领取）
-  - 自定义提供商无签到/续期概念，调度自动跳过
+  - 具体签到动作由插件定义（如每日活跃、活动福利领取等）；不支持签到/续期的插件，调度自动跳过
 - **token 自动维护**：按平台临期窗口自动刷新并持久化，停用账号也定时保活；凭证并发刷新走「同账号互斥 + 比较-再写」；仅当 refreshToken 被明确拒绝且 accessToken 已过期才标记登录失效
 - **额度可视化**：账号树内联剩余额度与到期分布条，「额度」页汇总总积分与分片明细
 - **OpenAI 兼容反代**：`/v1/chat/completions`、`/v1/models`，另支持 Responses、Anthropic Messages、Embeddings、Images；多账号轮转、模型级冷却、会话粘性；可把多个 `平台/模型` 聚合成一个入口模型（顺序 / 粘性两种路由方式）
@@ -111,12 +109,12 @@ Tauri + Vue3 + 内置 Python 3.12 / Node 22，与 Docker 版是同一套后端�
 | `DB_PATH` | `/app/data/checkin.db` | SQLite 路径 |
 | `PROXY_ENABLED` | `true` | 是否启用 `/v1` 反代接口 |
 | `PROXY_REQUIRE_KEY` | `true` | 是否校验 sk- API Key（请求仍需带 Key 以确定账号归属） |
-| `PROXY_DEFAULT_PLATFORM` | `workbuddy` | 模型名未带平台前缀时的默认平台 |
+| `PROXY_DEFAULT_PLATFORM` | 见 `app/config.py` | 模型名未带平台前缀时使用的默认平台 |
 | `PROXY_TIMEOUT` | `120` | 反代上游短请求超时（秒） |
 | `PROXY_STREAM_IDLE_TIMEOUT` | `180` | 流式请求空闲读超时（秒），`0` 不限制 |
 | `UPSTREAM_USER_AGENT` | `undici` | 出站 HTTP 兜底 UA，勿改为库默认值（部分平台会拦截 405） |
-| `WBINTL_DAILY_MODEL` / `WBINTL_DAILY_WEB` / `WBINTL_WEB_TURN_TIMEOUT` | 见 compose | 国际版每日活跃参数，仅作首次默认值，面板设置优先 |
-| `CHECKIN_WORKERS` | `4` | 批量签到并发数（ZCode 账号仍先串行；设 `1` 退回完全串行） |
+| 每日活跃参数 | 见 compose | 每日活跃任务参数，仅作首次默认值，面板设置优先 |
+| `CHECKIN_WORKERS` | `4` | 批量签到并发数（部分插件的账号仍串行；设 `1` 退回完全串行） |
 | `TOKEN_KEEPALIVE_HOURS` | `6` | token 保活巡检最大间隔（小时），`0` 关闭 |
 | `LOG_RETENTION_DAYS` | `1` | 日志保留天数默认值，`0` 永不清理 |
 | `UPDATE_IMAGE_REPO` | `ghcr.io/my-search/ai-welfare-checkin-2api` | 面板一键更新拉取的镜像仓库 |
@@ -142,7 +140,7 @@ app/
 ├── main.py                          # FastAPI 装配
 ├── core/                            # 密码哈希 / 会话 / SECRET_KEY
 ├── platforms/<key>/                 # 每平台一个包：spec.py + client/oauth/proxy/credit 钩子
-├── clients/                         # 跨平台协议实现（qoder/ zcode/ autoclaw 等）
+├── clients/                         # 跨平台协议实现（插件使用的客户端协议）
 ├── routers/                         # auth/tree/accounts/checkin/quota/apikey/proxy 路由
 └── services/                        # checkin / quota / scheduler / proxy 反代分层
 frontend/                            # Vue 3 + TS + Vite 前端工程（src/views、src/components、src/stores…）
@@ -155,7 +153,7 @@ data/  Dockerfile  docker-compose.yml  requirements.txt
 入口：侧栏 → **API 反代**，创建 `sk-` 开头的 Key 后：
 
 - Base URL：`http://<主机>:8765/v1`
-- 模型名：`平台/模型`（如 `workbuddy/glm-5.2`、`trae/DeepSeek-V4-Pro`、`zcode/GLM-5.3`、`qoder/auto`），或聚合路由的入口模型名
+- 模型名：`平台/模型`（平台为已安装插件对应的平台标识，如 `magpie-<provider>/<model>`），或聚合路由的入口模型名
 - 未带前缀时使用 `PROXY_DEFAULT_PLATFORM`
 
 | 端点 | 说明 |
@@ -172,7 +170,7 @@ data/  Dockerfile  docker-compose.yml  requirements.txt
 curl http://localhost:8765/v1/chat/completions \
   -H "Authorization: Bearer sk-你的Key" \
   -H "Content-Type: application/json" \
-  -d '{"model":"workbuddy/glm-5.2","messages":[{"role":"user","content":"你好"}],"stream":true}'
+  -d '{"model":"magpie-<provider>/<model>","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
 
 调度要点：
@@ -192,7 +190,7 @@ curl http://localhost:8765/v1/chat/completions \
 ## 安全提示
 
 - `8765` 是管理面（登录后可读取全部账号凭证）：公网部署请前置 Caddy/Nginx 做 TLS 终止并收回到 `127.0.0.1`，开启 `COOKIE_SECURE=1` / `HSTS_ENABLED=1`
-- `18080`（Trae 等 OAuth 回调，明文且无鉴权）不要发布到公网；远程部署用页面上的「手动提交回调」
+- `18080`（部分插件的 OAuth 回调，明文且无鉴权）不要发布到公网；远程部署用页面上的「手动提交回调」
 - 若将 8765 公网明文直暴露，请设 `BACKUP_REQUIRE_TLS=1`
 
 ## 文档索引
