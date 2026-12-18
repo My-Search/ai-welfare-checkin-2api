@@ -130,6 +130,13 @@ jobs:
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
             patchelf libarchive-tools libgtk-3-dev libfuse2 \
             gtk-update-icon-cache desktop-file-utils libgdk-pixbuf-2.0-0
+          # 随包 Python 的 ELF 记录的是不带版本号的 libm.so 等，而 Ubuntu 上这些
+          # 名字只有 libc6-dev 的链接脚本，linuxdeploy 直接按路径找不到就报
+          # "Could not find dependency: libm.so" 并中止 AppImage 打包。
+          for name in libm libdl libpthread librt; do
+            sudo ln -sf "/usr/lib/x86_64-linux-gnu/${name}.so.6" \
+              "/usr/lib/x86_64-linux-gnu/${name}.so"
+          done
 
       - name: 构建安装包（Tauri）
         id: tauri
