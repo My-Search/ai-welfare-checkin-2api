@@ -14,7 +14,7 @@ import {
   zcodeTokensToCredits,
 } from "@/utils/credits";
 
-const props = defineProps<{ account: Account }>();
+const props = defineProps<{ account: Account; preparing?: boolean }>();
 
 const platforms = usePlatformStore();
 const q = computed(() => props.account.quota || null);
@@ -29,7 +29,10 @@ function amount(remaining: unknown): string {
 </script>
 
 <template>
-  <template v-if="!q">
+  <template v-if="preparing">
+    <div class="quota-card-hint muted">正在进行签到和刷新，完成后自动显示额度。</div>
+  </template>
+  <template v-else-if="!q">
     <div class="quota-card-hint muted">{{ updated }}尚未查询额度，点击该账号行的「刷新」图标查询。</div>
   </template>
   <template v-else-if="state.cls === 'expired'">

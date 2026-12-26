@@ -133,6 +133,8 @@ const hasCheckin = computed(() => meta.value?.hasCheckin !== false);
 const extra = computed<Record<string, any>>(() => meta.value?.extra || {});
 
 const refreshing = computed(() => props.refreshingIds.has(accountId.value));
+/** 新增账号首次签到/额度刷新进行中（后端 preparing）：不展示未查询/未签到 */
+const preparing = computed(() => !!account.value.preparing);
 
 /* 签到状态：行内文案可被单账号签到的轮询结果临时覆盖 */
 const checking = ref(false);
@@ -143,6 +145,7 @@ const lastCheckinOverride = ref<number | null>(null);
 watch(() => account.value.last_status, (v) => { if (v) lastStatusOverride.value = ""; });
 
 const statusInfo = computed<{ cls: string; text: string }>(() => {
+  if (preparing.value) return { cls: "warn", text: "正在进行签到和刷新…" };
   if (checking.value) return { cls: "warn", text: "签到中…（限流会自动重试，约 1-2 分钟）" };
   if (meta.value?.hasCheckin === false) return { cls: "off", text: "无需签到" };
   const status = lastStatusOverride.value || account.value.last_status || "";
@@ -167,6 +170,7 @@ const lastCheckinAt = computed(() => lastCheckinOverride.value ?? account.value.
 const toggleTitle = computed(() => (account.value.enabled ? "停用（仅退出反代，签到/续期照常）" : "启用"));
 
 function quotaTip(): string {
+  if (preparing.value) return "正在进行签到和刷新，完成后自动显示额度";
   if (isZcode.value && quotaView.value.cls === "ok") {
     const tokens = (account.value.quota as any)?.remaining;
     return tokens !== undefined && tokens !== null ? `${Number(tokens).toLocaleString()} token · ${ZCODE_UNIT_HINT}` : "额度";
@@ -175,7 +179,7 @@ function quotaTip(): string {
 }
 
 async function doCheckin(): Promise<void> {
-  if (checking.value) return;
+  if (checking.value || preparing.value) return;
   checking.value = true;
   lastStatusOverride.value = "";
   lastOkOverride.value = null;
@@ -360,9 +364,9 @@ function act(op: string, extraPayload: Partial<TreeActionPayload> = {}): void {
         title="优先使用该账号：本平台优先只调度该账号；它冷却 / 停用 / 额度用尽后才使用其它账号"
       >优先</span>
       <span class="account-proxy" :class="proxyInfo.cls" :title="`反代状态：${proxyInfo.long}`">{{ proxyInfo.short }}</span>
-      <span class="account-quota" :class="{ 'is-refreshing': refreshing }">
+      <span class="account-quota" :class="{ 'is-refreshing': refreshing || preparing }">
         <CreditBar
-          v-if="quotaView.hasBar"
+          v-if="!preparing && quotaView.hasBar"
           :segments="account.quota?.segments"
           :fallback="account.quota?.remaining"
           :platform="platformKey"
@@ -371,14 +375,14 @@ function act(op: string, extraPayload: Partial<TreeActionPayload> = {}): void {
           class="account-quota-text"
           :class="quotaView.cls"
           :title="quotaTip()"
-        >{{ refreshing ? "查询中…" : quotaView.text }}</span>
+        >{{ preparing ? "刷新中…" : refreshing ? "查询中…" : quotaView.text }}</span>
         <button
           class="icon-btn quota-refresh"
           type="button"
-          :title="refreshing ? '正在查询额度…' : '刷新额度'"
+          :title="preparing ? '正在进行签到和刷新…' : refreshing ? '正在查询额度…' : '刷新额度'"
           :data-quota-refresh="accountId"
-          :disabled="refreshing"
-          :aria-busy="refreshing ? 'true' : undefined"
+          :disabled="refreshing || preparing"
+          :aria-busy="(refreshing || preparing) ? 'true' : undefined"
           @click.stop="act('refresh-quota', { id: accountId })"
         ><AppIcon name="refresh-fill" /></button>
       </span>
@@ -531,10 +535,10 @@ function act(op: string, extraPayload: Partial<TreeActionPayload> = {}): void {
         </div>
         <div class="account-meta-row" title="最近签到时间">
           <span class="account-meta-label">最近签到</span>
-          <span class="account-meta-value" data-last-checkin>{{ lastCheckinAt ? fmtDateTime(lastCheckinAt) : "从未签到" }}</span>
+          <span class="account-meta-value" data-last-checkin>{{ preparing ? "签到中…" : lastCheckinAt ? fmtDateTime(lastCheckinAt) : "从未签到" }}</span>
         </div>
       </div>
-      <QuotaDetail :account="account" />
+      <QuotaDetail :account="account" :preparing="preparing" />
     </div>
   </div>
 </template>

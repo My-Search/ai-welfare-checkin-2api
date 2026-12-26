@@ -88,12 +88,20 @@ async def delete_key(kid: str, user=Depends(require_user)):
 # 模型目录 / 日志
 # ---------------------------------------------------------------------------
 @router.get("/proxy/status")
-async def proxy_status(refresh_models: bool = Query(False), user=Depends(require_user)):
+async def proxy_status(refresh_models: bool = Query(False),
+                       platform: str | None = Query(None),
+                       user=Depends(require_user)):
     uid = user["id"]
     accounts = pool.status(uid)
     if refresh_models:
-        # 主动刷新两个平台的动态模型；同步网络 IO 放线程池
-        await run_in_threadpool(catalog.refresh_all, uid)
+        # 主动刷新动态模型；同步网络 IO 放线程池。带 platform 时只刷新该平台，
+        # 添加账号完成后精准刷新对应模型列表，避免全平台拉取拖慢响应。
+        if platform:
+            if platform not in catalog.user_platforms(uid):
+                raise HTTPException(400, f"不支持的平台: {platform}")
+            await run_in_threadpool(catalog.refresh_platforms, uid, [platform])
+        else:
+            await run_in_threadpool(catalog.refresh_all, uid)
     # 模型目录/清单会触发动态拉取（同步网络 IO）：一律放线程池，
     # 否则打开反代页时事件循环被占住，整个服务的请求一起卡住。
     models, snapshot = await run_in_threadpool(

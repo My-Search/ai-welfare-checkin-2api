@@ -7,7 +7,7 @@ from fastapi.concurrency import run_in_threadpool
 from .. import config, db, runtime_settings
 from ..core import auth
 from ..core.auth import require_user
-from ..services import checkin_service, scheduler
+from ..services import account_prepare, checkin_service, quota_service, scheduler
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
@@ -70,6 +70,9 @@ async def account_status(account_id: str, user=Depends(require_user)):
         ok = bool(last_ok)
     return {
         "checking": checkin_service.account_checking(account_id),
+        # 新增账号初始化（首次签到 + 额度刷新）进行中；前端据此等待完成后再刷新列表
+        "preparing": account_prepare.is_preparing(account_id),
+        "quota_refreshing": quota_service.account_refreshing(account_id),
         "last_status": a["last_status"],
         "last_credits": a["last_credits"],
         "last_checkin_at": a["last_checkin_at"],

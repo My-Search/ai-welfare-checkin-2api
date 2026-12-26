@@ -12,7 +12,7 @@ from .. import platforms as platform_registry
 from ..platforms.base import PlatformError
 from ..platforms.trae.device import device_id_of, mask_device_id, reset_trae_device
 from ..core.auth import require_user
-from ..services import checkin_service, providers, quota_service
+from ..services import account_prepare, checkin_service, providers, quota_service
 from ..services.proxy import entry_sync, pool
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
@@ -141,14 +141,10 @@ async def create_account(body: dict, user=Depends(require_user)):
         uid, platform, name, acc_uid, credentials, group_id,
         max_concurrency=_concurrency_value(body.get("max_concurrency")))
 
-    # 添加成功后立即触发一次首次签到（后台执行，失败不影响账号保存）；
-    # 无签到能力的平台（自定义提供商 / 没有 checkin 钩子的插件平台）不跑签到，
-    # 但必须后台刷新一次额度，否则新账号要等页面自动刷新才显示「未查询」。
-    p = platform_registry.get(platform)
-    if providers.is_custom(platform) or p is None or not p.spec.has_checkin:
-        quota_service.refresh_account_async(aid, uid)
-    else:
-        checkin_service.run_account_async(aid, uid)
+    # 添加成功后立即执行首次签到并刷新额度（后台执行，失败不影响账号保存）：
+    # account_prepare 在启动线程前先登记 preparing，前端可稳定轮询到准备态，
+    # 并在完成后刷新账号列表、额度与模型列表；无签到能力的平台只刷新额度。
+    account_prepare.start(aid, uid)
 
     # 新账号 = 该平台开始可用：后台同步命中该平台的规则方式入口（不阻塞添加）。
     entry_sync.platform_joined(uid, platform)

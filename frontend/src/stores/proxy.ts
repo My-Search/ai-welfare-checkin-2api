@@ -78,9 +78,13 @@ export const useProxyStore = defineStore("proxy", () => {
     apiKeysLoaded.value = true;
   }
 
-  async function loadStatus(force = false): Promise<void> {
+  async function loadStatus(force = false, platform = ""): Promise<void> {
+    const params = new URLSearchParams();
+    if (force) params.set("refresh_models", "1");
+    if (platform) params.set("platform", platform);
+    const query = params.toString();
     try {
-      const res = await http.get<ProxyStatus>(`/api/proxy/status${force ? "?refresh_models=1" : ""}`);
+      const res = await http.get<ProxyStatus>(`/api/proxy/status${query ? `?${query}` : ""}`);
       status.value = res;
       catalog.value = res.catalog || [];
       catalogLoaded.value = true;

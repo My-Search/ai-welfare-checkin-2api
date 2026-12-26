@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from .. import db, platforms as platform_registry
 from ..core.auth import require_user
-from ..services import platform_order, providers, quota_service
+from ..services import account_prepare, platform_order, providers, quota_service
 from ..services.proxy import catalog, pool as proxy_pool
 
 router = APIRouter(prefix="/api/tree", dependencies=[Depends(require_user)])
@@ -89,6 +89,9 @@ def _account_view(a: dict) -> dict:
         # 如国际版「每日活跃完成（网页通道 N 段输出）」）。旧数据为 NULL；
         # 与 enabled 同约定转真布尔，别把 SQLite 的 0/1 原样丢给前端。
         "last_ok": None if a.get("last_ok") is None else bool(a["last_ok"]),
+        # 新增账号的首次签到/额度刷新仍在进行：前端显示「正在进行签到和刷新…」，
+        # 不展示「未查询额度 / 未签到」这类容易误导的中间态。
+        "preparing": account_prepare.is_preparing(a["id"]),
     }
     p = platform_registry.get(a["platform"])
     hook = p.account_view_hook if p else None

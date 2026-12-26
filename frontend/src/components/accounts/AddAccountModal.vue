@@ -4,14 +4,17 @@
 import { computed, reactive, ref, watch } from "vue";
 
 import { http } from "@/api/http";
-import type { TreeNode } from "@/api/types";
+import type { AccountSetupInfo, TreeNode } from "@/api/types";
 import AppIcon from "@/components/common/AppIcon.vue";
 import AppModal from "@/components/common/AppModal.vue";
 import { usePlatformStore } from "@/stores/platform";
 import { useUiStore } from "@/stores/ui";
 
 const props = defineProps<{ open: boolean; platforms: TreeNode[]; presetPlatform?: string }>();
-const emit = defineEmits<{ (e: "update:open", v: boolean): void; (e: "saved"): void }>();
+const emit = defineEmits<{
+  (e: "update:open", v: boolean): void;
+  (e: "saved", info: AccountSetupInfo): void;
+}>();
 
 const platforms = usePlatformStore();
 const ui = useUiStore();
@@ -261,10 +264,14 @@ async function saveAccount(uid: string, credentials: Record<string, unknown>, na
     group_id: target,
     credentials,
   });
-  ui.toast("账号已添加，正在后台执行首次签到", "ok");
-  emit("saved");
+  // 后端已登记 preparing 并后台执行首次签到 + 额度刷新；父组件负责显示
+  // 「正在进行签到和刷新…」并在完成后刷新账号列表、额度与模型列表。
+  emit("saved", {
+    id: res.id,
+    platform: platform.value,
+    hasCheckin: !isCustom.value && meta.value?.hasCheckin !== false,
+  });
   close();
-  void res;
 }
 
 /* ---------- 粘贴凭证提交 ---------- */

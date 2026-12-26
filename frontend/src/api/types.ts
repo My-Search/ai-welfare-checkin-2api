@@ -81,11 +81,20 @@ export interface Account {
   checked_at?: number | null;
   quota?: Quota | null;
   quota_updated_at?: number | null;
+  /** 新增账号后首次签到 + 额度刷新仍在进行（后端 account_prepare 状态） */
+  preparing?: boolean;
   proxy?: ProxyRuntimeState | null;
   token_info?: Record<string, any> | null;
   credentials?: unknown;
   expires_at?: number | null;
   [k: string]: any;
+}
+
+/** 新增账号提交成功后回传父组件的准备任务描述（等待首次签到/额度刷新完成）。 */
+export interface AccountSetupInfo {
+  id: string;
+  platform: string;
+  hasCheckin: boolean;
 }
 
 /** 账号树节点：平台分组 / 账号 / 自定义分组（后端返回结构以 /api/tree 为准）。 */

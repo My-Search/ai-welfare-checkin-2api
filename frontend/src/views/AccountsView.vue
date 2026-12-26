@@ -3,8 +3,8 @@
  *  static/app-tree.js / static/app-data.js 对齐，直接复用 static/style.css 的既有样式。 */
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 
-import { http } from "@/api/http";
-import type { Account, TreeNode } from "@/api/types";
+import { ApiError, http } from "@/api/http";
+import type { Account, AccountSetupInfo, TreeNode } from "@/api/types";
 import AddAccountModal from "@/components/accounts/AddAccountModal.vue";
 import OfficeAceTrialModal from "@/components/accounts/OfficeAceTrialModal.vue";
 import ReauthModal from "@/components/accounts/ReauthModal.vue";
@@ -14,6 +14,7 @@ import { treeDrag, type TreeActionPayload } from "@/components/accounts/treeDrag
 import AppIcon from "@/components/common/AppIcon.vue";
 import AppModal from "@/components/common/AppModal.vue";
 import { usePlatformStore } from "@/stores/platform";
+import { useProxyStore } from "@/stores/proxy";
 import { useUiStore } from "@/stores/ui";
 import { ZCODE_UNIT_HINT } from "@/utils/credits";
 import { fmtCredits, fmtDateTime } from "@/utils/format";
@@ -31,6 +32,7 @@ interface QuotaSummary {
 }
 
 const platforms = usePlatformStore();
+const proxyStore = useProxyStore();
 const ui = useUiStore();
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => window.setTimeout(r, ms));
@@ -207,6 +209,112 @@ async function runAllCheckin(): Promise<void> {
 
 /* ---------- 添加账号 ---------- */
 const addOpen = ref(false);
+
+interface AccountStatusPayload {
+  checking?: boolean;
+  preparing?: boolean;
+  quota_refreshing?: boolean;
+  last_status?: string;
+  ok?: boolean;
+  last_checkin_at?: number;
+}
+
+const SETUP_POLL_MS = 1000;
+const SETUP_TIMEOUT_MS = 180000;
+const activeSetupIds = new Set<string>();
+
+/** 同时刷新账号树与额度总览，保证 await 之后界面拿到的是同一轮最新数据。 */
+async function reloadAccountsAndQuota(): Promise<void> {
+  await Promise.all([loadTree(), loadQuota()]);
+}
+
+/** 新账号生效后强制刷新对应平台的模型目录（供 API 反代页与聚合路由共用）。 */
+async function refreshPlatformModels(platform: string): Promise<void> {
+  try {
+    await proxyStore.loadStatus(true, platform);
+  } catch (e) {
+    if (alive) ui.toast(`模型列表刷新失败：${(e as Error).message}`, "err");
+  }
+}
+
+function announceAccountReady(info: AccountSetupInfo, st: AccountStatusPayload): void {
+  if (!info.hasCheckin) {
+    ui.toast("账号添加成功，额度刷新完成", "ok");
+    return;
+  }
+  if (st.ok) ui.toast("账号添加成功，首次签到与额度刷新完成", "ok");
+  else ui.toast("账号已添加，首次签到未成功（额度已刷新，可稍后手动签到）", "");
+}
+
+/**
+ * 添加账号后等待后端完成首次签到与额度刷新（preparing/checking/quota_refreshing
+ * 任一为真都继续等），完成后刷新账号树、额度总览与对应平台模型列表。
+ */
+async function waitForAccountReady(info: AccountSetupInfo): Promise<void> {
+  if (activeSetupIds.has(info.id)) return;
+  activeSetupIds.add(info.id);
+  const deadline = Date.now() + SETUP_TIMEOUT_MS;
+  try {
+    while (Date.now() < deadline && alive) {
+      let st: AccountStatusPayload;
+      try {
+        st = await http.get<AccountStatusPayload>(`/api/accounts/${encodeURIComponent(info.id)}/status`);
+      } catch (e) {
+        // 账号在等待期间被删除：直接结束；其它网络错误稍后重试
+        if (e instanceof ApiError && e.status === 404) return;
+        await sleep(SETUP_POLL_MS);
+        continue;
+      }
+      if (!alive) return;
+      if (st.preparing || st.checking || st.quota_refreshing) {
+        await sleep(SETUP_POLL_MS);
+        continue;
+      }
+      await reloadAccountsAndQuota();
+      void refreshPlatformModels(info.platform);
+      announceAccountReady(info, st);
+      return;
+    }
+    if (alive) {
+      ui.toast(info.hasCheckin
+        ? "账号已添加，签到和刷新仍在进行，可稍后手动刷新查看"
+        : "账号已添加，额度刷新仍在进行，可稍后手动刷新查看", "warn");
+    }
+  } finally {
+    activeSetupIds.delete(info.id);
+  }
+}
+
+function onAccountSaved(info: AccountSetupInfo): void {
+  ui.toast("账号已添加，正在进行签到和刷新…", "ok");
+  void (async () => {
+    // 先让新账号以 preparing 状态出现在列表里，再等首次签到/额度刷新结束
+    await reloadAccountsAndQuota();
+    await waitForAccountReady(info);
+  })();
+}
+
+/** 页面刷新/重新进入时接管仍在初始化中的账号，避免残留「未签到 / 未查询」状态。 */
+function collectPreparingAccounts(nodes: TreeNode[]): AccountSetupInfo[] {
+  const out: AccountSetupInfo[] = [];
+  const walk = (node: TreeNode): void => {
+    if (node.type === "account") {
+      const a = node as Account;
+      if (a.preparing && a.id) {
+        const pf = String(a.platform || "");
+        out.push({
+          id: String(a.id),
+          platform: pf,
+          hasCheckin: !platforms.isCustom(pf) && platforms.meta(pf)?.hasCheckin !== false,
+        });
+      }
+      return;
+    }
+    ((node.children as TreeNode[]) || []).forEach(walk);
+  };
+  nodes.forEach(walk);
+  return out;
+}
 
 /* ---------- 重新授权 ---------- */
 const reauthOpen = ref(false);
@@ -606,6 +714,8 @@ const warnText = computed(() => {
 onMounted(async () => {
   await platforms.ensure();
   await loadTree();
+  // 若上次添加后页面被刷新/切走，重新接管仍在首次签到与刷新中的账号
+  collectPreparingAccounts(tree.value).forEach((acc) => { void waitForAccountReady(acc); });
   await autoPull();
 });
 
@@ -701,7 +811,7 @@ onBeforeUnmount(() => {
   </div>
 
   <!-- 添加账号 -->
-  <AddAccountModal v-model:open="addOpen" :platforms="tree" @saved="reload" />
+  <AddAccountModal v-model:open="addOpen" :platforms="tree" @saved="onAccountSaved" />
 
   <!-- 重新授权 -->
   <ReauthModal v-model:open="reauthOpen" :account-id="reauthAccountId" :tree="tree" @saved="reload" />
