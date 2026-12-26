@@ -74,6 +74,7 @@ def keys() -> list[str]:
     return [p.key for p in all_platforms()]
 
 
+#: app → {平台 key: 上一次挂载到 app 的路由对象列表}
 _mounted_routers: WeakKeyDictionary = WeakKeyDictionary()
 _mounted_lock = RLock()
 
@@ -89,24 +90,29 @@ def _installed_guard(key: str):
     return guard
 
 
-def mount_routers(app, p) -> None:
-    """把平台自有 APIRouter 挂载到运行中的 app（启动期与安装期共用）。
+def mount_routers(app, p, *, force: bool = False) -> None:
+    """把平台自有 APIRouter 挂载到运行中的 app（启动期、安装期与更新期共用）。
 
-    安装插件后无需重启即可生效。Starlette 无法安全摘除已挂路由：卸载后
-    路由保留到重启，但统一依赖会在平台不在启用清单时返回 404，handler
-    不会继续对外提供服务。挂载记录按 app 隔离，测试/多实例重建 app 时
-    不会误判为「已挂载」而漏挂路由。
+    安装插件后无需重启即可生效。同一平台重复挂载默认幂等跳过；插件被独立
+    更新（覆盖包 / 外部覆盖）传 ``force=True``：先摘掉上一次挂的路由对象
+    再按新代码重挂，避免 handler 仍指向旧模块。卸载后路由保留到重启，但统一
+    依赖会在平台不在启用清单时返回 404，handler 不会继续对外提供服务。
     """
     with _mounted_lock:
-        mounted = _mounted_routers.setdefault(app, set())
-        if p.key in mounted:
+        mounted = _mounted_routers.setdefault(app, {})
+        if p.key in mounted and not force:
             return
+        if p.key in mounted:
+            old_ids = {id(r) for r in mounted.pop(p.key)}
+            app.router.routes[:] = [r for r in app.router.routes
+                                    if id(r) not in old_ids]
         guard = _installed_guard(p.key)
         from fastapi import Depends
+        start = len(app.router.routes)
         for mod in p.spec.routers:
             app.include_router(p.resolve(f"{mod}:router"),
                                dependencies=[Depends(guard)])
-        mounted.add(p.key)
+        mounted[p.key] = list(app.router.routes[start:])
 
 
 def resolve_alias(prefix: str) -> Platform | None:

@@ -1,0 +1,46 @@
+name: Plugin Release
+
+# 插件独立发版：推送 plugin-<pkg>-v<version> 标签即单独发布该平台包，
+# 不递增/不发布软件主体版本。标签版本必须与 app/platforms/<pkg>/spec.py
+# 里所有 PlatformSpec 的 version 一致（脚本校验，不一致直接失败）。
+on:
+  push:
+    tags:
+      - "plugin-*-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate plugin tag & spec versions
+        run: python scripts/plugin_release.py check "${GITHUB_REF_NAME}"
+
+      - name: Pack plugin package
+        run: python scripts/plugin_release.py pack "${GITHUB_REF_NAME}" --out dist
+
+      - name: Write plugin release notes
+        run: |
+          python scripts/plugin_release.py notes "${GITHUB_REF_NAME}" > plugin-release-notes.md
+          sha256sum dist/*.zip >> plugin-release-notes.md
+
+      - name: Create plugin prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: plugin-release-notes.md
+          # 必须是 prerelease：主体更新检查走 /releases/latest，只认正式版
+          prerelease: true
+          make_latest: "false"
+          files: dist/*.zip

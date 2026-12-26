@@ -16,6 +16,7 @@ from .protocol.constants import ZCODE_MODELS
 
 SPEC = PlatformSpec(
     key="zcode",
+    version="1.0.0",
     label="ZCode",
     name_prefix="ZCode",
     aliases=("z-code", "zai", "bigmodel", "glm"),

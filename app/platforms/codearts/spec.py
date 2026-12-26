@@ -3,6 +3,7 @@ from .. import AuthFlow, CallbackRoute, PasteSpec, PlatformSpec, QuotaSpec
 
 SPEC = PlatformSpec(
     key="codearts",
+    version="1.0.0",
     label="CodeArts（华为云码道）",
     name_prefix="CodeArts",
     aliases=("huawei-codearts", "codearts-agent"),

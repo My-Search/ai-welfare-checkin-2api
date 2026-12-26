@@ -50,6 +50,22 @@ const filtered = computed(() => {
 });
 const visibleEntries = computed(() => filtered.value.slice(0, shown.value));
 const installedEntries = computed(() => entries.value.filter((e) => e.installed));
+const updateCount = computed(() => entries.value.filter((e) => e.updateAvailable).length);
+
+function originLabel(e: MarketEntry): string {
+  if (!e.external) return e.overlaid ? "本仓库平台包（独立更新生效中）" : "本仓库平台包";
+  const o = e.origin;
+  if (!o) return "外部插件（未记录来源）";
+  if (o.kind === "github" && o.url) return `GitHub：${o.url}`;
+  if (o.kind === "url" && o.url) return `zip 直链：${o.url}`;
+  if (o.kind === "zip") return `本地 zip${o.filename ? `：${o.filename}` : ""}`;
+  return "外部插件";
+}
+
+function canPullOrigin(e: MarketEntry): boolean {
+  const kind = e.origin?.kind;
+  return !!(e.installed && e.external && (kind === "github" || kind === "url") && e.origin?.url);
+}
 
 watch(query, () => { shown.value = 40; });
 
@@ -68,6 +84,54 @@ function compatClass(e: MarketEntry): string {
 /* ---------- 市场动作 ---------- */
 async function refreshAll(force = false): Promise<void> {
   try { await market.load(force); } catch { /* 错误在面板内展示 */ }
+}
+
+async function checkUpdates(manual = true): Promise<void> {
+  try {
+    const res = await market.checkUpdates(true);
+    if (!manual) return;
+    if (res.error) {
+      ui.toast(res.error, "err");
+      return;
+    }
+    if (res.count > 0) ui.toast(`发现 ${res.count} 个可更新插件`);
+    else ui.toast("所有插件已是最新版本", "ok");
+  } catch (err) {
+    if (manual) ui.toast((err as Error).message, "err");
+  }
+}
+
+async function updatePlugin(e: MarketEntry): Promise<void> {
+  try {
+    ui.toast(`正在更新 ${e.title || e.name}…`);
+    detailId.value = "";
+    const res = await market.update(e.id);
+    if (res.updated) {
+      ui.toast(`已更新到 v${res.version || ""}`, "ok");
+    } else if (e.external) {
+      ui.toast(`已从来源重新拉取（v${res.version || e.version || ""}）`, "ok");
+    } else {
+      ui.toast(`已是最新版本（v${res.version || e.version || ""}）`, "ok");
+    }
+  } catch (err) {
+    ui.toast((err as Error).message, "err");
+  }
+}
+
+async function revertPlugin(e: MarketEntry): Promise<void> {
+  const ok = await ui.confirm({
+    message: `移除 ${e.title || e.name} 的独立更新包（v${e.version || "?"}），还原为软件主体随附的 v${e.bundledVersion || "内置"}？`,
+    confirmText: "还原",
+  });
+  if (!ok) return;
+  try {
+    ui.toast("正在还原…");
+    detailId.value = "";
+    await market.revert(e.id);
+    ui.toast("已还原为软件主体随附版本", "ok");
+  } catch (err) {
+    ui.toast((err as Error).message, "err");
+  }
 }
 
 async function install(e: MarketEntry): Promise<void> {
@@ -202,6 +266,8 @@ function openDetail(id: string): void { detailId.value = id; }
 onMounted(async () => {
   active.value = initialTab();
   await refreshAll(false);
+  // 打开页面后台检查一次插件独立发行版更新（静默；手动检查失败才 toast）
+  void checkUpdates(false);
 });
 </script>
 
@@ -235,13 +301,15 @@ onMounted(async () => {
         </div>
         <div class="market-toolbar">
           <input v-model="query" class="input market-search" type="search" name="plugin-market-query" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="搜索名称 / provider / 描述">
+          <button class="btn btn-ghost btn-sm" type="button" @click="checkUpdates(true)"><AppIcon name="download" /> 检查更新</button>
           <button class="btn btn-ghost btn-sm" type="button" @click="refreshAll(true)"><AppIcon name="refresh" /> 刷新目录</button>
         </div>
       </div>
 
       <div class="market-summary">
-        <span class="market-count">共 {{ entries.length }} 个条目{{ filtered.length !== entries.length ? ` · 当前筛选 ${filtered.length}` : "" }} · 已安装 {{ installedCount }}</span>
-        <span class="muted">来源：本仓库平台包 / 本地 zip / GitHub 外部插件</span>
+        <span class="market-count">共 {{ entries.length }} 个条目{{ filtered.length !== entries.length ? ` · 当前筛选 ${filtered.length}` : "" }} · 已安装 {{ installedCount }}<template v-if="updateCount"> · <strong>{{ updateCount }} 个可更新</strong></template></span>
+        <span v-if="market.updatesError" class="tag warn" :title="market.updatesError">更新检查失败：{{ shortText(market.updatesError, 60) }}</span>
+        <span v-else class="muted">来源：本仓库平台包 / 本地 zip / GitHub 外部插件 · 插件独立版本可与软件主体分别发版更新</span>
       </div>
 
       <div class="market-list">
@@ -258,6 +326,8 @@ onMounted(async () => {
               <div class="market-name">
                 <button class="link-btn" type="button" @click="openDetail(e.id)">{{ e.title || e.name }}</button>
                 <span v-if="e.installed" class="tag ok">已安装</span>
+                <span v-if="e.installed && e.updateAvailable" class="tag warn">可更新 {{ e.latestVersion }}</span>
+                <span v-if="e.installed && e.overlaid" class="tag ok" :title="`独立更新包 v${e.version}（软件主体随附 v${e.bundledVersion || '?'}）`">已独立更新</span>
                 <span v-if="e.external" class="tag">外部插件</span>
                 <span class="tag">{{ e.publisherLabel || e.publisher }}</span>
                 <span class="tag">{{ runtimeLabel(e.runtime) }}</span>
@@ -266,7 +336,7 @@ onMounted(async () => {
               </div>
               <div class="market-desc">{{ shortText(e.description || "", 220) }}</div>
               <div class="market-meta">
-                <span>{{ e.version || "—" }}</span>
+                <span>v{{ e.version || "—" }}</span>
                 <span v-if="(e.providers || []).length">provider：{{ (e.providers || []).join("、") }}</span>
                 <span v-if="e.meta?.platformKeys?.length">平台：{{ e.meta.platformKeys.join("、") }}</span>
                 <span class="market-caps"><span v-for="c in (e.capabilityLabels || []).slice(0, 6)" :key="c" class="chip">{{ c }}</span></span>
@@ -276,6 +346,7 @@ onMounted(async () => {
               </div>
             </div>
             <div class="market-actions">
+              <button v-if="e.installed && e.updateAvailable" class="btn btn-primary btn-sm" type="button" @click="updatePlugin(e)"><AppIcon name="download" /> 更新</button>
               <button v-if="e.installed" class="btn btn-ghost btn-sm" type="button" @click="uninstall(e)"><AppIcon name="trash" /> 卸载</button>
               <button v-else class="btn btn-primary btn-sm" type="button" @click="install(e)"><AppIcon name="plus" /> 安装</button>
             </div>
@@ -299,6 +370,7 @@ onMounted(async () => {
           <p class="muted">已安装的本仓库平台包与外部 Python 插件。卸载会把平台从账号树/反代中移除（仍有账号时会拒绝）。</p>
         </div>
         <div class="market-toolbar">
+          <button class="btn btn-ghost btn-sm" type="button" @click="checkUpdates(true)"><AppIcon name="download" /> 检查更新</button>
           <button class="btn btn-danger-ghost btn-sm" type="button" @click="cleanupUnused"><AppIcon name="trash" /> 清理无账号插件</button>
           <button class="btn btn-ghost btn-sm" type="button" @click="refreshAll(true)"><AppIcon name="refresh" /> 刷新目录</button>
         </div>
@@ -317,15 +389,22 @@ onMounted(async () => {
               <div class="market-name">
                 <button class="link-btn" type="button" @click="openDetail(e.id)">{{ e.title || e.name }}</button>
                 <span class="tag ok">已安装</span>
+                <span v-if="e.updateAvailable" class="tag warn">可更新 {{ e.latestVersion }}</span>
+                <span v-if="e.overlaid" class="tag ok" :title="`独立更新包 v${e.version}（软件主体随附 v${e.bundledVersion || '?'}）`">已独立更新</span>
                 <span v-if="e.external" class="tag">外部插件</span>
                 <span class="tag">{{ e.publisherLabel || e.publisher }}</span>
                 <span class="tag">{{ runtimeLabel(e.runtime) }}</span>
                 <span class="tag" :class="compatClass(e)">{{ e.compatibilityLabel || e.compatibility }}</span>
               </div>
               <div class="market-desc">{{ shortText(e.description || "", 220) }}</div>
-              <div class="market-meta"><span>{{ e.version || "—" }}</span></div>
+              <div class="market-meta">
+                <span>v{{ e.version || "—" }}</span>
+                <span v-if="e.overlaid && e.bundledVersion">主体随附 v{{ e.bundledVersion }}</span>
+              </div>
             </div>
             <div class="market-actions">
+              <button v-if="e.updateAvailable" class="btn btn-primary btn-sm" type="button" @click="updatePlugin(e)"><AppIcon name="download" /> 更新</button>
+              <button v-else-if="canPullOrigin(e)" class="btn btn-ghost btn-sm" type="button" @click="updatePlugin(e)"><AppIcon name="download" /> 从来源更新</button>
               <button class="btn btn-ghost btn-sm" type="button" @click="uninstall(e)"><AppIcon name="trash" /> 卸载</button>
             </div>
           </div>
@@ -343,10 +422,17 @@ onMounted(async () => {
       </div>
       <p>{{ detail.description || "无描述" }}</p>
       <div class="market-detail-grid">
+        <div><span class="muted">当前版本</span><div>v{{ detail.version || "—" }}</div></div>
+        <div><span class="muted">最新版本</span><div>{{ detail.latestVersion ? `v${detail.latestVersion}` : "—" }}</div></div>
+        <div v-if="detail.overlaid"><span class="muted">主体随附版本</span><div>v{{ detail.bundledVersion || "—" }}</div></div>
         <div><span class="muted">兼容性</span><div>{{ detail.compatibilityLabel || detail.compatibility }}</div></div>
-        <div><span class="muted">来源</span><div>{{ detail.external ? "外部插件" : "本仓库平台包" }}</div></div>
+        <div><span class="muted">来源</span><div>{{ originLabel(detail) }}</div></div>
         <div><span class="muted">provider</span><div>{{ (detail.providers || []).join("、") || "—" }}</div></div>
         <div><span class="muted">已安装</span><div>{{ detail.installed ? (detail.installedVersion || "是") : "否" }}</div></div>
+      </div>
+      <div v-if="detail.overlaid" class="market-detail-note">
+        当前生效的是独立更新覆盖包（v{{ detail.version }}），高于软件主体随附的 v{{ detail.bundledVersion || "?" }}；
+        移除覆盖包可随时还原，软件主体发版追平/超过后覆盖包会自动退场。
       </div>
       <div class="market-detail-note">{{ detail.compatibilityNote || "" }}</div>
       <div class="market-detail-line">
@@ -362,6 +448,10 @@ onMounted(async () => {
       <a v-if="detail.repository" class="link-btn" :href="detail.repository" target="_blank" rel="noopener"><AppIcon name="external" /> 仓库 / 主页</a>
       <div class="market-detail-footer">
         <template v-if="detail.installed">
+          <button v-if="detail.updateAvailable || canPullOrigin(detail)" class="btn btn-primary" type="button" @click="updatePlugin(detail)">
+            <AppIcon name="download" /> {{ detail.updateAvailable ? `更新到 v${detail.latestVersion}` : "从来源更新" }}
+          </button>
+          <button v-if="detail.overlaid" class="btn btn-ghost" type="button" @click="revertPlugin(detail)">还原主体随附版本</button>
           <button class="btn btn-ghost" type="button" @click="detailId = ''">关闭</button>
         </template>
         <template v-else>

@@ -3,6 +3,14 @@ import re
 
 _VERSION_RE = re.compile(
     r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$")
+#: 插件独立版本号要求完整 semver（主.次.修订，可带预发布/构建元数据）
+_SEMVER_RE = re.compile(
+    r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+
+
+def is_semver(value: str) -> bool:
+    """是否合法的完整 semver（如 1.0.0 / 1.2.3-beta.1 / 1.2.3+build）。"""
+    return bool(_SEMVER_RE.match((value or "").strip()))
 
 
 def _prerelease_key(pre: str) -> tuple:

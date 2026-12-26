@@ -28,7 +28,8 @@ TOTAL_BUDGET="${RELEASE_NOTES_BUDGET:-1000}"        # 正文总字数预算
 # 上一版：首个版本没有 `tag^{commit}^`，不能展开求值。
 PREV=""
 if git rev-parse -q --verify "${TAG}^{commit}^" >/dev/null 2>&1; then
-  PREV="$(git tag --merged "${TAG}^{commit}^" --sort=-v:refname 2>/dev/null | head -n 1 || true)"
+  # 只找软件主体版本标签（v<数字>...）；插件独立发版标签 plugin-*-v* 不参与
+  PREV="$(git tag --merged "${TAG}^{commit}^" --sort=-v:refname --list 'v[0-9]*' 2>/dev/null | head -n 1 || true)"
   [[ "$PREV" == "$TAG" ]] && PREV=""
 fi
 

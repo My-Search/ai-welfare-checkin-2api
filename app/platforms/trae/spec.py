@@ -3,6 +3,7 @@ from .. import AuthFlow, PlatformSpec
 
 SPEC = PlatformSpec(
     key="trae",
+    version="1.0.0",
     label="Trae",
     name_prefix="Trae",
     aliases=("trae-work",),

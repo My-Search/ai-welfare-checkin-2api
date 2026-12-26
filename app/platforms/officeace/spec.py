@@ -8,6 +8,7 @@ from .models import WHITELIST
 
 SPEC = PlatformSpec(
     key="officeace",
+    version="1.0.0",
     label="OfficeAce 果办",
     name_prefix="OfficeAce",
     aliases=("officeace", "office-ace", "guoban"),

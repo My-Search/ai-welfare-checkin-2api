@@ -75,7 +75,9 @@ async def install_plugin_zip(request: Request, zip_file: UploadFile = File(...),
 
     data = await zip_file.read()
     try:
-        p = await run_in_threadpool(ext_install.install_from_zip, data)
+        p = await run_in_threadpool(
+            ext_install.install_from_zip, data,
+            source={"kind": "zip", "filename": zip_file.filename or ""})
     except ext_install.PluginInstallError as e:
         raise HTTPException(400, str(e))
     was_installed = p.key in set(installed_store.load_installed() or [])

@@ -7,6 +7,7 @@ from .. import PlatformSpec
 
 SPEC = PlatformSpec(
     key="opencode-zen",
+    version="1.0.0",
     label="OpenCode Zen",
     name_prefix="OpenCode Zen",
     aliases=("zen", "opencode"),

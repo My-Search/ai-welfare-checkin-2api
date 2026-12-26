@@ -14,6 +14,7 @@ from .. import AuthFlow, PasteSpec, PlatformSpec
 
 SPEC = PlatformSpec(
     key="dumate",
+    version="1.0.0",
     label="百度搭子（DuMate）",
     name_prefix="DuMate",
     aliases=("dumate", "baidu-dumate", "qianfan"),

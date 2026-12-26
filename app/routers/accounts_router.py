@@ -10,7 +10,6 @@ from fastapi.concurrency import run_in_threadpool
 from .. import db
 from .. import platforms as platform_registry
 from ..platforms.base import PlatformError
-from ..platforms.trae.device import device_id_of, mask_device_id, reset_trae_device
 from ..core.auth import require_user
 from ..services import account_prepare, checkin_service, providers, quota_service
 from ..services.proxy import entry_sync, pool
@@ -346,6 +345,8 @@ async def reset_device(aid: str, body: dict | None = None, user=Depends(require_
     except (ValueError, TypeError):
         cred = {}
 
+    # 惰性导入：让注册表（含插件独立更新覆盖包）先完成加载，再取平台实现
+    from ..platforms.trae.device import device_id_of, mask_device_id, reset_trae_device
     old_device = device_id_of(cred)
     dev = reset_trae_device(cred)
     db.update_account(aid, uid, credentials=cred)

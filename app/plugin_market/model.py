@@ -83,6 +83,13 @@ class MarketEntry:
     source_ref: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
 
+    # ---- 独立版本 / 更新信息 ----
+    package: str = ""              # 内置平台包目录名（app/platforms/<package>）
+    overlaid: bool = False         # 当前生效的是独立更新覆盖包
+    bundled_version: str = ""      # 覆盖生效时，软件主体随附的版本
+    latest_version: str = ""       # 插件发行索引里的最新版本（最近一次检查）
+    origin: dict[str, Any] | None = None   # 外部插件安装来源记录
+
     # ---- 运行期叠加（不是插件自身的声明）----
     installed: bool = False
     installed_version: str = ""
@@ -120,5 +127,10 @@ class MarketEntry:
             "enabled": self.enabled,
             "updateAvailable": self.update_available,
             "external": self.external,
+            "package": self.package,
+            "overlaid": self.overlaid,
+            "bundledVersion": self.bundled_version,
+            "latestVersion": self.latest_version,
+            "origin": dict(self.origin) if self.origin else None,
             "meta": dict(self.meta),
         }

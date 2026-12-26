@@ -3,6 +3,7 @@ from .. import AuthFlow, PasteSpec, PlatformSpec
 
 SPEC = PlatformSpec(
     key="loomy",
+    version="1.0.0",
     label="Loomy（讯飞）",
     name_prefix="Loomy",
     aliases=("loomyad", "xfyun-loomy"),

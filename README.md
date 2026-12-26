@@ -10,7 +10,7 @@
 
 - **多用户**：首次访问自动创建管理员，管理员在「设置 → 用户管理」添加普通账号；账号、分组、日志、反代 Key 严格按用户隔离，管理员也只能看到自己的数据
 - **平台插件化**：每个平台是 `app/platforms/<key>/` 下的一个包（`spec.py` 声明标签/别名/鉴权流/凭证字段，client / oauth / proxy / credit 钩子同包）；新增平台 = 写一个目录并注册
-- **插件中心**：管理员可见的插件市场与已安装列表，管理本仓库平台包与外部 Python 平台插件（安装 / 卸载 / 清理无账号插件），支持上传 zip 或填 GitHub 仓库地址安装外部插件（见 [docs/plugins.md](docs/plugins.md)、[docs/plugin-market.md](docs/plugin-market.md)）
+- **插件中心**：管理员可见的插件市场与已安装列表，管理本仓库平台包与外部 Python 平台插件（安装 / 卸载 / 清理无账号插件 / 检查更新 / 一键升级 / 还原内置版本），支持上传 zip 或填 GitHub 仓库地址安装外部插件；平台插件有独立 semver，可脱离软件主体单独发版更新（见 [docs/plugins.md](docs/plugins.md)、[docs/plugin-market.md](docs/plugin-market.md)）
 - **账号管理**：平台根 → 任意层级分组 → 账号，可命名标记、拖拽移动（不能跨平台）、启停、重新授权；停用仅表示不参与 API 反代，签到/续期/额度刷新照常执行
 - **签到与调度**：手动单号/全部签到，内置 cron 定时调度（默认每天 7:00 / 14:00 / 18:00 各提前 0~30 分钟随机触发），每个用户可在「设置」页配置自己的时间
   - 具体签到动作由插件定义（如每日活跃、活动福利领取等）；不支持签到/续期的插件，调度自动跳过
@@ -70,6 +70,20 @@ docker compose up -d --build
 1. 修改 `app/version.py` 的 `DEFAULT_VERSION`（例如 `1.7.0`）；
 2. 提交并打注记标签：`git tag -a v1.7.0 -m "v1.7.0：一句话版本概述" && git push origin v1.7.0`；
 3. GitHub Actions 的 `Release` 工作流会校验 tag 与 `DEFAULT_VERSION` 一致 → 构建并推送 `linux/amd64` + `linux/arm64` 镜像到 GHCR（`:v1.7.0` 与 `:latest`）→ 用 `scripts/release-notes.sh` 按 Conventional Commits 生成分类 Release 说明并创建 GitHub Release。面板的「更新了啥」展示的就是这些说明。
+
+#### 插件独立发版（与软件主体发版隔离）
+
+平台插件（`app/platforms/<pkg>/`）有独立版本号（`spec.py` 里每个 `PlatformSpec` 的 `version`，完整 semver），
+改插件不必发软件主体，软件主体发版也不必动插件版本：
+
+1. 修改 `app/platforms/<pkg>/spec.py` 里所有 `PlatformSpec` 的 `version`（同一包内必须一致，例如 `1.0.0` → `1.0.1`）；
+2. 本地可先校验/试打包：`python scripts/plugin_release.py check plugin-<pkg>-v1.0.1`、`python scripts/plugin_release.py pack plugin-<pkg>-v1.0.1 --out dist`；
+3. 提交并打注记标签：`git tag -a plugin-<pkg>-v1.0.1 -m "一句话插件更新说明" && git push origin plugin-<pkg>-v1.0.1`；
+4. GitHub Actions 的 `Plugin Release` 工作流校验标签与 spec 版本一致 → 把 `app/platforms/<pkg>/` 打成 `plugin-<pkg>-<version>.zip` → 创建 **prerelease**（不会干扰软件主体的 `/releases/latest` 版本检查）。
+
+已部署实例在插件中心点「检查更新」即可发现并一键升级：更新包落到数据卷 `data/plugin_packages/<pkg>/`，
+版本高于软件主体随附版本即生效（无需重建镜像/重启）；软件主体之后发版追平或超过该版本时覆盖包自动退场。
+外部 GitHub / zip 直链安装的插件会记录来源，可在详情里「从来源更新」；本地上传 zip 的外部插件需重新上传覆盖。
 
 ### 本地开发
 

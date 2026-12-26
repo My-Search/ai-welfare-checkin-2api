@@ -26,6 +26,7 @@ from pathlib import Path
 
 from .. import config
 from ..core import archive, download
+from ..core.version import is_semver
 from ._registry import PlatformSpec, reset_cache
 
 KEY_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
@@ -113,6 +114,10 @@ def _validate_spec(spec, pkg_name: str) -> None:
             raise PluginInstallError("非 virtual 平台缺少 client_class")
         if not spec.credit_parser:
             raise PluginInstallError("缺少 credit_parser")
+    if not is_semver(spec.version or ""):
+        raise PluginInstallError(
+            "PlatformSpec 必须声明 version（完整 semver，如 1.0.0），"
+            "用于插件独立发版与更新检查")
     for dotted in (spec.client_class, spec.credit_parser, spec.account_view_hook,
                    spec.uid_extractor, spec.post_process_models, spec.context_hook,
                    spec.backup_export, spec.backup_import, spec.backup_bare,
@@ -142,6 +147,8 @@ def _load_spec_from(pkg_root: str, pkg_name: str):
     """从暂存目录导入 spec（暂存目录作为 plugins 命名空间的一个 portion）。"""
     sys.path.append(pkg_root)
     try:
+        # 覆盖安装时同名插件模块可能还在 sys.modules 里，先清掉才能校验到新 spec
+        _purge_modules(f"plugins.{pkg_name}")
         invalidate_caches()   # 新建目录：刷新 FileFinder 缓存，否则找不到
         mod = import_module(f"plugins.{pkg_name}.spec")
         return getattr(mod, "SPEC", None)
@@ -152,7 +159,22 @@ def _load_spec_from(pkg_root: str, pkg_name: str):
 # ---------------------------------------------------------------------------
 # 安装入口
 # ---------------------------------------------------------------------------
-def install_from_zip(data: bytes, subdir_hint: list[str] | None = None):
+def _record_source(spec, source: dict | None) -> None:
+    """记下安装来源（更新/详情展示用）；元数据写失败只告警，不影响安装结果。"""
+    try:
+        from . import plugin_sources
+        src = dict(source or {})
+        plugin_sources.record(
+            spec.key, kind=str(src.get("kind") or "zip"),
+            version=str(spec.version or ""),
+            url=str(src.get("url") or ""),
+            filename=str(src.get("filename") or ""))
+    except Exception as exc:  # noqa: BLE001 - 来源记录是辅助信息
+        print(f"[plugins] 记录插件 {spec.key} 安装来源失败（已忽略）：{exc}")
+
+
+def install_from_zip(data: bytes, subdir_hint: list[str] | None = None, *,
+                     source: dict | None = None):
     """zip 字节 → 校验 → 落位 → 注册表可见。返回新 Platform。"""
     zf = _open_zip(data)
     # 先加载一次注册表：_builtin_keys / 已有外部插件要在校验前就绪
@@ -190,6 +212,7 @@ def install_from_zip(data: bytes, subdir_hint: list[str] | None = None):
         platform = available(spec.key)
         if platform is None:   # 理论不可达：validate 已通过
             raise PluginInstallError("插件安装后未能在注册表中加载，请查看服务端日志")
+        _record_source(platform.spec, source)
         return platform
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -222,7 +245,8 @@ def install_from_github(url: str):
     if "github.com/" not in url:
         if not url.lower().endswith(".zip"):
             raise PluginInstallError("非 GitHub 地址只支持 .zip 直链")
-        return install_from_zip(_download(url))
+        return install_from_zip(_download(url),
+                                source={"kind": "url", "url": url})
     m = _GH_URL_RE.match(url)
     if not m:
         raise PluginInstallError(
@@ -246,7 +270,8 @@ def install_from_github(url: str):
             last_err = e
     if data is None:
         raise PluginInstallError(f"GitHub 下载失败：{last_err}")
-    return install_from_zip(data, subdir_hint=subdir or None)
+    return install_from_zip(data, subdir_hint=subdir or None,
+                            source={"kind": "github", "url": url})
 
 
 # ---------------------------------------------------------------------------
@@ -258,4 +283,9 @@ def remove_external(key: str) -> None:
     if os.path.isdir(target):
         shutil.rmtree(target)
     _purge_modules(f"plugins.{key}")
+    try:
+        from . import plugin_sources
+        plugin_sources.remove(key)
+    except Exception as exc:  # noqa: BLE001 - 来源记录清理失败不阻塞卸载
+        print(f"[plugins] 清理插件 {key} 安装来源记录失败（已忽略）：{exc}")
     reset_cache()

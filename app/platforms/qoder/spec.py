@@ -9,6 +9,7 @@ from .. import AuthFlow, PlatformSpec
 
 SPEC = PlatformSpec(
     key="qoder",
+    version="1.0.0",
     label="Qoder",
     name_prefix="Qoder",
     aliases=("qoder-cn", "qd"),

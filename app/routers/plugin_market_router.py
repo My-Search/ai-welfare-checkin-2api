@@ -42,6 +42,44 @@ async def refresh():
         raise _market_error(exc) from exc
 
 
+@router.post("/check-updates")
+async def check_updates(body: dict | None = None):
+    """检查插件独立发行版更新（联网请求 GitHub Releases，失败不抛 500）。"""
+    force = bool((body or {}).get("force", True))
+    try:
+        return await run_in_threadpool(service.check_updates, force)
+    except Exception as exc:
+        raise _market_error(exc) from exc
+
+
+@router.post("/update")
+async def update_plugin(body: dict, request: Request,
+                        user=Depends(require_admin)):
+    """升级单个已安装插件到独立发行版最新版本（内置覆盖包 / 外部来源）。"""
+    entry_id = str(body.get("id") or "").strip()
+    if not entry_id:
+        raise HTTPException(400, "缺少插件 id")
+    try:
+        return await run_in_threadpool(
+            service.update_plugin, entry_id, user["id"], request.app)
+    except Exception as exc:
+        raise _market_error(exc) from exc
+
+
+@router.post("/revert")
+async def revert_plugin(body: dict, request: Request,
+                        user=Depends(require_admin)):
+    """移除独立更新覆盖包，还原为软件主体随附版本。"""
+    entry_id = str(body.get("id") or "").strip()
+    if not entry_id:
+        raise HTTPException(400, "缺少插件 id")
+    try:
+        return await run_in_threadpool(
+            service.revert_plugin, entry_id, user["id"], request.app)
+    except Exception as exc:
+        raise _market_error(exc) from exc
+
+
 @router.post("/install")
 async def install_plugin(body: dict, request: Request,
                          user=Depends(require_admin)):

@@ -25,6 +25,12 @@ DB_PATH = Path(os.environ.get("DB_PATH", DATA_DIR / "checkin.db"))
 EXT_PLUGINS_DIR = Path(os.environ.get("EXT_PLUGINS_DIR", DATA_DIR / "plugins"))
 EXT_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
 
+# 内置平台插件的独立更新包（软件主体发版与插件发版隔离）。
+# 每个子目录是一个平台包（app/platforms/<pkg>/ 的同布局副本），版本高于
+# 主体随附版本时才生效；随数据卷持久化，软件更新不丢。
+PLUGIN_PACKAGES_DIR = Path(
+    os.environ.get("PLUGIN_PACKAGES_DIR", DATA_DIR / "plugin_packages"))
+
 # 安全
 SECRET_KEY = os.environ.get("SECRET_KEY", "") or None   # None -> 自动生成并持久化
 SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "168"))  # 会话有效期，默认 7 天
@@ -291,4 +297,16 @@ try:
     UPDATE_CHECK_TTL = int(os.environ.get("UPDATE_CHECK_TTL", "120"))
 except ValueError:
     UPDATE_CHECK_TTL = 120
+
+# 插件独立发版索引：GitHub Releases 列表（插件标签 plugin-<包名>-v<version>，
+# 由 plugin-release 工作流发布为 prerelease，不会干扰上面的主体 /releases/latest）。
+PLUGIN_RELEASES_URL = os.environ.get(
+    "PLUGIN_RELEASES_URL",
+    f"https://api.github.com/repos/{UPDATE_GITHUB_REPO}/releases?per_page=100",
+).strip()
+# 插件更新检查的缓存时间（秒）
+try:
+    PLUGIN_UPDATE_CHECK_TTL = int(os.environ.get("PLUGIN_UPDATE_CHECK_TTL", "600"))
+except ValueError:
+    PLUGIN_UPDATE_CHECK_TTL = 600
 

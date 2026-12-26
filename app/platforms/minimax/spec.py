@@ -48,6 +48,7 @@ _REAUTH_HINT = (
 
 SPEC = PlatformSpec(
     key="minimax",
+    version="1.0.0",
     label="MiniMax Code",
     name_prefix="MiniMax",
     aliases=("minimax-code", "mcode"),
@@ -77,6 +78,7 @@ _SHARED_GLOBAL = {**_SHARED, **_GLOBAL_OVERRIDES}
 
 SPEC_GLOBAL = PlatformSpec(
     key="minimax-global",
+    version="1.0.0",
     label="MiniMax Code 国际版",
     name_prefix="MiniMax-Global",
     aliases=("minimax-code-global", "mcode-global"),

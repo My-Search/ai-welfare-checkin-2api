@@ -14,6 +14,7 @@ _SPEC_BASE = dict(
 
 SPEC = PlatformSpec(
     key="autoclaw-intl",
+    version="1.0.0",
     label="AutoClaw 国际版",
     name_prefix="AutoClaw-Intl",
     aliases=("autoglm-intl",),

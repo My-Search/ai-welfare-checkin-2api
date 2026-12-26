@@ -1,7 +1,8 @@
 """插件市场目录源：本仓库平台包与已安装的外部 Python 插件。
 
 目录只读元数据，不执行包代码；外部插件安装入口见
-``app.platforms.ext_install``（本地 zip / GitHub 仓库）。
+``app.platforms.ext_install``（本地 zip / GitHub 仓库），内置平台包的独立
+更新包见 ``app.platforms.overlays``。
 """
 from . import model
 
@@ -14,8 +15,10 @@ def native_entries() -> list[model.MarketEntry]:
     """全部可用平台包（内置平台 + DATA_DIR/plugins 下的外部插件）。"""
     from .. import platforms as registry
     from ..platforms import installed as installed_store
+    from ..platforms import plugin_sources
 
     chosen = set(installed_store.load_installed() or [])
+    origins = plugin_sources.load()
     out = []
     for p in registry.available_platforms():
         spec = p.spec
@@ -34,7 +37,7 @@ def native_entries() -> list[model.MarketEntry]:
             id=f"native:{spec.key}",
             name=spec.key,
             title=spec.label,
-            version="",
+            version=str(getattr(spec, "version", "") or ""),
             source="native",
             runtime=model.RUNTIME_NATIVE,
             kind="platform",
@@ -54,5 +57,12 @@ def native_entries() -> list[model.MarketEntry]:
         entry.installed = spec.key in chosen
         entry.enabled = entry.installed
         entry.external = external
+        entry.installed_version = entry.version if entry.installed else ""
+        entry.package = str(getattr(p, "package", "") or "")
+        entry.overlaid = bool(getattr(p, "overlaid", False))
+        entry.bundled_version = str(getattr(p, "bundled_version", "") or "")
+        if external:
+            rec = origins.get(spec.key)
+            entry.origin = dict(rec) if rec else None
         out.append(entry)
     return out

@@ -24,7 +24,7 @@ def make_zip(files: dict[str, bytes]) -> bytes:
 
 SPEC_SRC = '''\
 from app.platforms._registry import PlatformSpec
-SPEC = PlatformSpec(key="{key}", label="{label}",
+SPEC = PlatformSpec(key="{key}", label="{label}", version="{version}",
                     client_class="plugins.{key}.client:DemoClient",
                     credit_parser="plugins.{key}.client:parse_quota")
 '''
@@ -45,9 +45,9 @@ def parse_quota(payload):
 '''
 
 
-def plugin_files(key: str, label: str = "Demo") -> dict[str, bytes]:
+def plugin_files(key: str, label: str = "Demo", version: str = "1.0.0") -> dict[str, bytes]:
     return {
-        f"{key}/spec.py": SPEC_SRC.format(key=key, label=label).encode(),
+        f"{key}/spec.py": SPEC_SRC.format(key=key, label=label, version=version).encode(),
         f"{key}/client.py": CLIENT_SRC.encode(),
     }
 
@@ -57,6 +57,7 @@ def ext_env(tmp_path, monkeypatch):
     plugins = tmp_path / "plugins"
     plugins.mkdir()
     monkeypatch.setattr(config, "EXT_PLUGINS_DIR", plugins)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     reset_cache()
     yield plugins
     # 清理命名空间模块与 sys.path 追加，避免串场
@@ -84,7 +85,7 @@ def test_install_zip_ok(ext_env):
 def test_install_zip_root_layout(ext_env):
     """spec.py 在 zip 根（无外层目录）→ 按 spec.key 落位。"""
     data = make_zip({
-        "spec.py": SPEC_SRC.format(key="rootext", label="Root").encode(),
+        "spec.py": SPEC_SRC.format(key="rootext", label="Root", version="1.0.0").encode(),
         "client.py": CLIENT_SRC.encode(),
     })
     p = ext_install.install_from_zip(data)
@@ -93,16 +94,22 @@ def test_install_zip_root_layout(ext_env):
 
 
 def test_reinstall_upgrade(ext_env):
-    ext_install.install_from_zip(make_zip(plugin_files("demoext", "Demo")))
-    p = ext_install.install_from_zip(make_zip(plugin_files("demoext", "Demo v2")))
+    ext_install.install_from_zip(make_zip(plugin_files("demoext", "Demo", "1.0.0")))
+    p = ext_install.install_from_zip(
+        make_zip(plugin_files("demoext", "Demo v2", "1.0.1")),
+        source={"kind": "zip", "filename": "demo-1.0.1.zip"})
     assert p.spec.label == "Demo v2"
-    from app.platforms import available
+    assert p.spec.version == "1.0.1"
+    from app.platforms import available, plugin_sources
     assert available("demoext").spec.label == "Demo v2"
+    assert plugin_sources.get("demoext")["version"] == "1.0.1"
+    assert plugin_sources.get("demoext")["filename"] == "demo-1.0.1.zip"
 
 
 def test_zip_slip_rejected(ext_env):
-    data = make_zip({"demoext/spec.py": SPEC_SRC.format(key="demoext", label="D").encode(),
-                     "../evil.py": b"boom"})
+    data = make_zip({"demoext/spec.py": SPEC_SRC.format(
+        key="demoext", label="D", version="1.0.0").encode(),
+        "../evil.py": b"boom"})
     with pytest.raises(ext_install.PluginInstallError, match="不安全路径"):
         ext_install.install_from_zip(data)
     assert not (ext_env / "demoext").exists()
@@ -120,7 +127,8 @@ def test_dir_name_normalized_to_key(ext_env):
     """目录名与 spec.key 不一致（GitHub zipball 外层 / 随意命名的包装目录）
     → 统一归一化为 spec.key 落位，以 key 为唯一事实来源。"""
     files = {
-        "any-wrapper-name/spec.py": SPEC_SRC.format(key="demoext", label="X").encode(),
+        "any-wrapper-name/spec.py": SPEC_SRC.format(
+            key="demoext", label="X", version="1.0.0").encode(),
         "any-wrapper-name/client.py": CLIENT_SRC.encode(),
     }
     p = ext_install.install_from_zip(make_zip(files))
@@ -131,9 +139,19 @@ def test_dir_name_normalized_to_key(ext_env):
 
 def test_missing_client_class(ext_env):
     src = 'from app.platforms._registry import PlatformSpec\n' \
-          'SPEC = PlatformSpec(key="noclient", label="N")\n'
+          'SPEC = PlatformSpec(key="noclient", label="N", version="1.0.0")\n'
     data = make_zip({"noclient/spec.py": src.encode()})
     with pytest.raises(ext_install.PluginInstallError, match="client_class"):
+        ext_install.install_from_zip(data)
+
+
+def test_missing_version_rejected(ext_env):
+    src = 'from app.platforms._registry import PlatformSpec\n' \
+          'SPEC = PlatformSpec(key="noversion", label="N",\n' \
+          '                    client_class="plugins.noversion.c:C",\n' \
+          '                    credit_parser="plugins.noversion.c:p")\n'
+    data = make_zip({"noversion/spec.py": src.encode()})
+    with pytest.raises(ext_install.PluginInstallError, match="version"):
         ext_install.install_from_zip(data)
 
 

@@ -4,6 +4,7 @@ from .. import AuthFlow, PasteSpec, PlatformSpec
 
 SPEC = PlatformSpec(
     key="raccoon",
+    version="1.0.0",
     label="商汤小浣熊",
     name_prefix="小浣熊",
     aliases=("xiaohuanxiong", "xhx"),

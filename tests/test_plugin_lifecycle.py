@@ -36,7 +36,7 @@ def test_install_native_key_mounts_and_syncs_entries(
     monkeypatch.setattr(entry_sync, "platform_installed",
                         lambda key: synced.append(key))
     monkeypatch.setattr(platform_registry, "mount_routers",
-                        lambda app, p: mounted.append((app, p.key)))
+                        lambda app, p, **kw: mounted.append((app, p.key)))
 
     app = object()
     result = service.install_native_key("trae", "admin", mount_app=app)
@@ -59,7 +59,7 @@ def test_market_install_and_enable_share_mount_and_sync(
     monkeypatch.setattr(entry_sync, "platform_installed",
                         lambda key: synced.append(key))
     monkeypatch.setattr(platform_registry, "mount_routers",
-                        lambda app, p: mounted.append((app, p.key)))
+                        lambda app, p, **kw: mounted.append((app, p.key)))
 
     app = object()
     service.install("native:workbuddy", "admin", mount_app=app)
@@ -109,3 +109,44 @@ def test_platform_router_is_per_app_and_rejects_uninstalled(
     assert client2.get("/ping").status_code == 404
     installed.save_installed(["zcode"])
     assert client2.get("/ping").status_code == 200
+
+
+def test_mount_routers_force_replaces_old_handlers(
+        lifecycle_env):
+    """插件独立更新后 force=True 重挂：旧路由被摘掉，新代码立即生效且不重复。"""
+    installed.save_installed(["zcode"])
+    reset_cache()
+
+    router_v1 = APIRouter()
+
+    @router_v1.get("/plugin-ping")
+    async def ping_v1():
+        return {"version": "v1"}
+
+    router_v2 = APIRouter()
+
+    @router_v2.get("/plugin-ping")
+    async def ping_v2():
+        return {"version": "v2"}
+
+    def fake_platform(router):
+        return SimpleNamespace(
+            key="zcode",
+            spec=SimpleNamespace(routers=("dummy",)),
+            resolve=lambda _dotted: router,
+        )
+
+    app = FastAPI()
+    platform_registry.mount_routers(app, fake_platform(router_v1))
+    client = TestClient(app)
+    assert client.get("/plugin-ping").json() == {"version": "v1"}
+    routes_before = len(app.router.routes)
+
+    # 默认重复挂载仍幂等跳过
+    platform_registry.mount_routers(app, fake_platform(router_v2))
+    assert client.get("/plugin-ping").json() == {"version": "v1"}
+
+    # 插件更新：force 重挂后旧 handler 被替换，路由数量不增加
+    platform_registry.mount_routers(app, fake_platform(router_v2), force=True)
+    assert client.get("/plugin-ping").json() == {"version": "v2"}
+    assert len(app.router.routes) == routes_before

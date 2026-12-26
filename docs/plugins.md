@@ -1,8 +1,12 @@
 # 插件编写指南（外部平台插件）
 
-本系统里**一个平台 = 一个插件包**。内置平台随仓库分发在 `app/platforms/<key>/`；外部平台
+本系统里**一个平台 = 一个插件包**。内置平台随仓库分发在 `app/platforms/<pkg>/`；外部平台
 插件可以不碰仓库代码，通过「插件中心 → 本地安装（压缩包）/ GitHub 安装」装入，
 落盘在 **`data/plugins/<key>/`**（随数据卷持久化，Docker 重建镜像不丢）。
+
+**插件有独立版本号，发版与软件主体隔离**：每个 `PlatformSpec` 必须声明 `version`
+（完整 semver，如 `1.0.0`），内置插件按 `plugin-<pkg>-v<version>` 标签单独发版，
+已部署实例可在插件中心检查更新并一键升级，不必等软件主体发版（见下文「插件独立版本与发版」）。
 
 带 `spec.py` 的外部插件都是进程内 Python 平台插件；系统不提供外部 JS 插件运行时。
 
@@ -10,11 +14,12 @@
 
 | | 内置插件 | 外部插件 |
 |---|---|---|
-| 位置 | `app/platforms/<key>/` | `data/plugins/<key>/` |
-| 导入名 | `app.platforms.<key>.*` | `plugins.<key>.*`（`DATA_DIR` 在 `sys.path`，命名空间包） |
+| 位置 | `app/platforms/<pkg>/` | `data/plugins/<key>/` |
+| 导入名 | `app.platforms.<pkg>.*` | `plugins.<key>.*`（`DATA_DIR` 在 `sys.path`，命名空间包） |
 | 发现 | 注册表硬编码 import | 启动时扫描目录，含 `spec.py` 的一级子目录即插件 |
 | 安装 | 插件中心「安装」（= 启用） | 压缩包 / GitHub 装入并自动启用 |
 | 卸载 | 从启用清单移除（账号数据保留） | 同左，**并删除插件目录** |
+| 更新 | 独立发版 + 插件中心一键升级（`data/plugin_packages/<pkg>/` 覆盖包） | 记录安装来源，GitHub/zip 直链可「从来源更新」；本地 zip 需重新上传 |
 
 启用清单落盘在 `data/installed_platforms.json`：
 
@@ -42,6 +47,7 @@ from app.platforms._registry import PlatformSpec
 SPEC = PlatformSpec(
     key="demoext",                    # 唯一 ID：同时是目录名 / 数据库 platform 值 / 反代路由前缀
     label="Demo",                     # 树与插件中心显示名
+    version="1.0.0",                  # 插件独立版本号（必填：完整 semver，与软件主体版本无关）
     add_order=90,                     # 树/添加下拉的展示顺序（越小越靠前）
     client_class="plugins.demoext.client:DemoClient",      # 点路径钩子（延迟导入）
     credit_parser="plugins.demoext.client:parse_quota",    # (payload) -> 统一额度结构
@@ -116,7 +122,8 @@ zip -r demoext.zip demoext/
 
 ```python
 PlatformSpec(
-    key=..., label=..., aliases=("demo",),        # 反代路由前缀别名
+    key=..., label=..., version="1.0.0",            # version 必填：插件独立 semver
+    aliases=("demo",),                            # 反代路由前缀别名
     add_order=100, addable=True,                  # False = 纯虚拟平台（如 opencode-zen）
     has_checkin=True,                             # False = 无签到概念（树行显示「无需签到」）
     renewable=True,                               # False = 凭证不可续期（保活跳过）
@@ -145,6 +152,33 @@ PlatformSpec(
 子结构的语义都有注释。**写一个新内置平台的完整范例**：`app/platforms/raccoon/`（最简常规平台，
 含 AuthFlow + router），`app/platforms/zen/`（最简 virtual 平台）。
 
+## 插件独立版本与发版（与软件主体隔离）
+
+- **版本号来源**：每个 `PlatformSpec.version` 是插件自己的 semver（必填）。一个平台包目录
+  （`app/platforms/<pkg>/`）的 `spec.py` 里所有 `PlatformSpec`（含 `EXTRA_SPECS` 的站点）
+  必须声明**同一个版本**；这个版本与软件主体 `app/version.py` 的 `DEFAULT_VERSION` 完全无关。
+- **独立发版**：只改某个插件时，不必递增/发布软件主体版本。改 `spec.py` 版本 →
+  提交 → 打标签 `plugin-<pkg>-v<version>` → 推送。`.github/workflows/plugin-release.yml`
+  会校验标签版本与包内 spec 版本一致，把 `app/platforms/<pkg>/` 打成
+  `plugin-<pkg>-<version>.zip`，创建 **prerelease** 插件 Release（主体版本检查走
+  `/releases/latest`，只看正式版，不会被插件发行版干扰）。本地校验/试打包用
+  `python scripts/plugin_release.py check|pack|notes|list`。
+- **在线更新（覆盖包）**：插件中心「检查更新」读取 GitHub Releases 里 `plugin-*` 标签
+  （接口可用 `PLUGIN_RELEASES_URL` 覆盖，TTL 见 `PLUGIN_UPDATE_CHECK_TTL`）。一键升级会把
+  zip 解到数据卷 `data/plugin_packages/<pkg>/`（状态记录在同目录 `state.json`），
+  **不改镜像**；加载时覆盖包版本严格高于软件主体随附版本才生效，按同名包
+  `app.platforms.<pkg>` 导入（包内 `app.platforms.<pkg>.*` 钩子路径与相对导入无需改写）。
+  已挂载的平台自有路由会在更新后摘旧挂新，钩子/路由无需重启即生效。
+- **自动退场 / 还原**：软件主体后续发版追平或超过覆盖包版本时，覆盖包在下次加载自动挪到
+  `data/plugin_packages/_superseded/` 并失效，不会用旧代码挡住主体新版本；管理员也可在插件
+  详情点「还原主体随附版本」立即移除覆盖包。坏覆盖包（版本与索引不符/导入失败）只回退该包
+  到主体随附版本，不影响启动与其它插件。
+- **外部插件来源记录**：安装到 `data/plugins/<key>/` 时把来源写入
+  `data/plugin_sources.json`（本地 zip 文件名 / GitHub 地址或 zip 直链）；GitHub 地址与
+  zip 直链可在详情「从来源更新」重新拉取覆盖安装；本地上传 zip 的只能重新上传新版本覆盖。
+- **兼容性**：插件与软件主体共享 `app.*` 宿主接口。插件新版若用到主体新版本才有的接口/
+  字段，需要先升级软件主体；纯插件逻辑修复只发插件即可。
+
 ## 从 GitHub 安装
 
 插件中心「GitHub 安装」支持三种地址：
@@ -154,7 +188,7 @@ PlatformSpec(
 - 任意 `.zip` 直链（含 `releases/latest/download/xxx.zip`）
 
 私有仓库在服务端配置环境变量 `GITHUB_TOKEN`。重复安装同 key 插件 = **升级覆盖**
-（目录整体替换，账号数据不动）。
+（目录整体替换，账号数据不动；上一版模块缓存会清掉后重新加载，安装来源记录同步更新）。
 
 ## 凭据的落盘加密
 

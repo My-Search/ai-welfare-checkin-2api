@@ -3,14 +3,17 @@
 本仓库平台包与外部 Python 插件都是进程内 ``native-python`` 平台：
 安装 = 写平台启用清单，卸载 = 摘掉启用清单（外部插件同时删除安装目录）。
 """
+import hashlib
 import threading
 
-from .. import db
+from .. import config, db
 from .. import platforms as platform_registry
+from ..core import download
+from ..core.version import is_newer
 from ..platforms import installed as installed_store
 from ..plugin_runtime.kinds import RUNTIME_NATIVE
 from ..services.proxy import entry_sync
-from . import adapters, model, sources
+from . import adapters, model, releases, sources
 from .errors import MarketError
 
 # 安装/卸载与清理串行：同一时刻只允许一个插件变更动作。
@@ -30,6 +33,13 @@ def _sort(entries: list[model.MarketEntry]) -> list[model.MarketEntry]:
 def catalog(force: bool = False, query: str = "", source: str = "") -> dict:
     """列出全部平台插件（内置平台 + 外部已安装插件）及安装状态。"""
     entries = adapters.annotate(sources.native_entries())
+    latest = releases.cached_latest() or {}
+    for entry in entries:
+        rel = latest.get(entry.package) if entry.package else None
+        if rel:
+            entry.latest_version = str(rel.get("version") or "")
+            entry.update_available = bool(
+                entry.installed and is_newer(entry.latest_version, entry.version))
     q = (query or "").strip().lower()
     if q:
         entries = [e for e in entries if q in " ".join((
@@ -46,7 +56,28 @@ def catalog(force: bool = False, query: str = "", source: str = "") -> dict:
             "total": len(entries),
             "installed": sum(1 for e in entries if e.installed),
         },
+        "updates": {"checkedAt": releases.last_checked_at()},
     }
+
+
+def check_updates(force: bool = True) -> dict:
+    """请求插件发行索引并返回带「可更新」标记的目录。
+
+    检查失败不抛出：保留上一次成功检查的缓存（若有），错误信息放在
+    ``updates.error`` 里由前端提示。
+    """
+    error = ""
+    try:
+        releases.fetch(force=force)
+    except releases.ReleaseError as exc:
+        error = str(exc)
+    payload = catalog()
+    payload["updates"] = {
+        "checkedAt": releases.last_checked_at(),
+        "error": error,
+        "count": sum(1 for e in payload["entries"] if e.get("updateAvailable")),
+    }
+    return payload
 
 
 def _find_entry(entry_id: str) -> model.MarketEntry:
@@ -79,14 +110,19 @@ def _adapter_for(entry: model.MarketEntry):
     return adapter
 
 
-def _after_install(result: dict, mount_app=None) -> dict:
-    """安装/重新启用后的统一收尾：挂平台路由 + 对齐各用户规则入口。"""
+def _after_install(result: dict, mount_app=None, *,
+                   refresh_routers: bool = False) -> dict:
+    """安装/重新启用/更新后的统一收尾：挂平台路由 + 对齐各用户规则入口。
+
+    ``refresh_routers=True`` 用于插件代码更新：先摘掉旧路由再按新代码重挂。
+    """
     platforms = [str(k) for k in (result.get("platforms") or []) if k]
     if mount_app is not None:
         for key in platforms:
             p = platform_registry.available(key)
             if p is not None:
-                platform_registry.mount_routers(mount_app, p)
+                platform_registry.mount_routers(
+                    mount_app, p, force=refresh_routers)
     for key in platforms:
         entry_sync.platform_installed(key)
     return result
@@ -222,3 +258,105 @@ def cleanup_unused(dry_run: bool = False) -> dict:
                 failed.append({**info, "error": str(exc)})
         return {"removed": removed, "failed": failed,
                 "kept": len(installed) - len(removed)}
+
+
+# ---------------------------------------------------------------------------
+# 插件独立更新（软件发版与插件发版隔离）
+# ---------------------------------------------------------------------------
+def update_plugin(entry_id: str, user_id: str = "", mount_app=None) -> dict:
+    """把已安装插件升级到其独立发行版的最新版本。
+
+    - 内置平台包：下载 GitHub 插件发行版的 zip 覆盖包到
+      ``DATA_DIR/plugin_packages/<pkg>/``（不更新软件主体；下次启动仍按
+      「覆盖版本 > 主体随附版本」生效，主体发版追平后自动退场）；
+    - 外部插件：按安装时记录的 GitHub 地址重新拉取覆盖安装（zip 上传的
+      外部插件无法自动更新，提示重新上传）。
+    """
+    entry = _find_entry(entry_id)
+    if not entry.installed:
+        raise MarketError("插件尚未安装，无法更新")
+    with _ACTION_LOCK:
+        if entry.external:
+            return _update_external(entry, mount_app)
+        return _update_builtin(entry, mount_app)
+
+
+def _update_builtin(entry: model.MarketEntry, mount_app=None) -> dict:
+    pkg = entry.package
+    if not pkg:
+        raise MarketError("该插件不支持独立更新")
+    try:
+        latest = releases.fetch(force=True)
+    except releases.ReleaseError as exc:
+        raise MarketError(str(exc)) from exc
+    rel = latest.get(pkg)
+    if not rel:
+        raise MarketError(f"插件发行索引里没有 {pkg} 的发行版")
+    if not is_newer(rel["version"], entry.version):
+        return {"ok": True, "updated": False, "id": entry.id,
+                "version": entry.version, "latestVersion": rel["version"]}
+    asset = rel.get("asset") or {}
+    if not asset.get("url"):
+        raise MarketError(f"插件发行版 {rel['tag']} 缺少 zip 资产")
+    try:
+        data = download.download(
+            asset["url"], label=f"插件 {pkg}",
+            user_agent="ai-welfare-checkin-plugin-updater",
+            max_bytes=config.PLUGIN_DOWNLOAD_MAX, timeout=60.0)
+    except download.DownloadError as exc:
+        raise MarketError(str(exc)) from exc
+    digest = str(asset.get("digest") or "")
+    sha = hashlib.sha256(data).hexdigest()
+    if digest.startswith("sha256:") and digest.split(":", 1)[1].lower() != sha:
+        raise MarketError("插件更新包校验失败（sha256 与发行版声明不一致）")
+    from ..platforms import overlays
+    try:
+        meta = overlays.install(
+            pkg, data, expected_version=str(rel["version"]),
+            source={"kind": "release", "tag": rel["tag"],
+                    "url": rel.get("url") or "",
+                    "asset": asset.get("name") or "", "sha256": sha})
+    except overlays.OverlayError as exc:
+        raise MarketError(str(exc)) from exc
+    platform_registry.reset_cache()
+    keys = list(meta.get("keys") or [])
+    result = {"ok": True, "updated": True, "id": entry.id, "platforms": keys,
+              "version": meta["version"], "previousVersion": entry.version}
+    return _after_install(result, mount_app, refresh_routers=True)
+
+
+def _update_external(entry: model.MarketEntry, mount_app=None) -> dict:
+    from ..platforms import ext_install, plugin_sources
+    origin = plugin_sources.get(entry.name) or {}
+    if origin.get("kind") not in ("github", "url") or not origin.get("url"):
+        raise MarketError(
+            "该插件是本地 zip 上传安装的，无法自动更新；请重新上传新版本 zip 覆盖安装")
+    try:
+        p = ext_install.install_from_github(str(origin["url"]))
+    except ext_install.PluginInstallError as exc:
+        raise MarketError(str(exc)) from exc
+    result = {"ok": True, "updated": p.spec.version != entry.version,
+              "id": entry.id, "platforms": [p.key],
+              "version": str(p.spec.version or ""),
+              "previousVersion": entry.version}
+    return _after_install(result, mount_app, refresh_routers=True)
+
+
+def revert_plugin(entry_id: str, user_id: str = "", mount_app=None) -> dict:
+    """移除内置平台包的独立更新覆盖包，立即还原为软件主体随附版本。"""
+    entry = _find_entry(entry_id)
+    if entry.external:
+        raise MarketError("外部插件请用卸载/重装管理")
+    if not entry.overlaid or not entry.package:
+        raise MarketError("该插件当前没有生效的独立更新包")
+    from ..platforms import overlays
+    with _ACTION_LOCK:
+        meta = overlays.get_meta(entry.package) or {}
+        keys = list(meta.get("keys") or [entry.name])
+        if not overlays.remove(entry.package):
+            raise MarketError("独立更新包已不存在")
+        platform_registry.reset_cache()
+        result = {"ok": True, "reverted": True, "id": entry.id,
+                  "platforms": keys,
+                  "version": entry.bundled_version or ""}
+        return _after_install(result, mount_app, refresh_routers=True)

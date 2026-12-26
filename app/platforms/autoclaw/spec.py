@@ -37,6 +37,7 @@ def uid_from_jwt(credentials) -> str:
 
 SPEC = PlatformSpec(
     key="autoclaw",
+    version="1.0.0",
     label="AutoClaw 国内版",
     name_prefix="AutoClaw",
     aliases=("autoglm",),

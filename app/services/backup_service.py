@@ -20,9 +20,6 @@ from datetime import datetime, timezone
 
 from .. import config, db
 from ..platforms.base import user_id_from_jwt
-from ..platforms.trae.device import new_device_fingerprint
-from ..platforms.workbuddy_intl.client import CN_MARKERS as WB_CN_MARKERS
-from ..platforms.workbuddy_intl.client import INTL_MARKERS as WB_INTL_MARKERS
 from ..core import backup_crypto
 from . import providers
 
@@ -493,6 +490,7 @@ def _assign_fresh_device(cred: dict) -> str:
 
     会就地写入 ``deviceId`` 与 ``deviceFingerprint``，返回新设备号。
     """
+    from ..platforms.trae.device import new_device_fingerprint
     dev = new_device_fingerprint()
     cred["deviceId"] = dev["device_id"]
     cred["deviceFingerprint"] = dev
@@ -652,6 +650,8 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
 
 def _looks_intl(cred: dict, token: str = "") -> bool:
     """凭证是否属于 WorkBuddy 国际版（realm 字段 / domain / JWT iss）。"""
+    from ..platforms.workbuddy_intl.client import CN_MARKERS as WB_CN_MARKERS
+    from ..platforms.workbuddy_intl.client import INTL_MARKERS as WB_INTL_MARKERS
     if str(cred.get("realm") or "").lower() == "intl":
         return True
     domain = str(cred.get("domain") or "")
@@ -667,6 +667,7 @@ def _looks_intl(cred: dict, token: str = "") -> bool:
 
 def _guess_platform(cred: dict, hint: str = "") -> str | None:
     """识别裸凭证属于哪个平台（含文件名提示）。"""
+    from ..platforms.workbuddy_intl.client import INTL_MARKERS as WB_INTL_MARKERS
     # 带平台专属标记的凭证由平台声明的识别钩子先判，
     # 避免被下方固定字段规则误判成其它平台。
     if (hooked := _guess_by_hooks(cred, hint)):

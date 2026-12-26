@@ -11,8 +11,10 @@
 - ``custom:<providerId>`` 动态平台**不走本注册表**：它是运行时数据驱动的
   （见 services/providers.py），注册表只承载"写代码才能接入"的固定平台。
 """
+import os
+import sys
 from dataclasses import dataclass, field
-from importlib import import_module
+from importlib import import_module, invalidate_caches
 from typing import Any, Callable
 
 # 冷却消除的 kind 常量（与 pool 对齐；此处仅作 spec 默认值引用的说明）
@@ -76,6 +78,7 @@ class CallbackRoute:
 class PlatformSpec:
     key: str
     label: str
+    version: str = ""                # 插件独立版本号（semver），与软件主体版本解耦
     name_prefix: str = ""            # 备注名前缀；空 = 用 label
     aliases: tuple[str, ...] = ()    # 路由前缀别名（catalog.PLATFORM_ALIASES 旧来源）
     backup_provider: str = ""        # 9router 备份的 provider 名；空 = key 本身
@@ -149,6 +152,11 @@ class Platform:
         self._cache: dict[str, Any] = {}
         # 外部插件（DATA_DIR/plugins 安装）vs 内置平台包；卸载语义不同（删目录）
         self.external = False
+        # 内置平台包目录名（app/platforms/<package>/，外部插件为空）
+        self.package = ""
+        # 当前生效的是否为独立更新覆盖包；bundled_version 是主体随附版本
+        self.overlaid = False
+        self.bundled_version = ""
 
     def resolve(self, dotted: str) -> Any:
         if not dotted:
@@ -221,26 +229,111 @@ class Platform:
 # ---------------------------------------------------------------------------
 # 加载器
 # ---------------------------------------------------------------------------
+_PLATFORMS_DIR = os.path.dirname(os.path.abspath(__file__))
+#: 内置平台包目录（历史加载顺序；外部插件不可使用这些 key 也指这份集合）
+_BUILTIN_PACKAGES = (
+    "workbuddy", "workbuddy_intl", "officeace", "trae", "qoder", "zcode",
+    "raccoon", "autoclaw", "autoclaw_intl", "loomy", "codearts", "dumate",
+    "minimax", "zen",
+)
+#: 上次加载时实际生效的独立更新覆盖包（reset/重载时先清掉它们的模块缓存）
+_ACTIVE_OVERLAYS: frozenset[str] = frozenset()
+
+
+def _specs_of(mod) -> tuple:
+    """平台包声明的全部 PlatformSpec（主平台 + 一包多站的 EXTRA_SPECS）。"""
+    return (mod.SPEC, *getattr(mod, "EXTRA_SPECS", ()))
+
+
+def _purge_package_modules(packages) -> None:
+    prefixes = tuple(f"app.platforms.{pkg}" for pkg in packages if pkg)
+    if not prefixes:
+        return
+    for name in [m for m in list(sys.modules)
+                 if any(m == p or m.startswith(p + ".") for p in prefixes)]:
+        sys.modules.pop(name, None)
+    invalidate_caches()
+
+
+def _import_builtin_packages() -> dict:
+    return {pkg: import_module(f"app.platforms.{pkg}")
+            for pkg in _BUILTIN_PACKAGES}
+
+
 def _load() -> dict[str, Platform]:
-    global _builtin_keys
-    from . import (
-        autoclaw as _autoclaw, autoclaw_intl as _autoclaw_intl,
-        codearts as _codearts, dumate as _dumate, loomy as _loomy,
-        minimax as _minimax, officeace as _officeace, qoder as _qoder,
-        raccoon as _raccoon, trae as _trae,
-        workbuddy as _wb, workbuddy_intl as _wbintl, zen as _zen,
-        zcode as _zcode,
-    )
+    """加载全部平台：内置平台包（可被独立更新覆盖包替代）→ 外部插件。
+
+    插件独立发版覆盖规则见 ``overlays.py``：先用主体随附代码建立版本基线，
+    再把版本更高的覆盖包按同名 ``app.platforms.<pkg>`` 导入；导入后立即还原
+    ``app.platforms.__path__``（已导入包的 ``__path__`` 仍指向覆盖目录，
+    其子模块继续从覆盖包加载）。坏覆盖包只回退该包，不影响启动。
+    """
+    global _builtin_keys, _ACTIVE_OVERLAYS
+    from . import overlays
+
+    pkg_holder = sys.modules.get(__package__)
+    base_path = [_PLATFORMS_DIR]
+    if pkg_holder is not None and "__path__" in pkg_holder.__dict__:
+        pkg_holder.__path__ = list(base_path)
+
+    # 回到主体随附基线：清掉上一次可能从覆盖包加载的模块
+    known = set(overlays.meta_packages()) | set(_ACTIVE_OVERLAYS)
+    _purge_package_modules(known)
+    bundled_mods = _import_builtin_packages()
+    bundled_versions = {
+        pkg: str(getattr(mod.SPEC, "version", "") or "")
+        for pkg, mod in bundled_mods.items()
+    }
+
+    active = overlays.resolve_active(bundled_versions)
+    loaded_overlays: set[str] = set()
+    final_mods = bundled_mods
+    if active and pkg_holder is not None:
+        root = str(overlays.packages_root())
+        original_path = list(base_path)
+        overlay_path = [root] + [p for p in base_path if p != root]
+        pkg_holder.__path__ = overlay_path
+        try:
+            final_mods = {}
+            for pkg in _BUILTIN_PACKAGES:
+                if pkg in active:
+                    _purge_package_modules([pkg])
+                try:
+                    mod = import_module(f"app.platforms.{pkg}")
+                    if pkg in active:
+                        expected = str((active.get(pkg) or {}).get("version") or "")
+                        actual = [str(getattr(s, "version", "") or "")
+                                  for s in _specs_of(mod)]
+                        if any(v != expected for v in actual):
+                            raise ValueError(
+                                f"版本校验失败（索引 {expected} / 实际 {actual}）")
+                except Exception as exc:  # noqa: BLE001 - 坏覆盖包回退内置
+                    if pkg not in active:
+                        raise
+                    print(f"[plugins] 加载插件更新包 {pkg} 失败，回退主体随附版本：{exc}")
+                    overlays.remove(pkg)
+                    _purge_package_modules([pkg])
+                    pkg_holder.__path__ = original_path
+                    try:
+                        mod = import_module(f"app.platforms.{pkg}")
+                    finally:
+                        pkg_holder.__path__ = overlay_path
+                else:
+                    if pkg in active:
+                        loaded_overlays.add(pkg)
+                final_mods[pkg] = mod
+        finally:
+            pkg_holder.__path__ = original_path
+    _ACTIVE_OVERLAYS = frozenset(loaded_overlays)
+
     out: dict[str, Platform] = {}
-    for mod in (_wb, _wbintl, _officeace, _trae, _qoder, _zcode, _raccoon,
-                _autoclaw, _autoclaw_intl, _loomy, _codearts,
-                _dumate, _minimax, _zen):
-        spec = mod.SPEC
-        out[spec.key] = Platform(spec)
-        # 一包多平台的站点（如 minimax 的 CN/国际站）用 ``SPEC_<站点>`` 追加：
-        # 包目录名与 spec.key 只在首个（主）平台上必须一致。
-        for extra in getattr(mod, "EXTRA_SPECS", ()):
-            out[extra.key] = Platform(extra)
+    for pkg, mod in final_mods.items():
+        for spec in _specs_of(mod):
+            platform = Platform(spec)
+            platform.package = pkg
+            platform.overlaid = pkg in loaded_overlays
+            platform.bundled_version = bundled_versions.get(pkg, "")
+            out[spec.key] = platform
     _builtin_keys = frozenset(out)
     _load_external(out)
     return out
