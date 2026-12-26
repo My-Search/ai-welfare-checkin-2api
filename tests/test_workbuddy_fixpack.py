@@ -531,8 +531,13 @@ def test_w7_stream_401_refresh_then_resend(monkeypatch):
     assert fake.requests[1]["headers"]["Authorization"] == "Bearer new-tok"
 
 
-def test_w7_second_401_with_challenge_is_real_expiry(monkeypatch):
-    """刷新重发后仍 401 且带 invalid_token 挑战：token 真被拒（可硬禁用）。"""
+def test_w7_second_401_with_challenge_kept_first_time(monkeypatch):
+    """刷新重发后仍 401 且带 invalid_token 挑战：首次保留账号并计数。
+
+    magpie 0.2.90 起，「刚续期就被拒」不再立刻判登录失效（auth_kept=False），
+    先按短冷却保留账号、等待 1 分钟后再续期；连续 6 次才判死
+    （见 tests/test_upstream_sync_1227.py）。
+    """
     account = {"id": "wb-w7b", "user_id": "u", "platform": "workbuddy",
                "_cred": {"accessToken": "old", "refreshToken": "rt"}}
     monkeypatch.setattr(wproxy, "_refresh_for_retry", lambda acc: "new-tok")
@@ -547,10 +552,15 @@ def test_w7_second_401_with_challenge_is_real_expiry(monkeypatch):
                           "messages": [{"role": "user", "content": "hi"}]}, "old"):
             pass
 
-    with pytest.raises(wproxy.UpstreamError) as ei:
-        asyncio.run(run())
-    assert ei.value.status == 401
-    assert ei.value.auth_kept is False
+    try:
+        with pytest.raises(wproxy.UpstreamError) as ei:
+            asyncio.run(run())
+        assert ei.value.status == 401
+        assert ei.value.auth_kept is True
+        state = wproxy._renewed_refused["wb-w7b"]
+        assert state["n"] == 1 and state["ended"] is False
+    finally:
+        wproxy._renewed_refused.pop("wb-w7b", None)
 
 
 def test_w7_second_bare_401_keeps_account(monkeypatch):
@@ -623,8 +633,11 @@ def test_w7_bare_401_after_refresh_is_soft_rate_not_disabled(monkeypatch, tmp_pa
     assert state["cooling_models"] == ["glm-5.3"]
 
 
-def test_w7_invalid_token_401_still_session_dead(monkeypatch, tmp_path):
-    """带 invalid_token 挑战的 401：维持 session_dead 硬禁用语义不变。"""
+def test_w7_invalid_token_401_first_refusal_is_soft_rate(monkeypatch, tmp_path):
+    """带 invalid_token 挑战的 401：首次续期后被拒保留账号（短冷却，不硬禁用）。
+
+    magpie 0.2.90：连续 6 次才按 session_dead 硬禁用；见 test_upstream_sync_1227.py。
+    """
     from app.services.proxy import pool, service
 
     _install_platforms(monkeypatch, tmp_path)
@@ -642,9 +655,12 @@ def test_w7_invalid_token_401_still_session_dead(monkeypatch, tmp_path):
         return await service._run_once("workbuddy", account, body, stream=True,
                                        user_id="u-fix")
 
-    result = asyncio.run(run())
-    assert result["kind"] == pool.ERR_SESSION_DEAD
-    assert pool.account_state("wb-w7f")["disabled"] is True
+    try:
+        result = asyncio.run(run())
+        assert result["kind"] == pool.ERR_SOFT_RATE
+        assert pool.account_state("wb-w7f")["disabled"] is False
+    finally:
+        wproxy._renewed_refused.pop("wb-w7f", None)
 
 
 def test_w7_intl_is_dead_bare_401_not_expired():

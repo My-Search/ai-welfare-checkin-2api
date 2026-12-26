@@ -11,16 +11,18 @@ DeepSeek 统一网关），因此只需：
 - 推理参数：``none/off`` 删除（OFF_TAKEN 两模型除外，透传 "none"），显式要求时补
   ``reasoning_summary:"auto"``；
 - SSE 透传清洗（删除空 ``tool_calls: []``、补 ``object/created``、确保 ``[DONE]``）；
-- 401 先刷新重发一次（裸 401 不硬禁用，见 ``_refresh_for_retry``）。
+- 401 先刷新重发一次；续期后被拒先保留账号并退避重试，连续 6 次才判登录失效
+  （magpie 0.2.90，见 ``refused_after_renewal_held``）。
 
 **双区域**：国内版走 ``copilot.tencent.com``，国际版走 ``www.workbuddy.ai``
 （同一套协议、不同主机与身份头），由 ``_endpoint()`` 按账号平台选择。
 
-参考：9router open-sse/executors/codebuddy-cn.js；magpie workbuddy 0.2.24。
+参考：9router open-sse/executors/codebuddy-cn.js；magpie workbuddy 0.2.90。
 """
 import asyncio
 import json
 import re
+import threading
 import time
 import uuid
 
@@ -354,16 +356,135 @@ def _refresh_for_retry(account: dict) -> str:
     return str(client.cred.get("accessToken") or "")
 
 
+# ---------------------------------------------------------------------------
+# 续期刚换来的 token 又被拒（magpie 0.2.90 renewedRefused，只在本进程内存）
+# ---------------------------------------------------------------------------
+# WorkBuddy 刚由续期换出的 access token 就被 401（invalid_token）拒绝时，一次
+# 这样的回答不能说明登录态没了：上游可能有一小段时间谁发的 token 都不认。
+# 旧口径直接按登录失效硬禁用，会把其实还能用的账号踢出池子。对齐 0.2.90：
+# - 第一次这样的拒绝保留账号（``auth_kept`` → 池层短冷却换号）；
+# - 按 1/2/4/8/16 分钟等待后再续期，等待期内不再续期（不白花 refreshToken）；
+# - 连续 ``RENEWED_REFUSED_MOST`` 次才判「需要重新登录」（不再续期，判登录失效）；
+# - 任一次正常回答即清零；重新登录换了 accessToken 后从头计。
+RENEWED_REFUSED_MOST = 6              # 连续这么多次 → 需要重新登录（UNSURE_MOST）
+RENEWED_REFUSED_WAIT = 60.0           # 第 1 次等 1 分钟，之后逐次翻倍
+RENEWED_REFUSED_WAIT_MAX = 30 * 60.0
+_renewed_refused: dict[str, dict] = {}   # 账号 id → {n, ended, access, asked, until}
+_renewed_refused_lock = threading.Lock()
+
+
+def _renewed_refused_wait(n: int) -> float:
+    """第 n 次续期后被拒的等待时长：1/2/4/8/16 分钟，上限 30 分钟。"""
+    return min(RENEWED_REFUSED_WAIT * (2 ** (n - 1)), RENEWED_REFUSED_WAIT_MAX)
+
+
+def _renewed_refused_held_locked(account: dict, access: str) -> dict | None:
+    """持锁调用：还在等待期内的记录；None 表示可以照常续期。
+
+    已判需重新登录（ended）的记录只认当时那个 accessToken——重新登录换了
+    token 就从头计（上游 anewHeld 同口径）。
+    """
+    aid = str(account.get("id") or "")
+    h = _renewed_refused.get(aid)
+    if h is None:
+        return None
+    if h["ended"] and h["access"] != access:
+        _renewed_refused.pop(aid, None)
+        return None
+    return h if h["until"] > time.time() else None
+
+
+def refused_after_renewal_held(account: dict, access: str) -> dict | None:
+    """该账号「续期后被拒」还在等待期 → 返回记录（``ended`` 表示需重新登录）。"""
+    with _renewed_refused_lock:
+        return _renewed_refused_held_locked(account, access)
+
+
+def note_refused_after_renewal(account: dict, access: str,
+                               asked: str = "a chat") -> dict:
+    """续期换来的 token 又被 401（invalid_token）拒 → 计数并置等待期。
+
+    返回 ``{n, ended}``；``ended=True`` 表示连续 ``RENEWED_REFUSED_MOST`` 次，
+    需要重新登录（调用方按登录失效上抛，不再续期）。同一等待期内的重复拒绝
+    只计数一次（并发请求同时被拒不会把次数刷满）。
+    """
+    aid = str(account.get("id") or "")
+    with _renewed_refused_lock:
+        h = _renewed_refused_held_locked(account, access)
+        if h is None:
+            was = _renewed_refused.get(aid)
+            n = (int(was["n"]) if was else 0) + 1
+            ended = n >= RENEWED_REFUSED_MOST
+            h = {
+                "n": n,
+                "ended": ended,
+                "access": access,
+                "asked": set(was["asked"]) if was else set(),
+                "until": float("inf") if ended else time.time() + _renewed_refused_wait(n),
+            }
+            _renewed_refused[aid] = h
+            print(f"[codebuddy] 续期后的 token 仍被拒（{asked}，第 {n} 次）："
+                  f"{'需要重新登录' if ended else '保留账号，等待后再续期'}",
+                  flush=True)
+        h["asked"].add(asked)
+        return {"n": h["n"], "ended": h["ended"]}
+
+
+def clear_refused_after_renewal(account: dict, asked: str = "a chat") -> None:
+    """一次正常回答（聊天成功）→ 清掉该来源的拒绝记录（上游 accepted）。"""
+    aid = str(account.get("id") or "")
+    with _renewed_refused_lock:
+        h = _renewed_refused.get(aid)
+        if h is None:
+            return
+        h["asked"].discard(asked)
+        if not h["asked"]:
+            _renewed_refused.pop(aid, None)
+
+
+async def _renew_after_401(account: dict, resp, raw: str, access: str) -> str:
+    """首个 401 的处置：返回新 accessToken 则原样重发一次；否则抛 ``UpstreamError``。
+
+    对齐 magpie 0.2.90 reissued：等待期内不再续期（已判需重新登录才按登录失效
+    上抛，否则保留账号）；否则走一次单飞刷新，刷新没救回来时按挑战头分：
+    有 invalid_token 挑战 = 旧口径登录失效；裸 401 = 账号保留。
+    """
+    held = refused_after_renewal_held(account, access)
+    if held is not None:
+        raise UpstreamError(resp.status_code, raw, auth_kept=not held["ended"])
+    # _refresh_for_retry 是同步 HTTP + 落库：放线程池，别冻住事件循环
+    new_token = await asyncio.to_thread(_refresh_for_retry, account)
+    if new_token:
+        return new_token
+    if _invalid_token_challenge(resp.headers):
+        raise UpstreamError(resp.status_code, raw)
+    # 刷新也没救回来且没有 invalid_token 挑战：账号保留，不硬禁用
+    raise UpstreamError(resp.status_code, raw, auth_kept=True)
+
+
+def _raise_after_401(account: dict, resp, raw: str, access: str) -> None:
+    """刷新重发后仍 401（refreshed=True）的处置：总会抛 ``UpstreamError``。
+
+    裸 401：账号保留（``auth_kept=True`` → 池层短冷却）；带 invalid_token 挑战：
+    续期后被拒计数（magpie 0.2.90）——未到 ``RENEWED_REFUSED_MOST`` 次保留账号，
+    到了才判登录失效（``auth_kept=False`` → 池层硬禁用）。
+    """
+    if not _invalid_token_challenge(resp.headers):
+        raise UpstreamError(resp.status_code, raw, auth_kept=True)
+    verdict = note_refused_after_renewal(account, access)
+    raise UpstreamError(resp.status_code, raw, auth_kept=not verdict["ended"])
+
+
 async def stream_chat(account: dict, body: dict, access_token: str):
     """向上游发起流式请求，yield 已清洗的 OpenAI SSE 文本（含结尾 [DONE]）。
 
     上游可能用 HTTP 200 的 SSE 帧下发业务错误（如 14018 额度用尽）。未输出内容
     前抛 ``UpstreamError`` 交给上层换号/冷却；已输出内容后透传错误帧 + [DONE]。
 
-    401 处理（W7，对齐 magpie loader send L3844-3865）：先单飞刷新一次并原样重发
-    （仅一次）；重发仍 401 时——带 invalid_token 挑战 = token 本身被拒（按登录
-    失效上抛，池层硬禁用）；裸 401（无挑战）= 上游「账号保留」语义，带
-    ``auth_kept`` 上抛，service 层降级为短冷却不硬禁用。
+    401 处理（magpie loader send L3844-3865 + 0.2.90）：先单飞刷新一次并原样重发
+    （仅一次）；重发仍 401 时——裸 401（无 invalid_token 挑战）= 上游「账号保留」
+    语义；带挑战 = 续期后被拒，计数并保留账号，连续 6 次才按登录失效上抛。
+    两类都带 ``auth_kept`` 上抛，service 层降级为短冷却不硬禁用。
     """
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
@@ -380,30 +501,25 @@ async def stream_chat(account: dict, body: dict, access_token: str):
     req = (dict(content=encoded, headers=headers) if encoded is not None
            else dict(json=payload, headers=headers))
     refreshed = False  # 401 已刷新重发过一次（仅一次）
+    access = access_token  # 当前随请求发出的 accessToken（续期后换成新的）
     while True:
         async with client.stream("POST", url, timeout=http.STREAM_TIMEOUT, **req) as resp:
             if resp.status_code == 401 and not refreshed:
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
                 refreshed = True
-                # _refresh_for_retry 是同步 HTTP + 落库：放线程池，别冻住事件循环
-                new_token = await asyncio.to_thread(_refresh_for_retry, account)
-                if new_token:
-                    headers["Authorization"] = f"Bearer {new_token}"
-                    req = (dict(content=encoded, headers=headers)
-                           if encoded is not None
-                           else dict(json=payload, headers=headers))
-                    continue  # 单飞刷新成功：原样重发一次
-                if _invalid_token_challenge(resp.headers):
-                    raise UpstreamError(resp.status_code, raw)
-                # 刷新也没救回来且没有 invalid_token 挑战：账号保留，不硬禁用
-                raise UpstreamError(resp.status_code, raw, auth_kept=True)
+                new_token = await _renew_after_401(account, resp, raw, access)
+                access = new_token
+                headers["Authorization"] = f"Bearer {new_token}"
+                req = (dict(content=encoded, headers=headers)
+                       if encoded is not None
+                       else dict(json=payload, headers=headers))
+                continue  # 单飞刷新成功：原样重发一次
             if resp.status_code >= 400:
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
-                if resp.status_code == 401 and not _invalid_token_challenge(resp.headers):
-                    # 刷新重发后仍裸 401：magpie expired=false（账号保留），
-                    # service 层据此降级为短冷却，不走 session_dead 硬禁用。
-                    raise UpstreamError(resp.status_code, raw, auth_kept=True)
+                if resp.status_code == 401:
+                    _raise_after_401(account, resp, raw, access)  # 必抛
                 raise UpstreamError(resp.status_code, raw)
+            clear_refused_after_renewal(account)  # 正常回答（res.ok）：清零拒绝计数
             saw_done = False
             async for event, data in http.iter_sse(resp):
                 if data == "[DONE]":
@@ -487,7 +603,7 @@ def _clean_chunk(chunk: dict) -> None:
 async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     """非流式：聚合上游 SSE 为单个 chat.completion。
 
-    401 的一次刷新重发与 ``stream_chat`` 同语义（W7，见其 docstring）。
+    401 的一次刷新重发与 ``stream_chat`` 同语义（magpie 0.2.90，见其 docstring）。
     """
     payload = prepare_body(body, account.get("platform") or "")
     url, headers = _endpoint(account, access_token)
@@ -507,27 +623,25 @@ async def collect_chat(account: dict, body: dict, access_token: str) -> dict:
     req = (dict(content=encoded, headers=headers) if encoded is not None
            else dict(json=payload, headers=headers))
     refreshed = False  # 401 已刷新重发过一次（仅一次）
+    access = access_token  # 当前随请求发出的 accessToken（续期后换成新的）
     while True:
         async with client.stream("POST", url, timeout=http.STREAM_TIMEOUT, **req) as resp:
             if resp.status_code == 401 and not refreshed:
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
                 refreshed = True
-                # _refresh_for_retry 是同步 HTTP + 落库：放线程池，别冻住事件循环
-                new_token = await asyncio.to_thread(_refresh_for_retry, account)
-                if new_token:
-                    headers["Authorization"] = f"Bearer {new_token}"
-                    req = (dict(content=encoded, headers=headers)
-                           if encoded is not None
-                           else dict(json=payload, headers=headers))
-                    continue
-                if _invalid_token_challenge(resp.headers):
-                    raise UpstreamError(resp.status_code, raw)
-                raise UpstreamError(resp.status_code, raw, auth_kept=True)
+                new_token = await _renew_after_401(account, resp, raw, access)
+                access = new_token
+                headers["Authorization"] = f"Bearer {new_token}"
+                req = (dict(content=encoded, headers=headers)
+                       if encoded is not None
+                       else dict(json=payload, headers=headers))
+                continue  # 单飞刷新成功：原样重发一次
             if resp.status_code >= 400:
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
-                if resp.status_code == 401 and not _invalid_token_challenge(resp.headers):
-                    raise UpstreamError(resp.status_code, raw, auth_kept=True)
+                if resp.status_code == 401:
+                    _raise_after_401(account, resp, raw, access)  # 必抛
                 raise UpstreamError(resp.status_code, raw)
+            clear_refused_after_renewal(account)  # 正常回答（res.ok）：清零拒绝计数
             async for _event, data in http.iter_sse(resp):
                 if not isinstance(data, dict):
                     continue
