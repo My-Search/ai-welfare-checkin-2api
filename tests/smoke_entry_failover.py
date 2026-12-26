@@ -276,10 +276,17 @@ async def main():
         [("c", "B"), ("err", "x2")],
     ])
     calls.clear()
+    before_ids = {f["id"] for f in flow_bus.snapshot(uid)}
     out = await call(stream=True)
     frames = await collect(out["stream"])
     check(frames[-1] == "data: [DONE]\n\n" and any('"error"' in f for f in frames),
           "流式：全失败时客户端收到错误事件 + [DONE]")
+    new_flows = [f for f in flow_bus.snapshot(uid)
+                 if f["id"] not in before_ids]
+    check(len(new_flows) == 1 and new_flows[0].get("state") == "failed"
+          and new_flows[0].get("ended"),
+          f"流式：全失败后 flow 收尾为 failed（实际 "
+          f"{[(f.get('state'), f.get('ended')) for f in new_flows]}）")
 
     # ---- 7. 请求中熔断翻转：成员失败把平台打进熔断，同平台后续成员即时跳过 ----
     thaw(uid)

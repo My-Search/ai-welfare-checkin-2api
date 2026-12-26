@@ -114,17 +114,24 @@ async def chat_completions(raw_body: dict, headers, api_key: dict | None = None)
     }
     flow_bus.publish(user_id, flow_rec)
 
-    outcome = await _run_member(platform, model, prefer, body, stream, user_id,
-                                session_key, flow_rec)
-    if outcome["ok"]:
-        flow_rec["members"][0]["state"] = "ok"
-        # 直连没有「入口模型 → 成员」这一层，member_model 留空（日志只记模型名）
-        return _deliver(user_id, key_id, key_name, outcome, stream,
-                        requested, "", "", flow_rec)
+    try:
+        outcome = await _run_member(platform, model, prefer, body, stream,
+                                    user_id, session_key, flow_rec)
+        if outcome["ok"]:
+            flow_rec["members"][0]["state"] = "ok"
+            # 直连没有「入口模型 → 成员」这一层，member_model 留空（日志只记模型名）
+            return _deliver(user_id, key_id, key_name, outcome, stream,
+                            requested, "", "", flow_rec)
 
-    flow_rec["members"][0]["state"] = "failed"
-    return _raise_all_failed(user_id, key_id, key_name, outcome, stream,
-                             requested, "", "", flow_rec)
+        flow_rec["members"][0]["state"] = "failed"
+        return _raise_all_failed(user_id, key_id, key_name, outcome, stream,
+                                 requested, "", "", flow_rec)
+    except BaseException as e:
+        # 兜底：任何未预料异常（含取消）都不能让已发布的 flow 滞留在 running；
+        # 已经收尾的路径重复调用 finish 会被幂等忽略。
+        flow_bus.finish(user_id, flow_rec, False,
+                        _short(str(e) or type(e).__name__, 120))
+        raise
 
 
 def _member_ctx(flow_rec: dict, member: dict, body: dict) -> tuple[int, str, str]:
@@ -279,36 +286,42 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
     # 并发满载不参与门禁——满载成员照常尝试（pick 会回落选一个满载账号）。
     dirty_platforms: set[str] = set()
 
-    for member, source in ordered:
-        idx, model, prefer = _member_ctx(flow_rec, member, body)
-        member_id = member.get("id") or ""
-        if _gate_member(flow_rec, user_id, idx, member, dirty_platforms, model):
+    try:
+        for member, source in ordered:
+            idx, model, prefer = _member_ctx(flow_rec, member, body)
+            member_id = member.get("id") or ""
+            if _gate_member(flow_rec, user_id, idx, member, dirty_platforms, model):
+                continue
+            member_body = dict(body)
+            member_body["model"] = model
+
+            _member_running(flow_rec, user_id, idx, member["platform"], model)
+
+            outcome = await _run_member(member["platform"], model, prefer,
+                                        member_body, stream, user_id, session_key,
+                                        flow_rec,
+                                        member_index=idx, entry_id=entry["id"],
+                                        member_id=member_id)
+            last, last_source = outcome, source
+            if outcome["ok"]:
+                flow_rec["members"][idx]["state"] = "ok"
+                return _deliver(user_id, key_id, key_name, outcome, stream,
+                                requested, model, source, flow_rec,
+                                entry_id=entry["id"], member_id=member_id,
+                                ttfb_ms=outcome.get("ttfb_ms"))
+            flow_rec["members"][idx]["state"] = "failed"
+            dirty_platforms.add(member["platform"])
+            # 其余（含请求级错误 / 权益不足 / 风控）：跳过该成员继续下一个可用成员
             continue
-        member_body = dict(body)
-        member_body["model"] = model
 
-        _member_running(flow_rec, user_id, idx, member["platform"], model)
-
-        outcome = await _run_member(member["platform"], model, prefer,
-                                    member_body, stream, user_id, session_key,
-                                    flow_rec,
-                                    member_index=idx, entry_id=entry["id"],
-                                    member_id=member_id)
-        last, last_source = outcome, source
-        if outcome["ok"]:
-            flow_rec["members"][idx]["state"] = "ok"
-            return _deliver(user_id, key_id, key_name, outcome, stream,
-                            requested, model, source, flow_rec,
-                            entry_id=entry["id"], member_id=member_id,
-                            ttfb_ms=outcome.get("ttfb_ms"))
-        flow_rec["members"][idx]["state"] = "failed"
-        dirty_platforms.add(member["platform"])
-        # 其余（含请求级错误 / 权益不足 / 风控）：跳过该成员继续下一个可用成员
-        continue
-
-    return _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
-                             flow_rec.get("member_model") or requested,
-                             last_source, flow_rec)
+        return _raise_all_failed(user_id, key_id, key_name, last, stream, requested,
+                                 flow_rec.get("member_model") or requested,
+                                 last_source, flow_rec)
+    except BaseException as e:
+        # 兜底：未预料异常（含取消）也必须收尾 flow；已收尾的路径幂等忽略。
+        flow_bus.finish(user_id, flow_rec, False,
+                        _short(str(e) or type(e).__name__, 120))
+        raise
 
 
 async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
@@ -334,7 +347,7 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
     last: dict = {}
     last_source = ""
     acc_text: list[str] = []
-    finished = False
+    flow_ok = False
     interrupted = False
     reason = ""
     dirty_platforms: set[str] = set()
@@ -404,8 +417,7 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
                         ttfb_ms=outcome.get("ttfb_ms"),
                         speed_tps=_speed_tps(
                             tokens, (time.monotonic() - started) * 1000))
-                flow_bus.finish(user_id, flow_rec, True)
-                finished = True
+                flow_ok = True
                 return
 
             # 流中失败：成员统计 + 错误日志 + flow 槽位标注，续接下一个成员
@@ -446,16 +458,17 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
                                         "code": code}}, ensure_ascii=False)
         yield f"data: {payload}\n\n"
         yield "data: [DONE]\n\n"
-        finished = True
     finally:
-        if not finished:
-            if interrupted:
-                # 客户端断开：与 _logged_stream 口径一致（断开前已有内容流出，
-                # 不算成员失败），只把 flow 收尾，避免永远显示「进行中」。
-                flow_bus.finish(user_id, flow_rec, True)
-            else:
-                flow_bus.finish(user_id, flow_rec, False,
-                                reason or "服务内部错误")
+        # 唯一收尾出口：成功 / 全部成员失败 / 客户端断开 / 意外异常都走这里，
+        # 不能再靠分支自己置 finished 跳过 finally —— 漏一次就会让 flow 永远
+        # 停在 running，被前端「聚合路由」算进并发数（失败越多并发越虚高）。
+        if flow_ok or interrupted:
+            # interrupted：客户端断开前已有内容流出，与 _logged_stream 口径一致
+            # （不算成员失败），只把 flow 收尾，避免永远显示「进行中」。
+            flow_bus.finish(user_id, flow_rec, True)
+        else:
+            flow_bus.finish(user_id, flow_rec, False,
+                            reason or "服务内部错误")
 
 
 

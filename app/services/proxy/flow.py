@@ -47,25 +47,39 @@ def new_flow_id() -> str:
     return f"flow-{next(_seq)}-{int(time.time() * 1000) % 100000}"
 
 
-def _prune_locked(now: float) -> None:
+def _prune_locked(now: float) -> list[tuple[str, str]]:
+    """回收过期/被遗弃的 flow，返回被移除的 ``(flow_id, user_id)`` 供广播 remove。"""
+    removed: list[tuple[str, str]] = []
+
+    def drop(k: str) -> None:
+        f = _flows.pop(k, None)
+        if f is not None:
+            removed.append((k, f.get("user_id") or ""))
+
     # 先回收被遗弃的活动 flow（超过 _ACTIVE_MAX_AGE 仍未有结束标记）
     for k, f in list(_flows.items()):
         if not f.get("ended") and now - (f.get("started") or now) > _ACTIVE_MAX_AGE:
-            _flows.pop(k, None)
+            drop(k)
     if len(_flows) <= _ACTIVE_LIMIT:
         # 数量没超限时只清理早已结束的
         stale = [k for k, f in _flows.items()
                  if f.get("ended") and now - f["ended"] > _ENDED_KEEP]
         for k in stale:
-            _flows.pop(k, None)
-        return
+            drop(k)
+        return removed
     # 超限：优先丢已结束的，按结束时间从旧到新
     ended = sorted((f.get("ended") or 0, k) for k, f in _flows.items() if f.get("ended"))
     for _, k in ended:
-        _flows.pop(k, None)
+        drop(k)
         if len(_flows) <= _ACTIVE_LIMIT:
-            return
+            break
     # 仍有存活请求在飞（并发极高）：不丢活动 flow，宁可变大也不画错
+    return removed
+
+
+def _broadcast_removed_locked(removed: list[tuple[str, str]]) -> None:
+    for fid, uid in removed:
+        _broadcast_locked({"id": fid, "user_id": uid}, "remove")
 
 
 def _broadcast_locked(flow: dict, event: str) -> None:
@@ -97,13 +111,16 @@ def publish(user_id: str, flow: dict) -> None:
     """写入/更新一条 flow 并广播给该用户的订阅者。"""
     flow["user_id"] = user_id
     with _lock:
+        removed = _prune_locked(time.time())
         _flows[flow["id"]] = flow
-        _prune_locked(time.time())
+        _broadcast_removed_locked(removed)
         _broadcast_locked(flow, "flow")
 
 
 def finish(user_id: str, flow: dict, ok: bool, error: str = "") -> None:
-    """标记 flow 结束（保留一小段时间供晚到的订阅者看到结果）。"""
+    """标记 flow 结束（保留一小段时间供晚到的订阅者看到结果）。幂等。"""
+    if flow.get("ended"):
+        return
     flow["state"] = "done" if ok else "failed"
     flow["ok"] = bool(ok)
     flow["ended"] = time.time()
@@ -121,9 +138,10 @@ def drop(user_id: str, flow_id: str) -> None:
 
 
 def snapshot(user_id: str) -> list[dict]:
-    """该用户当前仍在飞（或刚结束）的 flow 列表。"""
+    """该用户当前仍在飞（或刚结束）的 flow 列表。顺便回收过期项并通知前端。"""
     now = time.time()
     with _lock:
+        _broadcast_removed_locked(_prune_locked(now))
         return [_public(f) for f in _flows.values()
                 if f.get("user_id") == user_id
                 and (not f.get("ended") or now - f["ended"] <= _ENDED_KEEP)]

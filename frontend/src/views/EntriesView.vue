@@ -147,6 +147,32 @@ function refreshAvailabilitySoon(entryId: string): void {
 const laneFlows = reactive<Record<string, Flow[]>>({});
 const laneRecs = new Map<string, { flows: Map<string, Flow> }>();
 
+/** 与后端 flow._ACTIVE_MAX_AGE 同口径：running flow 超过该时长视为被遗弃，前端自清兜底。 */
+const STALE_FLOW_SECONDS = 900;
+
+function pruneRec(rec: { flows: Map<string, Flow> }): boolean {
+  const now = Date.now() / 1000;
+  let changed = false;
+  for (const [fid, f] of [...rec.flows.entries()]) {
+    if (f.state === "running" && now - (f.started || now) > STALE_FLOW_SECONDS) {
+      rec.flows.delete(fid);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function pruneStaleFlows(): void {
+  for (const [eid, rec] of laneRecs.entries()) {
+    if (pruneRec(rec)) syncLane(eid);
+  }
+  for (const [key, rec] of [...cardRecs.entries()]) {
+    if (!pruneRec(rec)) continue;
+    if (!rec.flows.size) dropDirect(key);
+    else syncCard(rec);
+  }
+}
+
 function syncLane(id: string): void {
   const rec = laneRecs.get(id);
   if (rec) laneFlows[id] = [...rec.flows.values()];
@@ -234,6 +260,31 @@ function removeFlow(id: string): void {
   }
 }
 
+/** 断线重连后的 snapshot 是权威状态：不在快照里的旧 flow 必须剔除，
+ *  否则后端已回收/已收尾的幽灵 flow 会一直留在页面里虚增「并发」。 */
+function applySnapshot(flows: Flow[]): void {
+  const now = Date.now() / 1000;
+  const valid = flows.filter(
+    (f) => !(f.state === "running" && now - (f.started || now) > STALE_FLOW_SECONDS),
+  );
+  const ids = new Set(valid.map((f) => f.id));
+  for (const [eid, rec] of laneRecs.entries()) {
+    let changed = false;
+    for (const fid of [...rec.flows.keys()]) {
+      if (!ids.has(fid)) { rec.flows.delete(fid); changed = true; }
+    }
+    if (changed) syncLane(eid);
+  }
+  for (const [key, rec] of [...cardRecs.entries()]) {
+    for (const fid of [...rec.flows.keys()]) {
+      if (!ids.has(fid)) rec.flows.delete(fid);
+    }
+    if (!rec.flows.size) dropDirect(key);
+    else syncCard(rec);
+  }
+  valid.forEach(routeFlow);
+}
+
 function routeFlow(f: Flow): void {
   if (!f || !f.id) return;
   if (f.mode === "entry" && f.entry_id) upsertLaneFlow(f);
@@ -250,11 +301,14 @@ function connectFlow(): void {
   es.addEventListener("snapshot", (ev) => {
     try {
       const data = JSON.parse((ev as MessageEvent).data) as { flows?: Flow[] };
-      (data.flows || []).forEach(routeFlow);
+      applySnapshot(data.flows || []);
     } catch { /* 忽略坏帧 */ }
   });
   es.addEventListener("flow", (ev) => {
-    try { routeFlow(JSON.parse((ev as MessageEvent).data) as Flow); } catch { /* 忽略坏帧 */ }
+    try {
+      pruneStaleFlows();
+      routeFlow(JSON.parse((ev as MessageEvent).data) as Flow);
+    } catch { /* 忽略坏帧 */ }
   });
   es.addEventListener("remove", (ev) => {
     try { removeFlow(String((JSON.parse((ev as MessageEvent).data) as { id?: string }).id || "")); } catch { /* 忽略坏帧 */ }
