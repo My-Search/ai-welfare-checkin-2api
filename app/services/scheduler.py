@@ -582,7 +582,7 @@ def _expired_retry_due(account: dict, now: float) -> bool:
     snapshot = _snapshot(account)
     rejected = str(snapshot.get("cred_fingerprint") or "")
     current = platform_registry.credential_fingerprint(
-        account.get("platform"), account.get("credentials"))
+        account.get("credentials"))
     if rejected and rejected != current:
         return True  # 凭证已更新：之前的失效判定不再代表当前状态
     with _expired_retry_lock:
@@ -618,7 +618,7 @@ def _mark_account_expired(account: dict) -> None:
     try:
         result = credit_parse.error_result("登录已失效，请重新授权", expired=True)
         fingerprint = platform_registry.credential_fingerprint(
-            account.get("platform"), account.get("credentials"))
+            account.get("credentials"))
         if fingerprint:
             result["cred_fingerprint"] = fingerprint
         result["updated_at"] = db.now_ts()
@@ -823,10 +823,6 @@ def start_scheduler() -> None:
                          name="token-keepalive").start()
     threading.Thread(target=webdav_sync_loop, daemon=True,
                      name="webdav-sync").start()
-    # 外部插件自动更新（Magpie）：开关在设置页，
-    # 默认全开。线程自己等应用就绪后再首检，失败只记录、不影响主服务。
-    from ..plugin_market import autoupdate as plugin_autoupdate
-    plugin_autoupdate.start()
 
 
 # ---------------------------------------------------------------------------

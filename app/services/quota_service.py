@@ -140,7 +140,7 @@ def _query_quota(account: dict) -> tuple[dict, bool]:
         return credit_parse.error_result("登录已失效，请重新授权", expired=True), True
     enterprise = (account["platform"] == "workbuddy"
                   and bool(creds.get("enterpriseId")))
-    # 平台 spec 声明了 credit_parser 就用它（外部 Python 插件、Magpie 动态平台）；
+    # 平台 spec 声明了 credit_parser 就用它（各内置平台）；
     # 内置平台未声明时仍回退按平台名的历史分派表。
     p = platform_registry.get(account["platform"])
     parser = p.credit_parser if p is not None else None
@@ -168,7 +168,7 @@ def refresh_account_quota(account: dict) -> dict:
                     result, auth_failed = _query_quota(account)
             if auth_failed:
                 result["cred_fingerprint"] = platform_registry.credential_fingerprint(
-                    account.get("platform"), account.get("credentials"))
+                    account.get("credentials"))
         except PlatformError as e:
             # 鉴权失败直接抛错的平台（Loomy 401/403 在 _token_request 里 raise）
             # 同样要落成「登录已失效」，否则账号不会被提示重新登录。

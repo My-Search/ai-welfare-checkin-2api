@@ -218,11 +218,9 @@ def _pick_credentials(local: dict, remote: dict, base: dict | None,
     base_cred = (base or {}).get("credentials") or {}
     if base_cred:
         l_same = platform_registry.credential_fingerprint(
-            platform, local) == platform_registry.credential_fingerprint(
-                platform, base_cred)
+            local) == platform_registry.credential_fingerprint(base_cred)
         r_same = platform_registry.credential_fingerprint(
-            platform, remote) == platform_registry.credential_fingerprint(
-                platform, base_cred)
+            remote) == platform_registry.credential_fingerprint(base_cred)
         if l_same and not r_same:
             return remote
         if r_same and not l_same:
@@ -320,8 +318,8 @@ def merge_states(local: dict, remote: dict, base: dict, *,
       （那走墓碑分支）；这里连 key 都没有 → 远端文件被回退/覆盖，把本地记录
       推回远端修复（``healed_remote``），绝不删本地数据。
 
-    ``opaque``（本机没装插件的平台的记录键）：不参与合并，远端/本地/快照里
-    哪份存在就原样保留，绝不判删除——否则两台机器插件安装不同步会互相清号。
+    ``opaque``（本机没有的平台的记录键）：不参与合并，远端/本地/快照里
+    哪份存在就原样保留，绝不判删除——否则两台机器版本不同时会互相清号。
 
     对每条自然键：只本地有 / 只远端有 / 两边都有 / 都没有（剔除）。
     """
@@ -340,7 +338,7 @@ def merge_states(local: dict, remote: dict, base: dict, *,
         r_del = bool(r and r.get("deleted_at"))
 
         if key in opaque:
-            # 本机没有该平台（插件未安装/未启用）：不参与合并，原样保留远端记录；
+            # 本机没有该平台（版本不同 / 已是历史平台）：不参与合并，原样保留远端记录；
             # 远端也没有则保留本地，绝不把本机不认识的记录判成删除。
             keep = r if r is not None else (l if l is not None else b)
             if keep is not None:
@@ -564,7 +562,7 @@ def apply_to_local(user_id: str, merged: dict, local: dict) -> dict:
                 applied["accounts_deleted"] += 1
             continue
         if not platform or platform not in local_supported:
-            continue      # 本机不支持的平台（插件未装/提供商不存在）：跳过、不删
+            continue      # 本机不支持的平台（版本不同 / 提供商不存在）：跳过、不删
         group_id = None
         gkey = rec.get("group") or ""
         if gkey:
@@ -591,8 +589,8 @@ def apply_to_local(user_id: str, merged: dict, local: dict) -> dict:
             if int(rec.get("use_first") or 0) != int(acct.get("use_first") or 0):
                 fields["use_first"] = int(rec.get("use_first") or 0)
             if cred and platform_registry.credential_fingerprint(
-                    platform, cred) != platform_registry.credential_fingerprint(
-                    platform, acct.get("credentials")):
+                    cred) != platform_registry.credential_fingerprint(
+                    acct.get("credentials")):
                 fields["credentials"] = cred
             if group_id != acct.get("group_id"):
                 fields["group_id"] = group_id
@@ -774,7 +772,7 @@ def run_sync(user_id: str, *, manual: bool = False) -> dict:
 
     local_records = collect_local(user_id)
 
-    # 本机没有该平台的插件：不参与合并（远端记录原样保留，不被清空/覆盖）。
+    # 本机没有该平台：不参与合并（远端记录原样保留，不被清空/覆盖）。
     # 注意只对「带平台归属」的记录生效：提供商记录没有 platform 字段
     # （平台归属为空），若一并按 opaque 处理会导致提供商删除无法同步、反被复活。
     supported = set(_supported_sync_platforms(user_id))

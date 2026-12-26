@@ -9,12 +9,10 @@ from . import config, db, spa
 from .core import auth
 from .core.security import hash_password
 from . import platforms as platform_registry
-from .plugin_runtime.magpie.runtime import runtime as magpie_runtime
 from .routers import (accounts_router, apikey_router, auth_router, backup_router,
-                      checkin_router, entry_router, magpie_accounts_router,
-                      platforms_router, plugin_market_router, proxy_router,
-                      providers_router, quota_router, sync_router, tree_router,
-                      update_router, usage_router)
+                      checkin_router, entry_router, platforms_router,
+                      proxy_router, providers_router, quota_router,
+                      sync_router, tree_router, update_router, usage_router)
 from .routers.trae_callback_server import ensure_callback_server
 from .services import quota_service, updater
 from .services.scheduler import start_scheduler
@@ -23,7 +21,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 app = FastAPI(title="Web Auto Checkin", docs_url=None, redoc_url=None)
 
-# 兼容静态资源（style.css / logos / plugin-icons）挂 /static；
+# 兼容静态资源（style.css / logos）挂 /static；
 # 前端构建产物（index 引用的 /app-assets/assets/*.js|css）挂 dist 根目录，与 Vite 的 base="/app-assets/" 对齐。
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 if spa.SPA_DIR.is_dir():
@@ -34,8 +32,6 @@ app.include_router(accounts_router.router)
 app.include_router(providers_router.router)
 app.include_router(tree_router.router)
 app.include_router(platforms_router.router)
-app.include_router(plugin_market_router.router)
-app.include_router(magpie_accounts_router.router)
 # 平台自有路由（OAuth / 领取 / 验证码等）经注册表统一装配：
 # 加平台 = 写 app/platforms/<key>/ 包并在 spec.routers 声明，本文件不再逐个改
 for _p in platform_registry.all_platforms():
@@ -121,15 +117,6 @@ async def proxy_health():
     return {"ok": True}
 
 
-@app.get("/plugins-view")
-async def plugins_view(request: Request, user=Depends(auth.current_user)):
-    if user is None:
-        return spa.redirect("/login")
-    if not user["is_admin"]:
-        return spa.redirect("/dashboard")
-    return spa.render_index(user)
-
-
 @app.get("/settings-view")
 async def settings_view(request: Request, user=Depends(auth.require_user)):
     return spa.render_index(user)
@@ -171,13 +158,12 @@ def apply_password_reset_request() -> None:
 
 
 def _encrypt_secrets_at_rest() -> None:
-    """启动期把存量明文凭据转成密文：数据库账号、反代 API Key、Magpie 运行时的凭据缓存文件。
+    """启动期把存量明文凭据转成密文：数据库账号、反代 API Key。
 
     幂等：已加密的不动。密钥在这里先落实（首次启动生成 ``DATA_DIR/secret.key``），
     密钥不可用就直接失败——带着坏密钥继续跑，只会把「解不开」写成「没有凭据」。
     """
     from .core import secrets as secret_store
-    from . import plugin_paths
 
     secret_store.master_key()
     changed = db.migrate_credentials()
@@ -186,9 +172,6 @@ def _encrypt_secrets_at_rest() -> None:
     changed_keys = db.migrate_api_keys()
     if changed_keys:
         print(f"[凭据加密] 已加密 {changed_keys} 个反代 API Key")
-    for path in (plugin_paths.magpie_auth_path(),):
-        if secret_store.migrate_json_file(path):
-            print(f"[凭据加密] 已加密 {path.name}（{path.parent.name}）")
 
 
 @app.on_event("startup")
@@ -200,20 +183,12 @@ async def on_startup():
         updater.on_boot()
     except Exception as exc:  # noqa: BLE001 - 更新状态判断失败不能阻止服务启动
         print(f"[更新] 启动状态检查失败：{exc}")
-    from .platforms import installed as platform_installed
-    platform_installed.ensure_baseline()
-    # 已启用的 Magpie 插件 → 平台启用清单
-    # （升级/首次接入时补齐 magpie-* key）
-    from .plugin_market import service as plugin_market_service
-    plugin_market_service.reconcile_plugin_platforms()
     problems = platform_registry.validate()
     if problems:
         raise RuntimeError("平台注册表自检失败: " + "; ".join(problems))
     db.purge_expired_sessions()
     apply_password_reset_request()
     ensure_callback_server()   # Trae OAuth 本地回调（127.0.0.1:18080）
-    # 有已启用的 Magpie 插件才拉起 sidecar；后台线程启动，不阻塞应用就绪
-    magpie_runtime.ensure_started_if_installed()
     start_scheduler()
     # 启动后自动刷新一次额度（按用户各自补齐缺失/过期快照），无需手动触发
     for u in db.list_users():
@@ -221,8 +196,3 @@ async def on_startup():
             quota_service.ensure_auto_refresh(u["id"])
         except Exception:
             pass
-
-
-@app.on_event("shutdown")
-async def on_shutdown():
-    magpie_runtime.stop()

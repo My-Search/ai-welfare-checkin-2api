@@ -16,7 +16,6 @@ import re
 import threading
 
 from . import config, db
-from .plugin_runtime.kinds import RUNTIME_MAGPIE
 
 # meta 键：加前缀避免与其它全局 KV 撞名
 K_DAILY_MODEL = "wbintl_daily_model"
@@ -27,15 +26,6 @@ K_COOLDOWN_CLEAR_MODES = "cooldown_clear_modes"   # {平台: off|any|balance}
 # 「全部重置为关闭」处理（新键缺省即全关），只在保存/复位时顺手清掉，
 # 避免库里留着一个看起来还生效、实际已被废弃的值。
 K_COOLDOWN_CLEAR_LEGACY = "cooldown_clear_platforms"
-
-# 插件自动更新：Magpie 插件开关（默认开启）
-K_PLUGIN_AUTOUPDATE_MAGPIE = "plugin_autoupdate_magpie"
-_PLUGIN_AUTOUPDATE_KEYS = {
-    RUNTIME_MAGPIE: K_PLUGIN_AUTOUPDATE_MAGPIE,
-}
-_PLUGIN_AUTOUPDATE_LABELS = {
-    RUNTIME_MAGPIE: "Magpie 插件",
-}
 
 def _cooldown_clear_choices() -> tuple[str, ...]:
     """可配「全冷却自动消除」的平台 = 有真实账号且未关闭该能力的固定平台。
@@ -277,56 +267,3 @@ def reset_cooldown_clear() -> None:
     _store(K_COOLDOWN_CLEAR_MODES, "{}")
     if db.meta_get(K_COOLDOWN_CLEAR_LEGACY, ""):
         _store(K_COOLDOWN_CLEAR_LEGACY, "[]")
-
-
-# ---------------------------------------------------------------------------
-# 插件自动更新：Magpie 插件开关（默认开启）
-# ---------------------------------------------------------------------------
-def plugin_autoupdate(runtime: str) -> bool:
-    """该外部插件系统是否自动更新。未设置时默认 **开启**。"""
-    key = _PLUGIN_AUTOUPDATE_KEYS.get(str(runtime or ""))
-    if not key:
-        return False
-    return _as_bool(_raw(key), True)
-
-
-def plugin_autoupdate_snapshot() -> dict:
-    """设置页展示：当前值、哪些被面板显式覆盖、后台检查间隔。"""
-    return {
-        "autoupdate": {
-            runtime: plugin_autoupdate(runtime)
-            for runtime in _PLUGIN_AUTOUPDATE_KEYS
-        },
-        "overridden": {
-            runtime: _raw(key) != ""
-            for runtime, key in _PLUGIN_AUTOUPDATE_KEYS.items()
-        },
-        "labels": dict(_PLUGIN_AUTOUPDATE_LABELS),
-        "interval_hours": config.PLUGIN_AUTOUPDATE_INTERVAL_HOURS,
-    }
-
-
-def save_plugin_autoupdate(payload: dict) -> str:
-    """写入自动更新开关；返回错误文案，空串表示通过。
-
-    兼容 ``{"autoupdate": {"magpie": true, ...}}`` 与扁平
-    ``{"magpie": true, ...}`` 两种请求体。缺省的运行时保持原值。
-    """
-    if not isinstance(payload, dict):
-        return "请求体应为 JSON 对象"
-    data = payload.get("autoupdate")
-    if not isinstance(data, dict):
-        data = payload
-    for runtime in _PLUGIN_AUTOUPDATE_KEYS:
-        if runtime in data and not isinstance(data[runtime], bool):
-            return f"{_PLUGIN_AUTOUPDATE_LABELS[runtime]}开关应为布尔值"
-    for runtime, key in _PLUGIN_AUTOUPDATE_KEYS.items():
-        if runtime in data:
-            _store(key, "1" if data[runtime] else "0")
-    return ""
-
-
-def reset_plugin_autoupdate() -> None:
-    """恢复默认：Magpie 插件自动更新。"""
-    for key in _PLUGIN_AUTOUPDATE_KEYS.values():
-        _store(key, "")

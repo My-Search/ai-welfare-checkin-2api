@@ -202,42 +202,6 @@ async def save_cooldown_settings(body: dict, user=Depends(auth.require_admin)):
     return {"ok": True, **runtime_settings.cooldown_clear_snapshot()}
 
 
-@router.get("/settings/plugins")
-async def get_plugin_settings(user=Depends(auth.require_admin)):
-    """插件自动更新开关（管理员）：Magpie 插件默认开启。"""
-    return {"ok": True, **runtime_settings.plugin_autoupdate_snapshot()}
-
-
-@router.post("/settings/plugins")
-async def save_plugin_settings(body: dict, user=Depends(auth.require_admin)):
-    err = runtime_settings.save_plugin_autoupdate(body)
-    if err:
-        raise HTTPException(400, err)
-    return {"ok": True, **runtime_settings.plugin_autoupdate_snapshot()}
-
-
-@router.post("/settings/plugins/reset")
-async def reset_plugin_settings(user=Depends(auth.require_admin)):
-    """恢复默认：Magpie 插件自动更新开启。"""
-    runtime_settings.reset_plugin_autoupdate()
-    return {"ok": True, **runtime_settings.plugin_autoupdate_snapshot()}
-
-
-@router.post("/settings/plugins/check")
-async def run_plugin_autoupdate_check(user=Depends(auth.require_admin)):
-    """立即执行一轮插件自动更新（管理员）：返回完整检测与执行报告。"""
-    from ..plugin_market import autoupdate as plugin_autoupdate
-    report = await run_in_threadpool(plugin_autoupdate.trigger_now)
-    return {"ok": True, "report": report}
-
-
-@router.get("/settings/plugins/report")
-async def get_plugin_autoupdate_report(user=Depends(auth.require_admin)):
-    """最近一轮插件自动更新报告（管理员）：逐插件结果与目录告警。"""
-    from ..plugin_market import store
-    return {"ok": True, "report": store.load_report()}
-
-
 @router.post("/settings")
 async def save_settings(body: dict, user=Depends(require_user)):
     uid = user["id"]

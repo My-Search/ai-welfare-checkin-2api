@@ -95,25 +95,6 @@ def test_wrong_key_fails_loudly(tmp_path, monkeypatch):
         secrets.decrypt_text(sealed)
 
 
-def test_migrate_json_file(data_dir):
-    path = data_dir / "magpie" / "auth.json"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"p": {"default": {"access": "TOK"}}}),
-                    encoding="utf-8")
-    assert secrets.migrate_json_file(path) is True
-    raw = path.read_text(encoding="utf-8")
-    assert raw.startswith(secrets.PREFIX)
-    assert secrets.read_json(path) == {"p": {"default": {"access": "TOK"}}}
-    # 幂等；不存在的文件不动
-    assert secrets.migrate_json_file(path) is False
-    assert secrets.migrate_json_file(data_dir / "nope.json") is False
-    # 不是 JSON 的文件不当凭据缓存处理
-    other = data_dir / "other.bin"
-    other.write_text("not json", encoding="utf-8")
-    assert secrets.migrate_json_file(other) is False
-    assert other.read_text(encoding="utf-8") == "not json"
-
-
 # ---------------------------------------------------------------------------
 # 数据库：透明加解密 + CAS 语义 + 启动迁移
 # ---------------------------------------------------------------------------
@@ -181,13 +162,6 @@ def test_migrate_credentials_is_idempotent(db_env):
         "accessToken": "OLD"}
     assert db.migrate_credentials() == 0
 
-
-def test_sidecar_env_carries_master_key(data_dir):
-    from app.core import secrets_store
-    from app.plugin_runtime.sidecar import Sidecar
-
-    env = Sidecar()._spawn_env()
-    assert env[secrets.ENV_KEY] == secrets_store.get_secret_key()
 
 def test_api_key_encrypted_with_hash_index(db_env):
     """反代 Key：密文落盘 + 哈希索引反查；界面读到的仍是原始 Key。"""

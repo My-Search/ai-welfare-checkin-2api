@@ -15,7 +15,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
 # 32 位 Python 在 Windows 上加载 CA 证书会慢两个数量级（每次 SSL context
-# 可到数秒），插件市场首屏会因此打满多核。桌面包只发 64 位，构建时直接拦。
+# 可到数秒），界面首屏会因此打满多核。桌面包只发 64 位，构建时直接拦。
 if struct.calcsize("P") * 8 != 64:
     raise SystemExit(
         "桌面后端必须使用 64 位 Python 构建：当前解释器是 32 位。"
@@ -37,10 +37,6 @@ datas = [
     (str(ROOT / "captcha_node"), "captcha_node"),
     # 数据库结构账本：app/db/core.py 用 parents[1]/update.sql 定位
     (str(ROOT / "app" / "update.sql"), "app"),
-    (str(ROOT / "app" / "plugin_runtime" / "secret-store.mjs"),
-     "app/plugin_runtime"),
-    (str(ROOT / "app" / "plugin_runtime" / "magpie" / "host.mjs"),
-     "app/plugin_runtime/magpie"),
     # 平台协议模板 / 工具定义
     (str(ROOT / "app" / "platforms" / "qoder" / "protocol" / "baseprompt.json"),
      "app/platforms/qoder/protocol"),
@@ -55,7 +51,6 @@ datas = [
 #: 平台/路由/运行时大量使用点路径延迟导入，静态分析看不到；显式收集。
 hiddenimports = (
     collect_submodules("app.platforms")
-    + collect_submodules("app.plugin_runtime")
     + collect_submodules("app.routers")
     + [
         # httpx 只在收到 Content-Encoding: zstd 时延迟导入；静态分析看不到，

@@ -38,22 +38,8 @@ def _token_field(platform: str) -> str:
 
 
 def _has_primary_token(platform: str, credentials: dict) -> bool:
-    """凭证是否具备该平台可用的主凭据（插件平台走 PlatformSpec 钩子）。"""
-    p = platform_registry.get(platform)
-    validator = getattr(p, "credential_validator", None) if p is not None else None
-    if validator is not None:
-        return bool(validator(p.spec, credentials or {}))
+    """凭证是否具备该平台可用的主凭据。"""
     return bool((credentials or {}).get(_token_field(platform)))
-
-
-def _decorate_platform_credentials(platform: str, credentials: dict) -> dict:
-    """把平台声明的连接信息补进凭证（插件平台走 PlatformSpec 钩子）。
-
-    这是连接信息注入的唯一后端入口；内置平台没有钩子时原样返回。
-    """
-    p = platform_registry.get(platform)
-    normalizer = getattr(p, "credential_normalizer", None) if p is not None else None
-    return normalizer(p.spec, credentials or {}) if normalizer else credentials
 
 
 def _uid_from_credentials(platform: str, credentials: dict) -> str:
@@ -111,7 +97,6 @@ async def create_account(body: dict, user=Depends(require_user)):
         provider = providers.get_provider(uid, providers.provider_id_of(platform))
         credentials = dict(credentials)
         credentials["baseUrl"] = provider["baseUrl"]
-    credentials = _decorate_platform_credentials(platform, credentials)
     if not _has_primary_token(platform, credentials):
         raise HTTPException(400, f"凭证缺少{_token_field(platform)}")
 
@@ -142,7 +127,7 @@ async def create_account(body: dict, user=Depends(require_user)):
         max_concurrency=_concurrency_value(body.get("max_concurrency")))
 
     # 添加成功后立即触发一次首次签到（后台执行，失败不影响账号保存）；
-    # 无签到能力的平台（自定义提供商 / 没有 checkin 钩子的插件平台）不跑签到，
+    # 无签到能力的平台（自定义提供商 / 没有 checkin 钩子的平台）不跑签到，
     # 但必须后台刷新一次额度，否则新账号要等页面自动刷新才显示「未查询」。
     p = platform_registry.get(platform)
     if providers.is_custom(platform) or p is None or not p.spec.has_checkin:
@@ -181,7 +166,6 @@ async def probe_pasted_credentials(body: dict, user=Depends(require_user)):
         if not raw:
             raise HTTPException(400, "缺少凭证")
         credentials = {field: raw}
-    credentials = _decorate_platform_credentials(platform, credentials)
 
     client = p.client_cls(credentials, None)
     # 与真实账号同一把刷新锁：测活若触发 refresh，按「平台 + 用户」串行，
@@ -224,15 +208,8 @@ async def reauth_account(aid: str, body: dict, user=Depends(require_user)):
     except (ValueError, TypeError):
         old_cred = {}
 
-    # 重新授权只带「本次鉴权结果」的新凭证；插件平台声明的身份键
-    # 必须从旧凭证续上，否则会生成新槽位、丢掉原账号在插件侧的状态。
-    supplied = dict(body.get("credentials") or {})
-    p = platform_registry.get(a["platform"])
-    identity_keys = getattr(p.spec, "credential_identity_keys", ()) if p is not None else ()
-    for key in identity_keys:
-        if key not in supplied and key in old_cred:
-            supplied[key] = old_cred[key]
-    credentials = _decorate_platform_credentials(a["platform"], supplied)
+    # 重新授权只带「本次鉴权结果」的新凭证
+    credentials = dict(body.get("credentials") or {})
     if not _has_primary_token(a["platform"], credentials):
         raise HTTPException(400, f"凭证缺少{_token_field(a['platform'])}")
 
@@ -305,7 +282,7 @@ async def reauth_check(aid: str, user=Depends(require_user)):
 
 @router.post("/accounts/{aid}/claim")
 async def claim_account(aid: str, user=Depends(require_user)):
-    """手动领取该账号的活动福利（插件平台的 ``claim`` 钩子）。
+    """手动领取该账号的活动福利（平台的 ``claim`` 钩子）。
 
     与每日签到是两条通道：某些 provider（zcode）每日签到已下架，但活动套餐
     仍可领。平台能力位 ``claims`` 控制前端是否显示入口；这里对所有账号开放，

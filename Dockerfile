@@ -46,8 +46,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # Node.js + Chromium：ZCode 活动套餐领取的阿里云无痕验证需要真浏览器
-# （captcha_node/solver.js 用 puppeteer-core 驱动系统 Chromium 跑官方 SDK），
-# 同时 Node 也是 Magpie 插件 sidecar 的运行时。
+# （captcha_node/solver.js 用 puppeteer-core 驱动系统 Chromium 跑官方 SDK）。
 # 不需要自动过码时，可去掉 nodejs / chromium 两处安装以显著缩小镜像。
 # APT_MIRROR：可选 Debian 镜像源（compose 从 .env 读，如 APT_MIRROR=mirrors.aliyun.com），
 # 须选同时提供 /debian 与 /debian-security 的完整镜像。

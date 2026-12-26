@@ -7,8 +7,8 @@
 Tauri（Rust）窗口与进程生命周期
   ├─ Vue3 + TypeScript 启动页（Vite 构建，只在启动/失败时显示）
   ├─ 随包 Python 3.12 冻结后端（PyInstaller，FastAPI + 现有全部业务）
-  │    └─ 静态页面/模板/插件宿主脚本/captcha_node 都在冻结包内
-  └─ 随包 Node 22 运行时（Magpie 运行时与验证码求解器）
+  │    └─ 静态页面/模板/captcha_node 都在冻结包内
+  └─ 随包 Node 22 运行时（验证码求解器）
 ```
 
 **Docker 部署完全不变**：`Dockerfile` / `docker-compose.yml` 没有引用 `desktop/`
@@ -60,12 +60,12 @@ desktop/
    Node 路径通过环境变量注入：
    - `AWC_DESKTOP=1`
    - `DATA_DIR` / `AUTHS_DIR` / `LOG_DIR`
-   - `PORT` / `MAGPIE_RUNTIME_PORT`
-   - `MAGPIE_RUNTIME_BIN` / `ZCODE_NODE_PATH`
+   - `PORT`
+   - `ZCODE_NODE_PATH`（验证码求解器使用的随包 Node）
 3. 轮询 `GET /login`，就绪后导航到 `http://127.0.0.1:<port>/`；失败则启动页显示
    错误、日志入口与「重试启动」。
 4. 关闭窗口/菜单退出：Rust 关闭后端 stdin，`backend_main.py` 读到 EOF 后让
-   uvicorn 正常 shutdown（停调度线程、停 sidecar、落库）；5 秒未退出才杀进程树。
+   uvicorn 正常 shutdown（停调度线程、落库）；5 秒未退出才杀进程树。
 
 ### 2.2 端口
 
@@ -73,7 +73,6 @@ desktop/
   端口写进 `DATA_DIR/desktop.json`；之后启动优先复用，外部反代客户端地址稳定。
 - 菜单「在浏览器中打开本地页面」会在系统浏览器打开当前地址；反代 Base URL 即
   `http://127.0.0.1:<port>/v1`。
-- Magpie sidecar 仍只监听 `127.0.0.1`，端口按原有 gateway.json 逻辑持久化。
 
 ### 2.3 数据目录
 
@@ -85,7 +84,7 @@ Tauri 的 `app_data_dir()`（标识符 `com.zhuangjie.aic-checkin`）：
 | macOS | `~/Library/Application Support/com.zhuangjie.aic-checkin` |
 | Linux | `${XDG_DATA_HOME:-~/.local/share}/com.zhuangjie.aic-checkin` |
 
-里面有 `checkin.db`、`secret.key`、`plugins/`、`plugin_market/`、`logs/`、
+里面有 `checkin.db`、`secret.key`、`logs/`、
 `desktop.json`（管理面端口）等。安装/升级/卸载**不会删除**这个目录；备份就备份
 整个目录。菜单「打开数据目录」可直接定位。
 
@@ -101,7 +100,6 @@ AWC_DATA_DIR=/tmp/awc-data ./AI福利自动签到
 - `logs/desktop.log`：Rust 启动记录、后端 stdout/stderr、端口与错误。
 - `logs/desktop-backend.log`：仅当冻结后端拿不到 stdio（例如手工双击运行）时的
   兜底日志。
-- `plugin_market/magpie-runtime.log`：插件运行时日志（与 Docker 版一致）。
 
 ### 2.4 外部链接与 OAuth
 
@@ -111,12 +109,10 @@ AWC_DATA_DIR=/tmp/awc-data ./AI福利自动签到
 - 浏览器回调仍由本机后端接收（如 Trae 的 `127.0.0.1:18080`）；若服务商限制
   桌面/WebView 登录，可继续用页面上的「粘贴回调链接」兜底。
 
-### 2.5 插件与验证码
+### 2.5 验证码
 
-- Magpie 插件运行时使用**随包 Node 22**，不要求用户装 Node；版本与 CI
-  的 `actions/setup-node` 一致。
-- 插件包仍由插件市场下载/自动更新，数据在用户数据目录；与服务器版规则相同。
-- 阿里云无痕验证码求解器（`captcha_node`）已打进冻结后端，但**浏览器本体不打包**：
+- 阿里云无痕验证码求解器（`captcha_node`）已打进冻结后端，复用**随包 Node 22**，
+  不要求用户装 Node；但**浏览器本体不打包**：
   使用系统 Chrome / Edge / Chromium；找不到时自动降级为「只发现、页面过码领取」，
   不影响其它功能。Linux 桌面建议安装 `chromium` 或 Chrome。
 
@@ -264,8 +260,6 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
 | Windows 提示缺少 WebView2 | 安装包已带 bootstrapper（需联网）；也可手动装 Evergreen WebView2 Runtime |
 | macOS 提示「已损坏 / 无法验证」 | 未签名/未公证，右键打开或 `xattr -dr com.apple.quarantine` |
 | Linux 启动报 WebKit 相关错误 | 安装 `libwebkit2gtk-4.1-0`（AppImage）或直接装 deb 让依赖自动处理 |
-| 插件市场首次加载慢 / `awc-backend` CPU 高 | 确认安装包后端是 64 位（32 位加载 CA 证书会慢两个数量级）；首屏只抓一轮远程目录，之后走缓存。若仍长时间不结束，看日志里的目录源告警与网络连通性 |
-| 插件运行时不可用 | 看 `plugin_market/magpie-runtime.log`；确认安装包 `resources/node` 存在且有执行位 |
 | 验证码一直不可用 | 装 Chrome/Edge/Chromium；Linux 桌面可装 `chromium`，或用页面过码领取 |
 | OAuth 弹窗没反应 | 外部链接走系统浏览器；若服务商拦截，使用「粘贴回调链接」 |
 | 想换数据目录 | 桌面版目前固定用平台数据目录；迁移时把整个目录复制到新机器对应位置（先退出应用） |

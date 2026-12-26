@@ -24,7 +24,7 @@ export interface PlatformMeta {
   order?: number;
   logo?: string;
   glyph?: string;
-  extra?: { pluginProvider?: string; statLogo?: string; [k: string]: any };
+  extra?: { statLogo?: string; [k: string]: any };
   auth?: PlatformAuth;
   paste?: boolean | Record<string, any>;
   credentialDisplay?: string;

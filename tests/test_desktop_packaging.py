@@ -53,13 +53,13 @@ def test_pyinstaller_spec_bundles_runtime_assets():
     spec = (ROOT / "desktop" / "backend.spec").read_text(encoding="utf-8")
     for needed in (
         '"static"', '"templates"', '"captcha_node"', '"update.sql"',
-        '"host.mjs"', '"secret-store.mjs"',
         '"baseprompt.json"', '"uvicorn.protocols.http.h11_impl"',
         'collect_submodules("app.platforms")', '"zstandard"',
         '"zstandard.backend_c"',
     ):
         assert needed in spec, f"PyInstaller spec 缺少 {needed}"
-    # 32 位后端会让 SSL/CA 加载慢两个数量级，插件市场首屏打满 CPU。
+    assert "plugin_runtime" not in spec
+    # 32 位后端会让 SSL/CA 加载慢两个数量级，桌面界面首屏打满 CPU。
     assert "calcsize" in spec and "64 位" in spec
 
 
@@ -90,12 +90,13 @@ def test_vue_typescript_ui_is_the_frontend_dist():
 def test_rust_shell_stops_backend_gracefully():
     src = (ROOT / "desktop/src-tauri/src/main.rs").read_text(encoding="utf-8")
     for needed in (
-        "CREATE_NO_WINDOW", "MAGPIE_RUNTIME_BIN",
+        "CREATE_NO_WINDOW",
         "ZCODE_NODE_PATH", "drop(child.stdin.take())", "CloseRequested",
         "choose_app_port", "desktop.json", "open_app",
         "restart_backend", "backend_status", "RunEvent::Exit",
     ):
         assert needed in src, needed
+    assert "MAGPIE_RUNTIME" not in src
 
 
 def test_workflow_covers_three_platforms_and_artifacts():

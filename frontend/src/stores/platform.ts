@@ -70,8 +70,7 @@ export const usePlatformStore = defineStore("platform", () => {
   function namePrefix(platform: string): string {
     const m = meta(platform);
     if (!m) return label(platform) || platform || "";
-    if (isCustomKey(platform)) return m.namePrefix || m.label;
-    return m.extra?.pluginProvider || m.namePrefix || m.label;
+    return m.namePrefix || m.label;
   }
 
   function withVersion(path: string, key: string): string {
@@ -116,7 +115,7 @@ export const usePlatformStore = defineStore("platform", () => {
     }
   }
 
-  /** 强制重取：插件市场安装/启停/卸载后立即生效。 */
+  /** 强制重取平台清单（自定义提供商变更后立即生效）。 */
   async function forceRefresh(): Promise<void> {
     loaded.value = false;
     await refresh().catch((e) => console.warn("[platforms] 清单刷新失败", e));
@@ -127,16 +126,3 @@ export const usePlatformStore = defineStore("platform", () => {
     isCustom, meta, smsFlowOf, hasBothLoginFlows, label, namePrefix, logo, glyph, statLogo, ensure, refresh, forceRefresh,
   };
 });
-
-/* 平台独立工具：供组件模板直接调用 */
-export function assetIconSrc(value: unknown): string {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
-  if (/^(https?:\/\/|data:image\/|\/api\/|\/static\/)/i.test(raw)) return raw;
-  if (/^[A-Za-z0-9._-]+\.(svg|png|webp|jpe?g|gif)$/i.test(raw)) return `/static/logos/${raw}`;
-  return "";
-}
-
-export function isMonoIcon(src: string): boolean {
-  return String(src || "").includes("/static/plugin-icons/mono/");
-}

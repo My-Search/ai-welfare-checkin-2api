@@ -121,7 +121,7 @@ def checkin_account(account: dict, *, wait: bool = True) -> dict:
                 "status": f"平台已移除或未安装（{platform}），请删除该账号",
                 "credits": "", "skipped": True}
     if not p.spec.has_checkin:
-        # 三方网关 / 无签到能力的插件平台：不写状态与日志，避免每日刷「签到成功」
+        # 三方网关 / 无签到能力的平台：不写状态与日志，避免每日刷「签到成功」
         return {"ok": True, "status": "该平台无签到能力", "credits": "",
                 "skipped": True}
 

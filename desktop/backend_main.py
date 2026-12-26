@@ -4,19 +4,19 @@
 这个入口，服务器部署继续走原有 ``Dockerfile`` 与 ``docker-compose.yml``，两条
 链路互不影响。
 
-桌面模式与容器模式的差异只有三处，全部通过环境变量注入，不改应用代码：
+桌面模式与容器模式的差异只有两处，全部通过环境变量注入，不改应用代码：
 
 1. **数据目录**：不写安装目录（macOS 的 .app 是只读的），默认落到各平台的
    用户数据目录；Tauri 会把 ``DATA_DIR`` / ``AUTHS_DIR`` / ``LOG_DIR``
    显式传进来，这里只做兜底。
 2. **监听地址**：只绑 ``127.0.0.1``，端口由 Tauri 选空闲端口注入，绝不对外。
-3. **插件运行时**：Tauri 把随包携带的 Node 可执行文件通过
-   ``MAGPIE_RUNTIME_BIN`` / ``ZCODE_NODE_PATH`` 传入，
-   插件行为与 Docker 内的 Node 运行时一致。
+
+Tauri 还会把随包携带的 Node 可执行文件通过 ``ZCODE_NODE_PATH`` 传入，
+供验证码求解器使用。
 
 优雅退出：Tauri 关闭窗口时关闭子进程 stdin，``_watch_stdin`` 读到 EOF 后
 设置 ``server.should_exit``，uvicorn 走正常 lifespan shutdown（停调度线程、
-停 sidecar、落库）。POSIX 上的 SIGTERM 仍由 uvicorn 自己处理。
+落库）。POSIX 上的 SIGTERM 仍由 uvicorn 自己处理。
 """
 import os
 import sys

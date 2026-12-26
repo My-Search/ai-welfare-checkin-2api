@@ -573,10 +573,7 @@ const fixedStatCards = computed(() => platforms.fixed.filter((p) => p.hasCheckin
 
 function statUseGlyph(key: string): boolean {
   const m = platforms.meta(key);
-  const glyph = m?.glyph || "";
-  const logo = platforms.logo(key);
-  const pluginRuntime = m?.extra?.pluginRuntime || "";
-  return !!glyph && !(pluginRuntime && logo);
+  return !!m?.glyph && !platforms.logo(key);
 }
 
 function statLogo(key: string): string {

@@ -352,11 +352,9 @@ async def main():
           f"（实际 {[c['platform'] for c in calls]}）")
 
     # ---- 9. _run_once 真实路径：零 chunk 流映射为失败（空响应契约）----
-    # （原用例打补丁的 service.MODULES 已被插件化迁移移除：改为安装 zen 平台，
-    #   就地替换其 proxy.stream_chat 为零 chunk 生成器。）
+    # （原用例打补丁的 service.MODULES 已被平台包迁移移除：直接替换 zen 平台的
+    #   proxy.stream_chat 为零 chunk 生成器。）
     service._run_once = REAL_RUN_ONCE
-    from app.platforms import installed as _installed
-    _installed.save_installed(["opencode-zen"])
     zen_proxy = platforms.get("opencode-zen").proxy
 
     async def _empty_stream(account, body, token):

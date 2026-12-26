@@ -4,7 +4,6 @@ import { onMounted, reactive } from "vue";
 import { http } from "@/api/http";
 import AppIcon from "@/components/common/AppIcon.vue";
 import { useUiStore } from "@/stores/ui";
-import { fmtTime } from "@/utils/format";
 
 interface WbModel { id: string; name?: string; rate?: number }
 interface WbIntlRes {
@@ -19,19 +18,6 @@ interface CooldownRes {
   choices?: Array<{ id: string; label: string }>;
   modes?: Record<string, string>;
   mode_labels?: Record<string, string>;
-}
-
-interface PluginAutoRes {
-  autoupdate?: { magpie?: boolean };
-  overridden?: { magpie?: boolean };
-  interval_hours?: number;
-}
-
-interface AutoReport {
-  checked_at?: number;
-  items?: Array<{ action?: string; [k: string]: unknown }>;
-  warnings?: unknown[];
-  results?: Array<{ ok?: boolean }>;
 }
 
 const ui = useUiStore();
@@ -138,94 +124,9 @@ async function saveCd(): Promise<void> {
   }
 }
 
-/* ---------- 插件自动更新 ---------- */
-const au = reactive({
-  magpie: true,
-  status: "",
-  reportText: "",
-  saving: false,
-  checking: false,
-});
-
-function applyAuto(res: PluginAutoRes): void {
-  au.magpie = res.autoupdate?.magpie !== false;
-  const overridden = res.overridden || {};
-  const state = [au.magpie ? "Magpie 自动更新" : "Magpie 已关闭"];
-  const interval = Number(res.interval_hours ?? 6);
-  const timer = interval <= 0 ? "后台检查已关闭（环境变量）" : `每 ${interval} 小时检查`;
-  au.status = state.join(" · ") + ` · ${timer}` + (!overridden.magpie ? "（Magpie仍用默认开启）" : "");
-}
-
-function renderReport(report?: AutoReport | null): void {
-  if (!report || !report.checked_at) { au.reportText = ""; return; }
-  const items = report.items || [];
-  const parts = [`最近检查 ${fmtTime(report.checked_at)}`];
-  if (!items.length) parts.push("（无已安装插件）");
-  else {
-    const counts = { updated: 0, failed: 0, skip: 0 };
-    for (const item of items) {
-      if (item.action === "updated") counts.updated++;
-      else if (item.action === "failed") counts.failed++;
-      else counts.skip++;
-    }
-    parts.push(`更新 ${counts.updated} · 失败 ${counts.failed} · 跳过 ${counts.skip}`);
-  }
-  const warnings = (report.warnings || []).length;
-  if (warnings) parts.push(`目录告警 ${warnings} 条`);
-  au.reportText = parts.join(" · ");
-}
-
-async function loadAuto(): Promise<void> {
-  try {
-    applyAuto(await http.get<PluginAutoRes>("/api/settings/plugins"));
-  } catch { /* 静默 */ }
-  try {
-    const res = await http.get<{ report?: AutoReport }>("/api/settings/plugins/report");
-    renderReport(res.report);
-  } catch { /* 静默 */ }
-}
-
-async function saveAuto(): Promise<void> {
-  au.saving = true;
-  try {
-    applyAuto(await http.post<PluginAutoRes>("/api/settings/plugins", { magpie: au.magpie }));
-    ui.toast("插件自动更新设置已保存", "ok");
-  } catch (e) {
-    ui.toast((e as Error).message, "err");
-  } finally {
-    au.saving = false;
-  }
-}
-
-async function resetAuto(): Promise<void> {
-  const ok = await ui.confirm({ message: "把 Magpie 插件的自动更新恢复为默认开启？", confirmText: "恢复默认" });
-  if (!ok) return;
-  try {
-    applyAuto(await http.post<PluginAutoRes>("/api/settings/plugins/reset", {}));
-    ui.toast("已恢复默认：Magpie 插件自动更新", "ok");
-  } catch (e) {
-    ui.toast((e as Error).message, "err");
-  }
-}
-
-async function checkNow(): Promise<void> {
-  au.checking = true;
-  try {
-    const res = await http.post<{ report: AutoReport }>("/api/settings/plugins/check", {});
-    renderReport(res.report);
-    const counts = (res.report.results || []).filter((r) => r.ok).length;
-    ui.toast(`检查完成：更新 ${counts} 个插件`, counts ? "ok" : "");
-  } catch (e) {
-    ui.toast((e as Error).message, "err");
-  } finally {
-    au.checking = false;
-  }
-}
-
 onMounted(() => {
   void loadWb();
   void loadCd();
-  void loadAuto();
 });
 </script>
 
@@ -289,32 +190,6 @@ onMounted(() => {
     <div class="settings-row">
       <button class="btn btn-primary" type="button" :disabled="cd.saving" @click="saveCd"><AppIcon name="check-circle" /> 保存冷却消除设置</button>
       <span class="muted">{{ cd.status }}</span>
-    </div>
-  </div>
-
-  <div class="card settings-card">
-    <h3><AppIcon name="refresh" /> 插件自动更新（全局设置）</h3>
-    <p class="muted">
-      Magpie 插件<strong>默认自动更新</strong>，可关闭。后台在启动约 1 分钟后首检，
-      之后按固定间隔检查（默认 6 小时）：只更新已安装且目录里
-      检测到新版本的 <strong>Magpie</strong> 插件（含 GitHub 来源的三方包）；
-      本仓库平台随应用升级，不参与市场自动更新。<br>
-      更新失败或目录抓取异常时，下轮检查间隔自动缩短（30 分钟起退避），恢复正常后回到默认周期；
-      已停用的插件更新后仍保持停用，账号数据不受影响。
-    </p>
-    <div class="settings-row" style="flex-wrap:wrap;gap:18px">
-      <label class="checkbox-inline">
-        <input v-model="au.magpie" type="checkbox"> Magpie 插件自动更新
-      </label>
-    </div>
-    <div class="settings-row">
-      <button class="btn btn-primary" type="button" :disabled="au.saving" @click="saveAuto"><AppIcon name="check-circle" /> 保存自动更新设置</button>
-      <button class="btn btn-ghost" type="button" :disabled="au.checking" @click="checkNow"><AppIcon name="refresh" /> 立即检查更新</button>
-      <button class="btn btn-ghost" type="button" @click="resetAuto"><AppIcon name="refresh" /> 恢复默认（全开）</button>
-      <span class="muted">{{ au.status }}</span>
-    </div>
-    <div class="settings-row">
-      <span class="muted">{{ au.reportText }}</span>
     </div>
   </div>
 </template>

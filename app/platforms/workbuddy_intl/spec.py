@@ -14,7 +14,7 @@ SPEC = PlatformSpec(
     backup_aliases=("codebuddy_ai", "workbuddy-ai", "workbuddy-intl", "codebuddy-intl"),
     glyph="stat-workbuddy",
     # 官方 workbuddy.ai 圆形 logo（workbuddy.svg 是圆角方形；两版图形同源、
-    # 底板形状不同，插件中心不再同标）
+    # 底板形状不同）
     logo="workbuddy-intl.svg",
     add_order=20,
     token_field="accessToken",

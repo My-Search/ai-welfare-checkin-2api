@@ -20,17 +20,9 @@ for _d in (DATA_DIR, AUTHS_DIR, LOG_DIR):
 
 DB_PATH = Path(os.environ.get("DB_PATH", DATA_DIR / "checkin.db"))
 
-# 外部平台插件（插件中心「本地安装 / GitHub 安装」的落盘位置）。
-# 放 DATA_DIR 下随数据卷持久化：镜像重建不丢，卸载即删目录。
-EXT_PLUGINS_DIR = Path(os.environ.get("EXT_PLUGINS_DIR", DATA_DIR / "plugins"))
-EXT_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
-
 # 安全
 SECRET_KEY = os.environ.get("SECRET_KEY", "") or None   # None -> 自动生成并持久化
 SESSION_TTL_HOURS = int(os.environ.get("SESSION_TTL_HOURS", "168"))  # 会话有效期，默认 7 天
-
-# GitHub 安装插件的可选令牌：私有仓库 / 放宽 API 限流。留空只用匿名下载。
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 
 # 会话 Cookie 是否带 Secure 标志（只经 HTTPS 发送）。
 # 默认「自动」：请求本身是 HTTPS 时才加，明文 HTTP 部署（本机/局域网直连）
@@ -245,76 +237,6 @@ except ValueError:
 if ZCODE_TOKENS_PER_CREDIT <= 0:
     ZCODE_TOKENS_PER_CREDIT = 31874.0
 
-
-
-# ---------------------------------------------------------------------------
-# 插件市场（统一目录 + 运行时适配）
-# ---------------------------------------------------------------------------
-# 插件子系统数据（市场目录、Magpie 运行时）都落 DATA_DIR 下，
-# 随数据卷持久化。目录名沿用 plugin_market，避免已有本机数据搬迁。
-PLUGIN_MARKET_DIR = Path(os.environ.get("PLUGIN_MARKET_DIR",
-                                        DATA_DIR / "plugin_market"))
-
-# 目录缓存有效期（秒）。Magpie / GitHub 都是公开源，失败时回退旧缓存。
-try:
-    PLUGIN_MARKET_CACHE_TTL = int(
-        os.environ.get("PLUGIN_MARKET_CACHE_TTL", str(6 * 3600)))
-except ValueError:
-    PLUGIN_MARKET_CACHE_TTL = 6 * 3600
-
-# Magpie 官方分发索引：dist 分支的 index.json（tgz + sha512），以及包元数据
-# registry.json（providers / 官方推荐标记 / 多语言简介）。两者都可被镜像
-# 覆盖；索引地址的父目录同时作为 tgz 的下载基址。
-PLUGIN_MARKET_MAGPIE_INDEX = os.environ.get(
-    "PLUGIN_MARKET_MAGPIE_INDEX",
-    "https://raw.githubusercontent.com/magpie-community/plugins/dist/index.json"
-).strip()
-PLUGIN_MARKET_MAGPIE_REGISTRY = os.environ.get(
-    "PLUGIN_MARKET_MAGPIE_REGISTRY",
-    "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json"
-).strip()
-PLUGIN_MARKET_MAGPIE_DIST_BASE = os.environ.get(
-    "PLUGIN_MARKET_MAGPIE_DIST_BASE",
-    "https://raw.githubusercontent.com/magpie-community/plugins/dist"
-).strip().rstrip("/")
-
-# GitHub 上的第三方 Magpie 包（topic:magpie-plugin）。匿名 Search API 限流
-# 严格，默认开启但失败静默；配置 GITHUB_TOKEN 可放宽。
-PLUGIN_MARKET_GITHUB_ENABLED = _env_bool("PLUGIN_MARKET_GITHUB_ENABLED", True)
-PLUGIN_MARKET_GITHUB_TOPIC = os.environ.get(
-    "PLUGIN_MARKET_GITHUB_TOPIC", "magpie-plugin").strip() or "magpie-plugin"
-
-# npm registry：只用于「仅在 npm 发布、没进 Magpie 分发索引」的提供商包。
-# 可指向自建镜像；安装时只认该主机的 tarball，且必须带完整性值（sha512）。
-PLUGIN_MARKET_NPM_REGISTRY = (
-    os.environ.get("PLUGIN_MARKET_NPM_REGISTRY", "").strip().rstrip("/")
-    or "https://registry.npmjs.org")
-
-# 单包/解压/下载上限（本仓库平台 / Magpie 插件共用；见 app/core/archive.py、download.py）。
-PLUGIN_PACKAGE_MAX = int(
-    os.environ.get("PLUGIN_PACKAGE_MAX", str(20 * 1024 * 1024)))
-PLUGIN_UNPACK_MAX = int(
-    os.environ.get("PLUGIN_UNPACK_MAX", str(100 * 1024 * 1024)))
-PLUGIN_MAX_ENTRIES = int(
-    os.environ.get("PLUGIN_MAX_ENTRIES", "4000"))
-PLUGIN_DOWNLOAD_MAX = int(
-    os.environ.get("PLUGIN_DOWNLOAD_MAX", str(50 * 1024 * 1024)))
-
-# 已安装插件的自动更新检查间隔（小时）。0 = 关闭后台检查线程。
-try:
-    PLUGIN_AUTOUPDATE_INTERVAL_HOURS = max(
-        0, int(os.environ.get("PLUGIN_AUTOUPDATE_INTERVAL_HOURS", "6")))
-except ValueError:
-    PLUGIN_AUTOUPDATE_INTERVAL_HOURS = 6
-
-# Magpie 运行时（Bun/Node sidecar）监听端口与自动启动开关。
-try:
-    MAGPIE_RUNTIME_PORT = int(os.environ.get("MAGPIE_RUNTIME_PORT", "18765"))
-except ValueError:
-    MAGPIE_RUNTIME_PORT = 18765
-MAGPIE_RUNTIME_AUTOSTART = _env_bool("MAGPIE_RUNTIME_AUTOSTART", True)
-# 显式指定运行时二进制；留空则依次找 node（≥18）、bun。
-MAGPIE_RUNTIME_BIN = os.environ.get("MAGPIE_RUNTIME_BIN", "").strip()
 
 
 # ---------------------------------------------------------------------------

@@ -588,12 +588,10 @@ def test_w7_collect_401_refresh_then_resend(monkeypatch):
 
 
 def _install_platforms(monkeypatch, tmp_path):
-    """注册表前置：安装清单落到 tmp 目录并安装全部内置平台。"""
+    """注册表前置：把数据目录隔离到 tmp 目录（全部内置平台默认可用）。"""
     from app import config
-    from app.platforms import available_platforms, installed
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    installed.save_installed([p.key for p in available_platforms()])
 
 
 def test_w7_bare_401_after_refresh_is_soft_rate_not_disabled(monkeypatch, tmp_path):

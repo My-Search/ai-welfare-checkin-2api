@@ -135,9 +135,9 @@ def credential_fingerprint(credentials) -> str:
         data = credentials
     else:
         data = {}
-    # 没有标准 token 字段的凭证（自定义提供商 apiKey、插件私有结构）：
+    # 没有标准 token 字段的凭证（自定义提供商 apiKey 等）：
     # 只哈希两个空串会得到所有账号相同的常量，等于指纹失效。改按整份
-    # 凭证的规范化 JSON 哈希；插件平台另有更精确的钩子（见 PlatformSpec）。
+    # 凭证的规范化 JSON 哈希。
     if not data.get("accessToken") and not data.get("refreshToken"):
         raw = json.dumps(data, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":"))
