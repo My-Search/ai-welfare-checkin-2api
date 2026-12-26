@@ -7,7 +7,7 @@
 Tauri（Rust）窗口与进程生命周期
   ├─ Vue3 + TypeScript 启动页（Vite 构建，只在启动/失败时显示）
   ├─ 随包 Python 3.12 冻结后端（PyInstaller，FastAPI + 现有全部业务）
-  │    └─ 静态页面/模板/captcha_node 都在冻结包内
+  │    └─ 静态页面/模板/captcha_node 等资源都在冻结包内
   └─ 随包 Node 22 运行时（验证码求解器）
 ```
 
@@ -61,7 +61,7 @@ desktop/
    - `AWC_DESKTOP=1`
    - `DATA_DIR` / `AUTHS_DIR` / `LOG_DIR`
    - `PORT`
-   - `ZCODE_NODE_PATH`（验证码求解器使用的随包 Node）
+   - `ZCODE_NODE_PATH`
 3. 轮询 `GET /login`，就绪后导航到 `http://127.0.0.1:<port>/`；失败则启动页显示
    错误、日志入口与「重试启动」。
 4. 关闭窗口/菜单退出：Rust 关闭后端 stdin，`backend_main.py` 读到 EOF 后让
@@ -84,7 +84,7 @@ Tauri 的 `app_data_dir()`（标识符 `com.zhuangjie.aic-checkin`）：
 | macOS | `~/Library/Application Support/com.zhuangjie.aic-checkin` |
 | Linux | `${XDG_DATA_HOME:-~/.local/share}/com.zhuangjie.aic-checkin` |
 
-里面有 `checkin.db`、`secret.key`、`logs/`、
+里面有 `checkin.db`、`secret.key`、`plugins/`、`logs/`、
 `desktop.json`（管理面端口）等。安装/升级/卸载**不会删除**这个目录；备份就备份
 整个目录。菜单「打开数据目录」可直接定位。
 
@@ -109,10 +109,12 @@ AWC_DATA_DIR=/tmp/awc-data ./AI福利自动签到
 - 浏览器回调仍由本机后端接收（如 Trae 的 `127.0.0.1:18080`）；若服务商限制
   桌面/WebView 登录，可继续用页面上的「粘贴回调链接」兜底。
 
-### 2.5 验证码
+### 2.5 平台插件与验证码
 
-- 阿里云无痕验证码求解器（`captcha_node`）已打进冻结后端，复用**随包 Node 22**，
-  不要求用户装 Node；但**浏览器本体不打包**：
+- 平台插件（本仓库平台包与外部 Python 插件）在冻结后端进程内运行，不依赖随包 Node。
+- 外部插件安装在用户数据目录的 `plugins/<key>/`，由插件中心本地 zip / GitHub 安装与管理，
+  规则与服务器版一致。
+- 阿里云无痕验证码求解器（`captcha_node`）已打进冻结后端，但**浏览器本体不打包**：
   使用系统 Chrome / Edge / Chromium；找不到时自动降级为「只发现、页面过码领取」，
   不影响其它功能。Linux 桌面建议安装 `chromium` 或 Chrome。
 
@@ -260,6 +262,7 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
 | Windows 提示缺少 WebView2 | 安装包已带 bootstrapper（需联网）；也可手动装 Evergreen WebView2 Runtime |
 | macOS 提示「已损坏 / 无法验证」 | 未签名/未公证，右键打开或 `xattr -dr com.apple.quarantine` |
 | Linux 启动报 WebKit 相关错误 | 安装 `libwebkit2gtk-4.1-0`（AppImage）或直接装 deb 让依赖自动处理 |
+| 界面首屏慢 / `awc-backend` CPU 高 | 确认安装包后端是 64 位（32 位加载 CA 证书会慢两个数量级）；本地检查磁盘与安全软件是否拦截 |
 | 验证码一直不可用 | 装 Chrome/Edge/Chromium；Linux 桌面可装 `chromium`，或用页面过码领取 |
 | OAuth 弹窗没反应 | 外部链接走系统浏览器；若服务商拦截，使用「粘贴回调链接」 |
 | 想换数据目录 | 桌面版目前固定用平台数据目录；迁移时把整个目录复制到新机器对应位置（先退出应用） |

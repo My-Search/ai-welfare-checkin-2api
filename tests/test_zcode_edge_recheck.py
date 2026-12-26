@@ -131,6 +131,8 @@ def test_billing_request_marks_hold_on_block_page(monkeypatch):
 
 def test_pool_classify_routes_block_page_via_spec_hook(monkeypatch):
     """注册表钩子全链路：pool.classify(zcode) 命中封锁页 → 限流短档 + hold。"""
+    from app.platforms import installed
+    monkeypatch.setattr(installed, "load_installed", lambda: ["zcode"])
     page = "<html>blocked by errors.aliyun.com</html>"
     assert not zcode_spec.edge_held()
     kind = pool.classify(405, page, platform="zcode")
@@ -158,9 +160,11 @@ def test_checkin_run_blocked_page_reports_hold(monkeypatch):
 
 def test_proxy_run_once_plan_channel_fast_fails_during_hold(monkeypatch):
     """反代发送前的 hold 检查：Plan 通道账号本地快速失败（405 + 可读文案）。"""
+    from app.platforms import installed
     from app.services.proxy import dispatch
     from app.services.proxy import service as proxy_service
 
+    monkeypatch.setattr(installed, "load_installed", lambda: ["zcode"])
     account = {"id": "zc-1", "platform": "zcode", "credentials": "{}",
                "enabled": 1, "proxy_enabled": 1}
 
@@ -184,10 +188,12 @@ def test_proxy_run_once_plan_channel_fast_fails_during_hold(monkeypatch):
 
 def test_proxy_run_once_apikey_channel_bypasses_hold(monkeypatch):
     """API Key 通道（api.z.ai）不受 hold 影响（上游：api.z.ai is never held）。"""
+    from app.platforms import installed
     from app.platforms.zcode import proxy as zcode_proxy
     from app.services.proxy import dispatch
     from app.services.proxy import service as proxy_service
 
+    monkeypatch.setattr(installed, "load_installed", lambda: ["zcode"])
     account = {"id": "zc-2", "platform": "zcode", "credentials": "{}",
                "enabled": 1, "proxy_enabled": 1}
 
@@ -502,7 +508,7 @@ def test_checkin_account_feeds_note_zcode_recheck(monkeypatch):
     from app.services import checkin_service, scheduler
 
     acct = _zcode_account()
-    # 平台注册表直接可用（内置平台默认全部启用）。
+    # 平台注册表按「已安装平台」过滤：不依赖本机插件中心是否勾选了 zcode。
     from app import platforms
     zcode_platform = platforms.available("zcode")
     assert zcode_platform is not None and zcode_platform.spec.has_checkin

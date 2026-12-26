@@ -200,7 +200,7 @@ def sync_entry(user_id: str, entry_id: str, *, refresh: bool = False,
         candidates = [pf for pf in all_platforms
                       if not wanted_platforms or pf in wanted_platforms]
         if not wanted_platforms:
-            # 入口里残留的平台（平台已下线 / 提供商已删除）也要参与对账，否则
+            # 入口里残留的平台（插件卸载 / 提供商删除）也要参与对账，否则
             # 规则收窄后它们会永远留在成员列表里。
             candidates += [pf for pf in _member_platforms(members)
                            if pf not in candidates]

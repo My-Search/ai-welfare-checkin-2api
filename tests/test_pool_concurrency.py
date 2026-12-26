@@ -118,7 +118,10 @@ def test_spec_declared_platforms():
 
 def test_platforms_meta_exposes_max_concurrency():
     import json as _json
-    from app.platforms import meta
+    from app.platforms import install, meta
+    # meta() 只含已安装平台：测试环境显式安装两个再断言
+    install("codearts")
+    install("workbuddy")
     by_key = {m["key"]: m for m in meta()}
     assert by_key["codearts"]["maxConcurrency"] == 3
     assert by_key["workbuddy"]["maxConcurrency"] == 0

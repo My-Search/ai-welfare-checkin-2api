@@ -20,18 +20,21 @@ from ._registry import (  # noqa: F401
 
 
 def available_platforms() -> list[Platform]:
-    """全部内置平台（按 spec.add_order 排序）。"""
+    """全部**可安装**的平台包（插件中心清单的来源）。"""
     from ._registry import _all
     return sorted(_all().values(), key=lambda p: p.spec.add_order)
 
 
 def all_platforms() -> list[Platform]:
-    """全部平台（树/反代/路由/调度共用同一清单）。"""
-    return available_platforms()
+    """已**安装**的平台（插件中心启用集；树/反代/路由均只含这些）。"""
+    from . import installed
+    chosen = set(installed.load_installed() or [])
+    return sorted((p for p in available_platforms() if p.key in chosen),
+                  key=lambda p: p.spec.add_order)
 
 
 def get(key: str) -> Platform | None:
-    """平台查找（含 custom:<id> 之外的任意串）；不存在返回 None。"""
+    """已安装平台查找；未安装（含 custom:<id> 之外的任意串）返回 None。"""
     key = str(key or "")
     for p in all_platforms():
         if p.key == key:
@@ -40,9 +43,22 @@ def get(key: str) -> Platform | None:
 
 
 def available(key: str) -> Platform | None:
-    """按 key 查找平台——备份识别等离线场景用。"""
+    """可用平台查找（不论是否安装）——备份识别等离线场景用。"""
     from ._registry import _all
     return _all().get(str(key or ""))
+
+
+def install(key: str) -> bool:
+    from . import installed
+    if available(key) is None:
+        return False
+    installed.add(key)
+    return True
+
+
+def uninstall(key: str) -> bool:
+    from . import installed
+    return installed.remove(key)
 
 
 def require(key: str) -> Platform:
@@ -60,7 +76,12 @@ _mounted_routers: set[str] = set()
 
 
 def mount_routers(app, p) -> None:
-    """把平台自有 APIRouter 挂载到 app（启动期按 key 去重）。"""
+    """把平台自有 APIRouter 挂载到运行中的 app（启动期与安装期共用）。
+
+    安装插件后无需重启即可生效。Starlette 无法安全摘除已挂路由：卸载时
+    路由保留到重启，但注册表过滤后 get() 返回 None，handler 自然失效；
+    这里按 key 记录已挂载，卸载再重装也不会重复挂载。
+    """
     if p.key in _mounted_routers:
         return
     for mod in p.spec.routers:
@@ -69,7 +90,7 @@ def mount_routers(app, p) -> None:
 
 
 def resolve_alias(prefix: str) -> Platform | None:
-    """路由前缀 → 平台（key 命中或 aliases 命中，大小写不敏感）。"""
+    """路由前缀 → **已安装**平台（key 命中或 aliases 命中，大小写不敏感）。"""
     low = str(prefix or "").strip().lower()
     if not low:
         return None
@@ -100,9 +121,21 @@ def platform_from_provider(name: str) -> str | None:
     return None
 
 
-def credential_fingerprint(credentials) -> str:
-    """凭证指纹：复用 ``platforms.base`` 的默认实现。"""
+def credential_fingerprint(platform: str, credentials) -> str:
+    """凭证指纹：平台声明了 ``credential_fingerprint`` 钩子就用它。
+
+    外部平台插件的凭证可能是私有结构，标准 ``accessToken`` / ``refreshToken``
+    槽位装不下真正的登录态；只按这两个字段哈希会让「换了凭证」看起来没变
+    （额度失效重试、WebDAV 同步的凭证合并都会误判）。
+    """
     from .base import credential_fingerprint as default
+    p = available(platform)
+    hook = getattr(p, "credential_fingerprint", None) if p is not None else None
+    if hook is not None:
+        try:
+            return str(hook(credentials))
+        except Exception:  # noqa: BLE001 - 钩子异常回退默认指纹
+            pass
     return default(credentials)
 
 
@@ -130,6 +163,7 @@ def meta() -> list[dict]:
         item = {
             "key": s.key,
             "label": s.label,
+            "installed": True,
             "logo": s.logo,
             "glyph": s.glyph,
             "namePrefix": s.name_prefix or s.label,
@@ -201,7 +235,10 @@ def validate() -> list[str]:
             problems.append(f"{s.key}: addable 平台需要 auth 或 paste 之一")
         for dotted in (s.client_class, s.credit_parser,
                        s.account_view_hook, s.uid_extractor,
-                       s.post_process_models, s.context_hook):
+                       s.post_process_models, s.context_hook,
+                       s.backup_export, s.backup_import, s.backup_bare,
+                       s.backup_guess, s.credential_normalizer,
+                       s.credential_validator, s.credential_fingerprint):
             if dotted and ":" not in dotted:
                 problems.append(f"{s.key}: 钩子 {dotted} 必须是 'pkg.mod:attr' 点路径")
         # proxy_module / routers 是模块路径（无 attr），单独校验可导入

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { useRoute } from "vue-router";
 
 import { useSessionStore } from "@/stores/session";
@@ -12,6 +13,7 @@ interface NavItem {
   to: string;
   label: string;
   icon: string;
+  admin?: boolean;
 }
 
 const items: NavItem[] = [
@@ -20,9 +22,11 @@ const items: NavItem[] = [
   { to: "/entries-view", label: "聚合路由", icon: "zap" },
   { to: "/logs-view", label: "签到日志", icon: "list" },
   { to: "/usage-view", label: "模型用量", icon: "gauge" },
+  { to: "/plugins-view", label: "插件中心", icon: "folder-plus", admin: true },
   { to: "/settings-view", label: "设置", icon: "cog" },
 ];
 
+const navItems = computed(() => items.filter((it) => !it.admin || session.isAdmin));
 const isActive = (to: string) => route.path === to;
 </script>
 
@@ -35,7 +39,7 @@ const isActive = (to: string) => route.path === to;
       </div>
       <nav class="nav">
         <RouterLink
-          v-for="it in items"
+          v-for="it in navItems"
           :key="it.to"
           :to="it.to"
           class="nav-item"

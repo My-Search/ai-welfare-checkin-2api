@@ -76,8 +76,8 @@ def _account_view(a: dict) -> dict:
         # 账号级「优先使用该账号」：该平台有勾选账号时，反代只在勾选账号里挑，
         # 全不可用才回落（见 proxy_pool._prefer_first）。0/1 转真布尔给前端。
         "use_first": bool(a.get("use_first")),
-        # 账号级并发上限：NULL=跟随平台默认，0=不限，>0=硬上限。
-        # effective 为调度实际采用值，default 是平台声明的默认值（前端做占位提示）。
+        # 账号级并发上限：NULL=跟随平台插件默认，0=不限，>0=硬上限。
+        # effective 为调度实际采用值，default 是插件声明的默认值（前端做占位提示）。
         "max_concurrency": a.get("max_concurrency"),
         "max_concurrency_effective": proxy_pool.max_concurrency_of_account(a),
         "max_concurrency_default": proxy_pool.max_concurrency_of(a["platform"]),
@@ -101,7 +101,7 @@ def _account_view(a: dict) -> dict:
         view["token_masked"] = mask_secret(_cred_of(a).get("apiKey") or "")
     # 反代运行态（与反代页 /api/proxy/status 同源）：healthy/cooling/disabled/in_flight
     # 带 platform：Trae 有 solo + work 两池，状态展示需按双通道判定「部分冷却」；
-    # 并发上限取账号级配置优先、平台默认兜底（>0 时前端显示「并发满」徽章）
+    # 并发上限取账号级配置优先、插件默认兜底（>0 时前端显示「并发满」徽章）
     view["proxy"] = proxy_pool.account_state(a["id"], platform=a["platform"])
     view["proxy"]["max_concurrency"] = proxy_pool.max_concurrency_of_account(a)
     view["proxy"]["max_concurrency_default"] = proxy_pool.max_concurrency_of(

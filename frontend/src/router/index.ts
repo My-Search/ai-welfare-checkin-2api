@@ -14,6 +14,7 @@ const router = createRouter({
     { path: "/entries-view", name: "entries", component: () => import("@/views/EntriesView.vue"), meta: { title: "聚合路由" } },
     { path: "/logs-view", name: "logs", component: () => import("@/views/LogsView.vue"), meta: { title: "签到日志" } },
     { path: "/usage-view", name: "usage", component: () => import("@/views/UsageView.vue"), meta: { title: "模型用量" } },
+    { path: "/plugins-view", name: "plugins", component: () => import("@/views/PluginsView.vue"), meta: { title: "插件中心", admin: true } },
     { path: "/settings-view", name: "settings", component: () => import("@/views/SettingsView.vue"), meta: { title: "设置" } },
     { path: "/:pathMatch(.*)*", redirect: "/dashboard" },
   ],

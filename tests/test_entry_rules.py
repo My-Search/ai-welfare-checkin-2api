@@ -246,7 +246,8 @@ def test_empty_rules_clear_members(monkeypatch, tmp_path):
 def test_rule_matches_registered_platform_alias(monkeypatch, tmp_path):
     """规则平台侧与直连前缀同源：codebuddy/cbcn 等别名也能命中。"""
     uid = _reset_db(monkeypatch, tmp_path)
-    # 平台注册表直接可用，别名（spec.aliases）参与匹配。
+    # 临时 DATA_DIR 没有 installed_platforms.json；这里直接查平台包清单，
+    # 让别名（spec.aliases）参与匹配。
     monkeypatch.setattr(
         platform_registry, "get",
         lambda key: next((p for p in platform_registry.available_platforms()

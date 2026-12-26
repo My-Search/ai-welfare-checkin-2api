@@ -383,7 +383,8 @@ def test_fetch_models_splits_rate(monkeypatch):
 
 
 def test_loomy_platform_registered():
-    # available()：平台包查找（内置平台默认全部可用，无安装清单）
+    # available()：可用平台（不论是否安装——安装集在插件中心勾选，落盘
+    # installed_platforms.json，测试环境与生产一致地不含未勾选的 loomy）
     from app.platforms import available as platform_available
     p = platform_available("loomy")
     assert p is not None

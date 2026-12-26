@@ -58,8 +58,10 @@ def test_pyinstaller_spec_bundles_runtime_assets():
         '"zstandard.backend_c"',
     ):
         assert needed in spec, f"PyInstaller spec 缺少 {needed}"
-    assert "plugin_runtime" not in spec
-    # 32 位后端会让 SSL/CA 加载慢两个数量级，桌面界面首屏打满 CPU。
+    # 第三方插件运行时已移除，桌面包不再携带 Magpie/Node 资源。
+    for gone in ('"host.mjs"', '"secret-store.mjs"', "plugin_runtime"):
+        assert gone not in spec, f"PyInstaller spec 仍残留 {gone}"
+    # 32 位后端会让 SSL/CA 加载慢两个数量级，首屏会打满 CPU。
     assert "calcsize" in spec and "64 位" in spec
 
 

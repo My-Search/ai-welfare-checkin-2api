@@ -10,9 +10,10 @@ from .core import auth
 from .core.security import hash_password
 from . import platforms as platform_registry
 from .routers import (accounts_router, apikey_router, auth_router, backup_router,
-                      checkin_router, entry_router, platforms_router,
-                      proxy_router, providers_router, quota_router,
-                      sync_router, tree_router, update_router, usage_router)
+                      checkin_router, entry_router,
+                      platforms_router, plugin_market_router, proxy_router,
+                      providers_router, quota_router, sync_router, tree_router,
+                      update_router, usage_router)
 from .routers.trae_callback_server import ensure_callback_server
 from .services import quota_service, updater
 from .services.scheduler import start_scheduler
@@ -32,6 +33,7 @@ app.include_router(accounts_router.router)
 app.include_router(providers_router.router)
 app.include_router(tree_router.router)
 app.include_router(platforms_router.router)
+app.include_router(plugin_market_router.router)
 # 平台自有路由（OAuth / 领取 / 验证码等）经注册表统一装配：
 # 加平台 = 写 app/platforms/<key>/ 包并在 spec.routers 声明，本文件不再逐个改
 for _p in platform_registry.all_platforms():
@@ -117,6 +119,15 @@ async def proxy_health():
     return {"ok": True}
 
 
+@app.get("/plugins-view")
+async def plugins_view(request: Request, user=Depends(auth.current_user)):
+    if user is None:
+        return spa.redirect("/login")
+    if not user["is_admin"]:
+        return spa.redirect("/dashboard")
+    return spa.render_index(user)
+
+
 @app.get("/settings-view")
 async def settings_view(request: Request, user=Depends(auth.require_user)):
     return spa.render_index(user)
@@ -183,6 +194,8 @@ async def on_startup():
         updater.on_boot()
     except Exception as exc:  # noqa: BLE001 - 更新状态判断失败不能阻止服务启动
         print(f"[更新] 启动状态检查失败：{exc}")
+    from .platforms import installed as platform_installed
+    platform_installed.ensure_baseline()
     problems = platform_registry.validate()
     if problems:
         raise RuntimeError("平台注册表自检失败: " + "; ".join(problems))

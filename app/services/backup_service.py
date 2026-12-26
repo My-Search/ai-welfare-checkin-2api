@@ -45,9 +45,22 @@ def PLATFORM_LABEL(platform: str) -> str:
 
 
 def _supported_platforms() -> tuple[str, ...]:
-    """导入/孤儿判定支持的平台。"""
+    """导入/孤儿判定支持的**可用**平台（不论是否安装——卸载不应导致数据被判孤儿）。"""
     from .. import platforms
     return tuple(p.key for p in platforms.available_platforms())
+
+
+def _backup_hooks(platform: str) -> dict:
+    """平台声明的备份钩子（export/import/bare/guess）；未声明返回空 dict。
+
+    声明了备份钩子的平台凭证结构由钩子自己决定，
+    往返规则也由钩子负责；其余平台继续走本模块的固定分支。
+    """
+    from .. import platforms
+    p = platforms.available(platform)
+    if p is None:
+        return {}
+    return {k: v for k, v in (p.backup_hooks or {}).items() if callable(v)}
 
 
 def _platform_token_field(platform: str) -> str:
@@ -60,10 +73,34 @@ def _platform_token_field(platform: str) -> str:
 
 
 def _credentials_usable(platform: str, cred: dict) -> bool:
-    """导入前的凭证可用性兜底：必须含 spec 声明的主字段。"""
+    """导入前的凭证可用性兜底。
+
+    声明了备份钩子的平台由平台自身校验与归一凭证，
+    没有统一的 token 字段；其余平台必须含 spec 声明的主字段。
+    """
     if not isinstance(cred, dict) or not cred:
         return False
+    if _backup_hooks(platform):
+        return True
     return bool(cred.get(_platform_token_field(platform)))
+
+
+def _guess_by_hooks(cred: dict, hint: str = "") -> str | None:
+    """让平台声明的 ``backup_guess`` 钩子识别裸凭证（去重后逐个尝试）。"""
+    from .. import platforms
+    seen: set[int] = set()
+    for p in platforms.available_platforms():
+        hook = _backup_hooks(p.key).get("guess")
+        if not hook or id(hook) in seen:
+            continue
+        seen.add(id(hook))
+        try:
+            platform = hook(cred, hint)
+        except Exception:  # noqa: BLE001 - 单个钩子异常不影响其它平台
+            platform = None
+        if platform:
+            return platform
+    return None
 
 
 EXPORT_VERSION = 1
@@ -176,7 +213,13 @@ def _connection_from_account(acct: dict, group_path: list[str], index: int) -> d
         # 账号级「优先使用该账号」（9router 会忽略）：往返时保留，别在导出/导入间丢标记
         "wcUseFirst": bool(acct.get("use_first")),
     }
-    if platform == "trae":
+    if export_hook := _backup_hooks(platform).get("export"):
+        # 平台声明了导出钩子：由钩子整份写进 wcCredentials。
+        try:
+            export_hook(cred, conn)
+        except Exception as e:  # noqa: BLE001 - 导出失败降级为基础字段
+            print(f"[backup] 平台 {platform} 导出钩子失败: {e}", flush=True)
+    elif platform == "trae":
         conn["userId"] = cred.get("userId") or uid
         conn["deviceId"] = cred.get("deviceId", "")
         conn["screenName"] = cred.get("screenName", "")
@@ -462,6 +505,15 @@ def _cred_from_connection(platform: str, conn: dict) -> tuple[dict, str]:
     refresh = conn.get("refreshToken") or conn.get("refresh_token") or ""
     exp = _normalize_transfer(conn.get("expiresAt") or conn.get("expires_at"))
 
+    if import_hook := _backup_hooks(platform).get("import"):
+        # 插件运行时的凭证无法从 9router 裸字段重建：钩子只认 wcCredentials，
+        # 缺它时返回空凭证，让 add_account 如实报缺失，绝不伪造可用凭证。
+        try:
+            return import_hook(conn, access, refresh, exp)
+        except Exception as e:  # noqa: BLE001 - 单条失败不影响其余
+            print(f"[backup] 平台 {platform} 导入钩子失败: {e}", flush=True)
+            return {}, ""
+
     if platform == "workbuddy-intl":
         # 本系统导出的包带完整凭证（wcCredentials）；裸包只有 accessToken，
         # 按国际版默认 domain 补齐即可（刷新/额度都用得上）。
@@ -615,6 +667,10 @@ def _looks_intl(cred: dict, token: str = "") -> bool:
 
 def _guess_platform(cred: dict, hint: str = "") -> str | None:
     """识别裸凭证属于哪个平台（含文件名提示）。"""
+    # 带平台专属标记的凭证由平台声明的识别钩子先判，
+    # 避免被下方固定字段规则误判成其它平台。
+    if (hooked := _guess_by_hooks(cred, hint)):
+        return hooked
     token = cred.get("accessToken") or ""
     # 文件名提示优先识别小浣熊 / AutoClaw（两家都没有可区分的固定字段）
     low = (hint or "").lower()
@@ -824,7 +880,15 @@ def _import_bare(items: list, imp: _Importer, hint: str = "") -> None:
                             "无法识别平台（请在文件名或内容中注明 workbuddy / "
                             "workbuddy-intl / trae / qoder / zcode）")
             continue
-        if platform in ("workbuddy", "workbuddy-intl"):
+        bare_hook = _backup_hooks(platform).get("bare")
+        if bare_hook:
+            # 平台声明的裸凭证钩子：由钩子归一结构并解析 uid。
+            normalized, uid = bare_hook(cred, hint)
+            if not normalized:
+                imp.report.skip(cred.get("name") or cred.get("uid") or "",
+                                cred.get("provider"), "凭证结构无法识别")
+                continue
+        elif platform in ("workbuddy", "workbuddy-intl"):
             uid = str(cred.get("uid") or "")
             normalized = {
                 "uid": uid,

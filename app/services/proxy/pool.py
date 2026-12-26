@@ -470,7 +470,7 @@ def _resolve_channel(account: dict, now: float, ignore_cooldown: bool = False,
 def _at_concurrency_limit(account: dict, channel: str) -> bool:
     """账号在该通道上的在途请求数是否已达生效上限（须持锁；0 = 不限）。
 
-    上限 = 生效值（账号级配置优先，否则平台 spec 声明），被忙码收窄
+    上限 = 生效值（账号级配置优先，否则插件 spec 声明），被忙码收窄
     （``_narrow_limit_locked``）下调后取小者。
     """
     now = time.time()
@@ -976,7 +976,7 @@ def _limit_of(platform: str) -> int:
 
 
 def max_concurrency_of(platform: str) -> int:
-    """公开版：平台单账号并发上限（平台声明的默认值；0 = 不限）。
+    """公开版：平台单账号并发上限（插件声明的默认值；0 = 不限）。
 
     账号实际生效值见 ``account_concurrency_of(aid)``：账号级配置优先。
     """
@@ -984,9 +984,9 @@ def max_concurrency_of(platform: str) -> int:
 
 
 def _limit_of_account(account: dict) -> int:
-    """该账号生效的单通道并发上限：账号级配置优先，否则用平台声明。
+    """该账号生效的单通道并发上限：账号级配置优先，否则用平台插件声明。
 
-    ``accounts.max_concurrency``：NULL / 字段缺失 = 跟随平台
+    ``accounts.max_concurrency``：NULL / 字段缺失 = 跟随插件
     （``spec.max_concurrency``，0 = 不限）；0 = 该账号显式不限；>0 = 硬上限。
     """
     value = account.get("max_concurrency")
@@ -999,7 +999,7 @@ def _limit_of_account(account: dict) -> int:
 
 
 def _limit_of_account_id(aid: str, platform: str = "") -> int:
-    """按账号 id 查生效并发上限（虚拟账号 / 查不到时回落平台默认）。"""
+    """按账号 id 查生效并发上限（虚拟账号 / 查不到时回落插件默认）。"""
     try:
         row = db.get_account_by_id(aid)
     except Exception:
@@ -1024,7 +1024,7 @@ MAX_ACCOUNT_CONCURRENCY = 64
 
 
 def parse_account_concurrency(raw) -> int | None:
-    """解析账号级并发配置：None/空串 = 跟随平台默认，0 = 不限，1..MAX = 硬上限。
+    """解析账号级并发配置：None/空串 = 跟随插件默认，0 = 不限，1..MAX = 硬上限。
 
     非法输入抛 ``ValueError``（文案给前端/接口直接用）。
     """
@@ -1724,7 +1724,7 @@ def status(user_id: str) -> list[dict]:
             "enabled": bool(a["enabled"]),
             **st,
             "remaining": _remaining(a),
-            # 并发槽位展示：limit 为账号生效上限（账号级配置 > 平台默认，0=不限）
+            # 并发槽位展示：limit 为账号生效上限（账号级配置 > 插件默认，0=不限）
             "max_concurrency": _limit_of_account(a),
         })
     return out
