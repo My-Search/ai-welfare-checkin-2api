@@ -49,7 +49,7 @@ docker compose up -d --build
 
 #### 面板内版本更新（参考 ZJPanel 的做法）
 
-管理员在「设置 → 版本更新」里可以：
+管理员在「设置 → 关于系统」里可以：
 
 1. **检查更新**：读取 GitHub 最新 Release，展示当前版本、最新版本与「更新了啥」（当前版本到最新版本之间每个 Release 的分类更新说明；多个版本可逐个展开）。
 2. **一键更新**（仅 Docker Compose 部署可用）：拉取 `ghcr.io/my-search/ai-welfare-checkin-2api:vX.Y.Z` → 把本目录 `docker-compose.yml` 里的 `image:` 原地固定到该版本（保留 `docker-compose.yml.bak` 以便回滚）→ 用一次性 helper 容器执行 `docker compose up -d --no-build --remove-orphans` 重建服务。更新期间页面短暂断连属正常，新版本启动后会自动收敛状态并刷新页面；数据卷（`./data`）不受影响。

@@ -74,7 +74,7 @@ services:
       # 注意每日活跃模型应保持上游免费档（credits x0.00）：账号额度耗尽后只有
       # 免费档还能调通，换成收费模型会让没额度的账号连每日活跃都跑不动。
       # WBINTL_DAILY_MODEL: "deepseek-v4.1-flash"
-      # ── 面板一键更新（设置 → 版本更新）─────────────────────────────────
+      # ── 面板一键更新（设置 → 关于系统）─────────────────────────────────
       # 镜像仓库：面板更新时拉取 <UPDATE_IMAGE_REPO>:<Release tag>（自建镜像可改）
       UPDATE_IMAGE_REPO: ${UPDATE_IMAGE_REPO:-ghcr.io/my-search/ai-welfare-checkin-2api}
       # 容器内可见的 compose 文件（对应下面把部署目录挂载到 /deploy）

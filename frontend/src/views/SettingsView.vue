@@ -10,7 +10,10 @@ import UpdatePanel from "@/components/settings/UpdatePanel.vue";
 import UsersAdmin from "@/components/settings/UsersAdmin.vue";
 import { useSessionStore } from "@/stores/session";
 
-type TabKey = "personal" | "admin" | "users" | "backup" | "update" | "about";
+type TabKey = "personal" | "admin" | "users" | "backup" | "about";
+
+// 旧版「版本更新」独立选项卡已并入「关于系统」，旧缓存里的 tab key 落到新位置
+const LEGACY_TAB_ALIASES: Record<string, TabKey> = { update: "about" };
 
 const session = useSessionStore();
 const isAdmin = computed(() => !!session.user?.is_admin);
@@ -22,9 +25,6 @@ const tabs = computed<Array<{ key: TabKey; label: string; icon: string }>>(() =>
     { key: "users" as TabKey, label: "用户管理", icon: "users" },
   ] : []),
   { key: "backup", label: "数据与备份", icon: "database" },
-  ...(isAdmin.value ? [
-    { key: "update" as TabKey, label: "版本更新", icon: "download" },
-  ] : []),
   { key: "about", label: "关于系统", icon: "shield" },
 ]);
 
@@ -33,6 +33,7 @@ const aboutVersion = ref("");
 function readInitialTab(): TabKey {
   let saved = "";
   try { saved = localStorage.getItem("settings-tab") || ""; } catch { /* 隐私模式 */ }
+  saved = LEGACY_TAB_ALIASES[saved] ?? saved;
   const valid = tabs.value.some((t) => t.key === saved);
   if (valid) return saved as TabKey;
   return "personal";
@@ -89,15 +90,14 @@ onMounted(() => {
     <BackupPanel />
   </div>
 
-  <div v-if="isAdmin" v-show="active === 'update'" class="settings-tab-pane">
-    <UpdatePanel />
-  </div>
-
   <div v-show="active === 'about'" class="settings-tab-pane">
+    <!-- 管理员：版本与更新卡片（自带当前版本/部署模式/检查更新）；普通用户只看下方版本号 -->
+    <UpdatePanel v-if="isAdmin" />
+
     <div class="card settings-card">
       <h3><AppIcon name="shield" /> 关于</h3>
       <p class="muted">
-        <template v-if="aboutVersion">当前版本：<strong>v{{ aboutVersion }}</strong>。<br></template>
+        <template v-if="aboutVersion && !isAdmin">当前版本：<strong>v{{ aboutVersion }}</strong>。<br></template>
         数据存储：SQLite（挂载 <code>/app/data</code>）。<br>
         平台支持：WorkBuddy（CodeBuddy 国内版/国际版）、Trae（trae.cn 国内版）、Qoder（qoder.com.cn 国内版）、ZCode（zcode.z.ai / z.ai 国际站）、商汤小浣熊、AutoClaw（国内版/国际版），以及自定义提供商（OpenAI 兼容中转，每提供商一个树上平台根）。<br>
         Token 过期前 24 小时自动刷新（ZCode 的业务 JWT 更短命，临期即用 OAuth 凭证自动重换）；refreshToken 失效时需重新授权添加。
