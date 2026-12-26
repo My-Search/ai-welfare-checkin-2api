@@ -7,7 +7,7 @@ from .. import AuthFlow, PlatformSpec
 
 SPEC = PlatformSpec(
     key="workbuddy",
-    version="1.0.0",
+    version="1.0.1",
     label="WorkBuddy",
     name_prefix="WorkBuddy",
     aliases=("codebuddy", "codebuddy-cn", "cbcn"),
