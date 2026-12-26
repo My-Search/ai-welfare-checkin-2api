@@ -490,8 +490,9 @@ def note_zcode_recheck(account: dict, res: dict) -> None:
       当天的复读链）；若该条目刚被复读执行摘除（见 ``run_zcode_recheck``），
       则当天自然终止，交给下一档 cron 兜底。
     """
-    if (account.get("platform") != "zcode"
-            or not res.get("recheck") and not res.get("ok")):
+    if account.get("platform") != "zcode":
+        return
+    if not res.get("recheck") and not res.get("ok") and not res.get("settled"):
         return
     aid = str(account.get("id") or "")
     if not aid:
@@ -511,7 +512,7 @@ def note_zcode_recheck(account: dict, res: dict) -> None:
             _zcode_recheck[aid] = {"at": due.timestamp(), "day": day,
                                    "count": count}
         else:
-            _zcode_recheck.pop(aid, None)   # ok 且已领到：当天不再复读
+            _zcode_recheck.pop(aid, None)  # ok / settled：当天不再复读
 
 
 def run_zcode_recheck(now: datetime) -> int:

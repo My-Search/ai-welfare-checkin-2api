@@ -171,7 +171,12 @@ def checkin_account(account: dict, *, wait: bool = True) -> dict:
                 _recheck_pending_quota(aid, account["user_id"], result)
             except Exception:
                 pass
-            return {"ok": ok, "status": status, "credits": credits}
+            extra: dict = {}
+            for key in ("claimed", "failed"):
+                values = res.get(key)
+                if isinstance(values, list):
+                    extra[key] = values
+            return {"ok": ok, "status": status, "credits": credits, **extra}
         finally:
             with _state_lock:
                 _account_states[aid] = {"checking": False, "ts": time.time()}

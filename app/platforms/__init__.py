@@ -12,6 +12,8 @@
 ``custom:<id>`` 动态平台不在此表（见 services/providers.py）。
 """
 from importlib import import_module
+from threading import RLock
+from weakref import WeakKeyDictionary
 
 from ._registry import (  # noqa: F401
     AuthFlow, CallbackRoute, PasteSpec, Platform, PlatformSpec, QuotaSpec,
@@ -72,21 +74,39 @@ def keys() -> list[str]:
     return [p.key for p in all_platforms()]
 
 
-_mounted_routers: set[str] = set()
+_mounted_routers: WeakKeyDictionary = WeakKeyDictionary()
+_mounted_lock = RLock()
+
+
+def _installed_guard(key: str):
+    """平台自有路由的统一依赖：平台已卸载/未安装时请求直接 404。"""
+    from fastapi import HTTPException
+
+    def guard() -> None:
+        if get(key) is None:
+            raise HTTPException(404, f"平台 {key} 未安装")
+
+    return guard
 
 
 def mount_routers(app, p) -> None:
     """把平台自有 APIRouter 挂载到运行中的 app（启动期与安装期共用）。
 
-    安装插件后无需重启即可生效。Starlette 无法安全摘除已挂路由：卸载时
-    路由保留到重启，但注册表过滤后 get() 返回 None，handler 自然失效；
-    这里按 key 记录已挂载，卸载再重装也不会重复挂载。
+    安装插件后无需重启即可生效。Starlette 无法安全摘除已挂路由：卸载后
+    路由保留到重启，但统一依赖会在平台不在启用清单时返回 404，handler
+    不会继续对外提供服务。挂载记录按 app 隔离，测试/多实例重建 app 时
+    不会误判为「已挂载」而漏挂路由。
     """
-    if p.key in _mounted_routers:
-        return
-    for mod in p.spec.routers:
-        app.include_router(p.resolve(f"{mod}:router"))
-    _mounted_routers.add(p.key)
+    with _mounted_lock:
+        mounted = _mounted_routers.setdefault(app, set())
+        if p.key in mounted:
+            return
+        guard = _installed_guard(p.key)
+        from fastapi import Depends
+        for mod in p.spec.routers:
+            app.include_router(p.resolve(f"{mod}:router"),
+                               dependencies=[Depends(guard)])
+        mounted.add(p.key)
 
 
 def resolve_alias(prefix: str) -> Platform | None:

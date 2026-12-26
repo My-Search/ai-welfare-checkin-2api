@@ -6,8 +6,10 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { http } from "@/api/http";
 import type { Account, TreeNode } from "@/api/types";
 import AddAccountModal from "@/components/accounts/AddAccountModal.vue";
+import OfficeAceTrialModal from "@/components/accounts/OfficeAceTrialModal.vue";
 import ReauthModal from "@/components/accounts/ReauthModal.vue";
 import TreeBranch from "@/components/accounts/TreeBranch.vue";
+import ZcodeClaimModal from "@/components/accounts/ZcodeClaimModal.vue";
 import { treeDrag, type TreeActionPayload } from "@/components/accounts/treeDrag";
 import AppIcon from "@/components/common/AppIcon.vue";
 import AppModal from "@/components/common/AppModal.vue";
@@ -213,6 +215,12 @@ function openReauth(id: string): void {
   reauthAccountId.value = id;
   reauthOpen.value = true;
 }
+
+/* ---------- 平台活动 / 体验套餐弹窗 ---------- */
+const zcodeClaimOpen = ref(false);
+const zcodeClaimAccountId = ref("");
+const officeaceTrialOpen = ref(false);
+const officeaceTrialAccountId = ref("");
 
 /* ---------- 账号 / 分组设置弹窗（对应旧版 RenameModal） ---------- */
 const edit = reactive({
@@ -503,10 +511,12 @@ async function onAction(p: TreeActionPayload): Promise<void> {
       return;
     }
     case "zcode-claim":
-      ui.toast("ZCode 活动套餐领取请在旧版页面操作", "warn");
+      zcodeClaimAccountId.value = id;
+      zcodeClaimOpen.value = true;
       return;
     case "officeace-trial":
-      ui.toast("OfficeAce 免费体验套餐开通请在旧版页面操作", "warn");
+      officeaceTrialAccountId.value = id;
+      officeaceTrialOpen.value = true;
       return;
     case "reauth":
       openReauth(id);
@@ -695,6 +705,12 @@ onBeforeUnmount(() => {
 
   <!-- 重新授权 -->
   <ReauthModal v-model:open="reauthOpen" :account-id="reauthAccountId" :tree="tree" @saved="reload" />
+
+  <!-- ZCode 活动套餐领取（浏览器过码 / 自动领取） -->
+  <ZcodeClaimModal v-model:open="zcodeClaimOpen" :account-id="zcodeClaimAccountId" @claimed="reload" />
+
+  <!-- OfficeAce 零元体验套餐（只读预览 + 显式确认开通） -->
+  <OfficeAceTrialModal v-model:open="officeaceTrialOpen" :account-id="officeaceTrialAccountId" @done="reload" />
 
   <!-- 账号 / 分组设置（对齐旧版 #modal-rename） -->
   <AppModal v-model:open="edit.open" :title="edit.type === 'account' ? '账号设置' : '分组设置'" size="sm">

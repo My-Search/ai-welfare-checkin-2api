@@ -79,10 +79,39 @@ def _adapter_for(entry: model.MarketEntry):
     return adapter
 
 
-def install(entry_id: str, version: str = "", user_id: str = "") -> dict:
+def _after_install(result: dict, mount_app=None) -> dict:
+    """安装/重新启用后的统一收尾：挂平台路由 + 对齐各用户规则入口。"""
+    platforms = [str(k) for k in (result.get("platforms") or []) if k]
+    if mount_app is not None:
+        for key in platforms:
+            p = platform_registry.available(key)
+            if p is not None:
+                platform_registry.mount_routers(mount_app, p)
+    for key in platforms:
+        entry_sync.platform_installed(key)
+    return result
+
+
+def install(entry_id: str, version: str = "", user_id: str = "",
+            mount_app=None) -> dict:
     entry = _find_entry(entry_id)
     with _ACTION_LOCK:
-        return _adapter_for(entry).install(entry, version, user_id)
+        result = _adapter_for(entry).install(entry, version, user_id)
+        return _after_install(result, mount_app)
+
+
+def install_native_key(key: str, user_id: str = "", mount_app=None) -> dict:
+    """按平台 key 启用插件（插件中心与外部插件安装共用的唯一入口）。"""
+    key = str(key or "").strip()
+    p = platform_registry.available(key)
+    if p is None:
+        raise MarketError("平台插件不存在")
+    entry = model.MarketEntry(
+        id=f"native:{key}", name=key, title=p.label, source="native",
+        runtime=RUNTIME_NATIVE, source_ref={"kind": "native", "key": key})
+    with _ACTION_LOCK:
+        result = _adapter_for(entry).install(entry, "", user_id)
+        return _after_install(result, mount_app)
 
 
 def _uninstall(entry: model.MarketEntry, user_id: str, force: bool) -> dict:
@@ -111,14 +140,13 @@ def uninstall_native(key: str, user_id: str, force: bool = False) -> dict:
         return {**result, "installed": platform_registry.keys()}
 
 
-def set_enabled(entry_id: str, enabled: bool, user_id: str = "") -> dict:
+def set_enabled(entry_id: str, enabled: bool, user_id: str = "",
+                mount_app=None) -> dict:
     with _ACTION_LOCK:
         entry = _installed_entry(entry_id)
         result = _adapter_for(entry).set_enabled(entry, enabled, user_id)
-        # 重新启用也是「新平台加入」：后台按规则补齐各用户的入口成员。
-        for platform in result.get("platforms") or []:
-            entry_sync.platform_installed(platform)
-        return result
+        # 重新启用也是「新平台加入」：挂路由并后台按规则补齐各用户的入口成员。
+        return _after_install(result, mount_app)
 
 
 def account_counts() -> dict[str, int]:

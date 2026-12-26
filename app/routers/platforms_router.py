@@ -19,12 +19,16 @@ from ..services import providers
 router = APIRouter(prefix="/api/platforms", dependencies=[Depends(require_user)])
 
 
-def _activate(request: Request, key: str) -> None:
-    """启用平台并把它自有路由挂到运行中的 app（装完即用，无需重启）。"""
-    platform_registry.install(key)
-    p = platform_registry.available(key)
-    if p is not None:
-        platform_registry.mount_routers(request.app, p)
+async def _install_key(key: str, request: Request, user: dict) -> dict:
+    """启用平台并完成统一收尾（挂自有路由 + 同步聚合路由入口）。"""
+    from ..plugin_market import service
+    from ..plugin_market.errors import MarketError
+
+    try:
+        return await run_in_threadpool(
+            service.install_native_key, key, user["id"], request.app)
+    except MarketError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _own_account_counts(user_id: str) -> dict[str, int]:
@@ -67,30 +71,52 @@ async def plugin_center(user=Depends(require_user)):
 async def install_plugin_zip(request: Request, zip_file: UploadFile = File(...),
                              user=Depends(auth.require_admin)):
     """上传压缩包安装外部平台插件（单插件目录含 spec.py）。"""
-    from ..platforms import ext_install
+    from ..platforms import ext_install, installed as installed_store
 
     data = await zip_file.read()
     try:
-        p = ext_install.install_from_zip(data)
+        p = await run_in_threadpool(ext_install.install_from_zip, data)
     except ext_install.PluginInstallError as e:
         raise HTTPException(400, str(e))
-    _activate(request, p.key)
-    return {"ok": True, "key": p.key, "external": True}
+    was_installed = p.key in set(installed_store.load_installed() or [])
+    try:
+        result = await _install_key(p.key, request, user)
+        return {"ok": True, "key": p.key, "external": True,
+                "installed": result.get("installed", True)}
+    except Exception:
+        # 首次安装启用失败时回收刚落盘的目录；升级已有插件失败时不动它，
+        # 避免把原有可用插件目录一并删掉。
+        if not was_installed:
+            try:
+                ext_install.remove_external(p.key)
+            except Exception:
+                pass
+        raise
 
 
 @router.post("/center/install-github")
 async def install_plugin_github(request: Request, body: dict | None = None,
                                 user=Depends(auth.require_admin)):
     """从 GitHub 仓库（主页 / tree 子目录）或 zip 直链安装外部插件。"""
-    from ..platforms import ext_install
+    from ..platforms import ext_install, installed as installed_store
 
     url = str((body or {}).get("url") or "")
     try:
         p = await run_in_threadpool(ext_install.install_from_github, url)
     except ext_install.PluginInstallError as e:
         raise HTTPException(400, str(e))
-    _activate(request, p.key)
-    return {"ok": True, "key": p.key, "external": True}
+    was_installed = p.key in set(installed_store.load_installed() or [])
+    try:
+        result = await _install_key(p.key, request, user)
+        return {"ok": True, "key": p.key, "external": True,
+                "installed": result.get("installed", True)}
+    except Exception:
+        if not was_installed:
+            try:
+                ext_install.remove_external(p.key)
+            except Exception:
+                pass
+        raise
 
 
 @router.post("/center/{key}/install")
@@ -98,8 +124,9 @@ async def install_plugin(key: str, request: Request,
                          user=Depends(auth.require_admin)):
     if platform_registry.available(key) is None:
         raise HTTPException(404, f"没有名为 {key} 的平台插件")
-    _activate(request, key)
-    return {"ok": True, "installed": platform_registry.keys()}
+    result = await _install_key(key, request, user)
+    return {"ok": True, "installed": platform_registry.keys(),
+            "platforms": result.get("platforms", [key])}
 
 
 @router.post("/center/{key}/uninstall")

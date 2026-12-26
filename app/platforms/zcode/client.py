@@ -166,13 +166,17 @@ class ZCodeClient(BaseClient):
             return {"ok": False,
                     "status": f"发现 {len(plans)} 个可领套餐：{names}"
                               f"（ZCode 领取校验配置读取失败，本轮不领取）",
-                    "credits": ""}
+                    "credits": "", "claimed": [], "failed": []}
         if guarded:
-            return {"ok": True,
+            # 上游安全校验开启：外部客户端拿不到可用的验签参数，不把「只发现
+            # 未领取」报成签到成功（ok=False），同时置 settled 让 scheduler
+            # 清掉当日复读计划（这是今日的确定答案，30 分钟后重问也一样）。
+            return {"ok": False,
                     "status": f"发现 {len(plans)} 个可领套餐：{names}"
                               f"（ZCode 已开启领取安全校验，仅官方客户端可通过——"
                               f"请到 ZCode App 内领取）",
-                    "credits": ""}
+                    "credits": "", "claimed": [], "failed": [],
+                    "settled": True}
         skip_captcha = True   # 无校验直领：不带验签头，不依赖验证码求解器
 
         claimed, failed, granted = [], [], 0.0
@@ -203,11 +207,14 @@ class ZCodeClient(BaseClient):
                     if claimed:
                         status = f"已领取 {'、'.join(claimed)}；{status}"
                     return {"ok": False, "status": status,
-                            "credits": f"{granted:g}" if granted else ""}
+                            "credits": f"{granted:g}" if granted else "",
+                            "claimed": list(claimed), "failed": list(failed)}
                 if e.expired:
                     self.cred["_refresh_rejected"] = True
                     self._persist()
-                    return {"ok": False, "status": "登录已失效，请重新授权", "credits": ""}
+                    return {"ok": False, "status": "登录已失效，请重新授权",
+                            "credits": "", "claimed": list(claimed),
+                            "failed": list(failed)}
                 # 1004 用友好文案（「不符合领取条件」），版本门槛提示才有可读的
                 # 搭配语境；其余码维持原始 message 不动
                 text = (billing.claim_error_from(e)["message"]
@@ -229,10 +236,12 @@ class ZCodeClient(BaseClient):
             extra = f"；{len(failed)} 个失败" if failed else ""
             return {"ok": True,
                     "status": f"领取 {len(claimed)} 个活动套餐：{'、'.join(claimed)}{extra}",
-                    "credits": credits}
+                    "credits": credits,
+                    "claimed": list(claimed), "failed": list(failed)}
         if failed:
             status = f"发现 {len(plans)} 个套餐但领取失败：{'、'.join(failed)}"
-            res = {"ok": False, "status": status, "credits": ""}
+            res = {"ok": False, "status": status, "credits": "",
+                   "claimed": [], "failed": list(failed)}
             # 「不是现在」类终态（1004 不符合资格 / 1005 名额抢空）→ 当日 30 分钟
             # 复读（上游 RECHECK_MS，index.mjs:916-933；README 291-325：ZCode 按
             # 自己节奏投放，11-04 实证 banner 比登录晚 28 分钟才出现）。标记由
@@ -247,7 +256,8 @@ class ZCodeClient(BaseClient):
                                       f"当前钉 {constants.CLIENT_APP_VERSION}）")
             return res
         # 全部 1003（已领取）：幂等成功
-        return {"ok": True, "status": "可领套餐均已领取过", "credits": ""}
+        return {"ok": True, "status": "可领套餐均已领取过", "credits": "",
+                "claimed": [], "failed": []}
 
     def _claim_with_region_fallback(self, plan_id: str,
                                     profile, skip_captcha: bool = False) -> dict:

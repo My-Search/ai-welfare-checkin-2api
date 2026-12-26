@@ -11,6 +11,7 @@
   - ``GET  /api/zcode/claim/preview``  拉可领套餐（免验证码）+ 验证码配置；
   - ``GET  /api/zcode/captcha/config`` 前端 SDK 初始化参数（scene/region/prefix）；
   - ``POST /api/zcode/claim``          携带浏览器产出的验证参数提交领取；
+  - ``POST /api/zcode/claim/auto``     无校验期服务端自动领取全部可领套餐；
   - ``POST /api/zcode/captcha``        反代过码：把验证参数存入服务端缓存，
                                        供 Plan 通道反代请求取用。
 
@@ -204,11 +205,14 @@ async def claim_preview(account_id: str, user=Depends(require_user)):
     except Exception:
         captcha = dict(zcode_constants.CAPTCHA_DEFAULTS)
     # claim 门禁三态（上游 0.1.61）：None=配置读不到（本轮别试）、False=无校验
-    # （前端跳过过码直接领）、True=有校验（过码后领取，外部求解过不了仅 App 可领）
+    # （跳过过码直接领）、True=有校验（外部求解器过不了仅 App 可领）。
     guard = await run_in_threadpool(zcode_billing.claim_guard_state)
+    # 服务端自动领取只在「无校验期」才真正可用：False 无需过码，True/None 时
+    # run_checkin 会直接跳过领取；门禁没确认无校验前不展示「立即领取全部」。
+    auto_ready = bool(config.ZCODE_AUTO_CLAIM and guard is False)
     return {"plans": plans, "captcha": captcha,
             "claim_guard": guard,
-            "auto_captcha": zcode_captcha.available()}
+            "auto_captcha": auto_ready}
 
 
 @router.get("/zcode/captcha/config")
@@ -284,10 +288,11 @@ async def claim(body: dict, user=Depends(require_user)):
 
 @router.post("/zcode/claim/auto")
 async def claim_auto(body: dict, user=Depends(require_user)):
-    """服务端自动过码并领取该账号全部可领套餐（需求解器就绪）。
+    """服务端自动领取该账号全部可领套餐（仅限无校验期）。
 
     与「签到」共用同一套逻辑（``ZCodeClient.run_checkin``）；此接口供页面
-    「立即领取全部」按钮调用，返回逐条结果。
+    「立即领取全部」按钮调用，返回逐条结果。有校验/配置读不到时直接给出
+    明确失败，不再把「只发现未领取」包装成一次成功请求。
     """
     account_id = str(body.get("account_id") or "").strip()
     if not account_id:
@@ -297,26 +302,27 @@ async def claim_auto(body: dict, user=Depends(require_user)):
         raise HTTPException(404, "账号不存在")
     if account["platform"] != PLATFORM:
         raise HTTPException(400, "仅 ZCode 账号支持套餐领取")
+    if not config.ZCODE_AUTO_CLAIM:
+        raise HTTPException(400, "自动领取已关闭，请使用逐条手动领取")
+    guard = await run_in_threadpool(zcode_billing.claim_guard_state)
+    if guard is True:
+        raise HTTPException(
+            400, "ZCode 已开启领取安全校验，仅官方客户端可领取，请使用手动领取或前往 ZCode App")
+    if guard is None:
+        raise HTTPException(400, "ZCode 领取校验配置读取失败，请稍后重试或使用手动领取")
 
-    from ...services import quota_service
     from ...services.checkin_service import checkin_account
-    # 与签到同一条路径（含自动过码、落库、额度刷新；不解除模型级反代冷却）
+    # 与签到同一条路径（含自动领取、落库、额度刷新；不解除模型级反代冷却）
     outcome = await run_in_threadpool(checkin_account, account)
+    claimed = outcome.get("claimed")
+    failed = outcome.get("failed")
+    claimed_list = claimed if isinstance(claimed, list) else []
+    failed_list = failed if isinstance(failed, list) else []
+    if not outcome.get("ok") and not failed_list:
+        failed_list = [str(outcome.get("status") or "领取失败")]
     return {"ok": bool(outcome.get("ok")), "status": outcome.get("status", ""),
             "credits": outcome.get("credits", ""),
-            "claimed": _claimed_names(outcome.get("status", "")),
-            "failed": [] if outcome.get("ok") else [outcome.get("status", "")]}
-
-
-def _claimed_names(status: str) -> list[str]:
-    """从签到状态文案里粗提已领取的套餐名（仅用于前端友好展示）。"""
-    marker = "领取 "
-    if marker not in status:
-        return []
-    tail = status.split(marker, 1)[1]
-    tail = tail.split("：", 1)[1] if "：" in tail else ""
-    tail = tail.split("；", 1)[0]
-    return [n.strip() for n in tail.split("、") if n.strip()]
+            "claimed": claimed_list, "failed": failed_list}
 
 
 @router.post("/zcode/captcha")

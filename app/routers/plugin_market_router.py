@@ -6,11 +6,9 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
-from .. import platforms as platform_registry
 from ..core.auth import require_admin
 from ..plugin_market import service
 from ..plugin_market.errors import MarketError
-from ..services.proxy import entry_sync
 
 router = APIRouter(prefix="/api/plugin-market",
                     dependencies=[Depends(require_admin)])
@@ -53,15 +51,7 @@ async def install_plugin(body: dict, request: Request,
         raise HTTPException(400, "缺少插件 id")
     try:
         result = await run_in_threadpool(
-            service.install, entry_id, version, user["id"])
-        # 本仓库平台带自有路由（OAuth / 领取）：装完即挂载，无需重启。
-        for key in result.get("mount") or []:
-            p = platform_registry.get(key)
-            if p is not None:
-                platform_registry.mount_routers(request.app, p)
-        # 新平台安装：后台对齐所有用户的规则方式入口（不阻塞安装响应）。
-        for platform in result.get("platforms") or []:
-            entry_sync.platform_installed(platform)
+            service.install, entry_id, version, user["id"], request.app)
         return result
     except Exception as exc:
         raise _market_error(exc) from exc
@@ -80,14 +70,15 @@ async def uninstall_plugin(body: dict, user=Depends(require_admin)):
 
 
 @router.post("/enable")
-async def enable_plugin(body: dict, user=Depends(require_admin)):
+async def enable_plugin(body: dict, request: Request,
+                        user=Depends(require_admin)):
     entry_id = str(body.get("id") or "").strip()
     enabled = body.get("enabled")
     if not entry_id or not isinstance(enabled, bool):
         raise HTTPException(400, "缺少插件 id / enabled")
     try:
         return await run_in_threadpool(
-            service.set_enabled, entry_id, enabled, user["id"])
+            service.set_enabled, entry_id, enabled, user["id"], request.app)
     except Exception as exc:
         raise _market_error(exc) from exc
 

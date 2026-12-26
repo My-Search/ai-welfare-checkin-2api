@@ -19,7 +19,9 @@
 
 ## 目录源与安装状态
 
-- 目录只读元数据，不执行包代码；来源只有 `native`（标签「本仓库」）。
+- 目录层只读取平台元数据与已安装清单，不执行平台客户端代码；内置平台与外部插件的
+  `spec.py` 仍会在注册表加载时导入（外部插件安装即管理员显式引入任意 Python 代码），
+  因此安装入口仅限管理员。来源只有 `native`（标签「本仓库」）。
 - `sources.native_entries()` 遍历 `available_platforms()`：内置平台包 + 扫描
   `DATA_DIR/plugins/<key>/spec.py` 得到的外部插件。
 - 每条 `MarketEntry` 的 `installed` / `enabled` 来自 `data/installed_platforms.json`；
@@ -27,6 +29,8 @@
 - 图标由 `plugin_market/icons.py` 解析：`static/logos/` 下的文件名或图标名映射为
   `/static/logos/<name>`，未知图标回退空串（前端画通用字形）。
 - 本仓库平台没有独立可停用的运行时：启用即写入启用清单，停用请走卸载（带账号守卫）。
+  安装 / 重新启用统一走 `plugin_market.service`：写启用清单、挂载平台自有路由，并
+  后台同步所有用户的规则聚合路由入口；外部插件安装失败时首次安装会回收目录。
 
 ## API
 
