@@ -48,6 +48,34 @@ NON_CHAT_TAGS = {"text-to-image"}
 # 会话失效特征
 DEAD_MARKERS = ("Offline user session not found", "12153")
 
+
+def refresh_gone(payload: dict, said: str = "") -> bool:
+    """刷新被拒是否**真的**表示登录态已结束（对齐 magpie 0.2.89 signInGone）。
+
+    上游把**所有**刷新失败都回业务码 12153（或 10000），真正原因写在文案里：
+    「invalid_grant」「refresh token revoked」才是登录态没了；同一码下的
+    瞬时故障（限流、服务端抖动、token format error 等）如果也标记失效，
+    账号会被误判登出——而它的 refreshToken 其实还没被花掉，只是再刷一次就
+    好了（plugins#2156：五个账号同时被这样误杀）。
+
+    判定口径（与上游逐字对齐）：
+    - 文案含 ``invalid_grant`` → 失效；
+    - 带 12153 或 HTTP 401，且文案含 ``revoked`` → 失效；
+    - 其余一律**不**当失效（保留现凭证，等下一次刷新重试）。
+    """
+    text = f"{said} {payload}".lower()
+    if "invalid_grant" in text:
+        return True
+    code = payload.get("code")
+    try:
+        code_num = int(code) if str(code).strip() else None
+    except (TypeError, ValueError):
+        code_num = None
+    if (code_num == 12153 or payload.get("_status") == 401) and "revoked" in text:
+        return True
+    return False
+
+
 # ── 云托管企业的请求主机（magpie 0.2.32 endpointOf L240-296）──────────────────
 # WorkBuddy 的云托管企业没有自己的端点，客户端把企业域名顶到站点端点的位置
 # （applyEnterpriseEndpoint）：此类账号登录时 token 的 domain 就是企业主机，
@@ -265,14 +293,16 @@ class WorkBuddyClient(BaseClient):
         expires_in = d.get("expiresIn") or d.get("expires_in", 0)
 
         if not new_access:
-            # 响应含错误码说明被明确拒绝（需重新登录）
-            code = data.get("code")
-            if code not in (0, 200, None):
-                self.mark_refresh_rejected(True)
-            elif data.get("_status") == 401 or "invalid_grant" in str(data).lower():
-                # W7（magpie refreshRefused L1998-2003）：HTTP 401 或
-                # invalid_grant = 刷新令牌本身被拒，与报文是否 JSON 无关，都要
-                # 标记——非 JSON 报文的 401 此前会被当成瞬时失败漏标。
+            # 响应含错误码说明被刷新拒绝。但不能只凭业务码判「登录失效」：
+            # 上游 12153 是**任何**刷新失败的通用码（含瞬时故障），文案里才写
+            # 真正原因（magpie 0.2.89，plugins#2156：有账号因此被误判登出，
+            # refreshToken 其实没被花掉）。
+            # 判定：invalid_grant，或带 12153 / HTTP 401 且文案含 revoked 才
+            # 算会话确实失效；其余（12153 + 其它文案、10000 等）只当瞬时失败
+            # 不落标记，保留现有 accessToken 让后续请求继续。
+            said = f"{data.get('msg') or ''} {data.get('message') or ''} " \
+                   f"{data.get('_raw') or ''} {data}"
+            if refresh_gone(data, said):
                 self.mark_refresh_rejected(True)
             return False
 

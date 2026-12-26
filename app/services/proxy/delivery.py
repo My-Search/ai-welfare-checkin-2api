@@ -138,6 +138,13 @@ def _failure_verdict(last: dict | None, user_id: str) -> tuple[str, str, int]:
         # 相关），写死会误导排障。
         reason = ("上游对该账号做了账号级风控限制（账号存在异常行为 / unusual activity）。"
                   "请勿换号或高频重试，按官方渠道申诉或等待解除；其它账号不受影响。")
+    if last_kind == pool.ERR_APP_REFUSED:
+        # Trae CN 的 access_rejected（magpie 0.2.97，#2998）：措辞要同时否掉
+        # 三个误解——不是限流（别等）、不是凭证坏了（别重登）、不是这个号
+        # 的事（别换号）；正确动作是改用其它平台。
+        reason = ("Trae CN 对非官方 App 的请求回 access_rejected [U002]（code 4011）："
+                  "这不是限流，等待不会恢复；重新登录或换用其它 Trae CN 账号也无效"
+                  "（2026-12-26 起所有账号皆如此）。请改用其它平台的模型。")
     if not last_kind and not last_account and platform:
         # 一个账号都没选到（都在冷却/未启用）：用池状态解释原因
         last_kind = pool.blocking_reason(
@@ -147,6 +154,9 @@ def _failure_verdict(last: dict | None, user_id: str) -> tuple[str, str, int]:
                       "请停止高频重试，等待解除或按官方渠道申诉。")
         elif last_kind == pool.ERR_PLAN_LIMIT:
             reason = "所有账号在该模型上额度/权益不足，请稍后再试"
+        elif last_kind == pool.ERR_APP_REFUSED:
+            reason = ("Trae CN 对非官方 App 的请求回 access_rejected（不是限流，"
+                      "等待/重新登录/换号都无用）。请改用其它平台的模型。")
         elif last_kind == pool.ERR_SOFT_RATE:
             reason = "所有账号在该模型上触发限流，请稍后再试"
         elif last_kind == pool.ERR_SESSION_DEAD:
@@ -158,6 +168,11 @@ def _failure_verdict(last: dict | None, user_id: str) -> tuple[str, str, int]:
         # 上游明确拒绝且不是本网关故障：429 比 502 诚实（客户端/上层会退避而不是
         # 以为网关挂了），code 让调用方能区分「风控」与「额度用尽」。
         code = "account_restricted"
+        status = 429
+    elif last_kind == pool.ERR_APP_REFUSED:
+        # 与上游同口径：429 + 30 分钟（Retry-After 1800）。账号是好的，别让
+        # 调用方以为网关挂了或去重新授权；code 让上层能识别「换平台」。
+        code = "app_access_refused"
         status = 429
     elif last_kind == pool.ERR_SESSION_DEAD:
         code = "account_expired"

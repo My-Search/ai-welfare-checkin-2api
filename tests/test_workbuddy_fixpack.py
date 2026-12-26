@@ -657,19 +657,42 @@ def test_w7_intl_is_dead_bare_401_not_expired():
 
 
 def test_w7_refresh_rejected_marked_on_http_401(monkeypatch):
-    """刷新被拒（HTTP 401 / invalid_grant）才标失效；5xx 不标。"""
-    client = _wb_client()
-    monkeypatch.setattr(wclient, "http_request",
-                        lambda *a, **k: {"_status": 401, "_raw": "unauthorized"})
-    assert client.refresh() is False
-    assert client.cred.get("_refresh_rejected") is True
+    """刷新被拒的判定以文案为准（magpie 0.2.89 signInGone，plugins#2156）。
 
+    - 文案 invalid_grant / revoked（带 12153 或 401）→ 确认登录态已结束，标失效；
+    - 只有一个错误码（12153 / 10000）或裸 401、5xx → 不算失效，保留凭证等重试。
+    """
+    # 1) invalid_grant 文案：失效
     client = _wb_client()
     monkeypatch.setattr(wclient, "http_request",
                         lambda *a, **k: {"_status": 400, "error": "invalid_grant: x"})
     assert client.refresh() is False
     assert client.cred.get("_refresh_rejected") is True
 
+    # 2) 12153 + revoked 文案：失效
+    client = _wb_client()
+    monkeypatch.setattr(wclient, "http_request",
+                        lambda *a, **k: {"code": 12153,
+                                         "msg": "refresh token revoked"})
+    assert client.refresh() is False
+    assert client.cred.get("_refresh_rejected") is True
+
+    # 3) 裸 HTTP 401（无 invalid_grant / revoked）：不标失效
+    client = _wb_client()
+    monkeypatch.setattr(wclient, "http_request",
+                        lambda *a, **k: {"_status": 401, "_raw": "unauthorized"})
+    assert client.refresh() is False
+    assert client.cred.get("_refresh_rejected") is not True
+
+    # 4) 12153 但文案是瞬时故障（无 revoked）：不标失效——这正是 #2156 误杀
+    client = _wb_client()
+    monkeypatch.setattr(wclient, "http_request",
+                        lambda *a, **k: {"code": 12153,
+                                         "msg": "token format error"})
+    assert client.refresh() is False
+    assert client.cred.get("_refresh_rejected") is not True
+
+    # 5) 5xx：不标失效
     client = _wb_client()
     monkeypatch.setattr(wclient, "http_request",
                         lambda *a, **k: {"_status": 502, "_raw": "bad gateway"})
@@ -678,11 +701,35 @@ def test_w7_refresh_rejected_marked_on_http_401(monkeypatch):
 
 
 def test_w7_intl_refresh_rejected_marked_on_http_401(monkeypatch):
+    """国际版同口径：裸 401 不标失效，invalid_grant 才标。"""
     monkeypatch.setattr(intl, "http_request",
                         lambda *a, **k: {"_status": 401, "_raw": "x"})
     client = intl.WorkBuddyIntlClient(_wb_cred())
     assert client.refresh() is False
+    assert client.cred.get("_refresh_rejected") is not True
+
+    monkeypatch.setattr(intl, "http_request",
+                        lambda *a, **k: {"_status": 400,
+                                         "msg": "invalid_grant: revoked"})
+    client = intl.WorkBuddyIntlClient(_wb_cred())
+    assert client.refresh() is False
     assert client.cred.get("_refresh_rejected") is True
+
+
+def test_refresh_gone_judges_by_words():
+    """signInGone 判定表（逐条对齐上游）：码不算，文案才算。"""
+    gone = wclient.refresh_gone
+    # 明确失效
+    assert gone({"code": 10000}, "invalid_grant") is True
+    assert gone({"code": 12153}, "refresh token revoked") is True
+    assert gone({"_status": 401}, "token revoked") is True
+    # 不判失效：码本身不算，瞬时文案也不算
+    assert gone({"code": 12153}, "token format error") is False
+    assert gone({"code": 12153}, "") is False
+    assert gone({"code": 10000}, "server busy") is False
+    assert gone({"_status": 500}, "revoked") is False
+    assert gone({"_status": 429}, "revoked") is False
+    assert gone({}, "") is False
 
 
 def test_growth_event_injection():

@@ -426,13 +426,13 @@ class WorkBuddyIntlClient(BaseClient):
             d = d["data"]
         new_access = d.get("accessToken") or d.get("access_token")
         if not new_access:
-            code = data.get("code")
-            if code not in (0, 200, None):
-                self.mark_refresh_rejected(True)
-            elif data.get("_status") == 401 or "invalid_grant" in str(data).lower():
-                # W7（magpie refreshRefused L1998-2003）：HTTP 401 或
-                # invalid_grant = 刷新令牌本身被拒，与报文是否 JSON 无关，
-                # 都要标记（否则非 JSON 报文的 401 会被当成瞬时失败）。
+            # 与国内版同口径（magpie 0.2.89 signInGone，plugins#2156）：12153 是
+            # **所有**刷新失败的通用码，不能单凭码判登录失效；只有文案明确说
+            # invalid_grant / revoked（或 401 + revoked）才算会话结束。
+            from ..workbuddy.client import refresh_gone
+            said = f"{data.get('msg') or ''} {data.get('message') or ''} " \
+                   f"{data.get('_raw') or ''} {data}"
+            if refresh_gone(data, said):
                 self.mark_refresh_rejected(True)
             return False
 

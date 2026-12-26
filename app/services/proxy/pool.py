@@ -45,6 +45,12 @@ from ...clients.credit_parse import (RESTRICTED_MARKERS as _RESTRICTED_MARKERS,
 ERR_NONE = "none"
 ERR_PLAN_LIMIT = "plan_limit"      # 权益不足（Trae 1005/4008、WorkBuddy 14018）
 ERR_SOFT_RATE = "soft_rate"        # 限流（Trae 4011 / HTTP 429）
+# Trae CN 4011 + ``access_rejected``：2026-12-26 起它对所有账号回这个拒绝，
+# 自家 App 照常可用（magpie 0.2.97，plugins#2998）。**不是限流**——等待、
+# 重新登录、换号都不会好，是「请求不是自家 App 发的」这一层拒绝。与
+# ERR_RESTRICTED 一样属「账号没坏但要等上游」，区别在它只影响该模型且
+# 上游口径是 30 分钟（Retry-After 1800），不是账号级风控的 2h 封禁。
+ERR_APP_REFUSED = "app_refused"
 ERR_SESSION_DEAD = "session_dead"  # 登录失效（401/403、Trae 1001、WorkBuddy 12153）
 ERR_NOT_FOUND = "not_found"        # 404
 ERR_SERVER = "server"              # 5xx
@@ -60,6 +66,11 @@ SOFT_COOLDOWN = 60              # 模型级 404：短暂冷却，避免同一坏
 # 避免它被每 30s 空打一次。
 FAIL_COOLDOWN = 30
 FAIL_COOLDOWN_MAX = 4 * 60
+# Trae CN access_rejected 的冷却：上游 Retry-After 1800（magpie 0.2.97）。
+# 30s 起翻倍上限 4 分钟的口径不适用——那是「可能马上好」的失败，这个是
+# 「请求不是自家 App 发的」确定性拒绝，等 30 分钟才有意义，也免得 30s
+# 一轮把同账号反复空打。
+APP_REFUSED_COOLDOWN = 30 * 60
 ERR_THRESHOLD = 3               # 请求侧错误（模型名/参数类 4xx）连续多少次才冷却该模型
 ERR_COOLDOWN = 10 * 60
 # 账号级风控限制（11140）的冷却时长：参考实现 wb_proxy.RESTRICTED_403_COOLDOWN
@@ -71,6 +82,8 @@ RESTRICTED_COOLDOWN = 2 * 3600
 FAIL_REASONS = {
     ERR_PLAN_LIMIT: "权益不足（短冷却重试）",
     ERR_SOFT_RATE: "限流",
+    # Trae CN access_rejected：上游自家 App 之外不发，不是限流（magpie 0.2.97）。
+    ERR_APP_REFUSED: "Trae CN 应用外请求被拒（access_rejected，非限流；重新登录或换号无用）",
     ERR_SERVER: "上游 5xx",
     # 账号级风控：措辞要让人「别换号、别高频重试、去申诉」，否则用户会以为
     # 重新授权能解决，反复重试反而把同设备的其它账号一起送走。
@@ -240,6 +253,8 @@ def _platform_all_cooling(candidates: list[dict], now: float,
             continue
         if _restricted_locked(a["id"]):
             continue
+        if _app_refused_locked(a["id"]):
+            continue
         if _resolve_channel(a, now, model=model) is not None:
             return False
         saw_cooling = True
@@ -255,6 +270,22 @@ def _restricted_locked(aid: str) -> bool:
     for channel in _CHANNELS:
         e = _store(channel).get(aid)
         if e is not None and e.get("kind") == ERR_RESTRICTED:
+            return True
+    return False
+
+
+def _app_refused_locked(aid: str) -> bool:
+    """该账号是否处在 ``ERR_APP_REFUSED``（Trae CN access_rejected）冷却中。
+
+    与 ``_restricted_locked`` 同样是「等也无用、别自动解除」的一类：自动解
+    冷却只会在下一个请求立刻再挨一次同样的确定性拒绝（magpie 0.2.97）。
+    """
+    for channel in _CHANNELS:
+        if any(k[0] == aid and e.get("kind") == ERR_APP_REFUSED
+               for k, e in _model_store(channel).items()):
+            return True
+        e = _store(channel).get(aid)
+        if e is not None and e.get("kind") == ERR_APP_REFUSED:
             return True
     return False
 
@@ -280,6 +311,11 @@ def maybe_clear_platform_cooldowns(platform: str, user_id: str,
     账号级风控（``ERR_RESTRICTED``）账号**始终不参与清除**——它们的正确恢复
     方式是重新授权/等上游解封，自动解冷却只会让它们继续挨打。
 
+    ⚠️ 同样不参与清除的还有 ``ERR_APP_REFUSED``（Trae CN access_rejected）：
+    那是「请求不是自家 App 发的」确定性拒绝（magpie 0.2.97），自愈靠的不是
+    时间而是换平台；清了冷却只会让同账号立刻再打一发，把 30 分钟冷却变成
+    「每请求一发」的空转（trae 的消除模式是 balance，恰好会触发）。
+
     ⚠️ 上游真全平台故障时会出现「冷却→清除→再冷却」循环——这是用户显式为该
     平台打开消除时选择的取舍（宁可反复重试，也不让整平台长时间不可用）。
 
@@ -295,10 +331,12 @@ def maybe_clear_platform_cooldowns(platform: str, user_id: str,
                       and a.get("proxy_enabled", 1)]
         if not candidates or not _platform_all_cooling(candidates, now, model):
             return []
-        # 只清真正「可被冷却消除恢复」的账号：disabled / 风控不属于冷却问题。
+        # 只清真正「可被冷却消除恢复」的账号：disabled / 风控不属于冷却问题；
+        # access_rejected 是确定性拒绝，清了只会立刻再挨一发（见 docstring）。
         eligible = [a for a in candidates
                     if not _disabled_locked(a["id"])
-                    and not _restricted_locked(a["id"])]
+                    and not _restricted_locked(a["id"])
+                    and not _app_refused_locked(a["id"])]
         if mode == runtime_settings.COOLDOWN_MODE_BALANCE:
             eligible = [a for a in eligible if _has_balance(a)]
         if not eligible:
@@ -550,6 +588,9 @@ def _platform_reason_locked(candidates: list[dict], now: float,
         return "平台账号被上游风控限制，等待解封或申诉"
     if ERR_PLAN_LIMIT in kinds:
         return "平台账号在该模型上额度/权益不足"
+    if ERR_APP_REFUSED in kinds:
+        return ("Trae CN 对非官方 App 的请求回 access_rejected（不是限流，"
+                "等待/重新登录/换号都无用，请改用其它平台的模型）")
     if ERR_SOFT_RATE in kinds:
         return "平台账号在该模型上触发限流"
     if disabled:
@@ -1234,7 +1275,11 @@ def note_error(aid: str, kind: str, channel: str = CH_SOLO,
             if e["until"] > now:
                 return              # 该模型已在冷却：不重置、不递增
             e["fail_streak"] += 1
-            e["until"] = now + _fail_cooldown(e["fail_streak"])
+            # access_rejected 是确定性拒绝，固定 30 分钟（上游 Retry-After
+            # 1800），不按 30s 翻倍递增空打（magpie 0.2.97）。
+            wait = (APP_REFUSED_COOLDOWN if kind == ERR_APP_REFUSED
+                    else _fail_cooldown(e["fail_streak"]))
+            e["until"] = now + wait
             e["reason"] = FAIL_REASONS[kind]
         cooled = True
     else:
@@ -1338,6 +1383,8 @@ def blocking_reason(platform: str, user_id: str,
                 return ERR_RESTRICTED
             if kind == ERR_PLAN_LIMIT:
                 return ERR_PLAN_LIMIT
+            if kind == ERR_APP_REFUSED:
+                return ERR_APP_REFUSED
             if kind == ERR_SOFT_RATE:
                 return ERR_SOFT_RATE
             if e.get("disabled"):
@@ -1367,6 +1414,8 @@ def blocking_reason(platform: str, user_id: str,
             return ERR_RESTRICTED
         if ERR_PLAN_LIMIT in kinds:
             return ERR_PLAN_LIMIT
+        if ERR_APP_REFUSED in kinds:
+            return ERR_APP_REFUSED
         if ERR_SOFT_RATE in kinds:
             return ERR_SOFT_RATE
         if any_disabled:
@@ -1429,6 +1478,11 @@ def classify(status: int, body: str = "", platform: str = "") -> str:
         code = int(m.group(1))
         if code in (1005, 4008, 14018):
             return ERR_PLAN_LIMIT
+        # Trae 4011：默认是限流，但文案带 access_rejected 时**不是**限流
+        # （magpie 0.2.97，plugins#2998）——那是 Trae CN 对「非自家 App 请求」
+        # 的确定性拒绝，等待/重登/换号都无用。必须在 4011→soft_rate 之前摘出。
+        if code == 4011 and "access_rejected" in lower:
+            return ERR_APP_REFUSED
         if code == 4011:
             return ERR_SOFT_RATE
         if code in (1001, 12153):
