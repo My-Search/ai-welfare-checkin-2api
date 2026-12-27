@@ -844,6 +844,11 @@ def test_trae_chat_functions_and_wrong_function_retry(monkeypatch):
     assert not tsolo._wrong_function_error(json.dumps({"code": 4008}))
 
     # collect_chat：首个 function 回 4023 → 换下一个重问一次
+    # （本例测 v3 的 function 轮换：把 v5 关掉，强制走 v3 回退链路）
+    async def no_v5(*args, **kwargs):
+        raise tsolo.proxy_v5.V5Unavailable("v5 disabled in this test")
+
+    monkeypatch.setattr(tsolo.proxy_v5, "collect_chat", no_v5)
     account = {"uid": "u1", "_cred": {}}
     meta = {"listed_by": "chat_v3"}
     calls = []

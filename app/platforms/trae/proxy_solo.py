@@ -23,7 +23,9 @@ import uuid
 import httpx
 
 from ... import config
+from . import proxy_v5
 from .device import derive_device
+from .wire import FUNCTIONS as _WIRE_FUNCTIONS, UpstreamError
 from ...services.proxy import http
 
 AGENT_BASE = "https://trae-api-cn.mchost.guru"
@@ -31,9 +33,8 @@ CHAT_URL = f"{AGENT_BASE}/api/agent/v3/llm_utils_chat"
 MODELS_URL = f"{AGENT_BASE}/api/ide/v1/get_detail_param"
 # 五 function 模型面（上游 SITES["trae-cn"].functions，magpie trae index.mjs
 # L77）：SOLO 列表不再是唯一来源——chat_v3/solo_agent 等各有独占模型
-# （deepseek-v4.1-flash 就先上在 TRAE agent，plugins#681）。
-FUNCTIONS = ["chat_v3", "solo_work_lite", "solo_agent", "solo_agent_lite",
-             "solo_coder"]
+# （deepseek-v4.1-flash 就先上在 TRAE agent，plugins#681）。列表与 v5 共用。
+FUNCTIONS = list(_WIRE_FUNCTIONS)
 BATCH_MODELS_URL = f"{AGENT_BASE}/api/ide/v1/batch_get_detail_param"
 
 APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
@@ -1073,6 +1074,12 @@ async def stream_chat(account: dict, body: dict, access_token: str,
     - 错误是 wrongFunction（4001/4023/1005，function 不接该模型）且还没输出
       内容：换下一个 function 重问一次（对话按模型条目记录的 function 问）。
     """
+    try:
+        async for chunk in proxy_v5.stream_chat(account, body, access_token, model_meta):
+            yield chunk
+        return
+    except proxy_v5.V5Unavailable:
+        pass  # 上游没有 v5 端点：回退 v3 协议
     payload = prepare_body(body, model_meta)
     fns = _chat_functions(model_meta, payload.get("function"))
     for attempt, fn in enumerate(fns):
@@ -1159,7 +1166,7 @@ async def _stream_once(account: dict, payload: dict, access_token: str):
                     _pool.note_error(account["id"], kind,
                                      platform=account.get("platform", ""),
                                      user_id=account.get("user_id", ""),
-                                     model=str(body.get("model") or ""))
+                                     model=str(model or ""))
                 except Exception:
                     pass
                 account["_stream_error"] = msg
@@ -1193,6 +1200,10 @@ async def collect_chat(account: dict, body: dict, access_token: str,
 
     wrongFunction（4001/4023/1005）时换下一个 function 重问一次（与流式一致）。
     """
+    try:
+        return await proxy_v5.collect_chat(account, body, access_token, model_meta)
+    except proxy_v5.V5Unavailable:
+        pass  # 上游没有 v5 端点：回退 v3 协议
     payload = prepare_body(body, model_meta)
     fns = _chat_functions(model_meta, payload.get("function"))
     last_err = None
@@ -1298,10 +1309,3 @@ def _merge_tool_call(store: dict, delta: dict, open_idx: dict[int, int],
         cur["function"]["name"] = fn["name"]
     if fn.get("arguments"):
         cur["function"]["arguments"] += fn["arguments"]
-
-
-class UpstreamError(Exception):
-    def __init__(self, status: int, body: str):
-        self.status = status
-        self.body = body
-        super().__init__(f"upstream {status}: {body[:200]}")

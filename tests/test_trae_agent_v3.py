@@ -55,11 +55,15 @@ class _Resp:
 
 
 class _FakeClient:
+    """假上游：v5/generate 一律 404（用例专测 404 回退 v3 的链路），其余走 resp。"""
+
     def __init__(self, resp):
         self.resp = resp
         self.requests = []
 
     def stream(self, method, url, timeout=None, **kwargs):
+        if "/v5/generate" in url:
+            return _Resp(status_code=404, text="not found")
         self.requests.append({"url": url, "headers": kwargs.get("headers"),
                               "content": kwargs.get("content")})
         return self.resp

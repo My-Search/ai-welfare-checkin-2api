@@ -154,9 +154,9 @@ async def _run_once(platform: str, account: dict, body: dict, stream: bool,
         account["_cred"] = client.cred
 
     try:
-        # 仅 Trae SOLO 通道接受 model_meta（MAX 模式参数依赖它）；其余模块签名不变
-        _trae = platforms.get("trae")
-        extra = {"model_meta": model_meta} if _trae and module is _trae.proxy else {}
+        # Trae 两个通道都接受 model_meta：SOLO 的 MAX 模式参数与 v5 function
+        # 路由（listed_by）依赖它；其余模块签名不变
+        extra = {"model_meta": model_meta} if platform == "trae" else {}
         started = time.monotonic()
 
         def elapsed_ms() -> float:
