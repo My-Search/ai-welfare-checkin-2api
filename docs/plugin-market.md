@@ -57,6 +57,8 @@
 | POST | `/api/plugin-market/enable` | 启用/停用，body `{id, enabled}`（原生平台停用会被拒绝） |
 | POST | `/api/plugin-market/cleanup-unused` | 清理无账号插件，body `{dryRun?}` |
 | POST | `/api/plugin-market/check-updates` | 检查插件独立发行版更新，body `{force?}`（默认 `true`）；返回带 `updates{checkedAt,error,count}` 的目录 |
+| GET | `/api/plugin-market/auto-update` | 自动插件更新设置（默认开启）：`{enabled, intervalHours, last}`，`last` 为最近一轮自动检查/更新结果 |
+| POST | `/api/plugin-market/auto-update` | 开启/关闭自动插件更新，body `{enabled}`（布尔） |
 | POST | `/api/plugin-market/update` | 升级单个已安装插件到发行版最新版 / 按来源重新拉取，body `{id}`；返回 `{ok,updated,version,previousVersion}` |
 | POST | `/api/plugin-market/revert` | 移除内置平台包的独立更新覆盖包、还原主体随附版本，body `{id}` |
 
@@ -92,7 +94,15 @@ data/
   升级覆盖，账号数据保留。安装期有路径穿越、体积上限（zip 20MB / 解压 100MB /
   4000 条目）、试导入校验与 `version` 必填校验。私有 GitHub 仓库依赖环境变量 `GITHUB_TOKEN`，
   令牌只会发送到 GitHub 自家域名。
-- **独立更新覆盖包**：`plugin_packages/<pkg>/` 由插件中心一键升级写入，版本严格高于
+- **独立更新覆盖包**：`plugin_packages/<pkg>/` 由插件中心一键升级（或后台自动更新）写入，版本严格高于
   主体随附版本才生效，按同名 `app.platforms.<pkg>` 导入（钩子/路由热更新）；主体发版追平
   后自动退场到 `_superseded/`；`revert` 立即还原；zip 需顶层目录 = 包名、只含一个
   `spec.py`、key 集合与内置包一致、下载 sha256 与发行资产摘要一致（若 GitHub 提供）。
+- **自动更新**（`app/services/plugin_auto_update.py`）：后台线程每 60 秒 tick，开关开启
+  （默认，`runtime_settings.auto_plugin_update_enabled`，存 meta 键 `auto_plugin_update`）
+  且距上次检查满 `PLUGIN_AUTO_UPDATE_INTERVAL_HOURS`（默认 6 小时）时执行一轮：调
+  `service.check_updates(force=True)` → 对「已安装 + 可更新」的插件逐个调
+  `service.update_plugin`；结果（时间 / `updated` / `failed` / `error`）写入 meta
+  `plugin_auto_update_last`，设置页「系统全局 → 插件自动更新」展示并可关闭。检查失败只
+  记录不抛出，下一轮到间隔后重试；单个插件更新失败不影响其余。仅覆盖插件发行索引里的
+  内置平台包，外部插件不参与。

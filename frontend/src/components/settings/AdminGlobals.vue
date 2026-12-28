@@ -20,6 +20,27 @@ interface CooldownRes {
   mode_labels?: Record<string, string>;
 }
 
+interface AutoUpdateItem {
+  id?: string;
+  title?: string;
+  from?: string;
+  to?: string;
+  error?: string;
+}
+interface AutoUpdateLast {
+  at?: number;
+  ok?: boolean;
+  error?: string;
+  updated?: AutoUpdateItem[];
+  failed?: AutoUpdateItem[];
+}
+interface AutoUpdateRes {
+  enabled?: boolean;
+  intervalHours?: number;
+  last?: AutoUpdateLast;
+  ok?: boolean;
+}
+
 const ui = useUiStore();
 
 /* ---------- WorkBuddy 国际版 ---------- */
@@ -124,13 +145,81 @@ async function saveCd(): Promise<void> {
   }
 }
 
+/* ---------- 插件自动更新 ---------- */
+const autoUpd = reactive({
+  enabled: true,
+  intervalHours: 6,
+  last: {} as AutoUpdateLast,
+  saving: false,
+});
+
+function applyAutoUpd(res: AutoUpdateRes): void {
+  if (!res) return;
+  autoUpd.enabled = res.enabled !== false;
+  autoUpd.intervalHours = Number(res.intervalHours || 6);
+  autoUpd.last = res.last || {};
+}
+
+async function loadAutoUpd(): Promise<void> {
+  try { applyAutoUpd(await http.get<AutoUpdateRes>("/api/plugin-market/auto-update")); } catch { /* 静默 */ }
+}
+
+async function saveAutoUpd(): Promise<void> {
+  autoUpd.saving = true;
+  try {
+    applyAutoUpd(await http.post<AutoUpdateRes>("/api/plugin-market/auto-update", { enabled: autoUpd.enabled }));
+    ui.toast(autoUpd.enabled ? "已开启插件自动更新" : "已关闭插件自动更新", "ok");
+  } catch (e) {
+    ui.toast((e as Error).message, "err");
+  } finally {
+    autoUpd.saving = false;
+  }
+}
+
+function autoUpdStatus(): string {
+  const last = autoUpd.last || {};
+  const at = Number(last.at || 0);
+  if (!at) return "尚未执行过自动检查";
+  const when = new Date(at * 1000).toLocaleString();
+  if (last.error) return `上次自动检查（${when}）失败：${last.error}`;
+  const updated = last.updated || [];
+  const failed = last.failed || [];
+  const parts: string[] = [];
+  if (updated.length) {
+    parts.push(`已自动更新 ${updated.map((u) => `${u.title || u.id} ${u.from ? `v${u.from} ` : ""}→ v${u.to || "?"}`).join("、")}`);
+  }
+  if (failed.length) {
+    parts.push(`${failed.length} 个更新失败：${failed.map((f) => `${f.title || f.id}（${f.error || "未知错误"}）`).join("、")}`);
+  }
+  if (!parts.length) parts.push("未发现可更新插件");
+  return `上次自动检查（${when}）：${parts.join("；")}`;
+}
+
 onMounted(() => {
   void loadWb();
   void loadCd();
+  void loadAutoUpd();
 });
 </script>
 
 <template>
+  <div class="card settings-card">
+    <h3><AppIcon name="refresh" /> 插件自动更新（全局设置）</h3>
+    <p class="muted">
+      <strong>默认开启</strong>：后台每 {{ autoUpd.intervalHours }} 小时检查一次插件独立发行版（GitHub Releases），
+      发现新版本自动升级并立即生效，无需在插件中心手动点「更新」。<br>
+      关闭后不再自动检查与更新，仍可在插件中心手动「检查更新」并逐个更新。<br>
+      仅覆盖走插件发行索引的内置平台包；外部插件（zip / GitHub 安装）仍需手动「从来源更新」。
+    </p>
+    <div class="settings-row">
+      <label class="checkbox-inline muted">
+        <input v-model="autoUpd.enabled" type="checkbox"> 自动检查并更新插件
+      </label>
+      <button class="btn btn-primary" type="button" :disabled="autoUpd.saving" @click="saveAutoUpd"><AppIcon name="check-circle" /> 保存自动更新设置</button>
+      <span class="muted">{{ autoUpdStatus() }}</span>
+    </div>
+  </div>
+
   <div class="card settings-card">
     <h3><AppIcon name="server" /> WorkBuddy 国际版（全局设置）</h3>
     <p class="muted">

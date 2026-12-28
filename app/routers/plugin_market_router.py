@@ -6,6 +6,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
+from .. import runtime_settings
 from ..core.auth import require_admin
 from ..plugin_market import service
 from ..plugin_market.errors import MarketError
@@ -50,6 +51,22 @@ async def check_updates(body: dict | None = None):
         return await run_in_threadpool(service.check_updates, force)
     except Exception as exc:
         raise _market_error(exc) from exc
+
+
+@router.get("/auto-update")
+async def get_auto_update():
+    """自动插件更新设置（默认开启）与最近一轮自动检查/更新结果。"""
+    return runtime_settings.plugin_auto_update_snapshot()
+
+
+@router.post("/auto-update")
+async def save_auto_update(body: dict):
+    """开启/关闭自动插件更新（存 meta 表，立即生效、无需重启）。"""
+    enabled = (body or {}).get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(400, "缺少 enabled 字段（布尔值）")
+    runtime_settings.set_auto_plugin_update(enabled)
+    return {"ok": True, **runtime_settings.plugin_auto_update_snapshot()}
 
 
 @router.post("/update")

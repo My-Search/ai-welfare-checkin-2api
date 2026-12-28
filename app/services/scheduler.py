@@ -15,6 +15,9 @@ accessToken 临期即用 refreshToken 换新，保证禁用账号重新启用时
 
 调度线程每半小时顺带按各用户的日志保留期清理过期的签到/反代日志
 （purge_expired_logs；保留期在「设置 → 日志清理」按用户配置，默认 1 天）。
+
+另启动插件自动更新线程（见 services/plugin_auto_update.py）：默认定时检查
+插件独立发行版并自动升级，管理员可在「设置 → 系统全局」关闭。
 """
 import hashlib
 import json
@@ -824,6 +827,9 @@ def start_scheduler() -> None:
                          name="token-keepalive").start()
     threading.Thread(target=webdav_sync_loop, daemon=True,
                      name="webdav-sync").start()
+    from . import plugin_auto_update
+    threading.Thread(target=plugin_auto_update.auto_update_loop, daemon=True,
+                     name="plugin-auto-update").start()
 
 
 # ---------------------------------------------------------------------------

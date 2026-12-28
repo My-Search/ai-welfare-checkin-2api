@@ -22,6 +22,8 @@ K_DAILY_MODEL = "wbintl_daily_model"
 K_DAILY_WEB = "wbintl_daily_web"
 K_WEB_TIMEOUT = "wbintl_web_turn_timeout"
 K_COOLDOWN_CLEAR_MODES = "cooldown_clear_modes"   # {平台: off|any|balance}
+K_AUTO_PLUGIN_UPDATE = "auto_plugin_update"       # "1"/"0"；未设置时用 config 默认（开）
+K_PLUGIN_AUTO_UPDATE_LAST = "plugin_auto_update_last"  # 最近一轮自动检查/更新结果（JSON）
 # 旧键（平台勾选数组）。值形状与新设置不兼容，**永不读取**——升级前的勾选按
 # 「全部重置为关闭」处理（新键缺省即全关），只在保存/复位时顺手清掉，
 # 避免库里留着一个看起来还生效、实际已被废弃的值。
@@ -267,3 +269,43 @@ def reset_cooldown_clear() -> None:
     _store(K_COOLDOWN_CLEAR_MODES, "{}")
     if db.meta_get(K_COOLDOWN_CLEAR_LEGACY, ""):
         _store(K_COOLDOWN_CLEAR_LEGACY, "[]")
+
+
+# ---------------------------------------------------------------------------
+# 插件自动更新（默认开启；管理员可在「设置 → 系统全局」关闭）
+# ---------------------------------------------------------------------------
+def auto_plugin_update_enabled() -> bool:
+    """是否开启插件自动更新：meta 未设置时回退环境变量/内置默认（默认开）。"""
+    return _as_bool(_raw(K_AUTO_PLUGIN_UPDATE), config.PLUGIN_AUTO_UPDATE)
+
+
+def set_auto_plugin_update(enabled: bool) -> None:
+    """写入开关（立即生效，无需重启）。"""
+    _store(K_AUTO_PLUGIN_UPDATE, "1" if enabled else "0")
+
+
+def plugin_auto_update_last() -> dict:
+    """最近一轮自动检查/更新的结果（从未执行过返回空 dict）。"""
+    raw = _raw(K_PLUGIN_AUTO_UPDATE_LAST)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def set_plugin_auto_update_last(result: dict) -> None:
+    """记录最近一轮自动检查/更新结果（供设置页展示）。"""
+    _store(K_PLUGIN_AUTO_UPDATE_LAST,
+           json.dumps(result or {}, ensure_ascii=False))
+
+
+def plugin_auto_update_snapshot() -> dict:
+    """设置页展示用：开关、检查间隔、最近一轮结果。"""
+    return {
+        "enabled": auto_plugin_update_enabled(),
+        "intervalHours": max(1, int(config.PLUGIN_AUTO_UPDATE_INTERVAL_HOURS)),
+        "last": plugin_auto_update_last(),
+    }

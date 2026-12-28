@@ -310,3 +310,13 @@ try:
 except ValueError:
     PLUGIN_UPDATE_CHECK_TTL = 600
 
+# 插件自动更新（默认开启）：后台定时检查插件独立发行版，发现新版本自动升级。
+# 管理员可在「设置 → 系统全局」关闭（存 meta 表，立即生效）；这里只是未设置
+# 时的默认值/兜底。间隔单位为小时，最小 1。
+PLUGIN_AUTO_UPDATE = _env_bool("PLUGIN_AUTO_UPDATE", True)
+try:
+    PLUGIN_AUTO_UPDATE_INTERVAL_HOURS = max(
+        1, int(os.environ.get("PLUGIN_AUTO_UPDATE_INTERVAL_HOURS", "6")))
+except ValueError:
+    PLUGIN_AUTO_UPDATE_INTERVAL_HOURS = 6
+
