@@ -107,6 +107,8 @@ def _normalize_tools(obj: dict, moonshot: bool = False) -> None:
     tools = obj.get("tools")
     if not isinstance(tools, list) or not tools:
         return
+    # 同一次请求的工具共享一份 schema 重写预算（上游 nativeTools 建一份传进来）
+    room = _ms_schema_room() if moonshot else None
     out = []
     for item in tools:
         if not isinstance(item, dict):
@@ -118,7 +120,7 @@ def _normalize_tools(obj: dict, moonshot: bool = False) -> None:
         # 上游 FunctionDefinition.tools[].function.parameters 是 string 类型
         if isinstance(params, dict):
             if moonshot:
-                moonshot_schema(params)
+                moonshot_schema(params, room)
             fn["parameters"] = json.dumps(params, ensure_ascii=False)
         out.append(item)
     if out:
@@ -193,8 +195,30 @@ def _ms_ref_target(root, ref):
     return cur
 
 
-def _ms_has_ref_inside(s) -> bool:
-    return '"$ref"' in json.dumps(s, ensure_ascii=False)
+def _ms_schema_room() -> dict:
+    """一次请求的工具共享的重写预算（上游 msSchemaRoom，16M 字符）。
+
+    工具 schema 的 $ref 可以互相指：只限递归深度时，三字段各指下一个 $def 的
+    链会按 3 → 9 → 27 倍写出来，2 KB 的 schema 就能吃满内存/卡死进程。
+    """
+    return {"left": 16 << 20}
+
+
+def _ms_json_len(v) -> int:
+    """JSON.stringify 口径的长度（紧凑、不转义非 ASCII）。"""
+    return len(json.dumps(v, ensure_ascii=False, separators=(",", ":")))
+
+
+def _ms_has_ref_inside(s, work: dict) -> bool:
+    """s 里是否含 $ref；复制它要花的长度同样从预算里扣（上游 msHasRefInside）。
+
+    预算耗尽后一律当「含 $ref」——不再展开内联，$ref 原样保留。
+    """
+    if work["left"] < 0:
+        return True
+    text = json.dumps(s, ensure_ascii=False, separators=(",", ":"))
+    work["left"] -= len(text)
+    return work["left"] < 0 or '"$ref"' in text
 
 
 def _ms_value_type(v) -> str:
@@ -234,16 +258,33 @@ def _ms_enum_type(vals):
     return [t, "null"] if has_null else t
 
 
-def _ms_schema_types(root, s, depth=0):
-    """schema 能说出的 type 集合；说不出给 None（上游 msSchemaTypes）。"""
+def _ms_schema_types(root, s, work, depth=0):
+    """schema 能说出的 type 集合；说不出给 None（上游 msSchemaTypes）。
+
+    同一 schema 在各 depth 的结论缓存在 work["types"]：分支套分支再经 $ref
+    重读会按 6^n 增长，不缓存单个 $def 链就能让一次请求算到超时。
+    """
     if depth > 16 or not isinstance(s, dict):
         return None
+    known = work["types"].setdefault(id(s), {})
+    if depth not in known:
+        work["left"] -= 16
+        for k in ("type", "enum", "oneOf", "anyOf", "allOf"):
+            if isinstance(s.get(k), list):
+                work["left"] -= len(s[k])
+        known[depth] = (None if work["left"] < 0
+                        else _ms_read_types(root, s, work, depth))
+    return known[depth]
+
+
+def _ms_read_types(root, s, work, depth):
+    """上游 msReadTypes：按 type / $ref / enum / 组合关键字 / 关键字读 type。"""
     if "type" in s:
         t = s["type"]
         return {str(x) for x in (t if isinstance(t, list) else [t])}
     if "$ref" in s:
         t = _ms_ref_target(root, s["$ref"])
-        return None if t is None else _ms_schema_types(root, t, depth + 1)
+        return None if t is None else _ms_schema_types(root, t, work, depth + 1)
     if isinstance(s.get("enum"), list) or "const" in s:
         vals = [s["const"]] if "const" in s else s["enum"]
         return {_ms_value_type(v) for v in vals}
@@ -252,16 +293,19 @@ def _ms_schema_types(root, s, depth=0):
             continue
         ts = set()
         for b in s[k]:
-            bt = _ms_schema_types(root, b, depth + 1)
+            bt = _ms_schema_types(root, b, work, depth + 1)
             if bt is None:
                 if k != "allOf":
                     return None
                 continue
+            work["left"] -= len(bt)
             ts |= bt
         if ts:
             return ts
+
     def has(*ks):
         return any(k in s for k in ks)
+
     if has("properties", "required", "additionalProperties", "patternProperties",
            "minProperties", "maxProperties", "propertyNames",
            "dependentRequired", "dependentSchemas", "unevaluatedProperties"):
@@ -278,14 +322,15 @@ def _ms_schema_types(root, s, depth=0):
     return None
 
 
-def _ms_type_for(root, s):
-    """上游 msTypeFor：该 schema 应写的 type（单值或列表；说不出给全类型）。"""
+def _ms_type_for(root, s, work):
+    """上游 msTypeFor：该 schema 应写的 type（单值或列表；说不出/超预算给全类型）。"""
     if isinstance(s.get("enum"), list):
         return _ms_enum_type(s["enum"])
     if "const" in s:
         return _ms_enum_type([s["const"]])
-    ts = _ms_schema_types(root, s)
-    if not ts:
+    work["types"] = {}  # 目标可能刚被补过 type，旧结论作废
+    ts = set(_ms_schema_types(root, s, work, 0) or ())
+    if work["left"] < 0 or not ts:
         return list(_MS_ALL_TYPES)
     if "integer" in ts and "number" in ts:
         ts.discard("integer")
@@ -301,7 +346,7 @@ def _ms_with_type(s: dict, typ) -> None:
     s.update(rest)
 
 
-def moonshot_schema(root) -> bool:
+def moonshot_schema(root, room=None) -> bool:
     """对 schema（dict，就地修改）做 Kimi 兼容重写，返回是否改动。
 
     三遍扫描（与上游一致）：
@@ -309,14 +354,24 @@ def moonshot_schema(root) -> bool:
        type；type 与 anyOf 并存：删 type。
     2. enum/const 无 type：按值集补 type。
     3. $ref 目标无 type/anyOf/$ref 且非空：按其关键字补 type。
+
+    ``room`` 为同一次请求所有工具共享的预算（上游 nativeTools 建一份传进来；
+    None 时新开一份）。单份 schema 最多花自身长度 4 倍加少量富余并计入 room，
+    超出后 $ref 旁不再写出 type、目标补 type 按说不出处理（$ref 原样保留）。
     """
+    if room is None:
+        room = _ms_schema_room()
     changed = False
+    n = _ms_json_len(root)
+    spare = min(64 * 1024 + 60 * n, room["left"])
+    work = {"left": 4 * n + spare, "types": {}}
+    mixed = set()  # 说不出单一 type 的目标（id），不再重算
 
     def pass1(s):
         nonlocal changed
         if "$ref" in s and "type" in s:
             t = _ms_ref_target(root, s["$ref"])
-            if isinstance(t, dict) and not _ms_has_ref_inside(t):
+            if isinstance(t, dict) and not _ms_has_ref_inside(t, work):
                 own = {k: v for k, v in s.items() if k != "$ref"}
                 s.clear()
                 s.update(json.loads(json.dumps(t, ensure_ascii=False)))
@@ -344,16 +399,19 @@ def moonshot_schema(root) -> bool:
             return
         t = _ms_ref_target(root, s["$ref"])
         if (not isinstance(t, dict) or "type" in t or "anyOf" in t
-                or "$ref" in t or not t.keys()):
+                or "$ref" in t or id(t) in mixed or not t):
             return
-        typ = _ms_type_for(root, t)
+        typ = _ms_type_for(root, t, work)
         if typ is not None:
             _ms_with_type(t, typ)
             changed = True
+        else:
+            mixed.add(id(t))
 
     _ms_each_schema(root, pass1)
     _ms_each_schema(root, pass2)
     _ms_each_schema(root, pass3)
+    room["left"] -= min(spare, max(0, spare - work["left"]))
     return changed
 
 
