@@ -234,7 +234,7 @@ _PLATFORMS_DIR = os.path.dirname(os.path.abspath(__file__))
 _BUILTIN_PACKAGES = (
     "workbuddy", "workbuddy_intl", "officeace", "trae", "qoder", "zcode",
     "raccoon", "autoclaw", "autoclaw_intl", "loomy", "codearts", "dumate",
-    "minimax", "zen",
+    "minimax", "zen", "deveco",
 )
 #: 上次加载时实际生效的独立更新覆盖包（reset/重载时先清掉它们的模块缓存）
 _ACTIVE_OVERLAYS: frozenset[str] = frozenset()
