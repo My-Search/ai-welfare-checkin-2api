@@ -7,7 +7,7 @@
 ``/api/platforms/center`` 提供原生平台插件（本仓库平台包与外部 Python 插件）
 的清单、本地 zip / GitHub 安装与卸载。
 """
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 
 from .. import db
@@ -189,3 +189,28 @@ async def platforms_meta(user=Depends(require_user)):
             "extra": {"customProvider": True, "providerId": p["id"]},
         })
     return {"platforms": items}
+
+
+_LOGO_MEDIA_TYPES = {
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+}
+
+
+@router.get("/logo/{key}")
+async def platform_logo(key: str):
+    """外部插件包自带的平台图标（内置平台仍走 /static/logos/）。"""
+    p = platform_registry.available(key)
+    path = p.logo_file if p else None
+    if path is None:
+        raise HTTPException(404, "平台图标不存在")
+    data = await run_in_threadpool(path.read_bytes)
+    return Response(
+        content=data,
+        media_type=_LOGO_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream"),
+        headers={"Cache-Control": "private, max-age=300"},
+    )

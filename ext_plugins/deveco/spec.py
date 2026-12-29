@@ -103,12 +103,13 @@ def classify_extra(status: int, body: str):
 
 SPEC = PlatformSpec(
     key="deveco",
-    version="1.0.2",
+    version="1.0.3",
     label="DevEco Code（华为）",
     name_prefix="DevEco",
     aliases=("deveco-code",),
     backup_provider="deveco",
     backup_aliases=("deveco-code",),
+    logo="logo.svg",
     glyph="stat-points",
     add_order=98,
     has_checkin=False,
@@ -136,16 +137,24 @@ SPEC = PlatformSpec(
         manual=True,
         callback_paste={
             "endpoint": "/api/oauth/deveco/callback",
+            "postOnly": True,
+            "localPort": 10101,
+            "localPath": "/callback",
+            "tip": "DevEco Code 的华为登录页会把登录结果以 POST 表单提交到本机 "
+                   "<code>http://localhost:10101/callback</code>，浏览器地址栏里不会带回调参数。"
+                   "请先运行下方本地回调助手，再打开授权页面完成登录。",
+            "placeholder": "回调形式为 POST，无需手动粘贴",
             "validate": {
                 "hosts": ["127.0.0.1", "localhost"],
                 "paths": ["/callback"],
                 "schemes": ["http", "https"],
             },
         },
-        hint="使用华为账号登录 DevEco Code：点击下方按钮打开授权页，登录并同意产品协议、"
-             "完成实名后，浏览器会跳转到本机 127.0.0.1:10101/callback 地址；把地址栏里的"
-             "完整链接复制粘贴到下方输入框完成绑定（仅支持中国大陆华为账号）。",
-        reauth_hint="重新使用华为账号登录 DevEco Code：打开授权页后粘贴本机 127.0.0.1:10101/callback 回调链接。",
+        hint="使用华为账号登录 DevEco Code（仅支持中国大陆华为账号）。华为登录结果会 POST 到"
+             "你本机 10101 端口，请先运行下方本地回调助手，再打开授权页面完成登录；"
+             "也可以改用「粘贴凭证添加」直接粘贴 JWT。",
+        reauth_hint="重新使用华为账号登录 DevEco Code：请先运行本地回调助手，再打开授权页面完成登录"
+                    "（仅支持中国大陆华为账号）。",
     ),
     paste=PasteSpec(
         enabled=True,

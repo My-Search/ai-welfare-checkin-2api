@@ -15,6 +15,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from importlib import import_module, invalidate_caches
+from pathlib import Path
 from typing import Any, Callable
 
 # 冷却消除的 kind 常量（与 pool 对齐；此处仅作 spec 默认值引用的说明）
@@ -118,7 +119,7 @@ class PlatformSpec:
     auth: AuthFlow | None = None
     paste: PasteSpec | None = None
     quota: QuotaSpec = field(default_factory=QuotaSpec)
-    logo: str = ""                   # static/logos/ 下的文件名；空 = 用 glyph/兜底图标
+    logo: str = ""                   # 图标文件名：内置平台放 static/logos/，外部插件放插件包内
     glyph: str = ""                  # 内联字形（stat-*）；logo 缺省时展示
     static_models: tuple[str, ...] = ()
     context_fallback: int = 0        # 上下文窗口兜底值；0 = 用全局默认
@@ -141,6 +142,17 @@ def _resolve(dotted: str) -> Any:
     mod_path, _, attr = dotted.partition(":")
     module = import_module(mod_path)
     return getattr(module, attr) if attr else module
+
+
+_LOGO_EXTENSIONS = (".svg", ".png", ".webp", ".jpg", ".jpeg", ".gif")
+
+
+def _safe_logo_name(raw: Any) -> str:
+    """校验 ``spec.logo``：只接受裸文件名 + 图片后缀，拒绝目录穿越。"""
+    name = str(raw or "").strip()
+    if not name or name != os.path.basename(name) or name in (".", ".."):
+        return ""
+    return name if os.path.splitext(name)[1].lower() in _LOGO_EXTENSIONS else ""
 
 
 class Platform:
@@ -218,6 +230,32 @@ class Platform:
     @property
     def label(self) -> str:
         return self.spec.label
+
+    @property
+    def logo_file(self) -> Path | None:
+        """外部插件包内自带的图标文件；内置平台/无图标返回 None。"""
+        name = _safe_logo_name(self.spec.logo)
+        if not self.external or not name:
+            return None
+        from .. import config
+        path = config.EXT_PLUGINS_DIR / self.key / name
+        try:
+            return path if path.is_file() else None
+        except OSError:
+            return None
+
+    @property
+    def logo_url(self) -> str:
+        """元数据里的 logo 值：内置平台仍是文件名，外部插件走带版本的图标路由。"""
+        raw = str(self.spec.logo or "").strip()
+        if not raw:
+            return ""
+        if not self.external:
+            return raw
+        if self.logo_file is None:
+            return ""
+        ver = str(self.spec.version or "").strip()
+        return f"/api/platforms/logo/{self.key}" + (f"?v={ver}" if ver else "")
 
     @property
     def token_field(self) -> str:

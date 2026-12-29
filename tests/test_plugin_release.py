@@ -383,10 +383,11 @@ def test_uninstalled_release_plugin_listed_and_one_click_install(plugin_env, mon
 
     monkeypatch.setattr(entry_sync, "platform_installed", lambda key: None)
     zip_bytes = _external_demo_zip("demoext", "1.2.0", "Demo v1.2")
+    icon = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg=="
     meta = {
         "key": "demoext", "version": "1.2.0", "title": "Demo 插件市场",
         "description": "演示外部插件的市场元数据", "capabilities": ["auth", "chat"],
-        "permissions": ["server-code"], "glyph": "stat-points", "order": 42,
+        "permissions": ["server-code"], "glyph": "stat-points", "order": 42, "icon": icon,
     }
     monkeypatch.setattr(
         releases, "_api_get",
@@ -401,6 +402,7 @@ def test_uninstalled_release_plugin_listed_and_one_click_install(plugin_env, mon
     assert entry["version"] == "1.2.0" and entry["latestVersion"] == "1.2.0"
     assert entry["updateAvailable"] is False
     assert entry["capabilityLabels"] == ["登录/鉴权", "对话转发"]
+    assert entry["icon"] == icon
     assert entry["meta"]["release"] is True and entry["meta"]["order"] == 42
     assert entry["origin"]["kind"] == "release"
     assert platform_registry.available("demoext") is None
@@ -450,7 +452,7 @@ def test_external_deveco_package_packs_and_installs_as_plugin(plugin_env, monkey
     from app.services.proxy import entry_sync
     deveco_dir = _REPO / "ext_plugins" / "deveco"
     meta = read_spec_meta(deveco_dir / "spec.py")
-    assert meta == [{"key": "deveco", "version": "1.0.2"}]
+    assert meta == [{"key": "deveco", "version": "1.0.3"}]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for path in sorted(deveco_dir.rglob("*")):
@@ -458,10 +460,12 @@ def test_external_deveco_package_packs_and_installs_as_plugin(plugin_env, monkey
                 zf.writestr(f"deveco/{path.relative_to(deveco_dir).as_posix()}",
                             path.read_bytes())
     p = ext_install.install_from_zip(
-        buf.getvalue(), source={"kind": "zip", "filename": "plugin-deveco-1.0.2.zip"})
+        buf.getvalue(), source={"kind": "zip", "filename": "plugin-deveco-1.0.3.zip"})
     assert p.key == "deveco" and p.external is True
-    assert p.spec.version == "1.0.2"
-    assert p.spec.logo == "" and p.spec.glyph
+    assert p.spec.version == "1.0.3"
+    assert p.spec.logo == "logo.svg" and p.spec.glyph
+    assert p.logo_file is not None and p.logo_file.is_file()
+    assert p.logo_url == "/api/platforms/logo/deveco?v=1.0.3"
     assert p.client_cls.__name__ == "DevEcoClient"
     assert p.proxy is not None
     assert p.credit_parser({"credits": {"status": 200, "body": {
@@ -470,7 +474,14 @@ def test_external_deveco_package_packs_and_installs_as_plugin(plugin_env, monkey
     reset_cache()
     monkeypatch.setattr(entry_sync, "platform_installed", lambda key: None)
     entry = next(e for e in service.catalog()["entries"] if e["name"] == "deveco")
-    assert entry["external"] is True and entry["version"] == "1.0.2"
+    assert entry["external"] is True and entry["version"] == "1.0.3"
+    assert entry["icon"] == "/api/platforms/logo/deveco?v=1.0.3"
+    meta_item = next(m for m in platform_registry.meta() if m["key"] == "deveco")
+    assert meta_item["logo"] == "/api/platforms/logo/deveco?v=1.0.3"
+    import asyncio
+    from app.routers import platforms_router
+    resp = asyncio.run(platforms_router.platform_logo("deveco"))
+    assert resp.media_type == "image/svg+xml" and resp.body.startswith(b"<svg")
 
 
 def test_plugin_release_script_check_and_pack(tmp_path):
@@ -503,20 +514,27 @@ def test_plugin_release_script_check_and_pack(tmp_path):
 def test_plugin_release_script_external_package(tmp_path):
     script = _REPO / "scripts" / "plugin_release.py"
     ok = subprocess.run(
-        [sys.executable, str(script), "check", "plugin-deveco-v1.0.2"],
+        [sys.executable, str(script), "check", "plugin-deveco-v1.0.3"],
         cwd=_REPO, capture_output=True, text=True)
     assert ok.returncode == 0, ok.stderr
-    assert "OK: deveco v1.0.2" in ok.stdout
+    assert "OK: deveco v1.0.3" in ok.stdout
 
     packed = subprocess.run(
-        [sys.executable, str(script), "pack", "plugin-deveco-v1.0.2",
+        [sys.executable, str(script), "pack", "plugin-deveco-v1.0.3",
          "--out", str(tmp_path)],
         cwd=_REPO, capture_output=True, text=True)
     assert packed.returncode == 0, packed.stderr
-    target = tmp_path / "plugin-deveco-1.0.2.zip"
+    target = tmp_path / "plugin-deveco-1.0.3.zip"
     assert target.is_file()
     with zipfile.ZipFile(target) as zf:
         names = zf.namelist()
     assert "deveco/spec.py" in names and "deveco/credits.py" in names
+    assert "deveco/logo.svg" in names
     assert all(n.startswith("deveco/") for n in names)
     assert all("__pycache__" not in n and not n.endswith(".pyc") for n in names)
+
+    notes = subprocess.run(
+        [sys.executable, str(script), "notes", "plugin-deveco-v1.0.3"],
+        cwd=_REPO, capture_output=True, text=True)
+    assert notes.returncode == 0, notes.stderr
+    assert '"icon":"data:image/svg+xml;base64,' in notes.stdout

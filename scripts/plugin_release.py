@@ -17,6 +17,7 @@
 """
 import argparse
 import ast
+import base64
 import hashlib
 import json
 import re
@@ -155,7 +156,7 @@ def _market_meta(pkg: str, version: str) -> dict:
             for kw in node.keywords:
                 if kw.arg not in ("key", "label", "glyph", "add_order",
                                   "has_checkin", "models_fetch", "proxy_module",
-                                  "credit_parser", "static_models"):
+                                  "credit_parser", "static_models", "logo"):
                     continue
                 try:
                     fields[kw.arg] = ast.literal_eval(kw.value)
@@ -176,7 +177,7 @@ def _market_meta(pkg: str, version: str) -> dict:
     if fields.get("credit_parser"):
         capabilities.append("usage")
     order = fields.get("add_order", 100)
-    return {
+    meta = {
         "key": pkg,
         "version": version,
         "title": str(fields.get("label") or pkg),
@@ -186,6 +187,38 @@ def _market_meta(pkg: str, version: str) -> dict:
         "glyph": str(fields.get("glyph") or ""),
         "order": order if isinstance(order, int) else 100,
     }
+    icon = _logo_data_uri(pkg, fields.get("logo"))
+    if icon:
+        meta["icon"] = icon
+    return meta
+
+
+_LOGO_MEDIA_TYPES = {
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+}
+
+
+def _logo_data_uri(pkg: str, logo: object) -> str:
+    """把插件包自带 logo 编码为 data URI，供未安装时的插件市场条目展示。"""
+    name = str(logo or "").strip()
+    if not name or name != Path(name).name or name in (".", ".."):
+        return ""
+    path = _pkg_dir(pkg) / name
+    mime = _LOGO_MEDIA_TYPES.get(path.suffix.lower())
+    if not mime:
+        return ""
+    try:
+        if not path.is_file() or path.stat().st_size > 64 * 1024:
+            return ""
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    except OSError:
+        return ""
+    return f"data:{mime};base64,{encoded}"
 
 
 def notes(tag: str) -> str:

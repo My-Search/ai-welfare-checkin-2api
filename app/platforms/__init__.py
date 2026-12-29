@@ -190,7 +190,7 @@ def meta() -> list[dict]:
             "key": s.key,
             "label": s.label,
             "installed": True,
-            "logo": s.logo,
+            "logo": p.logo_url,
             "glyph": s.glyph,
             "namePrefix": s.name_prefix or s.label,
             "aliases": list(s.aliases),

@@ -97,6 +97,10 @@ def _parse_meta(body: str) -> dict:
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
             out[key] = val.strip()[:limit]
+    icon = raw.get("icon")
+    if (isinstance(icon, str) and icon.startswith("data:image/")
+            and len(icon) <= 128 * 1024):
+        out["icon"] = icon
     for key in ("capabilities", "permissions"):
         val = raw.get(key)
         if isinstance(val, list):

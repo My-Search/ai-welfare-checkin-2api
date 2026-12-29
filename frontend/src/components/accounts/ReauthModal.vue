@@ -8,6 +8,7 @@ import type { Account, TreeNode } from "@/api/types";
 import AppIcon from "@/components/common/AppIcon.vue";
 import AppModal from "@/components/common/AppModal.vue";
 import PlatformIcon from "@/components/common/PlatformIcon.vue";
+import LocalCallbackHelper from "@/components/accounts/LocalCallbackHelper.vue";
 import { usePlatformStore } from "@/stores/platform";
 import { useUiStore } from "@/stores/ui";
 
@@ -41,6 +42,8 @@ const status = reactive({ visible: false, cls: "oauth-status", text: "" });
 const platform = computed(() => (account.value?.platform as string) || "");
 const meta = computed(() => platforms.meta(platform.value));
 const auth = computed<Record<string, any>>(() => meta.value?.auth || {});
+const callbackPaste = computed<Record<string, any>>(() => auth.value.callbackPaste || {});
+const postOnlyCallback = computed(() => !!callbackPaste.value.postOnly);
 const smsFlow = computed<Record<string, any> | null>(() => platforms.smsFlowOf(platform.value));
 const isCustom = computed(() => platforms.isCustom(platform.value));
 const manualPlatform = computed(() => !!meta.value?.paste || platforms.manualPlatforms.includes(platform.value) || isCustom.value);
@@ -250,7 +253,8 @@ async function startOAuth(): Promise<void> {
   if (!oauthCapable.value || busy.value) return;
   const a = account.value;
   if (!a) return;
-  popup = window.open("about:blank", "_blank");
+  // POST 本机回调节点不预先打开空白页：等用户运行回调助手后再点「打开授权页面」
+  if (!postOnlyCallback.value) popup = window.open("about:blank", "_blank");
   busy.value = true;
   setStatus("正在获取授权地址…");
   try {
@@ -265,13 +269,18 @@ async function startOAuth(): Promise<void> {
     if (!flowId.value) throw new Error("未获取到授权流程 ID");
     started.value = true;
     manual.value = !!auth.value.manual && !!auth.value.callbackPaste?.endpoint;
-    setStatus(manual.value
-      ? "等待你粘贴回调链接（授权完成后复制浏览器地址栏里的完整链接）…"
-      : "等待你在授权页面完成登录…");
-    if (popup && authUrl.value) {
-      try { popup.location.replace(authUrl.value); } catch { window.open(authUrl.value, "_blank"); }
-    } else if (authUrl.value) {
-      window.open(authUrl.value, "_blank");
+    const postOnly = manual.value && !!auth.value.callbackPaste?.postOnly;
+    setStatus(postOnly
+      ? "请先复制并运行本地回调助手，再点击「打开授权页面」完成登录…"
+      : manual.value
+        ? "等待你粘贴回调链接（授权完成后复制浏览器地址栏里的完整链接）…"
+        : "等待你在授权页面完成登录…");
+    if (!postOnly) {
+      if (popup && authUrl.value) {
+        try { popup.location.replace(authUrl.value); } catch { window.open(authUrl.value, "_blank"); }
+      } else if (authUrl.value) {
+        window.open(authUrl.value, "_blank");
+      }
     }
     pollOAuth(1);
   } catch (e) {
@@ -453,15 +462,16 @@ onBeforeUnmount(stopPoll);
         <button class="btn btn-ghost btn-sm" type="button" @click="copyLink"><AppIcon name="copy" /> 复制链接</button>
       </div>
       <div v-if="started && manual" class="oauth-manual">
-        <div class="oauth-manual-tip">
-          没有自动完成？当应用部署在服务器上时，Trae 会把浏览器先重定向到你<em>本机</em>的
-          <code>127.0.0.1:18080</code>，服务器收不到回调。请复制浏览器地址栏中
-          <code>127.0.0.1:18080/authorize?...</code> 的<em>完整链接</em>粘贴到下面并提交。
-        </div>
-        <textarea v-model="manualUrl" class="input oauth-manual-input" rows="2" placeholder="http://127.0.0.1:18080/authorize?isRedirect=true&scope=solo&data=...&refreshToken=..."></textarea>
-        <div class="oauth-manual-actions">
-          <button class="btn btn-ghost btn-sm" type="button" :disabled="manualBusy" @click="submitManualCallback">提交回调完成授权</button>
-        </div>
+        <template v-if="postOnlyCallback">
+          <LocalCallbackHelper :callback-paste="callbackPaste" />
+        </template>
+        <template v-else>
+          <div class="oauth-manual-tip" v-html="callbackPaste.tip || '没有自动完成？当应用部署在服务器上时，回调会落在你<em>本机</em>，服务器收不到。请复制浏览器地址栏里的<em>完整回调链接</em>粘贴到下面并提交。'"></div>
+          <textarea v-model="manualUrl" class="input oauth-manual-input" rows="2" :placeholder="callbackPaste.placeholder || '粘贴浏览器地址栏里的完整回调链接'"></textarea>
+          <div class="oauth-manual-actions">
+            <button class="btn btn-ghost btn-sm" type="button" :disabled="manualBusy" @click="submitManualCallback">提交回调完成授权</button>
+          </div>
+        </template>
       </div>
     </template>
 

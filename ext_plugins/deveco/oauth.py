@@ -2,8 +2,9 @@
 
 流程（DevEco Code 0.3.1-stable 实测）：
 1. 浏览器打开 ``{studio}/console/DevEcoIDE/apply?port=10101&appid=1008&code=<state>``；
-2. 华为登录页回调到本机 ``http://127.0.0.1:10101/callback?code=<state>&tempToken=…&siteId=1``
-   （``quit=true|access_denied`` 表示取消）；
+2. 华为登录页向本机 ``http://localhost:10101/callback`` 提交 POST 表单（``code`` /
+   ``tempToken`` / ``siteId``；``quit=true|access_denied`` 表示取消），地址栏不带参数，
+   因此服务端部署需要靠本地回调助手把表单参数转发回应用；
 3. 用 ``tempToken`` 调 ``temptoken/check`` 换回 JWT；
 4. 用 JWT 调 ``jwToken/check``（``jwtToken`` / ``refresh`` 都放请求头）拿 30 分钟
    accessToken；JWT 本身是长期凭证，续期只是再次 ``refresh: true`` 校验。

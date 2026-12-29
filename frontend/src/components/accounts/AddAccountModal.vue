@@ -7,6 +7,7 @@ import { http } from "@/api/http";
 import type { AccountSetupInfo, TreeNode } from "@/api/types";
 import AppIcon from "@/components/common/AppIcon.vue";
 import AppModal from "@/components/common/AppModal.vue";
+import LocalCallbackHelper from "@/components/accounts/LocalCallbackHelper.vue";
 import { usePlatformStore } from "@/stores/platform";
 import { useUiStore } from "@/stores/ui";
 
@@ -42,6 +43,7 @@ const oauth = reactive({
   flowId: "",
   status: "",
   manual: false,
+  postOnly: false,
   manualUrl: "",
   manualBusy: false,
 });
@@ -84,6 +86,8 @@ const meta = computed(() => platforms.meta(platform.value));
 const isCustom = computed(() => platforms.isCustom(platform.value));
 const pasteMeta = computed<Record<string, any>>(() => (typeof meta.value?.paste === "object" && meta.value?.paste ? meta.value.paste : {}));
 const auth = computed<Record<string, any>>(() => meta.value?.auth || {});
+const callbackPaste = computed<Record<string, any>>(() => auth.value.callbackPaste || {});
+const postOnlyCallback = computed(() => !!callbackPaste.value.postOnly);
 const smsFlow = computed<Record<string, any> | null>(() => platforms.smsFlowOf(platform.value));
 const oauthCapable = computed(() => {
   const t = auth.value.type;
@@ -144,6 +148,7 @@ function resetAll(): void {
   oauth.flowId = "";
   oauth.status = "";
   oauth.manual = false;
+  oauth.postOnly = false;
   oauth.manualUrl = "";
   oauth.manualBusy = false;
 }
@@ -348,7 +353,8 @@ async function loginSms(): Promise<void> {
 async function startOAuth(): Promise<void> {
   error.value = "";
   if (!oauthCapable.value) { error.value = "该平台不支持 OAuth 授权"; return; }
-  popup = window.open("about:blank", "_blank");
+  // POST 本机回调节点不预先打开空白页：等用户运行回调助手后再点「打开授权页面」
+  if (!postOnlyCallback.value) popup = window.open("about:blank", "_blank");
   busy.value = true;
   try {
     const res = await http.post<Record<string, unknown>>(auth.value.start, {
@@ -365,15 +371,20 @@ async function startOAuth(): Promise<void> {
     oauth.url = authUrl;
     oauth.flowId = flowId;
     oauth.manual = !!auth.value.manual && !!auth.value.callbackPaste?.endpoint;
-    oauth.status = oauth.manual
-      ? "等待你粘贴回调链接（授权完成后复制浏览器地址栏里的完整链接）…"
-      : "等待你在授权页面完成登录…";
+    oauth.postOnly = oauth.manual && !!auth.value.callbackPaste?.postOnly;
+    oauth.status = oauth.postOnly
+      ? "请先复制并运行本地回调助手，再点击「打开授权页面」完成登录…"
+      : oauth.manual
+        ? "等待你粘贴回调链接（授权完成后复制浏览器地址栏里的完整链接）…"
+        : "等待你在授权页面完成登录…";
     oauth.hint = auth.value.hint || "";
     if (res.user_code) oauth.hint = `确认页面显示验证码：${String(res.user_code)}`;
-    if (popup && authUrl) {
-      try { popup.location.replace(authUrl); } catch { window.open(authUrl, "_blank"); }
-    } else if (authUrl) {
-      window.open(authUrl, "_blank");
+    if (!oauth.postOnly) {
+      if (popup && authUrl) {
+        try { popup.location.replace(authUrl); } catch { window.open(authUrl, "_blank"); }
+      } else if (authUrl) {
+        window.open(authUrl, "_blank");
+      }
     }
     pollOAuth(1);
   } catch (e) {
@@ -555,16 +566,17 @@ function openManual(): void {
         <button class="btn btn-ghost btn-sm" type="button" @click="copyLink"><AppIcon name="copy" /> 复制链接</button>
       </div>
       <div v-if="oauth.manual" class="oauth-manual">
-        <div class="oauth-manual-tip">
-          没有自动添加？当应用部署在服务器上时，Trae 会把浏览器先重定向到你<em>本机</em>的
-          <code>127.0.0.1:18080</code>，服务器收不到回调。请复制浏览器地址栏中
-          <code>127.0.0.1:18080/authorize?...</code> 的<em>完整链接</em>粘贴到下面并提交。
-        </div>
-        <textarea v-model="oauth.manualUrl" class="input oauth-manual-input" rows="2" placeholder="http://127.0.0.1:18080/authorize?isRedirect=true&scope=solo&data=...&refreshToken=..."></textarea>
-        <div class="oauth-manual-actions">
-          <button class="btn btn-ghost btn-sm" type="button" @click="pasteFromClipboard">从剪贴板粘贴</button>
-          <button class="btn btn-primary btn-sm" type="button" :disabled="oauth.manualBusy" @click="submitManualCallback"><AppIcon name="key" /> 提交回调完成添加</button>
-        </div>
+        <template v-if="oauth.postOnly">
+          <LocalCallbackHelper :callback-paste="callbackPaste" />
+        </template>
+        <template v-else>
+          <div class="oauth-manual-tip" v-html="callbackPaste.tip || '没有自动完成？当应用部署在服务器上时，回调会落在你<em>本机</em>，服务器收不到。请复制浏览器地址栏里的<em>完整回调链接</em>粘贴到下面并提交。'"></div>
+          <textarea v-model="oauth.manualUrl" class="input oauth-manual-input" rows="2" :placeholder="callbackPaste.placeholder || '粘贴浏览器地址栏里的完整回调链接'"></textarea>
+          <div class="oauth-manual-actions">
+            <button class="btn btn-ghost btn-sm" type="button" @click="pasteFromClipboard">从剪贴板粘贴</button>
+            <button class="btn btn-primary btn-sm" type="button" :disabled="oauth.manualBusy" @click="submitManualCallback"><AppIcon name="key" /> 提交回调完成添加</button>
+          </div>
+        </template>
       </div>
       <div class="oauth-status">
         <span class="spinner"></span> <span>{{ oauth.status || "等待你在授权页面完成登录…" }}</span>

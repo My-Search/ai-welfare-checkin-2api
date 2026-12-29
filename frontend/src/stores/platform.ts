@@ -79,8 +79,8 @@ export const usePlatformStore = defineStore("platform", () => {
   }
 
   function logo(key: string): string {
-    const m = meta(key);
-    return m?.logo ? withVersion(`/static/logos/${m.logo}`, key) : "";
+    const src = assetIconSrc(meta(key)?.logo);
+    return src ? withVersion(src, key) : "";
   }
 
   function glyph(key: string): string {

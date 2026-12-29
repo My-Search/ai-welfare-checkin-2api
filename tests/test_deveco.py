@@ -1053,3 +1053,62 @@ def test_router_finish_success_and_failure(monkeypatch):
     out2 = deveco_router._finish({"state": "st2"}, "tmp")
     assert out2["status"] == "failed" and "实名" in out2["error"]
     assert finished[-1][0] == "st2" and finished[-1][1] == "failed"
+
+def _callback_request(query: str = ""):
+    from starlette.requests import Request
+    return Request({
+        "type": "http", "http_version": "1.1", "method": "GET",
+        "scheme": "https", "path": "/api/oauth/deveco/callback",
+        "raw_path": b"/api/oauth/deveco/callback",
+        "query_string": query.encode("utf-8"), "headers": [],
+        "server": ("test", 443), "client": ("127.0.0.1", 12345),
+    })
+
+
+def test_spec_logo_and_local_callback_metadata():
+    spec = deveco_spec.SPEC
+    assert spec.version == "1.0.3" and spec.logo == "logo.svg"
+    cb = spec.auth.callback_paste
+    assert cb["postOnly"] is True
+    assert cb["localPort"] == 10101 and cb["localPath"] == "/callback"
+    assert cb["endpoint"] == "/api/oauth/deveco/callback"
+    assert "POST" in cb["tip"] and "10101" in cb["tip"]
+
+
+def test_browser_callback_completes_flow(monkeypatch):
+    flow = {"state": "st", "platform": "deveco", "user_id": "u1",
+            "status": "pending", "result": "", "expires_at": time.time() + 300}
+    finished = []
+    monkeypatch.setattr(deveco_router.db, "get_oauth_flow",
+                        lambda state: flow if state == "st" else None)
+    monkeypatch.setattr(deveco_router.db, "now_ts", lambda: time.time())
+    monkeypatch.setattr(deveco_router.db, "claim_oauth_flow", lambda state: state == "st")
+    monkeypatch.setattr(deveco_router.db, "finish_oauth_flow",
+                        lambda state, status, result: finished.append((state, status, json.loads(result or "{}"))))
+    monkeypatch.setattr(deveco_router.deveco_oauth, "complete_login",
+                        lambda tmp: {"uid": "u1", "refreshToken": _JWT, "accessToken": "a"})
+    resp = asyncio.run(deveco_router.deveco_browser_callback(
+        _callback_request("code=st&tempToken=tmp&siteId=1"), user={"id": "u1"}))
+    assert resp.status_code == 200
+    body = resp.body.decode("utf-8")
+    assert "登录成功" in body and "window.close" in body
+    assert finished[-1][0] == "st" and finished[-1][1] == "done"
+    assert finished[-1][2]["uid"] == "u1"
+
+
+def test_browser_callback_rejects_foreign_flow_and_records_bad_callback(monkeypatch):
+    flow = {"state": "st", "platform": "deveco", "user_id": "u1",
+            "status": "pending", "result": "", "expires_at": time.time() + 300}
+    finished = []
+    monkeypatch.setattr(deveco_router.db, "get_oauth_flow",
+                        lambda state: flow if state == "st" else None)
+    monkeypatch.setattr(deveco_router.db, "now_ts", lambda: time.time())
+    monkeypatch.setattr(deveco_router.db, "finish_oauth_flow",
+                        lambda state, status, result: finished.append((state, status, json.loads(result or "{}"))))
+    bad_user = asyncio.run(deveco_router.deveco_browser_callback(
+        _callback_request("code=st&tempToken=tmp&siteId=1"), user={"id": "u2"}))
+    assert bad_user.status_code == 400 and "授权失败" in bad_user.body.decode("utf-8")
+    bad_params = asyncio.run(deveco_router.deveco_browser_callback(
+        _callback_request("code=st&tempToken=&siteId=1"), user={"id": "u1"}))
+    assert bad_params.status_code == 400 and "tempToken" in bad_params.body.decode("utf-8")
+    assert finished and finished[-1][1] == "failed"
