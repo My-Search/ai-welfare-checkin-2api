@@ -38,14 +38,19 @@ SPEC = PlatformSpec(
         manual=True,
         callback_paste={
             "endpoint": "/api/oauth/trae/manual-callback",
+            "localEndpoint": "/api/oauth/trae/callback",
+            "localPort": 18080,
+            "localPath": "/authorize",
             "validate": {"hosts": ["127.0.0.1"], "paths": ["/authorize"]},
+            "tip": "Trae 登录成功后会跳回本机 <code>http://127.0.0.1:18080/authorize?refreshToken=…</code>，"
+                   "服务器收不到。请先运行下方本地回调助手，再打开授权页面完成登录，回调会自动转交并完成添加。",
         },
-        hint="1. 已在新窗口打开 Trae 登录页（若被拦截，点击下方链接）。<br>"
-             "2. 用手机号验证码完成登录，登录成功后浏览器会跳转 <code>127.0.0.1:18080</code> 回调并自动完成。<br>"
-             "3. <b>若页面没有反应</b>（服务器部署时回调只会落在你本机、服务器收不到），"
-             "请把地址栏中 <code>127.0.0.1:18080/authorize?...</code> 的完整链接粘贴到下方输入框手动提交。",
-        reauth_hint="将打开 Trae 登录页重新登录，完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，"
-                    "原分组、备注名与启用状态均保留。",
+        hint="1. 复制并运行下方<b>本地回调助手</b>（保持窗口打开），再点击「打开授权页面」。<br>"
+             "2. 用手机号验证码完成登录，成功后浏览器会跳到 <code>127.0.0.1:18080/authorize</code>，"
+             "助手会自动把回调转交回本页面。<br>"
+             "3. 若无法运行助手（非 Windows），可把地址栏里的完整回调链接粘贴到下方手动提交。",
+        reauth_hint="将打开 Trae 登录页：请先运行本地回调助手，再打开授权页面完成登录，"
+                    "完成后自动用新凭证覆盖该账号，<b>不会新建账号</b>，原分组、备注名与启用状态均保留。",
     ),
     extra={"deviceReset": True, "quotaSplit": True},
 )

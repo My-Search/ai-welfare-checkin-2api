@@ -88,6 +88,8 @@ const pasteMeta = computed<Record<string, any>>(() => (typeof meta.value?.paste 
 const auth = computed<Record<string, any>>(() => meta.value?.auth || {});
 const callbackPaste = computed<Record<string, any>>(() => auth.value.callbackPaste || {});
 const postOnlyCallback = computed(() => !!callbackPaste.value.postOnly);
+const localHelperCallback = computed(() => !!(callbackPaste.value.endpoint && callbackPaste.value.localPort && callbackPaste.value.localPath));
+const needsLocalHelper = computed(() => postOnlyCallback.value || localHelperCallback.value);
 const smsFlow = computed<Record<string, any> | null>(() => platforms.smsFlowOf(platform.value));
 const oauthCapable = computed(() => {
   const t = auth.value.type;
@@ -353,8 +355,8 @@ async function loginSms(): Promise<void> {
 async function startOAuth(): Promise<void> {
   error.value = "";
   if (!oauthCapable.value) { error.value = "该平台不支持 OAuth 授权"; return; }
-  // POST 本机回调节点不预先打开空白页：等用户运行回调助手后再点「打开授权页面」
-  if (!postOnlyCallback.value) popup = window.open("about:blank", "_blank");
+  // 需要本机回调助手时不预先打开空白页：等用户运行助手后再点「打开授权页面」
+  if (!needsLocalHelper.value) popup = window.open("about:blank", "_blank");
   busy.value = true;
   try {
     const res = await http.post<Record<string, unknown>>(auth.value.start, {
@@ -372,14 +374,14 @@ async function startOAuth(): Promise<void> {
     oauth.flowId = flowId;
     oauth.manual = !!auth.value.manual && !!auth.value.callbackPaste?.endpoint;
     oauth.postOnly = oauth.manual && !!auth.value.callbackPaste?.postOnly;
-    oauth.status = oauth.postOnly
+    oauth.status = needsLocalHelper.value
       ? "请先复制并运行本地回调助手，再点击「打开授权页面」完成登录…"
       : oauth.manual
         ? "等待你粘贴回调链接（授权完成后复制浏览器地址栏里的完整链接）…"
         : "等待你在授权页面完成登录…";
     oauth.hint = auth.value.hint || "";
     if (res.user_code) oauth.hint = `确认页面显示验证码：${String(res.user_code)}`;
-    if (!oauth.postOnly) {
+    if (!needsLocalHelper.value) {
       if (popup && authUrl) {
         try { popup.location.replace(authUrl); } catch { window.open(authUrl, "_blank"); }
       } else if (authUrl) {
@@ -566,11 +568,9 @@ function openManual(): void {
         <button class="btn btn-ghost btn-sm" type="button" @click="copyLink"><AppIcon name="copy" /> 复制链接</button>
       </div>
       <div v-if="oauth.manual" class="oauth-manual">
-        <template v-if="oauth.postOnly">
-          <LocalCallbackHelper :callback-paste="callbackPaste" />
-        </template>
-        <template v-else>
-          <div class="oauth-manual-tip" v-html="callbackPaste.tip || '没有自动完成？当应用部署在服务器上时，回调会落在你<em>本机</em>，服务器收不到。请复制浏览器地址栏里的<em>完整回调链接</em>粘贴到下面并提交。'"></div>
+        <LocalCallbackHelper v-if="needsLocalHelper" :callback-paste="callbackPaste" :flow-id="oauth.flowId" />
+        <template v-if="!oauth.postOnly">
+          <div class="oauth-manual-tip" v-html="callbackPaste.tip || '若无法运行本机回调助手，也可以复制浏览器地址栏里的<em>完整回调链接</em>粘贴到下面并提交。'"></div>
           <textarea v-model="oauth.manualUrl" class="input oauth-manual-input" rows="2" :placeholder="callbackPaste.placeholder || '粘贴浏览器地址栏里的完整回调链接'"></textarea>
           <div class="oauth-manual-actions">
             <button class="btn btn-ghost btn-sm" type="button" @click="pasteFromClipboard">从剪贴板粘贴</button>

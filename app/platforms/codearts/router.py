@@ -8,9 +8,11 @@ POST callback 粘贴回调链接）。回调由共享 18080 服务捕获，门�
 流程认领；粘贴 secret 链接走 ticket 兜底通道（无 refresh token）。
 """
 import json
+import urllib.parse
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ... import db
 from ...core.auth import require_user
@@ -18,7 +20,9 @@ from ...routers import trae_callback_server
 from ..base import PlatformError
 from ..oauth_common import (_assert_platform_match, _claim_or_result,
                             _new_flow_id, _reauth_account)
+from ..oauth_local import callback_page, completed_or_rejected, flow_for_user
 from . import oauth as codearts_oauth
+from .constants import is_trusted_redirect
 
 router = APIRouter(prefix="/api/oauth", dependencies=[Depends(require_user)])
 
@@ -151,3 +155,54 @@ async def codearts_poll(flow_id: str, user=Depends(require_user)):
                                        callback["code"])
     # 3) ticket 通道：已有 secret（配对或认领来的）就试着换一次
     return await run_in_threadpool(_finish_ticket, flow)
+
+
+@router.get("/codearts/callback", response_class=HTMLResponse)
+async def codearts_browser_callback(request: Request, user=Depends(require_user)):
+    """本机回调助手转发进来的 loopback GET 回调（支持 secret 中转与 code 换码）。"""
+    params = {k: v for k, v in request.query_params.items() if v}
+    flow_id = params.pop("__flow_id", "")
+    flow = flow_for_user(flow_id, user["id"], "codearts")
+    if not flow:
+        return HTMLResponse(callback_page(
+            "授权失败", "授权流程不存在或与当前账号不匹配，请回到应用重新发起。", False), status_code=400)
+    ended = completed_or_rejected(flow)
+    if ended is not None:
+        return ended
+    try:
+        url = "http://127.0.0.1:18080/oauth/callback?" + urllib.parse.urlencode(params)
+        parsed = codearts_oauth.parse_callback(url)
+    except PlatformError as exc:
+        db.finish_oauth_flow(flow["state"], "failed",
+                             json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return HTMLResponse(callback_page("授权失败", str(exc), False), status_code=400)
+
+    if not parsed.get("code"):
+        redirect = parsed.get("redirect") or ""
+        if redirect and not is_trusted_redirect(redirect):
+            error = "回调要求跳转的地址不是华为云站点，已拒绝"
+            db.finish_oauth_flow(flow["state"], "failed",
+                                 json.dumps({"error": error}, ensure_ascii=False))
+            return HTMLResponse(callback_page("授权失败", error, False), status_code=400)
+        trae_callback_server.submit_codearts_callback(flow["state"], parsed)
+        if redirect:
+            return RedirectResponse(redirect, status_code=307)
+        return HTMLResponse(callback_page(
+            "已收到门户凭证",
+            "正在通过 ticket 通道换取凭证，请返回原页面等待结果；该通道不返回刷新令牌，账号约一小时后需重新登录。",
+            True))
+
+    if not db.claim_oauth_flow(flow["state"]):
+        fresh = db.get_oauth_flow_by_flow_id(flow["flow_id"], user["id"])
+        if fresh and fresh["status"] == "failed":
+            result = json.loads(fresh.get("result") or "{}")
+            return HTMLResponse(callback_page(
+                "授权失败", str(result.get("error") or "未知错误"), False), status_code=400)
+        return HTMLResponse(callback_page(
+            "登录成功", "该授权正在处理或已完成，请返回原页面查看结果。", True))
+    result = await run_in_threadpool(_finish, flow, flow["flow_id"], user["id"],
+                                     parsed["code"])
+    if result.get("status") == "done":
+        return HTMLResponse(callback_page("登录成功", "请返回原页面，账号会自动保存并关闭弹窗。", True))
+    return HTMLResponse(callback_page(
+        "授权失败", str(result.get("error") or "未知错误"), False), status_code=400)

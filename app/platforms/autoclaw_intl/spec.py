@@ -40,11 +40,15 @@ SPEC = PlatformSpec(
         # callback_uri 动态拼，见 generic 流
         callback_paste={
             "endpoint": "/api/oauth/autoclaw-intl/callback",
+            "localPort": 18432,
+            "localPath": "/auth/callback-zai",
             "validate": {"hosts": ["127.0.0.1", "localhost"],
                          "paths": ["/auth/callback-zai"]},
+            "tip": "AutoClaw 国际版登录后会跳回本机 <code>http://localhost:18432/auth/callback-zai?code=…</code>，"
+                   "服务器收不到。请先运行下方本地回调助手，再打开授权页面完成登录，回调会自动转交并完成添加。",
         },
-        reauth_hint="将打开 AutoClaw 国际版网页登录（Z.ai），登录后把浏览器地址栏里的 "
-                    "<code>http://localhost…/auth/callback-zai</code> 完整链接粘贴回来，完成后覆盖该账号。",
+        reauth_hint="将打开 AutoClaw 国际版网页登录（Z.ai）：请先运行本地回调助手，再打开授权页面完成登录，"
+                    "完成后覆盖该账号。",
     ),
     paste=PasteSpec(
         enabled=True,

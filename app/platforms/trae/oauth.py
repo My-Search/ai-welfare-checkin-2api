@@ -2,11 +2,13 @@
 import json
 import urllib.parse
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse
 
 from ... import db
 from .. import oauth_common as _oc
+from ..oauth_local import callback_page, completed_or_rejected, flow_by_state, flow_for_user
 from ...core.auth import require_user
 from ...routers import trae_callback_server
 
@@ -118,5 +120,35 @@ async def trae_manual_callback(body: dict, user=Depends(require_user)):
               "credentials": processed["credentials"]}
     db.finish_oauth_flow(flow["state"], "done", json.dumps(result, ensure_ascii=False))
     return {"status": "done", **result}
+
+
+@router.get("/trae/callback", response_class=HTMLResponse)
+async def trae_browser_callback(request: Request, user=Depends(require_user)):
+    """本机回调助手转发进来的 loopback GET 回调：处理 token 参数并返回提示页。"""
+    params = {k: v for k, v in request.query_params.items() if v}
+    flow_id = params.pop("__flow_id", "")
+    flow = (flow_for_user(flow_id, user["id"], "trae") if flow_id
+            else flow_by_state(params.get("state", ""), user["id"], "trae"))
+    if not flow:
+        return HTMLResponse(callback_page(
+            "授权失败", "授权流程不存在或与当前账号不匹配，请回到应用重新发起。", False), status_code=400)
+    ended = completed_or_rejected(flow)
+    if ended is not None:
+        return ended
+    if not (params.get("refreshToken") or params.get("refresh_token")
+            or params.get("data") or params.get("userJwt")):
+        return HTMLResponse(callback_page(
+            "授权失败", "回调参数中没有 token，请从原页面重新发起登录。", False), status_code=400)
+    processed = await run_in_threadpool(
+        trae_callback_server.process_callback, params, flow["device_id"] or "")
+    if not processed.get("ok"):
+        error = processed.get("error", "处理失败")
+        db.finish_oauth_flow(flow["state"], "failed",
+                             json.dumps({"error": error}, ensure_ascii=False))
+        return HTMLResponse(callback_page("授权失败", error, False), status_code=400)
+    result = {"user_id": processed["user_id"], "screen_name": processed["screen_name"],
+              "credentials": processed["credentials"]}
+    db.finish_oauth_flow(flow["state"], "done", json.dumps(result, ensure_ascii=False))
+    return HTMLResponse(callback_page("登录成功", "请返回原页面，账号会自动保存并关闭弹窗。", True))
 
 

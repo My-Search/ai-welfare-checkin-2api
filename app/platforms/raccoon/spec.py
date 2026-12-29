@@ -38,17 +38,19 @@ SPEC = PlatformSpec(
         manual=True,
         callback_paste={
             "endpoint": "/api/oauth/raccoon/callback",
+            "localPort": 18080,
+            "localPath": "/auth/callback",
             "validate": {"hosts": ["127.0.0.1"], "paths": ["/auth/callback"],
                          "schemes": ["office-raccoon:"]},
+            "tip": "小浣熊登录后会跳到本机 <code>http://127.0.0.1:18080/auth/callback?code=…&amp;state=…</code>，"
+                   "服务器收不到。请先运行下方本地回调助手，再打开授权页面完成登录，回调会自动转交并完成添加。",
         },
-        hint="1. 已打开小浣熊网页登录页（若被拦截，点击下方链接）。<br>"
-             "2. 登录成功后浏览器会跳转到 <code>http://127.0.0.1:18080/auth/callback?code=…&amp;state=…</code>"
-             "（或 <code>office-raccoon://…</code>）。<br>"
-             "3. <b>本机部署</b>时本窗口会自动检测并保存；<b>服务器部署</b>时该地址落在你本机、"
-             "页面打不开是正常的——把<b>浏览器地址栏里的完整链接</b>粘贴到下方，"
-             "点「提交回调完成添加」（也可点「从剪贴板粘贴」）。",
-        reauth_hint="将打开小浣熊网页登录，登录后把浏览器地址栏里的 <code>office-raccoon://…</code> "
-                    "完整链接粘贴回来，完成后覆盖该账号，<b>不会新建账号</b>。",
+        hint="1. 复制并运行下方<b>本地回调助手</b>（保持窗口打开），再点击「打开授权页面」完成登录。<br>"
+             "2. 小浣熊登录成功后浏览器会跳转到 <code>http://127.0.0.1:18080/auth/callback?code=…&amp;state=…</code>，"
+             "本机回调助手会自动把结果转交回本页面。<br>"
+             "3. 若无法运行助手（非 Windows），可把浏览器地址栏里的完整回调链接粘贴到下方提交。",
+        reauth_hint="将打开小浣熊网页登录：请先运行本地回调助手，再打开授权页面完成登录，"
+                    "完成后覆盖该账号，<b>不会新建账号</b>。",
     ),
     paste=PasteSpec(
         enabled=True,

@@ -36,21 +36,22 @@ SPEC = PlatformSpec(
         manual=True,
         callback_paste={
             "endpoint": "/api/oauth/codearts/callback",
+            "localPort": 18080,
+            "localPath": "/oauth/callback",
+            "doneParam": "code",
             "validate": {"hosts": ["127.0.0.1", "localhost"],
                          "paths": ["/oauth/callback"]},
+            "tip": "华为云授权页会跳回本机 <code>http://127.0.0.1:18080/oauth/callback</code>（可能分两次跳转），"
+                   "服务器收不到。请先运行下方本地回调助手并保持窗口打开，再打开授权页面完成登录；"
+                   "助手会自动处理门户中转，直到返回授权码完成添加。",
         },
-        hint="1. 已打开华为云授权页（若被拦截，点击下方链接）。<br>"
+        hint="1. 复制并运行下方<b>本地回调助手</b>（保持窗口打开），再点击「打开授权页面」完成登录。<br>"
              "2. 登录过程可能有两次跳转（门户中转），最后浏览器会回到 "
-             "<code>http://127.0.0.1:18080/oauth/callback?code=…</code>。<br>"
-             "3. <b>本机部署</b>时本窗口会自动检测并保存；<b>服务器部署</b>时该地址落在你本机、"
-             "页面打不开是正常的——把<b>浏览器地址栏里的完整链接</b>粘贴到下方，"
-             "点「提交回调完成添加」。<br>"
-             "4. 若复制的链接里是 <code>secret=…</code> 而没有 <code>code</code>（登录页"
-             "「复制链接」给的形态）也直接粘贴，同样能完成——但该通道拿不到刷新令牌，"
-             "账号约一小时后需重新登录。",
-        reauth_hint="将打开华为云授权页，登录后把浏览器地址栏里 <code>/oauth/callback?code=…</code> "
-                    "（或 <code>secret=…</code>）完整链接粘贴回来，完成后覆盖该账号，"
-                    "<b>不会新建账号</b>。",
+             "<code>http://127.0.0.1:18080/oauth/callback?code=…</code>，助手会自动转交并完成添加。<br>"
+             "3. 若无法运行助手（非 Windows），可把地址栏链接粘贴到下方提交；若链接只有 "
+             "<code>secret=…</code> 也能完成，但该通道拿不到刷新令牌，约一小时后需重新登录。",
+        reauth_hint="将打开华为云授权页：请先运行本地回调助手，再打开授权页面完成登录，"
+                    "完成后覆盖该账号，<b>不会新建账号</b>。",
     ),
     paste=PasteSpec(
         enabled=True,

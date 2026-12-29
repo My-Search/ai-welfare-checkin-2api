@@ -1,15 +1,18 @@
-/** 生成本机回调助手命令：监听本机回调端口，把华为 POST 表单转成 302 跳回应用。
+/** 生成本机回调助手命令：监听本机回调端口并 302 转交给应用。
  *
- * DevEco 1008 授权页会把 tempToken 以 POST 表单提交到 http://localhost:10101/callback，
- * 浏览器地址栏里没有参数；服务端部署无法监听用户本机，因此需要用户在本机运行这个小助手。
- * 脚本用 PowerShell 编写（Windows 自带），经 UTF-16LE Base64 编码成单行 -EncodedCommand，
- * 用户复制到 PowerShell 即可，无需下载文件或安装依赖。
+ * 服务端部署时，平台授权页会跳到/提交到用户本机 loopback 地址（如
+ * 127.0.0.1:18080、localhost:10101），服务器收不到回调。用户在 Windows 本机
+ * 运行本助手后，助手按原路径接收 GET query 或 POST 表单，拼上流程 ID 后
+ * 302 跳回应用的同源 GET 回调端点完成换票。脚本经 UTF-16LE Base64 编码成
+ * 单行 -EncodedCommand，无需下载文件或安装依赖。
  */
 export type LocalCallbackHelperOptions = {
   endpoint: string;
   port?: number;
   path?: string;
   origin?: string;
+  flowId?: string;
+  doneParam?: string;
 };
 
 function psQuote(value: string): string {
@@ -37,17 +40,21 @@ export function buildLocalCallbackCommand(opts: LocalCallbackHelperOptions): str
   const port = Number(opts.port) || 10101;
   const listenPath = opts.path || "/callback";
   const targetPath = opts.endpoint.startsWith("/") ? opts.endpoint : `/${opts.endpoint}`;
+  const flowId = opts.flowId || "";
+  const doneParam = opts.doneParam || "";
   const script = `$ErrorActionPreference='Stop'
 $origin=${psQuote(origin)}
 $port=${port}
 $path=${psQuote(listenPath)}
 $targetPath=${psQuote(targetPath)}
+$flowId=${psQuote(flowId)}
+$doneParam=${psQuote(doneParam)}
 $sep=[string][char]13+[char]10
 $l4=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$port)
 $l6=$null
 $l4.Start()
 try{$l6=[Net.Sockets.TcpListener]::new([Net.IPAddress]::IPv6Loopback,$port);$l6.Start()}catch{$l6=$null}
-Write-Host 'DevEco 回调助手已启动：请回到网页打开授权页面完成登录，成功后本窗口会自动退出。' -ForegroundColor Green
+Write-Host '本机回调助手已启动：请回到网页打开授权页面完成登录，收到回调后本窗口会自动退出。' -ForegroundColor Green
 try{
 while($true){
 if($l4.Pending()){$c=$l4.AcceptTcpClient()}
@@ -85,12 +92,16 @@ if($qi -ge 0){$q=$linePath.Substring($qi+1);$linePath=$linePath.Substring(0,$qi)
 if($body){$q=$body}
 if($q -and $linePath -eq $path){
 $target=$origin+$targetPath+'?'+$q
+if($flowId){$target=$target+'&__flow_id='+[uri]::EscapeDataString($flowId)}
 $resp='HTTP/1.1 302 Found'+$sep+'Location: '+$target+$sep+'Cache-Control: no-store'+$sep+'Content-Length: 0'+$sep+'Connection: close'+$sep+$sep
 $o=[Text.Encoding]::ASCII.GetBytes($resp)
 $s.Write($o,0,$o.Length)
 $s.Flush()
 $c.Close()
-break
+$done=$true
+if($doneParam){$done=[bool]($q -match ('(^|&)'+[regex]::Escape($doneParam)+'='))}
+if($done){break}
+continue
 }
 $resp='HTTP/1.1 404 Not Found'+$sep+'Content-Length: 0'+$sep+'Connection: close'+$sep+$sep
 $o=[Text.Encoding]::ASCII.GetBytes($resp)

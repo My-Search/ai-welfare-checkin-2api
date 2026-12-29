@@ -1,22 +1,24 @@
 <script setup lang="ts">
-/** 本机回调助手说明块：适用于回调只能 POST 到用户本机、地址栏拿不到参数的平台。 */
+/** 本机回调助手说明块：适用于授权页回调落到用户本机 loopback 地址的平台。 */
 import { computed } from "vue";
 
 import AppIcon from "@/components/common/AppIcon.vue";
 import { useUiStore } from "@/stores/ui";
 import { buildLocalCallbackCommand } from "@/utils/localCallbackHelper";
 
-const props = defineProps<{ callbackPaste: Record<string, any> }>();
+const props = defineProps<{ callbackPaste: Record<string, any>; flowId?: string }>();
 const ui = useUiStore();
 
 const command = computed(() => {
   const cb = props.callbackPaste || {};
-  if (!cb.postOnly || !cb.endpoint) return "";
+  if (!cb.endpoint || !cb.localPort || !cb.localPath) return "";
   try {
     return buildLocalCallbackCommand({
-      endpoint: String(cb.endpoint),
-      port: Number(cb.localPort) || 10101,
-      path: String(cb.localPath || "/callback"),
+      endpoint: String(cb.localEndpoint || cb.endpoint),
+      port: Number(cb.localPort),
+      path: String(cb.localPath),
+      flowId: props.flowId || "",
+      doneParam: cb.doneParam ? String(cb.doneParam) : "",
     });
   } catch {
     return "";

@@ -1,12 +1,15 @@
-"""AutoClaw 国际版 OAuth（阿里云滑块 + Zai/Google + loopback 回调粘贴）。"""
+"""AutoClaw 国际版 OAuth（阿里云滑块 + Zai/Google + loopback 回调助手）。"""
 import json
+import urllib.parse
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse
 
 from ... import db
 from .. import oauth_common as _oc
 from ..base import PlatformError
+from ..oauth_local import callback_page, completed_or_rejected, flow_for_user
 from ..autoclaw import oauth as autoclaw_oauth
 from ...core.auth import require_user
 from ...routers import trae_callback_server
@@ -147,5 +150,54 @@ async def autoclaw_intl_poll(flow_id: str, user=Depends(require_user)):
     result = {"uid": credentials.get("uid", ""), "credentials": credentials}
     db.finish_oauth_flow(flow["state"], "done", json.dumps(result, ensure_ascii=False))
     return {"status": "done", **result}
+
+
+@router.get("/autoclaw-intl/callback", response_class=HTMLResponse)
+async def autoclaw_intl_browser_callback(request: Request, user=Depends(require_user)):
+    """本机回调助手转发进来的 loopback GET 回调：校验 state 后换码并返回提示页。"""
+    params = {k: v for k, v in request.query_params.items() if v}
+    flow_id = params.pop("__flow_id", "")
+    flow = flow_for_user(flow_id, user["id"], "autoclaw-intl")
+    if not flow:
+        return HTMLResponse(callback_page(
+            "授权失败", "授权流程不存在或与当前账号不匹配，请回到应用重新发起。", False), status_code=400)
+    ended = completed_or_rejected(flow)
+    if ended is not None:
+        return ended
+    context = _flow_context(flow)
+    vendor = context.get("vendor", "zai")
+    navigate = context.get("navigate_uri", "")
+    nav = urllib.parse.urlparse(navigate or "http://localhost:18432/auth/callback-zai")
+    port = nav.port or 18432
+    try:
+        url = (f"http://localhost:{port}/auth/callback-{vendor}?"
+               + urllib.parse.urlencode(params))
+        code, state = autoclaw_oauth.parse_callback(url, vendor)
+        expected = context.get("upstream_state") or ""
+        if expected and state and state != expected:
+            raise PlatformError("回调链接不属于本次登录（state 不匹配），请使用最新打开的登录页回调")
+    except PlatformError as exc:
+        db.finish_oauth_flow(flow["state"], "failed",
+                             json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return HTMLResponse(callback_page("授权失败", str(exc), False), status_code=400)
+    if not db.claim_oauth_flow(flow["state"]):
+        fresh = db.get_oauth_flow_by_flow_id(flow["flow_id"], user["id"])
+        if fresh and fresh["status"] == "failed":
+            result = json.loads(fresh.get("result") or "{}")
+            return HTMLResponse(callback_page(
+                "授权失败", str(result.get("error") or "未知错误"), False), status_code=400)
+        return HTMLResponse(callback_page(
+            "登录成功", "该授权正在处理或已完成，请返回原页面查看结果。", True))
+    try:
+        credentials = await run_in_threadpool(
+            autoclaw_oauth.exchange_code, vendor, code, state, navigate,
+            context.get("device_id", ""))
+    except PlatformError as exc:
+        db.finish_oauth_flow(flow["state"], "failed",
+                             json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return HTMLResponse(callback_page("授权失败", str(exc), False), status_code=400)
+    result = {"uid": credentials.get("uid", ""), "credentials": credentials}
+    db.finish_oauth_flow(flow["state"], "done", json.dumps(result, ensure_ascii=False))
+    return HTMLResponse(callback_page("登录成功", "请返回原页面，账号会自动保存并关闭弹窗。", True))
 
 
