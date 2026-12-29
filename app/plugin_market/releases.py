@@ -11,6 +11,8 @@
 目录里的「可更新」只读本模块缓存（不阻塞页面）；管理员点「检查更新」或调用
 ``check-updates`` 时才真正请求 GitHub，失败给出可读错误并保留旧缓存。
 """
+import json
+import re
 import threading
 import time
 
@@ -76,6 +78,37 @@ def _pick_asset(raw: dict, pkg: str, version: str) -> dict | None:
     }
 
 
+_META_RE = re.compile(r"<!--\s*plugin-meta\s*(\{.*?\})\s*-->", re.S)
+
+
+def _parse_meta(body: str) -> dict:
+    """解析发行说明里的 ``<!-- plugin-meta {...} -->``（仅供目录展示，不参与安装校验）。"""
+    m = _META_RE.search(body or "")
+    if not m:
+        return {}
+    try:
+        raw = json.loads(m.group(1))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for key, limit in (("title", 120), ("description", 600), ("glyph", 40)):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()[:limit]
+    for key in ("capabilities", "permissions"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            out[key] = [str(x).strip()[:40] for x in val if str(x).strip()][:12]
+    order = raw.get("order")
+    if isinstance(order, int) and not isinstance(order, bool):
+        out["order"] = order
+    if isinstance(raw.get("key"), str) and raw["key"].strip():
+        out["key"] = raw["key"].strip()[:64]
+    return out
+
+
 def parse_releases(data) -> dict[str, dict]:
     """GitHub Releases 列表 → ``{pkg: 最新一个插件发行版}``。"""
     if not isinstance(data, list):
@@ -91,12 +124,14 @@ def parse_releases(data) -> dict[str, dict]:
         cur = latest.get(pkg)
         if cur is not None and version_key(version) <= version_key(cur["version"]):
             continue
+        body = str(raw.get("body") or "").strip()
         latest[pkg] = {
             "package": pkg,
             "version": version,
             "tag": str(raw.get("tag_name") or ""),
             "name": str(raw.get("name") or raw.get("tag_name") or ""),
-            "notes": str(raw.get("body") or "").strip(),
+            "notes": body,
+            "meta": _parse_meta(body),
             "url": str(raw.get("html_url") or ""),
             "publishedAt": str(raw.get("published_at") or ""),
             "asset": _pick_asset(raw, pkg, version),

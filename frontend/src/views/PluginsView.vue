@@ -423,7 +423,7 @@ onMounted(async () => {
       </div>
       <p>{{ detail.description || "无描述" }}</p>
       <div class="market-detail-grid">
-        <div><span class="muted">当前版本</span><div>v{{ detail.version || "—" }}</div></div>
+        <div><span class="muted">{{ detail.installed ? "当前版本" : "发行版本" }}</span><div>v{{ detail.version || "—" }}</div></div>
         <div><span class="muted">最新版本</span><div>{{ detail.latestVersion ? `v${detail.latestVersion}` : "—" }}</div></div>
         <div v-if="detail.overlaid"><span class="muted">主体随附版本</span><div>v{{ detail.bundledVersion || "—" }}</div></div>
         <div><span class="muted">兼容性</span><div>{{ detail.compatibilityLabel || detail.compatibility }}</div></div>

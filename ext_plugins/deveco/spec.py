@@ -103,7 +103,7 @@ def classify_extra(status: int, body: str):
 
 SPEC = PlatformSpec(
     key="deveco",
-    version="1.0.1",
+    version="1.0.2",
     label="DevEco Code（华为）",
     name_prefix="DevEco",
     aliases=("deveco-code",),

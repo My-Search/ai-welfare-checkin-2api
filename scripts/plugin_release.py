@@ -16,7 +16,10 @@
   python scripts/plugin_release.py list
 """
 import argparse
+import ast
 import hashlib
+import json
+import re
 import subprocess
 import sys
 import zipfile
@@ -82,6 +85,11 @@ def check(tag: str) -> tuple[str, str, list[dict]]:
                 f"{spec['version']!r}，与标签版本 {version!r} 不一致")
     if len(keys) != len(set(keys)):
         problems.append(f"PlatformSpec 的 key 有重复：{keys}")
+    if _pkg_dir(pkg).parent == _EXT_PLUGINS_DIR and (
+            len(specs) != 1 or specs[0]["key"] != pkg):
+        problems.append(
+            f"外部插件包 ext_plugins/{pkg}/ 必须只有一个 PlatformSpec 且 key 等于目录名"
+            f"（当前 key：{keys}）")
     if problems:
         _die("；".join(problems))
     print(f"OK: {pkg} v{version}（平台：{', '.join(keys)}）")
@@ -117,6 +125,69 @@ def pack(tag: str, out_dir: str = "dist") -> Path:
     return target
 
 
+def _market_meta(pkg: str, version: str) -> dict:
+    """从 spec.py 静态提取插件市场展示元数据（不执行插件代码）。"""
+    spec_py = _pkg_dir(pkg) / "spec.py"
+    try:
+        tree = ast.parse(spec_py.read_text(encoding="utf-8"), filename=str(spec_py))
+    except (OSError, SyntaxError):
+        tree = None
+    fields: dict = {}
+    doc = ""
+    if tree is not None:
+        doc = ast.get_docstring(tree) or ""
+        constants: dict[str, object] = {}
+        for stmt in tree.body:
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)):
+                try:
+                    constants[stmt.targets[0].id] = ast.literal_eval(stmt.value)
+                except Exception:  # noqa: BLE001 - 非常量定义忽略
+                    pass
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = (func.id if isinstance(func, ast.Name)
+                    else func.attr if isinstance(func, ast.Attribute) else "")
+            if name != "PlatformSpec":
+                continue
+            for kw in node.keywords:
+                if kw.arg not in ("key", "label", "glyph", "add_order",
+                                  "has_checkin", "models_fetch", "proxy_module",
+                                  "credit_parser", "static_models"):
+                    continue
+                try:
+                    fields[kw.arg] = ast.literal_eval(kw.value)
+                except Exception:  # noqa: BLE001
+                    val = constants.get(getattr(kw.value, "id", ""))
+                    if val is not None:
+                        fields[kw.arg] = val
+            break
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", doc) if p.strip()]
+    description = re.sub(r"\s+", " ", paragraphs[0])[:240] if paragraphs else ""
+    capabilities = ["auth"]
+    if fields.get("static_models") or fields.get("models_fetch", "client") != "none":
+        capabilities.append("models")
+    if fields.get("proxy_module"):
+        capabilities.append("chat")
+    if fields.get("has_checkin", True):
+        capabilities.append("checkin")
+    if fields.get("credit_parser"):
+        capabilities.append("usage")
+    order = fields.get("add_order", 100)
+    return {
+        "key": pkg,
+        "version": version,
+        "title": str(fields.get("label") or pkg),
+        "description": description,
+        "capabilities": capabilities,
+        "permissions": ["server-code"],
+        "glyph": str(fields.get("glyph") or ""),
+        "order": order if isinstance(order, int) else 100,
+    }
+
+
 def notes(tag: str) -> str:
     """发行说明：优先取标签注释正文，没有则给默认一行。"""
     pkg, version = _parse(tag)
@@ -130,7 +201,10 @@ def notes(tag: str) -> str:
         body = ""
     if not body:
         body = f"{pkg} 插件独立发版 v{version}"
+    meta = _market_meta(pkg, version)
     print(body)
+    print("\n<!-- plugin-meta "
+          + json.dumps(meta, ensure_ascii=False, separators=(",", ":")) + " -->")
     print(f"\n资产：{asset_name(pkg, version)}")
     return body
 

@@ -134,6 +134,8 @@ def install(entry_id: str, version: str = "", user_id: str = "",
             mount_app=None) -> dict:
     entry = _find_entry(entry_id)
     with _ACTION_LOCK:
+        if entry.source_ref.get("release") and not entry.installed:
+            return _install_release_entry(entry, mount_app, user_id)
         result = _adapter_for(entry).install(entry, version, user_id)
         return _after_install(result, mount_app)
 
@@ -328,6 +330,53 @@ def _update_builtin(entry: model.MarketEntry, mount_app=None) -> dict:
     return _after_install(result, mount_app, refresh_routers=True)
 
 
+def _download_release_zip(pkg: str, rel: dict) -> tuple[bytes, dict]:
+    """下载并校验插件发行 zip；返回 (zip 字节, 资产信息)。"""
+    asset = rel.get("asset") if isinstance(rel.get("asset"), dict) else {}
+    if not asset.get("url"):
+        raise MarketError(f"插件发行版 {rel.get('tag') or pkg} 缺少 zip 资产")
+    try:
+        data = download.download(
+            str(asset["url"]), label=f"插件 {pkg}",
+            user_agent="ai-welfare-checkin-plugin-updater",
+            max_bytes=config.PLUGIN_DOWNLOAD_MAX, timeout=60.0)
+    except download.DownloadError as exc:
+        raise MarketError(str(exc)) from exc
+    digest = str(asset.get("digest") or "")
+    if digest.startswith("sha256:") and \
+            digest.split(":", 1)[1].lower() != hashlib.sha256(data).hexdigest():
+        raise MarketError("插件更新包校验失败（sha256 与发行版声明不一致）")
+    return data, asset
+
+
+def _install_release_entry(entry: model.MarketEntry, mount_app=None,
+                           user_id: str = "") -> dict:
+    """从插件发行索引条目一键安装外部插件（下载 zip → 落盘 → 写入启用清单）。"""
+    from ..platforms import ext_install
+    key = entry.name
+    rel = (releases.cached_latest() or {}).get(key)
+    if not rel:
+        raise MarketError("插件发行信息已过期，请刷新目录后重试")
+    data, asset = _download_release_zip(key, rel)
+    try:
+        p = ext_install.install_from_zip(
+            data, expected_version=str(rel["version"]),
+            source={"kind": "release", "url": str(asset["url"]),
+                    "filename": str(asset.get("name") or "")})
+    except ext_install.PluginInstallError as exc:
+        raise MarketError(str(exc)) from exc
+    try:
+        result = _adapter_for(entry).install(entry, "", user_id)
+    except Exception:
+        try:
+            ext_install.remove_external(p.key)
+        except Exception:  # noqa: BLE001 - 回收失败不掩盖原始安装错误
+            pass
+        raise
+    result = {**result, "version": str(p.spec.version or ""), "external": True}
+    return _after_install(result, mount_app, refresh_routers=True)
+
+
 def _update_external(entry: model.MarketEntry, mount_app=None) -> dict:
     """外部插件更新：发行索引优先（含本地 zip 安装的），否则按来源地址重装。"""
     from ..platforms import ext_install, plugin_sources
@@ -339,20 +388,7 @@ def _update_external(entry: model.MarketEntry, mount_app=None) -> dict:
         latest, fetch_error = {}, str(exc)
     rel = latest.get(key)
     if rel and is_newer(rel["version"], entry.version):
-        asset = rel.get("asset") or {}
-        if not asset.get("url"):
-            raise MarketError(f"插件发行版 {rel['tag']} 缺少 zip 资产")
-        try:
-            data = download.download(
-                asset["url"], label=f"插件 {key}",
-                user_agent="ai-welfare-checkin-plugin-updater",
-                max_bytes=config.PLUGIN_DOWNLOAD_MAX, timeout=60.0)
-        except download.DownloadError as exc:
-            raise MarketError(str(exc)) from exc
-        digest = str(asset.get("digest") or "")
-        if digest.startswith("sha256:") and \
-                digest.split(":", 1)[1].lower() != hashlib.sha256(data).hexdigest():
-            raise MarketError("插件更新包校验失败（sha256 与发行版声明不一致）")
+        data, asset = _download_release_zip(key, rel)
         try:
             p = ext_install.install_from_zip(
                 data, expected_version=str(rel["version"]),
