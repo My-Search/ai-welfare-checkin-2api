@@ -479,20 +479,38 @@ def _clean_usage(u):
     return out
 
 
-def _merge_v5_value(dst: dict, src: dict) -> dict:
-    """按任意深度合并参数分片：字符串片段接续（新片以已有开头 = 累计式）。"""
-    for k, v in src.items():
-        cur = dst.get(k)
-        if isinstance(v, str):
-            if isinstance(cur, str) and cur:
-                dst[k] = v if v.startswith(cur) else cur + v
+_MISSING = object()
+
+
+def _merge_v5_value(cur, v):
+    """合并一个 v5 参数分片（magpie 0.2.105 mergeV5Value）。
+
+    字符串片段按前缀判断累计式/追加；数组按下标对齐合并（元素已发过时上游以
+    ``{}`` / ``""`` 占位，不能直接用最后一片覆盖），数组嵌套照样递归；空对象/
+    空数组/null 在已有值时不覆盖原值。
+    """
+    if isinstance(v, str):
+        if isinstance(cur, str) and cur and not v.startswith(cur):
+            return cur + v
+        return v
+    if isinstance(v, list):
+        nxt = list(cur) if isinstance(cur, list) else []
+        for i, item in enumerate(v):
+            if i < len(nxt):
+                nxt[i] = _merge_v5_value(nxt[i], item)
             else:
-                dst[k] = v
-        elif isinstance(v, dict):
-            dst[k] = _merge_v5_value(cur if isinstance(cur, dict) else {}, v)
-        else:
-            dst[k] = v
-    return dst
+                nxt.append(_merge_v5_value(_MISSING, item))
+        return nxt
+    if isinstance(v, dict):
+        if not v and cur is not _MISSING:
+            return cur
+        nxt = dict(cur) if isinstance(cur, dict) else {}
+        for k, item in v.items():
+            nxt[k] = _merge_v5_value(nxt[k] if k in nxt else _MISSING, item)
+        return nxt
+    if v is None and cur is not _MISSING:
+        return cur
+    return v
 
 
 def _merge_v5_args(pieces: list) -> dict:

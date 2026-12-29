@@ -782,3 +782,40 @@ def test_dispatch_passes_model_meta_to_both_trae_channels(monkeypatch):
             "trae", account, _body(), True, model_meta=meta, user_id="u1",
             model="glm-5.3-flash"))
         assert out["ok"] and seen == {"model_meta": meta}
+
+def test_v5_args_arrays_merge_by_index_with_placeholders():
+    # magpie 0.2.105：同一下标累计，后续片的 {} / "" 占位不能覆盖已发内容。
+    pieces = [
+        json.dumps({"questions": [{"question": "选哪个?", "options": [{"label": "A"}]}]}),
+        json.dumps({"questions": [{"question": "", "options": [{}, {"label": "B"}]}]}),
+        json.dumps({"questions": [{"question": "", "options": [{}, {"label": ""}]}]}),
+    ]
+    out = v5._merge_v5_args(pieces)
+    assert out == {"questions": [{"question": "选哪个?",
+                                  "options": [{"label": "A"}, {"label": "B"}]}]}
+
+
+def test_v5_args_array_inside_array_and_empty_placeholders_keep_value():
+    pieces = [
+        json.dumps({"groups": [[{"name": "a", "tags": ["x"]}], {"keep": 1}], "slot": "old"}),
+        json.dumps({"groups": [[{"name": "", "tags": ["", "y"]}], {}], "slot": "", "empty": []}),
+    ]
+    out = v5._merge_v5_args(pieces)
+    assert out["groups"] == [[{"name": "a", "tags": ["x", "y"]}], {"keep": 1}]
+    assert out["slot"] == "old"
+    assert out["empty"] == []
+
+
+def test_v5_usage_keeps_first_prompt_and_cache_read():
+    # magpie 0.2.107：多轮续问共享首轮 prompt；cache read 取首轮形状，不累加。
+    merged = v5._sum_usage(None, {"prompt_tokens": 100, "completion_tokens": 10,
+                                  "cache_read_input_tokens": 40,
+                                  "cache_creation_input_tokens": 5})
+    merged = v5._sum_usage(merged, {"prompt_tokens": 160, "completion_tokens": 20,
+                                    "cache_read_input_tokens": 120,
+                                    "cache_creation_input_tokens": 8})
+    assert merged["prompt_tokens"] == 100
+    assert merged["cache_read_input_tokens"] == 120
+    assert merged["cache_creation_input_tokens"] == 8
+    assert merged["completion_tokens"] == 30
+    assert merged["total_tokens"] == 130

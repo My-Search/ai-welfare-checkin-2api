@@ -283,9 +283,12 @@ def test_autoclaw_checkin_flow(monkeypatch):
     seen = {}
 
     def fake_http(method, url, headers, body=None, timeout=30, **kwargs):
-        if "autoclaw-task-complete" in url:
-            return {"code": 0, "data": {"success": True, "already_completed": False,
-                                        "reward_points": 100}}
+        if url.endswith("/asset-operation/api/v1/checkin/card"):
+            return {"code": 0, "data": {"card_visible": True,
+                                        "claim_status": "unclaimed"}}
+        if url.endswith("/asset-operation/api/v1/checkin/claim"):
+            return {"code": 0, "data": {"result": "success",
+                                        "claimed_amount": 100}}
         if "user-info" in url:
             seen["user_info_headers"] = headers
             return {"code": 0, "data": {}}

@@ -30,6 +30,17 @@ CLIENT_VERSION = "1.18.5"
 REFRESH_FALLBACK_CODE = 400002
 AUTH_EXPIRED_CODES = (410000, 400000)
 
+#: AutoClaw 2.6 的「连续签到卡片」（magpie-plugins packages/autoclaw/index.mjs
+#: checkinCard L1808-1875）。旧版 ``autoclaw-task-complete`` 路由已下线（实测
+#: 2026-12-30 国内双 host 均 404），签到改走 identity_gateway 的卡片领取。
+CHECKIN_CARD_PATH = "/asset-operation/api/v1/checkin/card"
+CHECKIN_CLAIM_PATH = "/asset-operation/api/v1/checkin/claim"
+CHECKIN_CN_VERSION = "2.6.0"
+CHECKIN_INTL_VERSION = "2.6.1"
+CHECKIN_CN_FALLBACK_BASE = "https://autoglm-api.zhipuai.cn"
+CHECKIN_PROCESSING_CODE = 650302
+CHECKIN_ALREADY_CLAIMED_CODE = 650304
+
 REGION_BASES = {
     "cn": {
         "userapi": "https://autoglm-acceleration-api.zhipuai.cn",
@@ -196,6 +207,49 @@ def user_info_headers(token: str) -> dict:
     })
     headers.pop("X-Harness-Type", None)
     return headers
+
+
+def checkin_headers(token: str, region: str = "cn") -> dict:
+    """2.6 连续签到卡片请求头：zwork 桌面端指纹 + 每次独立 trace/request id。"""
+    cn = region != "intl"
+    version = CHECKIN_CN_VERSION if cn else CHECKIN_INTL_VERSION
+    timestamp = str(int(time.time()))
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"zwork/{version} Chrome/152.0.7977.130 Electron/44.7.0 Safari/537.36"
+        ),
+        "X-Version": version,
+        "X-Tm": "win",
+        "X-Product": "autoclaw",
+        "X-Auth-Appid": AUTH_APP_ID,
+        "X-Auth-TimeStamp": timestamp,
+        "X-Auth-Sign": hashlib.md5(
+            f"{AUTH_APP_ID}&{timestamp}&{AUTH_APP_KEY}".encode()).hexdigest(),
+        "X-Lang": "zh-CN" if cn else "en",
+        "X-Channel": "official",
+        "X-Request-ID": str(uuid.uuid4()),
+        "x-trace-id": str(uuid.uuid4()),
+    }
+    token = jwt_util.strip_bearer(token)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def checkin_card_bases(region: str = "cn") -> list[str]:
+    """连续签到卡片的主机序列：国内 managed 主站 + zhipuai 备用，国际只有主站。"""
+    bases = [userapi_base(region)]
+    if region != "intl":
+        bases.append(CHECKIN_CN_FALLBACK_BASE)
+    out: list[str] = []
+    for base in bases:
+        clean = str(base or "").strip().rstrip("/")
+        if clean and clean not in out:
+            out.append(clean)
+    return out
 
 
 def _is_route_id(value: str) -> bool:
@@ -406,6 +460,104 @@ class AutoClawClient(BaseClient):
         return self.to_cred()
 
     # --- 签到 --------------------------------------------------------------
+    @staticmethod
+    def _streak_days(payload: dict) -> int:
+        """兼容领奖响应（streak 对象）与卡片响应（daily.streak 对象）。"""
+        streak = payload.get("streak")
+        if not isinstance(streak, dict):
+            daily = payload.get("daily")
+            streak = daily.get("streak") if isinstance(daily, dict) else None
+        if not isinstance(streak, dict):
+            return 0
+        return int(_num(streak.get("current_streak_days")) or 0)
+
+    def _checkin_request(self, method: str, path: str, body: dict | None = None) -> dict:
+        """卡片/领取请求：主 host 失败时切国内备用 host，返回第一个合法 envelope。"""
+        last_error: PlatformError | None = None
+        for base in checkin_card_bases(self.region):
+            try:
+                resp = http_request(
+                    method, base + path,
+                    checkin_headers(self.token, self.region),
+                    body=body, timeout=20)
+            except PlatformError as e:
+                last_error = e
+                continue
+            status = resp.get("_status")
+            if status in (401, 403):
+                return resp
+            if status and status != 200:
+                last_error = PlatformError(f"AutoClaw 签到返回 HTTP {status}")
+                continue
+            if "code" in resp or isinstance(resp.get("data"), dict):
+                return resp
+            last_error = PlatformError("AutoClaw 签到响应格式异常")
+        raise last_error or PlatformError("AutoClaw 签到接口无响应")
+
+    def _run_checkin_card(self) -> tuple[bool, str]:
+        """领取 AutoClaw 2.6 连续签到卡片（旧 task-complete 接口已下线）。
+
+        返回 ``(ok, status)``；只负责签到动作，积分刷新仍由 run_checkin 统一追加。
+        """
+        try:
+            resp = self._checkin_request("GET", CHECKIN_CARD_PATH)
+        except PlatformError as e:
+            return False, f"签到请求失败: {e}"
+        if self._auth_expired(resp) or self._code(resp) in AUTH_EXPIRED_CODES:
+            return False, "登录态已过期，请重新授权"
+        code = self._code(resp)
+        if code not in (None, 0):
+            msg = str(resp.get("msg") or resp.get("message") or "签到失败")
+            return False, msg
+        card = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        if not card:
+            return False, "签到卡片数据异常"
+        if card.get("card_visible") is not True:
+            return True, "当前没有签到活动"
+
+        claim_status = str(card.get("claim_status") or "")
+        streak = self._streak_days(card)
+        if claim_status == "claimed":
+            points = int(_num(card.get("claimed_amount")) or 0)
+            suffix = f"（+{points} 积分）" if points > 0 else ""
+            return True, f"今天已签到{suffix}"
+        if claim_status == "processing":
+            return False, "签到奖励发放中，请稍后重试"
+
+        try:
+            claimed = self._checkin_request(
+                "POST", CHECKIN_CLAIM_PATH,
+                {"client_request_id": str(uuid.uuid4())})
+        except PlatformError as e:
+            return False, f"签到请求失败: {e}"
+        if self._auth_expired(claimed) or self._code(claimed) in AUTH_EXPIRED_CODES:
+            return False, "登录态已过期，请重新授权"
+        code = self._code(claimed)
+        if code == CHECKIN_ALREADY_CLAIMED_CODE:
+            return True, "今天已签到"
+        if code != 0:
+            msg = str(claimed.get("msg") or claimed.get("message")
+                      or ("连续签到奖励发放中，请稍后重试"
+                          if code == CHECKIN_PROCESSING_CODE else "签到失败"))
+            return False, msg
+
+        data = claimed.get("data") if isinstance(claimed.get("data"), dict) else {}
+        result = str(data.get("result") or "")
+        points = int(_num(data.get("claimed_amount")) or 0)
+        streak = self._streak_days(data) or streak
+        if result == "partial_success":
+            suffix = f" +{points} 积分" if points > 0 else ""
+            return False, f"连续签到部分到账{suffix}，其余稍后重试"
+        if result and result != "success":
+            return False, f"连续签到领取失败（{result}）"
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        if items and all(isinstance(it, dict) and it.get("replayed") is True for it in items):
+            return True, "今天已签到"
+        status = f"签到成功，获得 {points} 积分" if points > 0 else "签到成功"
+        if streak > 0:
+            status += f"（连续 {streak} 天）"
+        return True, status
+
     def run_checkin(self) -> dict:
         result = {"platform": self.platform, "uid": self.cred.get("uid", "")}
         if not self.token:
@@ -415,35 +567,8 @@ class AutoClawClient(BaseClient):
             result.update(ok=False, status="登录态已过期，请重新授权")
             return result
 
-        try:
-            resp = self._post("/autoclaw-proxy/proxy/autoclaw-task-complete",
-                              {"task_id": "daily_signin"})
-        except PlatformError as e:
-            result.update(ok=False, status=f"签到请求失败: {e}")
-            return result
-        if self._auth_expired(resp):
-            result.update(ok=False, status="登录态已过期，请重新授权")
-            return result
-        code = self._code(resp)
-        if code not in (None, 0):
-            msg = str(resp.get("msg") or resp.get("message") or "签到失败")
-            result.update(ok=False, status=msg)
-            return result
-
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-        already = bool(data.get("already_completed"))
-        reported = bool(data.get("success"))
-        points = int(_num(data.get("reward_points")) or 0)
-        if points > 0 or (reported and not already):
-            result["ok"] = True
-            result["status"] = (f"签到成功，获得 {points} 积分" if points > 0
-                                else "签到成功")
-        elif already:
-            result["ok"] = True
-            result["status"] = "今天已签到"
-        else:
-            result["ok"] = False
-            result["status"] = "签到未领取"
+        ok, status = self._run_checkin_card()
+        result.update(ok=ok, status=status)
 
         # 活动福利（Weekly Perks / 登录奖励）挂在「登录」动作上：补一次 user-info
         # 让服务端把当天福利发出来。**必须带 user_info_headers 的活动奖励指纹**
