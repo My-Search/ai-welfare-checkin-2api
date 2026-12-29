@@ -275,30 +275,128 @@ def test_service_update_and_revert_builtin_plugin(plugin_env, monkeypatch):
         service.revert_plugin("native:opencode-zen")
 
 
-def test_external_zip_plugin_cannot_auto_update(plugin_env, monkeypatch):
-    from app.platforms import ext_install
-    from app.plugin_market import service
-    from app.plugin_market.errors import MarketError
-    from app.services.proxy import entry_sync
+def _external_demo_zip(key: str, version: str, label: str = "Demo") -> bytes:
+    """最小外部插件包（zip 顶层 = spec.key）。"""
     spec = (
         'from app.platforms._registry import PlatformSpec\n'
-        'SPEC = PlatformSpec(key="demoext", label="Demo", version="1.0.0",\n'
-        '                    client_class="plugins.demoext.client:C",\n'
-        '                    credit_parser="plugins.demoext.client:p")\n'
+        f'SPEC = PlatformSpec(key="{key}", label="{label}", version="{version}",\n'
+        f'                    client_class="plugins.{key}.client:C",\n'
+        f'                    credit_parser="plugins.{key}.client:p")\n'
+    )
+    client = (
+        'class C:\n'
+        '    pass\n'
+        'def p(payload):\n'
+        f'    return {{"ok": True, "remaining": 0, "version": "{version}"}}\n'
     )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("demoext/spec.py", spec)
-    ext_install.install_from_zip(buf.getvalue(),
+        zf.writestr(f"{key}/spec.py", spec)
+        zf.writestr(f"{key}/client.py", client)
+    return buf.getvalue()
+
+
+def test_external_zip_plugin_without_release_cannot_auto_update(plugin_env, monkeypatch):
+    from app.platforms import ext_install
+    from app.plugin_market import releases, service
+    from app.plugin_market.errors import MarketError
+    from app.services.proxy import entry_sync
+    ext_install.install_from_zip(_external_demo_zip("demoext", "1.0.0"),
                                  source={"kind": "zip", "filename": "demo.zip"})
     installed.save_installed(["demoext"])
     reset_cache()
     monkeypatch.setattr(entry_sync, "platform_installed", lambda key: None)
+    monkeypatch.setattr(releases, "_api_get", lambda url: [])
     entry = service._find_entry("native:demoext")
     assert entry.external is True
     assert entry.origin and entry.origin["kind"] == "zip"
     with pytest.raises(MarketError, match="无法自动更新"):
         service.update_plugin("native:demoext")
+
+
+def test_external_plugin_release_update_via_catalog_and_auto_update(plugin_env, monkeypatch):
+    """外部 zip 安装的插件也能被发行索引感知并自动升级（不再需要内置主体）。"""
+    from app import config, db, runtime_settings
+    from app.core import download
+    from app.platforms import ext_install, plugin_sources
+    from app.plugin_market import releases, service
+    from app.services import plugin_auto_update
+    from app.services.proxy import entry_sync
+
+    monkeypatch.setattr(config, "DB_PATH", plugin_env / "checkin.db")
+    db.reset_connections()
+    db.init_db()
+    runtime_settings.invalidate()
+    monkeypatch.setattr(entry_sync, "platform_installed", lambda key: None)
+    ext_install.install_from_zip(_external_demo_zip("demoext", "1.0.0", "Demo"),
+                                 source={"kind": "zip", "filename": "demo.zip"})
+    installed.save_installed(["demoext"])
+    reset_cache()
+
+    zip_new = _external_demo_zip("demoext", "1.0.1", "Demo v2")
+    monkeypatch.setattr(releases, "_api_get",
+                        lambda url: [_raw_release("demoext", "1.0.1", zip_new)])
+    monkeypatch.setattr(download, "download", lambda *a, **kw: zip_new)
+
+    checked = service.check_updates(force=True)
+    entry = next(e for e in checked["entries"] if e["name"] == "demoext")
+    assert entry["external"] is True
+    assert entry["version"] == "1.0.0"
+    assert entry["latestVersion"] == "1.0.1"
+    assert entry["updateAvailable"] is True
+
+    result = plugin_auto_update.run(now=7000.0)
+    assert result["ok"] is True and result["failed"] == []
+    assert result["updated"] == [{
+        "id": "native:demoext", "title": "Demo", "from": "1.0.0", "to": "1.0.1",
+    }]
+    p = platform_registry.available("demoext")
+    assert p is not None and p.external is True
+    assert p.spec.version == "1.0.1" and p.spec.label == "Demo v2"
+    assert p.credit_parser({})["version"] == "1.0.1"
+    assert plugin_sources.get("demoext")["kind"] == "release"
+
+    after = next(e for e in service.catalog()["entries"] if e["name"] == "demoext")
+    assert after["version"] == "1.0.1" and after["updateAvailable"] is False
+    db.reset_connections()
+
+
+def test_external_plugin_expected_version_mismatch_rejected(plugin_env):
+    from app.platforms import ext_install
+    with pytest.raises(ext_install.PluginInstallError, match="不一致"):
+        ext_install.install_from_zip(_external_demo_zip("demoext", "1.0.1"),
+                                     expected_version="1.0.2")
+
+
+def test_external_deveco_package_packs_and_installs_as_plugin(plugin_env, monkeypatch):
+    """仓库里的 ext_plugins/deveco 是自包含外部插件：打包后安装即可被发现与解析。"""
+    from app.core.spec_meta import read_spec_meta
+    from app.platforms import ext_install
+    from app.plugin_market import service
+    from app.services.proxy import entry_sync
+    deveco_dir = _REPO / "ext_plugins" / "deveco"
+    meta = read_spec_meta(deveco_dir / "spec.py")
+    assert meta == [{"key": "deveco", "version": "1.0.1"}]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(deveco_dir.rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts:
+                zf.writestr(f"deveco/{path.relative_to(deveco_dir).as_posix()}",
+                            path.read_bytes())
+    p = ext_install.install_from_zip(
+        buf.getvalue(), source={"kind": "zip", "filename": "plugin-deveco-1.0.1.zip"})
+    assert p.key == "deveco" and p.external is True
+    assert p.spec.version == "1.0.1"
+    assert p.spec.logo == "" and p.spec.glyph
+    assert p.client_cls.__name__ == "DevEcoClient"
+    assert p.proxy is not None
+    assert p.credit_parser({"credits": {"status": 200, "body": {
+        "code": 200, "data": {"availableCredit": 5}}}})["remaining"] == 5.0
+    installed.save_installed(["deveco"])
+    reset_cache()
+    monkeypatch.setattr(entry_sync, "platform_installed", lambda key: None)
+    entry = next(e for e in service.catalog()["entries"] if e["name"] == "deveco")
+    assert entry["external"] is True and entry["version"] == "1.0.1"
 
 
 def test_plugin_release_script_check_and_pack(tmp_path):
@@ -325,4 +423,26 @@ def test_plugin_release_script_check_and_pack(tmp_path):
     with zipfile.ZipFile(target) as zf:
         names = zf.namelist()
     assert "zen/spec.py" in names
+    assert all("__pycache__" not in n and not n.endswith(".pyc") for n in names)
+
+
+def test_plugin_release_script_external_package(tmp_path):
+    script = _REPO / "scripts" / "plugin_release.py"
+    ok = subprocess.run(
+        [sys.executable, str(script), "check", "plugin-deveco-v1.0.1"],
+        cwd=_REPO, capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+    assert "OK: deveco v1.0.1" in ok.stdout
+
+    packed = subprocess.run(
+        [sys.executable, str(script), "pack", "plugin-deveco-v1.0.1",
+         "--out", str(tmp_path)],
+        cwd=_REPO, capture_output=True, text=True)
+    assert packed.returncode == 0, packed.stderr
+    target = tmp_path / "plugin-deveco-1.0.1.zip"
+    assert target.is_file()
+    with zipfile.ZipFile(target) as zf:
+        names = zf.namelist()
+    assert "deveco/spec.py" in names and "deveco/credits.py" in names
+    assert all(n.startswith("deveco/") for n in names)
     assert all("__pycache__" not in n and not n.endswith(".pyc") for n in names)

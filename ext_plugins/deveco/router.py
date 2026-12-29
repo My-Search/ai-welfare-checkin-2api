@@ -10,11 +10,11 @@ import json
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 
-from ... import db
-from ...core.auth import require_user
-from ..base import PlatformError
-from ..oauth_common import (_assert_platform_match, _claim_or_result,
-                            _new_flow_id, _reauth_account)
+from app import db
+from app.core.auth import require_user
+from app.platforms.base import PlatformError
+from app.platforms.oauth_common import (_assert_platform_match, _claim_or_result,
+                                        _new_flow_id, _reauth_account)
 from . import oauth as deveco_oauth
 from .protocol import LOGIN_FLOW_TTL_SECONDS, PORTS
 

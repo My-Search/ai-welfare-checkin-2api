@@ -9,7 +9,7 @@
 - 停用：华为返回“账号已封禁/恢复时间”文案时记录 hold 并返回 403 停用提示，
   ``classify_extra`` 归为账号级风控（restricted），不按登录失效硬禁用。
 """
-from .. import AuthFlow, PasteSpec, PlatformSpec, QuotaSpec
+from app.platforms._registry import AuthFlow, PasteSpec, PlatformSpec, QuotaSpec
 from . import protocol as P
 
 
@@ -79,7 +79,7 @@ def uid_of_credentials(credentials) -> str:
 
 def account_view(a: dict) -> dict:
     """账号列表视图：JWT 掩码 + JWT 自身到期时间（accessToken 30 分钟不展示）。"""
-    from ..base import creds_of, mask_secret
+    from app.platforms.base import creds_of, mask_secret
     cred = creds_of(a)
     jwt = str(cred.get("refreshToken") or "")
     return {
@@ -90,7 +90,7 @@ def account_view(a: dict) -> dict:
 
 def classify_extra(status: int, body: str):
     """DevEco 私有错误语义：停用 → 账号风控；华为新会话限流 → 软限流。"""
-    from ...services.proxy import pool
+    from app.services.proxy import pool
     text = body if isinstance(body, str) else (body or "")
     if "account_suspended" in text:
         return pool.ERR_RESTRICTED
@@ -103,31 +103,31 @@ def classify_extra(status: int, body: str):
 
 SPEC = PlatformSpec(
     key="deveco",
-    version="1.0.0",
+    version="1.0.1",
     label="DevEco Code（华为）",
     name_prefix="DevEco",
     aliases=("deveco-code",),
     backup_provider="deveco",
     backup_aliases=("deveco-code",),
-    logo="deveco.svg",
+    glyph="stat-points",
     add_order=98,
     has_checkin=False,
     renewable=True,
     token_field="refreshToken",
     credential_display="mask_token",
-    client_class="app.platforms.deveco.client:DevEcoClient",
-    proxy_module="app.platforms.deveco.proxy",
-    credit_parser="app.clients.credit_parse:parse_deveco",
-    account_view_hook="app.platforms.deveco.spec:account_view",
-    uid_extractor="app.platforms.deveco.spec:uid_of_credentials",
-    credential_normalizer="app.platforms.deveco.spec:normalize_credentials",
-    credential_validator="app.platforms.deveco.spec:validate_credentials",
-    classify_extra="app.platforms.deveco.spec:classify_extra",
+    client_class="plugins.deveco.client:DevEcoClient",
+    proxy_module="plugins.deveco.proxy",
+    credit_parser="plugins.deveco.credits:parse_deveco",
+    account_view_hook="plugins.deveco.spec:account_view",
+    uid_extractor="plugins.deveco.spec:uid_of_credentials",
+    credential_normalizer="plugins.deveco.spec:normalize_credentials",
+    credential_validator="plugins.deveco.spec:validate_credentials",
+    classify_extra="plugins.deveco.spec:classify_extra",
     models_fetch="client",
     static_models=(),
     context_fallback=128_000,
     max_concurrency=4,
-    routers=("app.platforms.deveco.router",),
+    routers=("plugins.deveco.router",),
     auth=AuthFlow(
         type="url-poll",
         start="/api/oauth/deveco/start",

@@ -1,12 +1,13 @@
 # 插件编写指南（外部平台插件）
 
-本系统里**一个平台 = 一个插件包**。内置平台随仓库分发在 `app/platforms/<pkg>/`；外部平台
-插件可以不碰仓库代码，通过「插件中心 → 本地安装（压缩包）/ GitHub 安装」装入，
-落盘在 **`data/plugins/<key>/`**（随数据卷持久化，Docker 重建镜像不丢）。
+本系统里**一个平台 = 一个插件包**。本仓库内置平台随主体分发在 `app/platforms/<pkg>/`；
+独立外部插件的源码放在仓库 `ext_plugins/<pkg>/`，**不进入主体注册表**，通过「插件中心 →
+本地安装（压缩包）/ GitHub 安装」装入后在 `data/plugins/<key>/` 被自动发现
+（随数据卷持久化，Docker 重建镜像不丢）。
 
 **插件有独立版本号，发版与软件主体隔离**：每个 `PlatformSpec` 必须声明 `version`
-（完整 semver，如 `1.0.0`），内置插件按 `plugin-<pkg>-v<version>` 标签单独发版，
-已部署实例可在插件中心检查更新并一键升级，不必等软件主体发版（见下文「插件独立版本与发版」）。
+（完整 semver，如 `1.0.0`），内置插件与外部插件都按 `plugin-<pkg>-v<version>` 标签单独发版，
+已部署实例可在插件中心检查更新、一键/自动升级，不必等软件主体发版（见下文「插件独立版本与发版」）。
 
 带 `spec.py` 的外部插件都是进程内 Python 平台插件；系统不提供外部 JS 插件运行时。
 
@@ -19,7 +20,7 @@
 | 发现 | 注册表硬编码 import | 启动时扫描目录，含 `spec.py` 的一级子目录即插件 |
 | 安装 | 插件中心「安装」（= 启用） | 压缩包 / GitHub 装入并自动启用 |
 | 卸载 | 从启用清单移除（账号数据保留） | 同左，**并删除插件目录** |
-| 更新 | 独立发版 + 插件中心一键升级（`data/plugin_packages/<pkg>/` 覆盖包） | 记录安装来源，GitHub/zip 直链可「从来源更新」；本地 zip 需重新上传 |
+| 更新 | 独立发版 + 插件中心一键升级（`data/plugin_packages/<pkg>/` 覆盖包） | 独立发版（发行索引 `plugin-<key>-v*`）自动/一键升级；没有发行版时 GitHub/zip 直链可「从来源更新」，本地 zip 需重新上传 |
 
 启用清单落盘在 `data/installed_platforms.json`：
 
@@ -155,14 +156,19 @@ PlatformSpec(
 ## 插件独立版本与发版（与软件主体隔离）
 
 - **版本号来源**：每个 `PlatformSpec.version` 是插件自己的 semver（必填）。一个平台包目录
-  （`app/platforms/<pkg>/`）的 `spec.py` 里所有 `PlatformSpec`（含 `EXTRA_SPECS` 的站点）
-  必须声明**同一个版本**；这个版本与软件主体 `app/version.py` 的 `DEFAULT_VERSION` 完全无关。
+  （内置 `app/platforms/<pkg>/` 或独立插件 `ext_plugins/<pkg>/`）的 `spec.py` 里所有
+  `PlatformSpec`（含 `EXTRA_SPECS` 的站点）必须声明**同一个版本**；这个版本与软件主体
+  `app/version.py` 的 `DEFAULT_VERSION` 完全无关。
 - **独立发版**：只改某个插件时，不必递增/发布软件主体版本。改 `spec.py` 版本 →
   提交 → 打标签 `plugin-<pkg>-v<version>` → 推送。`.github/workflows/plugin-release.yml`
-  会校验标签版本与包内 spec 版本一致，把 `app/platforms/<pkg>/` 打成
+  会校验标签版本与包内 spec 版本一致，把对应包目录（内置或 `ext_plugins/<pkg>/`）打成
   `plugin-<pkg>-<version>.zip`，创建 **prerelease** 插件 Release（主体版本检查走
   `/releases/latest`，只看正式版，不会被插件发行版干扰）。本地校验/试打包用
   `python scripts/plugin_release.py check|pack|notes|list`。
+- **独立外部插件（不内置主体）**：新增平台优先做成 `ext_plugins/<pkg>/`，钩子统一写
+  `plugins.<key>.*`、宿主能力用 `app.*` 绝对导入；打 `plugin-<pkg>-v<version>` 标签即可
+  产出可安装 zip，插件中心通过「本地安装 zip / GitHub 子目录 / 发行 zip 直链」装入，主体
+  无需发版。`ext_plugins/deveco/` 即此形态范例。
 - **在线更新（覆盖包）**：插件中心「检查更新」读取 GitHub Releases 里 `plugin-*` 标签
   （接口可用 `PLUGIN_RELEASES_URL` 覆盖，TTL 见 `PLUGIN_UPDATE_CHECK_TTL`）。一键升级会把
   zip 解到数据卷 `data/plugin_packages/<pkg>/`（状态记录在同目录 `state.json`），
@@ -174,14 +180,16 @@ PlatformSpec(
   （sha256 校验、安装覆盖包、热重挂路由）。管理员可在「设置 → 系统全局 → 插件自动更新」
   关闭（存 meta 表，立即生效；环境变量 `PLUGIN_AUTO_UPDATE=0` 可改首次默认值）。最近一轮
   自动检查/更新的时间、已更新与失败清单记在 meta（`plugin_auto_update_last`）并在设置页展示。
-  自动更新只覆盖走插件发行索引的内置平台包；外部插件仍需在插件中心手动「从来源更新」。
+  自动更新覆盖内置包与外部插件：只要发行索引里有对应 `plugin-<pkg>-v*` 版本，外部插件
+  （包括本地 zip 安装的）也走同一套自动升级；没有发行版的外部插件仍可手动「从来源更新」。
 - **自动退场 / 还原**：软件主体后续发版追平或超过覆盖包版本时，覆盖包在下次加载自动挪到
   `data/plugin_packages/_superseded/` 并失效，不会用旧代码挡住主体新版本；管理员也可在插件
   详情点「还原主体随附版本」立即移除覆盖包。坏覆盖包（版本与索引不符/导入失败）只回退该包
   到主体随附版本，不影响启动与其它插件。
 - **外部插件来源记录**：安装到 `data/plugins/<key>/` 时把来源写入
-  `data/plugin_sources.json`（本地 zip 文件名 / GitHub 地址或 zip 直链）；GitHub 地址与
-  zip 直链可在详情「从来源更新」重新拉取覆盖安装；本地上传 zip 的只能重新上传新版本覆盖。
+  `data/plugin_sources.json`（本地 zip 文件名 / GitHub 地址或 zip 直链 / 插件发行包）；
+  发行索引升级会记录 `release` 来源；GitHub 地址与 zip 直链可在详情「从来源更新」重新
+  拉取覆盖安装；没有发行版本地 zip 的只能重新上传新版本覆盖。
 - **兼容性**：插件与软件主体共享 `app.*` 宿主接口。插件新版若用到主体新版本才有的接口/
   字段，需要先升级软件主体；纯插件逻辑修复只发插件即可。
 

@@ -20,7 +20,7 @@ import re
 import time
 from urllib.parse import quote
 
-from ...services.proxy import http as proxy_http
+from app.services.proxy import http as proxy_http
 from . import store
 from .protocol import (
     CHAT_PATH,

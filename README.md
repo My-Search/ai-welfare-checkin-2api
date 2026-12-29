@@ -73,17 +73,18 @@ docker compose up -d --build
 
 #### 插件独立发版（与软件主体发版隔离）
 
-平台插件（`app/platforms/<pkg>/`）有独立版本号（`spec.py` 里每个 `PlatformSpec` 的 `version`，完整 semver），
-改插件不必发软件主体，软件主体发版也不必动插件版本：
+平台插件（内置 `app/platforms/<pkg>/` 或独立外部插件 `ext_plugins/<pkg>/`）有独立版本号（`spec.py` 里每个 `PlatformSpec` 的 `version`，完整 semver），
+改插件不必发软件主体，软件主体发版也不必动插件版本；新增平台可做成 `ext_plugins/<pkg>/` 独立插件包，不进入主体注册表：
 
-1. 修改 `app/platforms/<pkg>/spec.py` 里所有 `PlatformSpec` 的 `version`（同一包内必须一致，例如 `1.0.0` → `1.0.1`）；
+1. 修改对应包 `spec.py` 里所有 `PlatformSpec` 的 `version`（同一包内必须一致，例如 `1.0.0` → `1.0.1`）；
 2. 本地可先校验/试打包：`python scripts/plugin_release.py check plugin-<pkg>-v1.0.1`、`python scripts/plugin_release.py pack plugin-<pkg>-v1.0.1 --out dist`；
 3. 提交并打注记标签：`git tag -a plugin-<pkg>-v1.0.1 -m "一句话插件更新说明" && git push origin plugin-<pkg>-v1.0.1`；
-4. GitHub Actions 的 `Plugin Release` 工作流校验标签与 spec 版本一致 → 把 `app/platforms/<pkg>/` 打成 `plugin-<pkg>-<version>.zip` → 创建 **prerelease**（不会干扰软件主体的 `/releases/latest` 版本检查）。
+4. GitHub Actions 的 `Plugin Release` 工作流校验标签与 spec 版本一致 → 把对应包目录打成 `plugin-<pkg>-<version>.zip` → 创建 **prerelease**（不会干扰软件主体的 `/releases/latest` 版本检查）。
 
-已部署实例在插件中心点「检查更新」即可发现并一键升级：更新包落到数据卷 `data/plugin_packages/<pkg>/`，
-版本高于软件主体随附版本即生效（无需重建镜像/重启）；软件主体之后发版追平或超过该版本时覆盖包自动退场。
-外部 GitHub / zip 直链安装的插件会记录来源，可在详情里「从来源更新」；本地上传 zip 的外部插件需重新上传覆盖。
+已部署实例在插件中心点「检查更新」即可发现并一键升级：内置包更新落到数据卷 `data/plugin_packages/<pkg>/`，
+版本高于软件主体随附版本即生效（无需重建镜像/重启）；外部插件更新解压覆盖到 `data/plugins/<key>/`；
+软件主体之后发版追平或超过内置覆盖包版本时覆盖包自动退场。自动更新同样覆盖内置包与发行索引里的外部插件。
+没有发行版的外部插件：GitHub / zip 直链安装的记录来源，可在详情里「从来源更新」；本地上传 zip 的需重新上传覆盖。
 
 ### 本地开发
 

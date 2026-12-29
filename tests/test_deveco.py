@@ -12,18 +12,35 @@ import time
 
 import pytest
 
+import atexit
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
 from app import config
-from app.clients import credit_parse
-from app.platforms import _registry
 from app.platforms.base import PlatformError
-from app.platforms.deveco import client as deveco_client
-from app.platforms.deveco import oauth as deveco_oauth
-from app.platforms.deveco import protocol as P
-from app.platforms.deveco import proxy as deveco_proxy
-from app.platforms.deveco import router as deveco_router
-from app.platforms.deveco import spec as deveco_spec
-from app.platforms.deveco import store as deveco_store
-from app.platforms.deveco.client import DevEcoClient
+
+# 本包以外部插件形态分发（ext_plugins/deveco）；测试按宿主的 plugins.<key> 命名空间导入，
+# 与安装到 DATA_DIR/plugins/deveco 后的真实导入路径一致（用真实 namespace 目录，
+# 避免伪造静态 __path__ 遮蔽后续外部插件安装测试的 sys.path 发现）。
+_EXT_PLUGIN_ROOT = Path(__file__).resolve().parent.parent / "ext_plugins"
+_NS_PARENT = Path(tempfile.mkdtemp(prefix="deveco-plugin-src-"))
+(_NS_PARENT / "plugins").mkdir()
+shutil.copytree(_EXT_PLUGIN_ROOT / "deveco", _NS_PARENT / "plugins" / "deveco",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+sys.path.insert(0, str(_NS_PARENT))
+atexit.register(shutil.rmtree, _NS_PARENT, True)
+
+from plugins.deveco import client as deveco_client  # noqa: E402
+from plugins.deveco import credits as deveco_credits  # noqa: E402
+from plugins.deveco import oauth as deveco_oauth  # noqa: E402
+from plugins.deveco import protocol as P  # noqa: E402
+from plugins.deveco import proxy as deveco_proxy  # noqa: E402
+from plugins.deveco import router as deveco_router  # noqa: E402
+from plugins.deveco import spec as deveco_spec  # noqa: E402
+from plugins.deveco import store as deveco_store  # noqa: E402
+from plugins.deveco.client import DevEcoClient  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +548,7 @@ def test_client_query_credits_raw_and_fallback(monkeypatch):
     assert "quota" not in raw
     assert calls[0]["headers"]["lang"] == "cn"
     assert calls[0]["headers"]["Content-Type"] == "application/json;charset=UTF-8"
-    parsed = credit_parse.parse("deveco", raw)
+    parsed = deveco_credits.parse_deveco(raw)
     assert parsed["ok"] and parsed["remaining"] == 10 and parsed["capacity"] == 15 and parsed["used"] == 5
 
     # Credits 未开通（code 409）→ 拉用量窗口
@@ -558,7 +575,7 @@ def test_client_query_credits_raw_and_fallback(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 额度解析（credit_parse.parse_deveco）
+# 额度解析（plugins.deveco.credits.parse_deveco）
 # ---------------------------------------------------------------------------
 def _credits(status=200, body=None, text="", quota=None):
     payload = {"_deveco_usage": True,
@@ -571,16 +588,16 @@ def _credits(status=200, body=None, text="", quota=None):
 def test_parse_deveco_credits_success_and_errors():
     ok = _credits(body={"code": 200, "data": {
         "availableCredit": "7.5", "totalUsedCredit": "2.5", "totalGrantedCredit": 10}})
-    out = credit_parse.parse_deveco(ok)
+    out = deveco_credits.parse_deveco(ok)
     assert out["ok"] and out["quota_parsed"] is True
     assert out["remaining"] == 7.5 and out["capacity"] == 10 and out["used"] == 2.5
     assert out["segments"] == [{"remaining": 7.5, "total": 10, "expires_at": None,
                                 "source": "Credits 积分", "kind": "", "package_code": "credits"}]
     # 没有 total → capacity = balance，used 记为 0
-    out2 = credit_parse.parse_deveco(_credits(body={"code": 200, "data": {"availableCredit": 3}}))
+    out2 = deveco_credits.parse_deveco(_credits(body={"code": 200, "data": {"availableCredit": 3}}))
     assert out2["ok"] and out2["remaining"] == 3 and out2["capacity"] == 3 and out2["used"] == 0
     # 缺可用余额
-    out3 = credit_parse.parse_deveco(_credits(body={"code": 200, "data": {}}))
+    out3 = deveco_credits.parse_deveco(_credits(body={"code": 200, "data": {}}))
     assert not out3["ok"] and "可用积分余额" in out3["error"]
     # 登录失效
     for payload in (
@@ -589,20 +606,20 @@ def test_parse_deveco_credits_success_and_errors():
         _credits(body={"errorCode": "5002"}),
         _credits(status=401, body={"code": 999}),
     ):
-        got = credit_parse.parse_deveco(payload)
+        got = deveco_credits.parse_deveco(payload)
         assert not got["ok"] and got["expired"] is True
     # 其它业务错误
-    got = credit_parse.parse_deveco(_credits(status=500, body={"code": 500, "message": "服务繁忙"}))
+    got = deveco_credits.parse_deveco(_credits(status=500, body={"code": 500, "message": "服务繁忙"}))
     assert not got["ok"] and got["error"] == "服务繁忙"
-    got = credit_parse.parse_deveco(_credits(status=500, body={"code": 500}))
+    got = deveco_credits.parse_deveco(_credits(status=500, body={"code": 500}))
     assert not got["ok"] and "HTTP 500" in got["error"]
     # 非 dict / 缺 credits / 停用
-    assert not credit_parse.parse_deveco("oops")["ok"]
-    assert not credit_parse.parse_deveco({})["ok"]
-    held = credit_parse.parse_deveco({"_deveco_usage": True,
+    assert not deveco_credits.parse_deveco("oops")["ok"]
+    assert not deveco_credits.parse_deveco({})["ok"]
+    held = deveco_credits.parse_deveco({"_deveco_usage": True,
                                       "_suspended": {"said": "banned", "until": time.time() + 60}})
     assert not held["ok"] and "暂停" in held["error"]
-    assert credit_parse.parse("deveco", ok)["ok"]
+    assert deveco_credits.parse_deveco(ok)["ok"]
 
 
 def test_parse_deveco_quota_fallback_windows():
@@ -616,7 +633,7 @@ def test_parse_deveco_quota_fallback_windows():
     }}
     payload = _credits(status=200, body={"code": 409},
                        quota={"status": 200, "body": quota_body, "text": ""})
-    out = credit_parse.parse_deveco(payload)
+    out = deveco_credits.parse_deveco(payload)
     assert out["ok"] and out["quota_parsed"] is True
     # remaining = max(0,100-40)+max(0,500-600)=60；capacity=600；used=40+600=640
     assert out["remaining"] == 60 and out["capacity"] == 600 and out["used"] == 640
@@ -627,15 +644,15 @@ def test_parse_deveco_quota_fallback_windows():
     assert seg["expires_at"] == 1798545600.0
     # 未开通回退：404 与 501
     for st in (404, 501):
-        out2 = credit_parse.parse_deveco(_credits(status=st, quota={
+        out2 = deveco_credits.parse_deveco(_credits(status=st, quota={
             "status": 200, "body": {"data": {"userHourly": {
                 "enabled": True, "usage": {"u": {"total": 10, "used": 1}}}}}, "text": ""}))
         assert out2["ok"] and out2["remaining"] == 9
     # quota 非 2xx / 空窗口
-    bad = credit_parse.parse_deveco(_credits(body={"code": 409},
+    bad = deveco_credits.parse_deveco(_credits(body={"code": 409},
                                              quota={"status": 500, "body": {}}))
     assert not bad["ok"] and "HTTP 500" in bad["error"]
-    empty = credit_parse.parse_deveco(_credits(body={"code": 409},
+    empty = deveco_credits.parse_deveco(_credits(body={"code": 409},
                                                quota={"status": 200, "body": {"data": {}}}))
     assert not empty["ok"] and "用量窗口" in empty["error"]
 
@@ -644,7 +661,7 @@ def test_parse_deveco_quota_fallback_windows():
 # 凭证规范化 / 账号视图 / 错误分类
 # ---------------------------------------------------------------------------
 def test_spec_normalize_validate_uid_view():
-    spec = _registry._all()["deveco"].spec
+    spec = deveco_spec.SPEC
     assert deveco_spec.normalize_credentials(spec, {"refreshToken": " " + _JWT, "accessToken": "a",
                                                     "expiresAt": 123}) == {
         "refreshToken": _JWT, "accessToken": "a", "expiresAt": 123}
@@ -675,7 +692,7 @@ def test_spec_classify_extra_and_manifest():
         403, "Your account has been temporarily suspended. Access will be restored at 2027-01-04 12:24."
     ) == pool.ERR_RESTRICTED
     assert deveco_spec.classify_extra(403, '{"error":{"message":"plain"}}') is None
-    spec = _registry._all()["deveco"].spec
+    spec = deveco_spec.SPEC
     assert spec.auth.manual is True and spec.auth.type == "url-poll"
     assert spec.auth.callback_paste["endpoint"] == "/api/oauth/deveco/callback"
     assert spec.auth.callback_paste["validate"]["hosts"] == ["127.0.0.1", "localhost"]

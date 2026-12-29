@@ -59,6 +59,7 @@ function originLabel(e: MarketEntry): string {
   if (o.kind === "github" && o.url) return `GitHub：${o.url}`;
   if (o.kind === "url" && o.url) return `zip 直链：${o.url}`;
   if (o.kind === "zip") return `本地 zip${o.filename ? `：${o.filename}` : ""}`;
+  if (o.kind === "release") return `插件发行包${o.filename ? `：${o.filename}` : ""}`;
   return "外部插件";
 }
 

@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from ... import config
+from app import config
 from .protocol import hex32, suspended_key
 
 _HOLD_LOCK = threading.RLock()

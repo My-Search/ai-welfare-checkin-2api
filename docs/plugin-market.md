@@ -104,5 +104,5 @@ data/
   `service.check_updates(force=True)` → 对「已安装 + 可更新」的插件逐个调
   `service.update_plugin`；结果（时间 / `updated` / `failed` / `error`）写入 meta
   `plugin_auto_update_last`，设置页「系统全局 → 插件自动更新」展示并可关闭。检查失败只
-  记录不抛出，下一轮到间隔后重试；单个插件更新失败不影响其余。仅覆盖插件发行索引里的
-  内置平台包，外部插件不参与。
+  记录不抛出，下一轮到间隔后重试；单个插件更新失败不影响其余。覆盖内置平台包与
+  发行索引里有 `plugin-<key>-v*` 版本的外部插件（含本地 zip 安装的）。

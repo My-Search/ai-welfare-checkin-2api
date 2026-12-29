@@ -35,7 +35,9 @@ def catalog(force: bool = False, query: str = "", source: str = "") -> dict:
     entries = adapters.annotate(sources.native_entries())
     latest = releases.cached_latest() or {}
     for entry in entries:
-        rel = latest.get(entry.package) if entry.package else None
+        # 内置包按 package（app/platforms/<pkg>）匹配；外部插件包名即平台 key。
+        rel_key = entry.package or (entry.name if entry.external else "")
+        rel = latest.get(rel_key) if rel_key else None
         if rel:
             entry.latest_version = str(rel.get("version") or "")
             entry.update_available = bool(
@@ -269,8 +271,9 @@ def update_plugin(entry_id: str, user_id: str = "", mount_app=None) -> dict:
     - 内置平台包：下载 GitHub 插件发行版的 zip 覆盖包到
       ``DATA_DIR/plugin_packages/<pkg>/``（不更新软件主体；下次启动仍按
       「覆盖版本 > 主体随附版本」生效，主体发版追平后自动退场）；
-    - 外部插件：按安装时记录的 GitHub 地址重新拉取覆盖安装（zip 上传的
-      外部插件无法自动更新，提示重新上传）。
+    - 外部插件：优先按插件发行索引升级（外部包同样支持 ``plugin-<key>-v*``
+      发行版，本地 zip 安装的也能自动更新）；发行索引没有新版但记录了
+      GitHub / zip 直链来源时，按来源重新拉取覆盖安装。
     """
     entry = _find_entry(entry_id)
     if not entry.installed:
@@ -326,20 +329,62 @@ def _update_builtin(entry: model.MarketEntry, mount_app=None) -> dict:
 
 
 def _update_external(entry: model.MarketEntry, mount_app=None) -> dict:
+    """外部插件更新：发行索引优先（含本地 zip 安装的），否则按来源地址重装。"""
     from ..platforms import ext_install, plugin_sources
-    origin = plugin_sources.get(entry.name) or {}
-    if origin.get("kind") not in ("github", "url") or not origin.get("url"):
-        raise MarketError(
-            "该插件是本地 zip 上传安装的，无法自动更新；请重新上传新版本 zip 覆盖安装")
+    key = entry.name
+    fetch_error = ""
     try:
-        p = ext_install.install_from_github(str(origin["url"]))
-    except ext_install.PluginInstallError as exc:
-        raise MarketError(str(exc)) from exc
-    result = {"ok": True, "updated": p.spec.version != entry.version,
-              "id": entry.id, "platforms": [p.key],
-              "version": str(p.spec.version or ""),
-              "previousVersion": entry.version}
-    return _after_install(result, mount_app, refresh_routers=True)
+        latest = releases.fetch(force=True)
+    except releases.ReleaseError as exc:
+        latest, fetch_error = {}, str(exc)
+    rel = latest.get(key)
+    if rel and is_newer(rel["version"], entry.version):
+        asset = rel.get("asset") or {}
+        if not asset.get("url"):
+            raise MarketError(f"插件发行版 {rel['tag']} 缺少 zip 资产")
+        try:
+            data = download.download(
+                asset["url"], label=f"插件 {key}",
+                user_agent="ai-welfare-checkin-plugin-updater",
+                max_bytes=config.PLUGIN_DOWNLOAD_MAX, timeout=60.0)
+        except download.DownloadError as exc:
+            raise MarketError(str(exc)) from exc
+        digest = str(asset.get("digest") or "")
+        if digest.startswith("sha256:") and \
+                digest.split(":", 1)[1].lower() != hashlib.sha256(data).hexdigest():
+            raise MarketError("插件更新包校验失败（sha256 与发行版声明不一致）")
+        try:
+            p = ext_install.install_from_zip(
+                data, expected_version=str(rel["version"]),
+                source={"kind": "release", "url": str(asset["url"]),
+                        "filename": str(asset.get("name") or "")})
+        except ext_install.PluginInstallError as exc:
+            raise MarketError(str(exc)) from exc
+        result = {"ok": True, "updated": True, "id": entry.id,
+                  "platforms": [p.key], "version": str(p.spec.version or ""),
+                  "previousVersion": entry.version}
+        return _after_install(result, mount_app, refresh_routers=True)
+
+    origin = plugin_sources.get(key) or {}
+    if origin.get("kind") in ("github", "url") and origin.get("url"):
+        try:
+            p = ext_install.install_from_github(str(origin["url"]))
+        except ext_install.PluginInstallError as exc:
+            raise MarketError(str(exc)) from exc
+        result = {"ok": True, "updated": p.spec.version != entry.version,
+                  "id": entry.id, "platforms": [p.key],
+                  "version": str(p.spec.version or ""),
+                  "previousVersion": entry.version}
+        return _after_install(result, mount_app, refresh_routers=True)
+
+    if rel:
+        return {"ok": True, "updated": False, "id": entry.id,
+                "version": entry.version, "latestVersion": rel["version"]}
+    if fetch_error:
+        raise MarketError(fetch_error)
+    raise MarketError(
+        "该插件是本地 zip 上传安装且插件发行索引里没有它的发行版，"
+        "无法自动更新；请重新上传新版本 zip 覆盖安装")
 
 
 def revert_plugin(entry_id: str, user_id: str = "", mount_app=None) -> dict:

@@ -38,7 +38,6 @@ _LOGO_FILES: dict[str, str] = {
     "dumate": "dumate.svg",
     "officeace": "officeace.png",
     "zen": "opencode.svg",
-    "deveco": "deveco.svg",
 }
 
 _MISSING_HTML = """<!doctype html>

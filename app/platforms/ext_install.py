@@ -144,8 +144,13 @@ def _purge_modules(*prefixes: str) -> None:
 
 
 def _load_spec_from(pkg_root: str, pkg_name: str):
-    """从暂存目录导入 spec（暂存目录作为 plugins 命名空间的一个 portion）。"""
-    sys.path.append(pkg_root)
+    """从暂存目录导入 spec（暂存目录作为 plugins 命名空间的一个 portion）。
+
+    必须把暂存目录插到 sys.path 最前：已安装的同名插件目录可能也在 sys.path 的
+    其它 portion 里（DATA_DIR 父目录），若追加在后会重新导入旧版本，升级校验
+    就会读到旧 spec。校验结束即移除暂存目录，后续 reset_cache 从正式目录加载。
+    """
+    sys.path.insert(0, pkg_root)
     try:
         # 覆盖安装时同名插件模块可能还在 sys.modules 里，先清掉才能校验到新 spec
         _purge_modules(f"plugins.{pkg_name}")
@@ -174,7 +179,7 @@ def _record_source(spec, source: dict | None) -> None:
 
 
 def install_from_zip(data: bytes, subdir_hint: list[str] | None = None, *,
-                     source: dict | None = None):
+                     source: dict | None = None, expected_version: str = ""):
     """zip 字节 → 校验 → 落位 → 注册表可见。返回新 Platform。"""
     zf = _open_zip(data)
     # 先加载一次注册表：_builtin_keys / 已有外部插件要在校验前就绪
@@ -203,6 +208,9 @@ def install_from_zip(data: bytes, subdir_hint: list[str] | None = None, *,
             _purge_modules(f"plugins.{pkg_name}")
             pkg_dir, pkg_name = renamed, spec.key
         _validate_spec(spec, pkg_name)
+        if expected_version and spec.version != expected_version:
+            raise PluginInstallError(
+                f"插件版本 {spec.version} 与发行版声明的 {expected_version} 不一致")
         target = os.path.join(str(ext), spec.key)
         _purge_modules(f"plugins.{spec.key}")
         archive.atomic_replace_dir(Path(pkg_dir), Path(target))

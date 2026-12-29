@@ -2,10 +2,10 @@
 
 约定：
 - 插件发行标签 ``plugin-<包名>-v<version>``（如 ``plugin-zcode-v1.0.1``），
-  包名是 ``app/platforms/<pkg>/`` 的目录名，version 是该包 spec.py 声明的
-  独立 semver（与软件主体版本 ``app/version.py`` 无关）；
-- ``.github/workflows/plugin-release.yml`` 校验标签后把 ``app/platforms/<pkg>/``
-  打成 ``plugin-<pkg>-<version>.zip`` 资产，发布为 **prerelease**——这样
+  包名是内置包 ``app/platforms/<pkg>/`` 或独立外部插件 ``ext_plugins/<pkg>/``
+  的目录名，version 是该包 spec.py 声明的独立 semver（与软件主体版本无关）；
+- ``.github/workflows/plugin-release.yml`` 校验标签后把对应包目录打成
+  ``plugin-<pkg>-<version>.zip`` 资产，发布为 **prerelease**——这样
   主体版本检查走的 ``/releases/latest`` 不会把插件发行版当成软件版本。
 
 目录里的「可更新」只读本模块缓存（不阻塞页面）；管理员点「检查更新」或调用

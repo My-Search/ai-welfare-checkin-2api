@@ -2,10 +2,12 @@
 """插件独立发版工具（与软件主体发版隔离，只在有插件变更时单独打插件标签）。
 
 约定（详见 docs/plugins.md / docs/plugin-market.md）：
-- 标签：``plugin-<pkg>-v<version>``，pkg 是 ``app/platforms/<pkg>/`` 目录名；
+- 标签：``plugin-<pkg>-v<version>``，pkg 是插件包目录名：内置包在
+  ``app/platforms/<pkg>/``，独立外部插件在 ``ext_plugins/<pkg>/``；
 - version 是该包 spec.py 里所有 PlatformSpec 声明的独立 semver（与软件主体
   版本 ``app/version.py`` 无关，改插件就递增插件版本）；
-- 打包产物：``plugin-<pkg>-<version>.zip``（顶层目录 ``<pkg>/``）。
+- 打包产物：``plugin-<pkg>-<version>.zip``（顶层目录 ``<pkg>/``），内置与外部
+  插件同一套标签/资产约定，插件中心与自动更新按发行索引识别两者。
 
 用法（在仓库根执行；推标签由 .github/workflows/plugin-release.yml 自动发版）：
   python scripts/plugin_release.py check plugin-zcode-v1.0.1
@@ -28,6 +30,8 @@ from app.core.plugin_tag import asset_name, parse_tag  # noqa: E402
 from app.core.spec_meta import SpecMetaError, read_spec_meta  # noqa: E402
 
 _PLATFORMS_DIR = _REPO / "app" / "platforms"
+_EXT_PLUGINS_DIR = _REPO / "ext_plugins"
+_PACKAGE_ROOTS = (_PLATFORMS_DIR, _EXT_PLUGINS_DIR)
 _SKIP_DIRS = {"__pycache__"}
 _SKIP_SUFFIXES = {".pyc", ".pyo"}
 _SKIP_NAMES = {".DS_Store"}
@@ -45,11 +49,17 @@ def _parse(tag: str) -> tuple[str, str]:
     return parsed
 
 
+def _pkg_dir(pkg: str) -> Path:
+    """定位插件包目录：先内置 ``app/platforms``，再独立插件 ``ext_plugins``。"""
+    for root in _PACKAGE_ROOTS:
+        pkg_dir = root / pkg
+        if (pkg_dir / "spec.py").is_file():
+            return pkg_dir
+    _die(f"插件包不存在：{pkg}（应位于 app/platforms/{pkg}/ 或 ext_plugins/{pkg}/）")
+
+
 def _specs(pkg: str) -> list[dict]:
-    pkg_dir = _PLATFORMS_DIR / pkg
-    spec_py = pkg_dir / "spec.py"
-    if not spec_py.is_file():
-        _die(f"平台包不存在：{pkg_dir.relative_to(_REPO)}")
+    spec_py = _pkg_dir(pkg) / "spec.py"
     try:
         return read_spec_meta(spec_py)
     except SpecMetaError as exc:
@@ -79,9 +89,9 @@ def check(tag: str) -> tuple[str, str, list[dict]]:
 
 
 def pack(tag: str, out_dir: str = "dist") -> Path:
-    """把 ``app/platforms/<pkg>/`` 打成发行 zip（固定时间戳，便于复现）。"""
+    """把插件包目录打成发行 zip（固定时间戳，便于复现）。"""
     pkg, version, _ = check(tag)
-    pkg_dir = _PLATFORMS_DIR / pkg
+    pkg_dir = _pkg_dir(pkg)
     out = Path(out_dir)
     if not out.is_absolute():
         out = _REPO / out
@@ -126,17 +136,25 @@ def notes(tag: str) -> str:
 
 
 def cmd_list() -> None:
-    for pkg_dir in sorted(p for p in _PLATFORMS_DIR.iterdir() if p.is_dir()):
-        if not (pkg_dir / "spec.py").is_file() or pkg_dir.name.startswith("_"):
+    seen: set[str] = set()
+    for root in _PACKAGE_ROOTS:
+        if not root.is_dir():
             continue
-        try:
-            specs = read_spec_meta(pkg_dir / "spec.py")
-        except SpecMetaError as exc:
-            print(f"{pkg_dir.name}: <解析失败：{exc}>")
-            continue
-        versions = sorted({s["version"] for s in specs})
-        keys = ", ".join(s["key"] for s in specs)
-        print(f"{pkg_dir.name:16s} v{'/'.join(v or '?' for v in versions):10s} [{keys}]")
+        for pkg_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            if (not (pkg_dir / "spec.py").is_file()
+                    or pkg_dir.name.startswith("_") or pkg_dir.name in seen):
+                continue
+            seen.add(pkg_dir.name)
+            source = "内置" if root == _PLATFORMS_DIR else "外部"
+            try:
+                specs = read_spec_meta(pkg_dir / "spec.py")
+            except SpecMetaError as exc:
+                print(f"{pkg_dir.name}: <解析失败：{exc}>")
+                continue
+            versions = sorted({s["version"] for s in specs})
+            keys = ", ".join(s["key"] for s in specs)
+            print(f"{pkg_dir.name:16s} v{'/'.join(v or '?' for v in versions):10s} "
+                  f"[{keys}] ({source})")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -149,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pack.add_argument("--out", default="dist")
     p_notes = sub.add_parser("notes", help="输出插件发行说明")
     p_notes.add_argument("tag")
-    sub.add_parser("list", help="列出所有内置平台包版本")
+    sub.add_parser("list", help="列出所有插件包（内置 + 外部）版本")
     args = parser.parse_args(argv)
     if args.cmd == "check":
         check(args.tag)

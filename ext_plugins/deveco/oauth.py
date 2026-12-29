@@ -12,7 +12,7 @@ import time
 import uuid
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from ..base import PlatformError, http_request
+from app.platforms.base import PlatformError, http_request
 
 from .protocol import (
     ACCESS_TTL_SECONDS,

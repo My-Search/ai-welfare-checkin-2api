@@ -2,7 +2,7 @@
 import json
 import time
 
-from ..base import BaseClient, PlatformError, http_request
+from app.platforms.base import BaseClient, PlatformError, http_request
 
 from . import oauth, store
 from .protocol import (
@@ -141,7 +141,7 @@ class DevEcoClient(BaseClient):
 
     # --- 额度 ---------------------------------------------------------------
     def query_credits_detail(self) -> dict:
-        """返回 ``credit_parse.parse_deveco`` 的输入载荷（积分或回退用量窗口）。"""
+        """返回 ``credits.parse_deveco`` 的输入载荷（积分或回退用量窗口）。"""
         jwt = self.jwt
         hold = store.get_hold(jwt)
         if hold:
