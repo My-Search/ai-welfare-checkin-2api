@@ -88,7 +88,14 @@ const pasteMeta = computed<Record<string, any>>(() => (typeof meta.value?.paste 
 const auth = computed<Record<string, any>>(() => meta.value?.auth || {});
 const callbackPaste = computed<Record<string, any>>(() => auth.value.callbackPaste || {});
 const postOnlyCallback = computed(() => !!callbackPaste.value.postOnly);
-const localHelperCallback = computed(() => !!(callbackPaste.value.endpoint && callbackPaste.value.localPort && callbackPaste.value.localPath));
+const localHelperCallback = computed(() => {
+  const cb = callbackPaste.value;
+  if (!cb.endpoint || !cb.localPort || !cb.localPath) return false;
+  // 本机部署且 18080 由应用自己的回调服务占用时直接自动完成，无需再运行助手
+  const localOrigin = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+  if (localOrigin && Number(cb.localPort) === 18080 && !cb.postOnly) return false;
+  return true;
+});
 const needsLocalHelper = computed(() => postOnlyCallback.value || localHelperCallback.value);
 const smsFlow = computed<Record<string, any> | null>(() => platforms.smsFlowOf(platform.value));
 const oauthCapable = computed(() => {
