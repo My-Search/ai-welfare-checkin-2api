@@ -228,14 +228,16 @@ def test_declared_tools_ride_as_client_deferred_mcp_tools():
     req = _ask(_body(tools=TOOLS))
     t = _open(req)
     cap = t["run_context"]["capabilities"]
-    assert cap["available_tool_list"] == ["ToolSearch", "DeferExecuteTool"]
+    assert cap["available_tool_list"] == v5.V5_TOOL_LIST
+    assert len(cap["available_tool_list"]) == 16
+    assert cap["available_tool_list"][:2] == ["ToolSearch", "DeferExecuteTool"]
     assert cap["mcp_tool_names"] == {"client": ["bash"]}
     assert cap["mcp_tools"][0]["tools"][0]["name"] == "bash"
     assert "command" in cap["mcp_tools"][0]["tools"][0]["input_schema"]
     assert list(req["tools"].keys()) == ["bash"]
     none = _open(_ask(_body(tools=TOOLS, tool_choice="none")))
     assert none["run_context"]["capabilities"]["mcp_tools"] == []
-    assert none["run_context"]["capabilities"]["available_tool_list"] == []
+    assert none["run_context"]["capabilities"]["available_tool_list"] == v5.V5_TOOL_LIST
 
 
 def test_named_tool_choice_offers_that_tool_alone():

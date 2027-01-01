@@ -529,6 +529,50 @@ def _typed_unions_tools(tools: list) -> list:
     return out
 
 
+def _callable_tools(body: dict) -> list:
+    """Qoder 不吃 tool_choice：只把 choice 允许的工具交给模型（magpie 0.2.119）。
+
+    - none → 不给任何工具；
+    - 具名函数 → 只给那一个；
+    - auto / required / 未指定 → 全部客户端工具。
+    """
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        return []
+    choice = body.get("tool_choice")
+    if choice == "none":
+        return []
+    one = ""
+    if isinstance(choice, dict) and isinstance(choice.get("function"), dict):
+        one = str(choice["function"].get("name") or "").strip()
+    out = []
+    for t in tools:
+        if not isinstance(t, dict) or t.get("type") != "function":
+            continue
+        fn = t.get("function")
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        if one and fn.get("name") != one:
+            continue
+        out.append(t)
+    return out
+
+
+def _append_system_line(messages: list, line: str) -> None:
+    """把提示语追加到第一条 system 消息末尾（无 system 时插到最前）。"""
+    for m in messages or []:
+        if isinstance(m, dict) and m.get("role") == "system":
+            c = m.get("content")
+            if isinstance(c, str):
+                m["content"] = (c.rstrip() + "\n" + line).strip()
+            elif isinstance(c, list):
+                c.append({"type": "text", "text": line})
+            else:
+                m["content"] = line
+            return
+    (messages or []).insert(0, {"role": "system", "content": line})
+
+
 def prepare_body(body: dict, agent_model: str = "") -> dict:
     """OpenAI 请求体 → Qoder 请求体（基于 baseprompt 模板）。
 
@@ -544,6 +588,8 @@ def prepare_body(body: dict, agent_model: str = "") -> dict:
     model = _finalize_model_key(agent_model or body.get("model") or "")
     incoming = body.get("messages") or []
     tools = body.get("tools")
+    offered = _callable_tools(body)
+    choice = body.get("tool_choice")
     messages = build_qoder_messages(template.get("messages") or [], incoming)
     prompt = _extract_latest_prompt(incoming)
 
@@ -576,7 +622,7 @@ def prepare_body(body: dict, agent_model: str = "") -> dict:
             params["max_tokens"] = int(budget)
         if effort:
             params["reasoning_effort"] = effort
-        window = _window_for(entry, messages, tools, int(budget))
+        window = _window_for(entry, messages, offered, int(budget))
         if window > 0:
             params["context_length"] = window
     # 出站钳制（0.2.63 outputCap）：max_tokens 不得高于模型上限——lmodel 等对
@@ -585,10 +631,21 @@ def prepare_body(body: dict, agent_model: str = "") -> dict:
     _clamp_max_tokens(out, entry, model)
 
     out["messages"] = messages
-    if isinstance(tools, list) and tools:
-        # 客户端自带工具时替换模板 tools（oneOf 无 type 先补 type）；否则
-        # 沿用模板内置工具
-        out["tools"] = _typed_unions_tools(tools)
+    if choice == "none":
+        # tool_choice=none：与上游 qoderBody 一致，不声明任何工具（包括模板自带）
+        out.pop("tools", None)
+    elif isinstance(tools, list) and tools:
+        # 客户端自带工具时替换模板 tools（oneOf 无 type 先补 type）；具名
+        # tool_choice 只保留被点名的那一个，名单里没有则不带工具
+        if offered:
+            out["tools"] = _typed_unions_tools(offered)
+        else:
+            out.pop("tools", None)
+    if offered and (choice == "required" or (
+            isinstance(choice, dict) and isinstance(choice.get("function"), dict)
+            and choice["function"].get("name"))):
+        _append_system_line(out["messages"],
+                            "You must call an available function in this response.")
 
     # business：Qoder 的任务记录（每轮 prompt 一条）。model_key 缺席时 Qoder
     # 与 Qoder CN 都把这次调用按 Auto 计费（plugins#692 实证）——auto 请求

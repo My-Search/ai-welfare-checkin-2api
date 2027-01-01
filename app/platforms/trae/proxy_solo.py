@@ -25,7 +25,8 @@ import httpx
 from ... import config
 from . import proxy_v5
 from .device import derive_device
-from .wire import FUNCTIONS as _WIRE_FUNCTIONS, UpstreamError
+from .wire import (FUNCTIONS as _WIRE_FUNCTIONS, UpstreamError,
+                   context_length_error, is_overlong_error, is_refused_4011)
 from ...services.proxy import http
 
 AGENT_BASE = "https://trae-api-cn.mchost.guru"
@@ -1138,6 +1139,14 @@ async def stream_chat(account: dict, body: dict, access_token: str,
         return
     except proxy_v5.V5Unavailable:
         pass  # 上游没有 v5 端点：回退 v3 协议
+    except UpstreamError as e:
+        if not is_refused_4011(e):
+            raise
+        # v5/generate 的 4011 access_rejected：改走官方客户端的 agent task
+        from . import proxy_work
+        async for chunk in proxy_work.stream_task_chat(account, body, access_token, model_meta):
+            yield chunk
+        return
     payload = prepare_body(body, model_meta)
     fns = _chat_functions(model_meta, payload.get("function"))
     for attempt, fn in enumerate(fns):
@@ -1212,6 +1221,8 @@ async def _stream_once(account: dict, payload: dict, access_token: str):
                 if not emitted:
                     # 还没输出内容：直接抛错，让上层换号重试并做冷却/日志。
                     # status 恒为 200，业务码在 body 里，交给 pool.classify 判定。
+                    if is_overlong_error(code, msg):
+                        raise context_length_error(msg, code)
                     raise UpstreamError(
                         200, json.dumps({"code": code, "message": msg},
                                         ensure_ascii=False))
@@ -1262,6 +1273,11 @@ async def collect_chat(account: dict, body: dict, access_token: str,
         return await proxy_v5.collect_chat(account, body, access_token, model_meta)
     except proxy_v5.V5Unavailable:
         pass  # 上游没有 v5 端点：回退 v3 协议
+    except UpstreamError as e:
+        if not is_refused_4011(e):
+            raise
+        from . import proxy_work
+        return await proxy_work.collect_task_chat(account, body, access_token, model_meta)
     payload = prepare_body(body, model_meta)
     fns = _chat_functions(model_meta, payload.get("function"))
     last_err = None
@@ -1311,6 +1327,8 @@ async def _collect_once(account: dict, payload: dict, access_token: str) -> dict
             elif event == "done":
                 finish_reason = data.get("finish_reason") or "stop"
             elif event == "error":
+                if is_overlong_error(data.get("code"), data.get("message")):
+                    raise context_length_error(data.get("message") or "", data.get("code"))
                 raise UpstreamError(200, json.dumps(data, ensure_ascii=False))
 
     message = {"role": "assistant", "content": "".join(content)}

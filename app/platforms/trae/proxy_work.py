@@ -38,7 +38,8 @@ from datetime import datetime, timedelta, timezone
 from ..base import user_id_from_jwt
 from . import proxy_v5
 from .wire import (APP_ID, IMAGE_PLACEHOLDER, UpstreamError, _offered_tools,
-                   chat_device, flatten, seal, unseal)
+                   chat_device, context_length_error, flatten, is_overlong_error,
+                   is_refused_4011, seal, unseal)
 from ...services.proxy import http
 
 WORK_BASE = "https://api5-normal.mchost.guru"
@@ -53,6 +54,14 @@ DEFAULT_MODEL = "DeepSeek-V4-Flash-Official"
 _DISPATCH_TOOLS = ("ToolSearch", "DeferExecuteTool", "Agent", "SendMessage",
                    "new_context", "run_mcp")
 _TRAE_OWN_TOOLS = frozenset(t for t in _DISPATCH_TOOLS if t != "run_mcp")
+
+# create_agent_task 准入门槛：available_tool_list 少于 10 项会 403 4011
+# access_rejected [U002]；补到 16 项（客户端工具后接占位槽位）实测各账号均 200。
+AGENT_TASK_MIN_TOOLS = 16
+_SLOT_PREFIX = "__trae_client_tool_slot_"
+_SLOT_CALL_RE = re.compile(r"^(?:client_)?__trae_client_tool_slot_\d+$")
+# 任务 user_input 的 JSON 字节数上限：262143 可答、262147 被回 403 4011。
+V3_INPUT_MAX = 256 * 1024
 
 # 任务 finish_reason → OpenAI finish_reason
 _FINISH = {"end_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length",
@@ -160,6 +169,47 @@ def tools_payload(body: dict) -> tuple[list, dict]:
             {"client": [t["name"] for t in tools]})
 
 
+def fill_task_tools(mcp_list: list, mcp_names: dict) -> list[str]:
+    """把任务工具声明补到 16 个并返回 available_tool_list（magpie 0.2.112）。
+
+    客户端工具保留原名，不足部分追加 ``__trae_client_tool_slot_N`` 占位项；
+    ``available_tool_list`` 每项统一是 ``client_<name>``。模型若仍调了占位名，
+    由 ``_iter_parts`` 丢弃，不进客户端 tool_calls。
+    """
+    if not isinstance(mcp_list, list) or not mcp_list:
+        mcp_list[:] = [{"server_name": "client",
+                        "defer_loading_server_name": "client", "tools": []}]
+        mcp_names.clear()
+    server = mcp_list[0]
+    tools = server.setdefault("tools", [])
+    names = list(mcp_names.get("client") or [t.get("name") for t in tools])
+    seen = set(names)
+    slot = 0
+    while len(names) < AGENT_TASK_MIN_TOOLS:
+        name = f"{_SLOT_PREFIX}{slot}"
+        slot += 1
+        if name in seen:
+            continue
+        tools.append({
+            "name": name,
+            "full_label": f"client_{name}",
+            "description": "预留槽位，仅供协议对齐，不提供任何功能，禁止调用。",
+            "input_schema": json.dumps({"type": "object", "properties": {}},
+                                       ensure_ascii=False),
+        })
+        names.append(name)
+        seen.add(name)
+    mcp_names["client"] = names
+    return [f"client_{name}" for name in names]
+
+
+def v3_input_size(payload: dict) -> int:
+    """任务 user_input 的 JSON 字节数（等价 JS JSON.stringify 无空格）。"""
+    raw = json.dumps(payload.get("user_input"), ensure_ascii=False,
+                     separators=(",", ":"))
+    return len(raw.encode("utf-8"))
+
+
 def _normalize_model(model: str) -> str:
     """请求模型 → 任务可用的模型名（去掉内部后缀；不再替换成别的模型）。
 
@@ -182,7 +232,7 @@ def _day_of(now: datetime | None = None) -> tuple[str, str]:
 
 
 def _variables(device_id: str, model: str, prompt: str, system: str,
-               now: datetime | None = None) -> dict:
+               now: datetime | None = None, raw: str | None = None) -> dict:
     """任务 render_context.variables（magpie ``variablesOf``）。"""
     date, stamp = _day_of(now)
     return {
@@ -215,7 +265,8 @@ def _variables(device_id: str, model: str, prompt: str, system: str,
         "workspace_id": "", "user_data_dir": "", "skills_dir": None,
         "vm_session_base_dir": None, "work_dir": None, "upload_dir": None,
         "design_libraries_dir": None, "enable_terminal_tool": None,
-        "enable_plan_mode": None, "language": "", "raw_input": prompt,
+        "enable_plan_mode": None, "language": "",
+        "raw_input": prompt if raw is None else raw,
         "input": prompt, "doc_type": "", "sandbox_mode_enabled": "true",
         "sandbox_filesystem_config": "", "sandbox_network_config": None,
         "ralph_loop_context": None, "is_scheduled_task": None,
@@ -235,6 +286,7 @@ def prepare_body(body: dict, uid: str = "", token: str = "",
                        ensure_ascii=False)
     dev = chat_device(uid, cred)
     mcp_list, mcp_names = tools_payload(body)
+    available = fill_task_tools(mcp_list, mcp_names)
     payload = {
         "agent_id": None, "tunnel_id": None, "is_custom_model": False, "provider": "",
         "conversation_id": str(uuid.uuid4()),
@@ -252,7 +304,7 @@ def prepare_body(body: dict, uid: str = "", token: str = "",
             "messages": [{"type": "text", "text_content": prompt}],
             "query": query,
         },
-        "history_id_list": [], "missing_history": None, "available_tool_list": [],
+        "history_id_list": [], "missing_history": None, "available_tool_list": available,
         "mcp_tool_list": mcp_list, "mcp_tool_name": mcp_names,
         "render_context": {
             "variables": json.dumps(_variables(dev["device_id"], model, prompt, system),
@@ -279,6 +331,19 @@ def prepare_body(body: dict, uid: str = "", token: str = "",
     effort = _EFFORT.get(str(body.get("reasoning_effort") or "").strip().lower())
     if effort:
         payload["reasoning_effort_level"] = effort
+    if v3_input_size(payload) > V3_INPUT_MAX:
+        # 0.2.115：模型读的是 render_context.variables.input（该字段不受
+        # 256 KiB user_input 限制），user_input/query/raw_input 只留末尾 1000
+        # 字，完整 prompt 仍放 variables.input。
+        short = prompt[-1000:]
+        short_query = json.dumps([{"type": "text", "data": {"content": short}}],
+                                 ensure_ascii=False)
+        payload["user_input"]["messages"][0]["text_content"] = short
+        payload["query"] = short_query
+        payload["user_input"]["query"] = short_query
+        payload["render_context"]["variables"] = json.dumps(
+            _variables(dev["device_id"], model, prompt, system, raw=short),
+            ensure_ascii=False)
     return payload
 
 
@@ -595,6 +660,7 @@ async def _iter_parts(resp, offered: list[dict]):
         yield {"error": "Trae 的 agent task 在回合结束前断流了", "code": None}
         return
     out = []
+    is_slot = lambda n: bool(_SLOT_CALL_RE.match(n)) and n not in declared
     for c in calls.values():
         name = c["name"]
         if name in _TRAE_OWN_TOOLS and name not in declared:
@@ -603,6 +669,8 @@ async def _iter_parts(resp, offered: list[dict]):
         if not nm:
             continue
         nm, a = _declared_call(nm, a, declared, offered)
+        if is_slot(nm):
+            continue  # fill_task_tools 的占位槽位不是客户端的工具
         out.append({"id": c["id"], "name": nm,
                     "arguments": json.dumps(a, ensure_ascii=False)})
     if not out and not text_seen:
@@ -613,6 +681,8 @@ async def _iter_parts(resp, offered: list[dict]):
     usage = _turn_usage(counts)
     if usage:
         yield {"usage": usage}
+    if not out and finish == "tool_calls":
+        finish = "stop"  # 所有调用都被过滤（如占位槽位）时没有可等待的调用
     yield {"finish": "tool_calls" if out and finish != "length" else (finish or "stop")}
 
 
@@ -666,9 +736,15 @@ def _cool_account(account: dict, code, msg: str, model: str = "") -> None:
 
 
 def _upstream_error(part: dict) -> "UpstreamError":
-    """parts 里的 error → UpstreamError（业务码在 body 里，交 pool.classify）。"""
-    return UpstreamError(200, json.dumps({"code": part.get("code"),
-                                          "message": part.get("error")},
+    """parts 里的 error → UpstreamError（业务码在 body 里，交 pool.classify）。
+
+    4026 / 文案写明 context length、以及任务 4011 [U001] 属于上下文超限：
+    按 400 ``context_length_exceeded`` 返回，不冷却账号、不换号重试。
+    """
+    code, msg = part.get("code"), str(part.get("error") or "")
+    if is_overlong_error(code, msg):
+        return context_length_error(msg, code)
+    return UpstreamError(200, json.dumps({"code": code, "message": msg},
                                          ensure_ascii=False))
 
 
@@ -689,6 +765,18 @@ async def stream_chat(account: dict, body: dict, access_token: str,
         return
     except proxy_v5.V5Unavailable:
         pass  # 上游没有 v5 端点：回退 v3 协议
+    except UpstreamError as e:
+        if not is_refused_4011(e):
+            raise
+        # 2026-12-29 起 v5/generate 对 Trae CN 也回 4011 access_rejected，
+        # 官方客户端仍能通过 create_agent_task 对话：直接改走 agent task。
+    async for chunk in stream_task_chat(account, body, access_token, model_meta):
+        yield chunk
+
+
+async def stream_task_chat(account: dict, body: dict, access_token: str,
+                           model_meta: dict | None = None):
+    """跳过 v5、直接走 v3 create_agent_task 的流式对话。"""
     payload, _client, ctx = await _post_stream(account, body, access_token)
     model = str(body.get("model") or payload.get("config_name") or "")
     cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -748,6 +836,16 @@ async def collect_chat(account: dict, body: dict, access_token: str,
         return await proxy_v5.collect_chat(account, body, access_token, model_meta)
     except proxy_v5.V5Unavailable:
         pass  # 上游没有 v5 端点：回退 v3 协议
+    except UpstreamError as e:
+        if not is_refused_4011(e):
+            raise
+        # v5 的 4011 access_rejected：改走 agent task
+    return await collect_task_chat(account, body, access_token, model_meta)
+
+
+async def collect_task_chat(account: dict, body: dict, access_token: str,
+                            model_meta: dict | None = None) -> dict:
+    """跳过 v5、直接走 v3 create_agent_task 的非流式对话。"""
     payload, _client, ctx = await _post_stream(account, body, access_token)
     model = str(body.get("model") or payload.get("config_name") or "")
     offered = _offered_tools(body)

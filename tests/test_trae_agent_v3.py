@@ -212,13 +212,17 @@ def test_prepare_body_v3_fields():
     prompt = "rules\n\nUser: hi"
     assert json.loads(b["query"]) == [{"type": "text", "data": {"content": prompt}}]
     assert b["user_input"]["messages"] == [{"type": "text", "text_content": prompt}]
-    assert b["mcp_tool_name"] == {"client": ["weather"]}
+    assert b["mcp_tool_name"]["client"][0] == "weather"
+    assert len(b["mcp_tool_name"]["client"]) == 16
     assert b["mcp_tool_list"][0]["server_name"] == "client"
     assert b["mcp_tool_list"][0]["tools"][0] == {
         "name": "weather", "full_label": "weather",
         "description": "the weather",
         "input_schema": json.dumps(WEATHER[0]["function"]["parameters"]),
     }
+    assert len(b["mcp_tool_list"][0]["tools"]) == 16
+    assert b["available_tool_list"][0] == "client_weather"
+    assert len(b["available_tool_list"]) == 16
     assert b["raw_rules"] == []
     vars_ = json.loads(b["render_context"]["variables"])
     assert vars_["custom_agent_prompt"] == "rules"
@@ -226,7 +230,7 @@ def test_prepare_body_v3_fields():
     assert vars_["input"] == prompt
     assert "reasoning_effort_level" not in b
     # 长 system 也进 prompt 本身（raw_rules 有长度上限）
-    long = "r" * 150000
+    long = "r" * 100000
     big = w.prepare_body({"model": "glm-5",
                           "messages": [{"role": "system", "content": long},
                                        {"role": "user", "content": "hi"}]},

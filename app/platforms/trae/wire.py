@@ -42,6 +42,54 @@ class UpstreamError(Exception):
         super().__init__(f"upstream {status}: {body[:200]}")
 
 
+def body_code(body: str):
+    """从错误响应体里取业务 code（顶层 code 或 error.code）。"""
+    try:
+        data = json.loads(body or "")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    code = data.get("code")
+    if code is None and isinstance(data.get("error"), dict):
+        code = data["error"].get("code")
+    return code
+
+
+_OVERLONG_RE = re.compile(
+    r"context_length_exceeded|context length has exceeded|prompt is too long",
+    re.I)
+
+
+def is_overlong(code, message: str = "") -> bool:
+    """Trae 上下文超限：4026，或错误文案明确说 context length exceeded。"""
+    return str(code) == "4026" or bool(_OVERLONG_RE.search(str(message or "")))
+
+
+def is_overlong_error(code, message: str = "") -> bool:
+    """包含任务侧 4011 [U001]（上下文超限）的完整判定。"""
+    return is_overlong(code, message) or (
+        str(code) == "4011" and "[u001]" in str(message or "").lower())
+
+
+def context_length_error(message: str = "", code=None) -> UpstreamError:
+    """上下文超限按 400 + ``context_length_exceeded`` 返回：换号/冷却无用，
+    客户端应压缩上下文。"""
+    detail = str(message or "context length exceeded").strip()
+    tag = f" (code {code})" if code not in (None, "") else ""
+    body = json.dumps({"error": {
+        "message": f"Trae CN: prompt is too long: {detail}{tag}",
+        "type": "invalid_request_error",
+        "code": "context_length_exceeded",
+    }}, ensure_ascii=False)
+    return UpstreamError(400, body)
+
+
+def is_refused_4011(err: UpstreamError) -> bool:
+    """Trae v5/generate 的 4011 access_rejected：可改走 v3 agent task。"""
+    return str(body_code(getattr(err, "body", ""))) == "4011"
+
+
 # ---------------------------------------------------------------------------
 # 封包 / 设备
 # ---------------------------------------------------------------------------

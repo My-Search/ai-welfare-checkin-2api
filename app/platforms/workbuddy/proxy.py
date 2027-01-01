@@ -442,13 +442,45 @@ def clear_refused_after_renewal(account: dict, asked: str = "a chat") -> None:
             _renewed_refused.pop(aid, None)
 
 
+def _refusal_code(resp, raw: str) -> int:
+    """401 响应体里 WorkBuddy 的业务码；HTML、空体、无码或非 JSON 都是 0。
+
+    对齐 magpie 0.2.104 refusalCode：无码的裸 401 不是「登录态被拒」，
+    不消耗一次性 refresh token。
+    """
+    try:
+        ctype = str(resp.headers.get("content-type") or "")
+    except Exception:
+        ctype = ""
+    if "text/html" in ctype.lower():
+        return 0
+    try:
+        data = json.loads(raw or "")
+    except (TypeError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    code = data.get("code")
+    if code is None and isinstance(data.get("error"), dict):
+        code = data["error"].get("code")
+    try:
+        return int(code) if code not in (None, "") else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 async def _renew_after_401(account: dict, resp, raw: str, access: str) -> str:
     """首个 401 的处置：返回新 accessToken 则原样重发一次；否则抛 ``UpstreamError``。
 
-    对齐 magpie 0.2.90 reissued：等待期内不再续期（已判需重新登录才按登录失效
-    上抛，否则保留账号）；否则走一次单飞刷新，刷新没救回来时按挑战头分：
-    有 invalid_token 挑战 = 旧口径登录失效；裸 401 = 账号保留。
+    对齐 magpie 0.2.104：只有 invalid_token 挑战或响应体带 WorkBuddy 业务码
+    的 401 才花一次性 refresh token 续期；无挑战、无业务码的裸 401（HTML 页、
+    空体、只有 msg）原样保留账号并返回，避免误把账号刷新下线。
+    续期后的等待期/重发逻辑同 0.2.90。
     """
+    token_refused = _invalid_token_challenge(resp.headers)
+    code = 0 if token_refused else _refusal_code(resp, raw)
+    if not token_refused and not code:
+        raise UpstreamError(resp.status_code, raw, auth_kept=True)
     held = refused_after_renewal_held(account, access)
     if held is not None:
         raise UpstreamError(resp.status_code, raw, auth_kept=not held["ended"])

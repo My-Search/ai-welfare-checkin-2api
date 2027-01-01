@@ -17,6 +17,7 @@
 """
 import hashlib
 import os
+import re
 import threading
 import time
 import uuid
@@ -29,6 +30,8 @@ AUTH_APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5"
 CLIENT_VERSION = "1.18.5"
 REFRESH_FALLBACK_CODE = 400002
 AUTH_EXPIRED_CODES = (410000, 400000)
+#: 400000 是通用码，只有带这句才说明 refresh token 对应的登录态也没了（magpie 0.2.50）。
+NOT_SIGNED_IN_RE = re.compile(r"用户未登录|请重新登录|not (?:logged|signed) in", re.I)
 
 #: AutoClaw 2.6 的「连续签到卡片」（magpie-plugins packages/autoclaw/index.mjs
 #: checkinCard L1808-1875）。旧版 ``autoclaw-task-complete`` 路由已下线（实测
@@ -377,8 +380,13 @@ class AutoClawClient(BaseClient):
         access = jwt_util.strip_bearer(str(data.get("access_token") or ""))
         if not access:
             code = _num(resp.get("code"))
-            if resp.get("_status") in (401, 403) or code in AUTH_EXPIRED_CODES \
-                    or code == 401:
+            msg = str(resp.get("msg") or resp.get("message") or "")
+            dead = (resp.get("_status") in (401, 403) or code in (410000, 401)
+                    or bool(re.search(r"invalid[_ ]?grant|revoked|expired|登录已失效|token 失效",
+                                      msg, re.I)))
+            if code == 400000:
+                dead = bool(NOT_SIGNED_IN_RE.search(msg))
+            if dead:
                 self.mark_refresh_rejected(True)
             return False
         next_refresh = jwt_util.strip_bearer(str(data.get("refresh_token") or "")) \

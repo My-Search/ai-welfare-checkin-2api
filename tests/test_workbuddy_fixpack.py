@@ -495,7 +495,7 @@ def test_w7_stream_401_refresh_offloads_blocking_refresh(monkeypatch):
 
     monkeypatch.setattr(wproxy, "_refresh_for_retry", fake_refresh)
     monkeypatch.setattr(wproxy.http, "get_client", lambda: _WBFakeClient([
-        _WBResp(401, text='{"msg":"expired"}'),
+        _WBResp(401, text='{"code":12153,"msg":"expired"}'),
         _WBResp(200, lines=_wb_sse("hi"))]))
 
     async def run():
@@ -513,7 +513,7 @@ def test_w7_stream_401_refresh_then_resend(monkeypatch):
                "_cred": {"accessToken": "old", "refreshToken": "rt",
                          "uid": "u1", "domain": "codebuddy.cn"}}
     monkeypatch.setattr(wproxy, "_refresh_for_retry", lambda acc: "new-tok")
-    fake = _WBFakeClient([_WBResp(401, text='{"msg":"expired"}'),
+    fake = _WBFakeClient([_WBResp(401, text='{"code":12153,"msg":"expired"}'),
                           _WBResp(200, lines=_wb_sse("hi"))])
     monkeypatch.setattr(wproxy.http, "get_client", lambda: fake)
 
@@ -564,13 +564,16 @@ def test_w7_second_401_with_challenge_kept_first_time(monkeypatch):
 
 
 def test_w7_second_bare_401_keeps_account(monkeypatch):
-    """刷新重发后仍裸 401（无挑战）：账号保留语义，auth_kept=True 不硬禁用。"""
+    """无 invalid_token 挑战且响应体无业务码的裸 401：不花 refresh token，账号保留。"""
     account = {"id": "wb-w7c", "user_id": "u", "platform": "workbuddy",
                "_cred": {"accessToken": "old", "refreshToken": "rt"}}
-    monkeypatch.setattr(wproxy, "_refresh_for_retry", lambda acc: "")
-    monkeypatch.setattr(wproxy.http, "get_client", lambda: _WBFakeClient([
-        _WBResp(401, text="bare"),
-    ]))
+    called = {"refresh": False}
+    def no_refresh(acc):
+        called["refresh"] = True
+        return "new"
+    monkeypatch.setattr(wproxy, "_refresh_for_retry", no_refresh)
+    fake = _WBFakeClient([_WBResp(401, text="bare")])
+    monkeypatch.setattr(wproxy.http, "get_client", lambda: fake)
 
     async def run():
         async for _ in wproxy.stream_chat(
@@ -581,6 +584,8 @@ def test_w7_second_bare_401_keeps_account(monkeypatch):
     with pytest.raises(wproxy.UpstreamError) as ei:
         asyncio.run(run())
     assert ei.value.auth_kept is True
+    assert called["refresh"] is False
+    assert len(fake.requests) == 1
 
 
 def test_w7_collect_401_refresh_then_resend(monkeypatch):
@@ -588,7 +593,7 @@ def test_w7_collect_401_refresh_then_resend(monkeypatch):
                "_cred": {"accessToken": "old", "refreshToken": "rt"}}
     monkeypatch.setattr(wproxy, "_refresh_for_retry", lambda acc: "new-tok")
     monkeypatch.setattr(wproxy.http, "get_client", lambda: _WBFakeClient([
-        _WBResp(401, text="x"),
+        _WBResp(401, text='{"code":12153,"msg":"x"}'),
         _WBResp(200, lines=_wb_sse("ok")),
     ]))
     result = asyncio.run(wproxy.collect_chat(

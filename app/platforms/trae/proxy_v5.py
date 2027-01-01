@@ -43,7 +43,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ...services.proxy import http
-from .wire import FUNCTIONS, UpstreamError, _offered_tools, chat_device, flatten, seal
+from .wire import (FUNCTIONS, UpstreamError, _offered_tools, chat_device,
+                   context_length_error, flatten, is_overlong_error, seal)
 
 V5_PATH = "/api/agent/v5/generate"
 V5_HOST = "https://api5-normal.mchost.guru"
@@ -68,6 +69,17 @@ INPUT_TOKENS = 180000
 _MAX_ROUNDS = 10
 _THOUGHT_ROUNDS = 3
 _REJECT_ROUNDS = 2
+
+# v5 准入同样要求 available_tool_list 至少 10 项（少了 4011 U002）：补齐到
+# 16 个槽位，前两项是 Trae 自己的 ToolSearch / DeferExecuteTool，其余是客户端
+# 未声明的占位名，模型若调用它们一律丢弃（magpie 0.2.121）。
+V5_TOOL_LIST = ["ToolSearch", "DeferExecuteTool"] + [
+    f"__trae_client_tool_slot_{i}" for i in range(14)]
+_SLOT_CALL_RE = re.compile(r"^(?:client_)?__trae_client_tool_slot_\d+$")
+# 客户端自己声明的 ToolSearch/DeferExecuteTool 使用这些专属参数时才是 Trae 的
+# 循环工具；否则原样交给客户端（magpie 0.2.118）。
+TRAE_ARGS = {"toolsearch": ("tool_names", "names", "tool_name"),
+             "deferexecutetool": ("toolName", "tool_name", "name")}
 _THINK_ON = ("Your previous reply ended after reasoning only, before you wrote any "
              "answer or made any tool call. Do not start your reasoning over: keep it "
              "short and write the answer or make the tool call directly now.")
@@ -336,8 +348,8 @@ def build_v5_request(body: dict, dev: dict, uid: str, token: str, model: str, *,
     })
     rc["variables"] = json.dumps(v, ensure_ascii=False)
     cap = t["run_context"]["capabilities"]
+    cap["available_tool_list"] = list(V5_TOOL_LIST)
     if tools:
-        cap["available_tool_list"] = ["ToolSearch", "DeferExecuteTool"]
         cap["mcp_tool_names"] = {"client": list(tools.keys())}
         cap["mcp_tools"] = [{
             "server_name": "client", "server_label": None, "description": None,
@@ -350,7 +362,6 @@ def build_v5_request(body: dict, dev: dict, uid: str, token: str, model: str, *,
             } for fn in tools.values()],
         }]
     else:
-        cap["available_tool_list"] = []
         cap["mcp_tool_names"] = {}
         cap["mcp_tools"] = []
     sealed = seal(json.dumps(t, ensure_ascii=False))
@@ -755,15 +766,28 @@ async def v5_events(resp, *, v5: dict, dev: dict, token: str, state: dict):
             parsed.append({"id": c["id"], "name": c["name"], "target": c["target"],
                            "args": _merge_v5_args(c["pieces"])})
 
+        def trae_owned(name: str, args) -> bool:
+            own = _resolve_declared(tools, name, loose=False)
+            if own is None:
+                return True
+            props = ((own.get("parameters") or {}).get("properties") or {}) \
+                if isinstance(own.get("parameters"), dict) else {}
+            a = args if isinstance(args, dict) else {}
+            return any(k in a and k not in props
+                       for k in TRAE_ARGS.get(name.lower(), ()))
+
         def is_real(c) -> bool:
             if c["name"] == "DeferExecuteTool":
-                return True
+                return True  # Trae 自己的解包，客户端自己的原样透传
             if c["name"] == "ToolSearch":
+                return not trae_owned(c["name"], c["args"])
+            if _SLOT_CALL_RE.match(c["name"]) and not _resolve_declared(tools, c["name"], loose=False):
                 return False
             return c["name"] in tools or any(n.lower() == c["name"].lower() for n in tools)
 
         real = [c for c in parsed if is_real(c)]
-        searches = [c for c in parsed if c["name"] == "ToolSearch"]
+        searches = [c for c in parsed if c["name"] == "ToolSearch"
+                    and trae_owned(c["name"], c["args"])]
 
         if finish == "tool_calls" and searches and not real:
             # Trae 自己的 ToolSearch 步骤：用客户端声明的工具 schema 应答，续问下一轮
@@ -866,7 +890,11 @@ async def v5_events(resp, *, v5: dict, dev: dict, token: str, state: dict):
             for i, c in enumerate(real):
                 name = c["name"]
                 args = c["args"] if isinstance(c["args"], dict) else {}
-                if name == "DeferExecuteTool":
+                if name == "DeferExecuteTool" and not trae_owned(name, args):
+                    declared = _resolve_declared(tools, name, loose=False)
+                    if declared is not None:
+                        name = declared["name"]
+                elif name == "DeferExecuteTool":
                     tn = args.get("toolName")
                     if tn is None:
                         tn = args.get("tool_name")
@@ -902,7 +930,12 @@ async def v5_events(resp, *, v5: dict, dev: dict, token: str, state: dict):
                             "function": {"name": name,
                                          "arguments": json.dumps(args, ensure_ascii=False)}})
             tcs = [c for c in tcs if c["function"]["name"]
-                   and c["function"]["name"] != "DeferExecuteTool"]
+                   and not _SLOT_CALL_RE.match(c["function"]["name"])]
+            # 给 index 重排，丢弃占位调用后客户端按顺序拿到
+            for i, c in enumerate(tcs):
+                c["index"] = i
+                c["id"] = c["id"] or "call_" + secrets.token_hex(8)
+            # real 里全是 Trae 自己的 Defer/ToolSearch 且未产生调用时按 stop 收尾
             if tcs:
                 yield "output", {"tool_calls": tcs}
                 cu = _clean_usage(agg)
@@ -968,6 +1001,8 @@ async def _turn_events(account: dict, body: dict, access_token: str,
                 raise V5Unavailable("v5 endpoint 404")
             if resp.status_code >= 400:
                 raw = (await resp.aread()).decode("utf-8", errors="replace")
+                if is_overlong_error(None, raw):
+                    raise context_length_error(raw)
                 raise UpstreamError(resp.status_code, raw)
             ctype = str(resp.headers.get("content-type") or "").lower()
             if "event-stream" not in ctype:
@@ -1077,9 +1112,17 @@ async def stream_chat(account: dict, body: dict, access_token: str,
             if saw_done:
                 break
             if not emitted:
+                if is_overlong_error(code, msg):
+                    raise context_length_error(msg, code)
                 raise UpstreamError(
                     _err_status(code),
                     json.dumps({"code": code, "message": msg}, ensure_ascii=False))
+            if is_overlong_error(code, msg):
+                yield (f'event: error\ndata: '
+                       f'{context_length_error(msg, code).body}\n\n')
+                yield "data: [DONE]\n\n"
+                saw_done = True
+                break
             _cool_after_output(account, code, msg, model)
             account["_stream_error"] = msg
             yield (f'event: error\ndata: '
@@ -1117,6 +1160,8 @@ async def collect_chat(account: dict, body: dict, access_token: str,
         elif event == "error":
             code = data.get("code")
             msg = data.get("message") or "upstream error"
+            if is_overlong_error(code, msg):
+                raise context_length_error(msg, code)
             raise UpstreamError(_err_status(code),
                                 json.dumps({"code": code, "message": msg}, ensure_ascii=False))
     message = {"role": "assistant", "content": "".join(content)}
