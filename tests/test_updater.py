@@ -107,6 +107,41 @@ def test_fetch_latest_caches_and_validates(env, monkeypatch):
     assert "标签" in str(ei.value)
 
 
+def test_fetch_latest_skips_desktop_release_via_release_list(env, monkeypatch):
+    """桌面版 Release 占据 Latest 时，主体更新检查应回退列表并挑出主体正式版。"""
+    calls = []
+
+    def fake_get(url):
+        calls.append(url)
+        if url.endswith("/releases/latest"):
+            return _rel("desktop-v1.1.0", "桌面版说明")
+        assert url.endswith("/releases?per_page=100")
+        return [
+            _rel("desktop-v1.1.0", "桌面版说明"),
+            _rel("plugin-trae-v1.2.0", "插件", pre=True),
+            _rel("v1.10.5", "主体版本"),
+        ]
+
+    monkeypatch.setattr(updater, "_api_get", fake_get)
+    info = updater.fetch_latest()
+    assert info["tag"] == "v1.10.5" and info["version"] == "1.10.5"
+    assert info["notes"] == "主体版本"
+    assert calls[0].endswith("/releases/latest")
+    assert calls[1].endswith("/releases?per_page=100")
+
+    # 列表里没有任何主体正式版时给出可读的标签错误
+    def only_desktop(url):
+        if url.endswith("/releases/latest"):
+            return _rel("desktop-v1.1.0", "桌面版说明")
+        return [_rel("desktop-v1.1.0", "桌面版说明")]
+
+    updater.clear_cache()
+    monkeypatch.setattr(updater, "_api_get", only_desktop)
+    with pytest.raises(updater.UpdateError) as ei:
+        updater.fetch_latest()
+    assert "desktop-v1.1.0" in str(ei.value)
+
+
 def test_changelog_collects_versions_between_current_and_latest(env, monkeypatch):
     pages = {
         1: [_rel("v1.9.0", "x", pre=True), _rel("v1.8.0", "最新内容"),

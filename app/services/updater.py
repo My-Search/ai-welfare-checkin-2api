@@ -138,15 +138,49 @@ def _parse_release(data: Any) -> dict:
     }
 
 
+def _fetch_latest_from_list(base: str) -> dict:
+    """从 Releases 列表挑出最新主体正式版（跳过桌面版/插件版等独立发版）。"""
+    sep = "&" if "?" in base else "?"
+    data = _api_get(f"{base}{sep}per_page=100")
+    if not isinstance(data, list):
+        raise UpdateError("检查更新失败：Release 列表格式异常")
+    for raw in data:
+        if not isinstance(raw, dict) or raw.get("draft") or raw.get("prerelease"):
+            continue
+        tag = str(raw.get("tag_name") or "").strip()
+        if parse_version(tag) is None:
+            continue
+        return _parse_release(raw)
+    raise UpdateError("仓库尚未发布任何主体 Release 版本")
+
+
 def fetch_latest(force: bool = False) -> dict:
-    """取最新 Release（带内存缓存，失败不缓存）。"""
+    """取最新主体 Release（带内存缓存，失败不缓存）。
+
+    主体版本检查以 ``/releases/latest`` 为首选；但桌面版、插件版等独立发版
+    线也会产生 GitHub Release，若某一独立发版被标成 Latest，直接解析会报
+    「标签格式无法识别」并让整个主体更新检查失败。此时回退到 Releases 列表，
+    只认标签可解析为主体版本号的正式版。
+    """
     url = config.UPDATE_URL
     now = time.time()
     with _cache_lock:
         if (not force and _cache["info"] and _cache["url"] == url
                 and now - _cache["at"] < config.UPDATE_CHECK_TTL):
             return dict(_cache["info"])
-    info = _parse_release(_api_get(url))
+    raw = _api_get(url)
+    tag = str(raw.get("tag_name") or "").strip() if isinstance(raw, dict) else ""
+    if isinstance(raw, dict) and parse_version(tag) is not None:
+        info = _parse_release(raw)
+    else:
+        try:
+            info = _fetch_latest_from_list(_releases_base(url))
+        except UpdateError:
+            # 列表回退也失败时，把真正导致失败的 Latest 标签原样报给用户
+            if isinstance(raw, dict):
+                raise UpdateError(
+                    f"最新 Release 的标签格式无法识别：{tag or '（空）'}") from None
+            raise
     with _cache_lock:
         _cache.update(at=time.time(), url=url, info=dict(info))
     return info

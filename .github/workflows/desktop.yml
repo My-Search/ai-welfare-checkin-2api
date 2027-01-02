@@ -282,3 +282,9 @@ jobs:
           else
             gh release create "$tag" "${files[@]}" --generate-notes
           fi
+          if [[ "$tag" == desktop-v* ]]; then
+            # 桌面版是独立发版线，不能占 GitHub Latest；否则旧版系统更新检查
+            # 走 /releases/latest 会读到 desktop-v*，标签解析失败导致无法更新。
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" \
+              -f make_latest=false >/dev/null
+          fi

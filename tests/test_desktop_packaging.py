@@ -169,6 +169,9 @@ def test_workflow_covers_three_platforms_and_artifacts():
     # Linux 托盘只装 Ayatana 版依赖：与旧 libappindicator3-dev 互斥
     assert "libayatana-appindicator3-dev" in flow
     assert " libappindicator3-dev " not in flow
+    # 桌面版独立发行不能占用 GitHub Latest（主体更新检查走 /releases/latest）
+    assert 'make_latest=false' in flow
+    assert 'releases/tags/${tag}' in flow
     assert "bundle/nsis/*.exe" in flow and "bundle/dmg/*.dmg" in flow
     assert "bundle/appimage/*.AppImage" in flow and "bundle/deb/*.deb" in flow
 
