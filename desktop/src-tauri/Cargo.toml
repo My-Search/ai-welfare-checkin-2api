@@ -1,6 +1,6 @@
 [package]
 name = "ai-welfare-checkin-desktop"
-version = "1.2.1"
+version = "1.2.2"
 description = "AI福利自动签到桌面壳"
 authors = ["zhuangjie"]
 edition = "2021"

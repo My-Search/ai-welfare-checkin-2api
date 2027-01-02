@@ -156,6 +156,33 @@ def test_check_updates_reads_desktop_installers_from_main_release(monkeypatch):
     assert asset and asset["name"] == "AI-Welfare-Checkin-1.2.1-windows-x64.exe"
 
 
+def test_older_main_release_desktop_assets_do_not_override_newest(monkeypatch):
+    """旧主体 Release 里按系统版本命名的历史桌面附件不能盖过最新版。"""
+    monkeypatch.setenv("AWC_DESKTOP", "1")
+    monkeypatch.setenv("AWC_DESKTOP_VERSION", "1.2.0")
+    monkeypatch.setattr(desktop_update, "platform_target", lambda: "windows-x64")
+    releases = [
+        _release("v1.10.8", [
+            _asset("AI-Welfare-Checkin-1.2.1-windows-x64.exe", size=10),
+        ]),
+        _release("desktop-v1.2.0", [
+            _asset("AI-Welfare-Checkin-1.2.0-windows-x64.exe"),
+        ]),
+        # 历史 v1.10.6 主体 Release：附件名用的是系统版本号（实际桌面壳 1.1.0）
+        _release("v1.10.6", [
+            _asset("AI-Welfare-Checkin-1.10.6-windows-x64.exe", size=11),
+            _asset("AI-Welfare-Checkin-1.10.6-linux-x64.deb"),
+        ]),
+        _release("v1.10.7", []),
+    ]
+    monkeypatch.setattr(updater, "_api_get", lambda url: releases)
+    res = desktop_update.check_updates(force=True)
+    assert res["latest"] == "1.2.1" and res["latestTag"] == "v1.10.8"
+    assert res["updateAvailable"] is True
+    assert res["canUpdate"] is True
+    assert [e["version"] for e in res["changelog"]] == ["1.2.1"]
+
+
 def test_main_release_preferred_when_same_desktop_version_duplicated(monkeypatch):
     monkeypatch.setenv("AWC_DESKTOP", "1")
     monkeypatch.setenv("AWC_DESKTOP_VERSION", "1.2.0")

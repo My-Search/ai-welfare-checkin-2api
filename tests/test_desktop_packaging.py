@@ -139,9 +139,9 @@ def test_desktop_versions_and_release_tag_are_synced():
     conf = json.loads((ROOT / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
     cargo = (ROOT / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
     lock = (ROOT / "desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8")
-    assert pkg["version"] == conf["version"] == "1.2.1"
-    assert 'version = "1.2.1"' in cargo
-    assert 'name = "ai-welfare-checkin-desktop"\nversion = "1.2.1"' in lock
+    assert pkg["version"] == conf["version"] == "1.2.2"
+    assert 'version = "1.2.2"' in cargo
+    assert 'name = "ai-welfare-checkin-desktop"\nversion = "1.2.2"' in lock
 
     flow = (ROOT / ".github/workflows/desktop.yml").read_text(encoding="utf-8")
     assert '"v*"' in flow

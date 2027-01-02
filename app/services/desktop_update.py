@@ -243,6 +243,20 @@ def _fetch_releases() -> list[dict[str, Any]]:
                 collected.append(entry)
         if len(data) < 100:
             break
+    # 主体 Release 的标签是系统版本，桌面版本只能从安装包文件名读取；只认
+    # 版本号最高的一个带桌面安装包的主体 Release。历史上 v1.10.6 曾按系统
+    # 版本号命名桌面安装包（附件为 1.10.6，实际桌面壳是 1.1.0），若把旧主体
+    # Release 一并按附件版本排序，会把 1.10.6 误判成比 1.2.x 更新的桌面版。
+    main_entries = [item for item in collected if item["line"] == "main"]
+    if len(main_entries) > 1:
+        newest_main = max(
+            main_entries,
+            key=lambda item: (updater.parse_version(item["tag"]) or (), item["publishedAt"]),
+        )
+        collected = [
+            item for item in collected
+            if item["line"] == "desktop" or item is newest_main
+        ]
     # 同一桌面版本可能同时出现在主体 Release 和历史 desktop-v* Release：
     # 优先主体 Release，其次按发布时间新到旧；每个版本只保留一条。
     collected.sort(
