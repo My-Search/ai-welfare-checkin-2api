@@ -1,10 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口：允许 Tauri 核心 API 与本地后端页面的桌面更新桥",
+  "description": "主窗口本地界面：Tauri 核心 API 与桌面壳自身的本地命令",
   "windows": ["main"],
-  "permissions": ["core:default"],
-  "remote": {
-    "urls": ["http://127.0.0.1:*", "http://localhost:*"]
-  }
+  "permissions": [
+    "core:default",
+    "allow-backend-status",
+    "allow-restart-backend",
+    "allow-open-log-dir",
+    "allow-open-data-dir"
+  ]
 }

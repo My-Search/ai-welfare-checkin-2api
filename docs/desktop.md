@@ -127,9 +127,16 @@ AWC_DATA_DIR=/tmp/awc-data ./AI福利自动签到
 账号配置不受影响。
 
 > 版本过渡：1.2.0 及更早版本的更新检查只认 `desktop-v*` 标签；1.2.1（v1.10.8）
-> 的更新检查会受历史 v1.10.6 附件影响而误判最新版，均需手动安装一次 v1.10.9 起的
-> 1.2.2+ 安装包（从主体 Release 附件下载）；从 1.2.2 起即可在面板内直接检查并更新后续版本。
+> 的更新检查会受历史 v1.10.6 附件影响而误判最新版；1.2.2 / 1.2.3 的桌面壳能力文件漏放行
+> `desktop_install_update` 命令，点「安装并重启」会报 `Command desktop_install_update not
+> allowed by ACL`。这些旧版本都需手动安装一次 1.2.4+ 安装包（从主体 Release 附件下载），
+> 从 1.2.4 起即可在面板内直接检查并更新后续版本。
 > 主体 Release 只认版本号最高的一个带桌面安装包的 Release，历史 `v1.10.6` 中按系统版本命名的旧桌面附件不会参与桌面更新比较。
+
+桌面壳命令通过 `build.rs` 的 `AppManifest` 生成 `allow-*` ACL 权限：本地启动页能力放行
+`backend_status` / `restart_backend` / `open_log_dir` / `open_data_dir`，本机后端页面
+（`127.0.0.1` / `localhost` 远端来源）单独由 `remote-update` 能力只放行
+`desktop_install_update`。新增桌面命令时必须同步注册到 `build.rs` 与对应能力文件。
 
 ### 2.6 平台插件与验证码
 

@@ -139,9 +139,9 @@ def test_desktop_versions_and_release_tag_are_synced():
     conf = json.loads((ROOT / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
     cargo = (ROOT / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
     lock = (ROOT / "desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8")
-    assert pkg["version"] == conf["version"] == "1.2.3"
-    assert 'version = "1.2.3"' in cargo
-    assert 'name = "ai-welfare-checkin-desktop"\nversion = "1.2.3"' in lock
+    assert pkg["version"] == conf["version"] == "1.2.4"
+    assert 'version = "1.2.4"' in cargo
+    assert 'name = "ai-welfare-checkin-desktop"\nversion = "1.2.4"' in lock
 
     flow = (ROOT / ".github/workflows/desktop.yml").read_text(encoding="utf-8")
     assert '"v*"' in flow
@@ -218,3 +218,37 @@ def test_docker_deployment_entry_is_untouched():
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "desktop" not in dockerfile and "desktop" not in compose
     assert 'CMD ["uvicorn", "app.main:app"' in dockerfile
+
+
+def test_desktop_commands_have_acl_permissions():
+    """桌面壳命令必须同时注册 ACL 权限并写入能力文件，避免远端页面调用被 ACL 拒绝。"""
+    import re
+
+    main = (ROOT / "desktop/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    build = (ROOT / "desktop/src-tauri/build.rs").read_text(encoding="utf-8")
+    commands = re.findall(r"#\[tauri::command\]\s*\nfn\s+(\w+)", main)
+    assert set(commands) >= {
+        "backend_status", "restart_backend", "open_log_dir",
+        "open_data_dir", "desktop_install_update",
+    }, commands
+    for cmd in commands:
+        assert f'"{cmd}"' in build, f"build.rs 未在 AppManifest 注册命令 {cmd}"
+
+    caps = [json.loads(p.read_text(encoding="utf-8"))
+            for p in sorted((ROOT / "desktop/src-tauri/capabilities").glob("*.json"))]
+    local_perms = [perm for cap in caps if cap.get("local", True)
+                   for perm in cap.get("permissions", [])]
+    remote_caps = [cap for cap in caps if not cap.get("local", True)]
+    remote_perms = [perm for cap in remote_caps for perm in cap.get("permissions", [])]
+    all_perms = local_perms + remote_perms
+    for cmd in commands:
+        assert f"allow-{cmd.replace('_', '-')}" in all_perms, f"缺少 {cmd} 的 ACL 权限"
+    for cmd in ("backend_status", "restart_backend", "open_log_dir"):
+        assert f"allow-{cmd.replace('_', '-')}" in local_perms, f"本地界面缺少 {cmd} 的 ACL 权限"
+    # 本地后端页面（127.0.0.1/localhost）只能调用安装命令，不放开其它命令或 core 权限
+    assert remote_perms == ["allow-desktop-install-update"], remote_perms
+    remote = remote_caps[0]
+    assert remote.get("windows") == ["main"]
+    urls = remote.get("remote", {}).get("urls", [])
+    assert "http://127.0.0.1:*" in urls and "http://localhost:*" in urls
+    assert 'invoke("desktop_install_update"' in main

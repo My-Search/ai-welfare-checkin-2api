@@ -540,7 +540,7 @@ onUnmounted(() => {
     </div>
 
     <p v-if="isDesktop" class="muted upd-foot">
-      桌面版检查的是 <code>desktop-v*</code> 发行线：面板会下载并校验当前平台安装包到数据目录的
+      桌面版检查主体 <code>v*</code> Release 中的桌面安装包：面板会下载并校验当前平台安装包到数据目录的
       <code>updates</code> 文件夹，随后由桌面壳停止本地服务、启动安装程序并自动重启应用；账号与配置数据不受影响。
     </p>
     <p v-else class="muted upd-foot">
