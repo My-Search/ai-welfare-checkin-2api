@@ -97,6 +97,150 @@ fn open_data_dir(state: State<'_, DesktopState>) {
     let _ = open::that(&state.data_dir);
 }
 
+fn allowed_installer(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if cfg!(windows) {
+        ext == "exe"
+    } else if cfg!(target_os = "macos") {
+        ext == "dmg"
+    } else {
+        ext == "deb" || ext == "appimage"
+    }
+}
+
+#[cfg(windows)]
+fn launch_installer(path: &Path) -> Result<(), String> {
+    // /S 静默更新，/R 安装完成后重启应用（与桌面版 NSIS currentUser 安装包匹配）。
+    Command::new(path)
+        .args(["/S", "/R"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动安装程序：{e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn launch_installer(path: &Path) -> Result<(), String> {
+    Command::new("open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开安装镜像：{e}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn launch_installer(path: &Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "appimage" {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)
+            .map_err(|e| format!("无法读取安装包权限：{e}"))?
+            .permissions();
+        perms.set_mode(perms.mode() | 0o111);
+        fs::set_permissions(path, perms)
+            .map_err(|e| format!("无法设置 AppImage 可执行权限：{e}"))?;
+        Command::new(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法启动新版 AppImage：{e}"))
+    } else {
+        Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开安装包：{e}"))
+    }
+}
+
+/// 启动已下载并校验过的桌面版安装包：只接受 DATA_DIR/updates 下的受控文件。
+/// 先停本地后端释放可执行文件，再拉起安装器；命令返回后延迟退出应用，让
+/// 前端能收到 IPC 结果，旧进程退出后安装器接管文件替换与重启。
+#[tauri::command]
+fn desktop_install_update(app: AppHandle, path: String) -> Result<(), String> {
+    let state = app.state::<DesktopState>();
+    let updates = fs::canonicalize(state.data_dir.join("updates"))
+        .map_err(|_| "更新目录不存在，请重新下载安装包".to_string())?;
+    let candidate = fs::canonicalize(PathBuf::from(path.trim()))
+        .map_err(|_| "安装包文件不存在，请重新下载".to_string())?;
+    if !candidate.starts_with(&updates) {
+        return Err("安装包路径不在受控更新目录内".to_string());
+    }
+    if !candidate.is_file() {
+        return Err("安装包不是有效文件".to_string());
+    }
+    if !allowed_installer(&candidate) {
+        return Err("当前平台不支持该安装包格式".to_string());
+    }
+    stop_backend(&state);
+    if let Err(err) = launch_installer(&candidate) {
+        // 安装器未能启动时恢复本地服务，避免界面停留在后端已停状态。
+        launch(app.clone());
+        return Err(err);
+    }
+    write_log(&state, &format!("installer launched: {}", candidate.display()));
+    let handle = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(600));
+        handle.exit(0);
+    });
+    Ok(())
+}
+
+/// 注入到 WebView 的轻量桥接：页面从内置加载页导航到本地 HTTP 后端后，
+/// 仍可通过该桥调用桌面壳的安装命令（能力文件需放行 127.0.0.1 远程来源）。
+fn desktop_bridge_script() -> String {
+    format!(
+        r#"(function () {{
+  if (window.__AWC_DESKTOP__) return;
+  var attached = false;
+  function attach() {{
+    if (attached) return;
+    var internals = window.__TAURI_INTERNALS__;
+    if (!internals || typeof internals.invoke !== "function") return;
+    attached = true;
+    window.__AWC_DESKTOP__ = {{
+      version: "{version}",
+      platform: "{os}",
+      arch: "{arch}",
+      installUpdate: function (path) {{
+        return window.__TAURI_INTERNALS__.invoke("desktop_install_update", {{ path: String(path || "") }});
+      }}
+    }};
+  }}
+  attach();
+  if (!attached) {{
+    var timer = setInterval(function () {{
+      attach();
+      if (attached) clearInterval(timer);
+    }}, 50);
+    setTimeout(function () {{ clearInterval(timer); }}, 15000);
+  }}
+}})();"#,
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+    )
+}
+
 fn timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -317,6 +461,7 @@ fn start_backend(app: &AppHandle) -> Result<String, String> {
 
     let mut cmd = Command::new(&state.backend_path);
     cmd.env("AWC_DESKTOP", "1")
+        .env("AWC_DESKTOP_VERSION", env!("CARGO_PKG_VERSION"))
         .env("DATA_DIR", &state.data_dir)
         .env("AUTHS_DIR", state.data_dir.join("auths"))
         .env("LOG_DIR", &state.log_dir)
@@ -542,6 +687,7 @@ fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         // 必须关闭 Tauri 自带的文件拖放处理器，否则 Windows WebView2 会把
         // HTML5 drag/drop 事件全部拦截，聚合路由里的模型/成员拖拽排序会失效。
         .disable_drag_drop_handler()
+        .initialization_script(desktop_bridge_script())
         .on_navigation(move |url| {
             let port = nav_app.state::<DesktopState>().port.load(Ordering::SeqCst);
             if is_internal(&url, port) {
@@ -717,7 +863,8 @@ fn main() {
             backend_status,
             restart_backend,
             open_log_dir,
-            open_data_dir
+            open_data_dir,
+            desktop_install_update
         ])
         .setup(|app| {
             // AWC_DATA_DIR：便携/测试用覆盖；默认仍是各平台用户数据目录

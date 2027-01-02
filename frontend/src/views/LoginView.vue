@@ -63,118 +63,72 @@ async function submit(): Promise<void> {
 
 <template>
   <div class="auth-page">
-    <div class="auth-glow auth-glow-a"></div>
-    <div class="auth-glow auth-glow-b"></div>
-    <div class="auth-glow auth-glow-c"></div>
+    <div class="auth-decor auth-decor-1"></div>
+    <div class="auth-decor auth-decor-2"></div>
+    <div class="auth-decor auth-decor-3"></div>
 
-    <section class="auth-hero">
-      <div class="auth-hero-brand">
-        <span class="auth-hero-logo"><AppIcon name="brand-logo" /></span>
-        <span>AI福利自动签到</span>
-      </div>
+    <ThemeToggle cls="theme-toggle-auth" />
 
-      <div class="auth-hero-main">
-        <span class="auth-eyebrow"><span class="dot"></span>MULTI-PLATFORM CONTROL CENTER</span>
-        <h1 class="auth-hero-title">让每一次签到与调用<br><em>自动、稳定、可观测</em></h1>
-        <p class="auth-hero-desc">把多平台福利账号、令牌额度与 OpenAI 兼容反代集中在一个本地工作台里，自动执行、统一路由、随时掌控。</p>
-
-        <div class="auth-features">
-          <div class="auth-feature">
-            <span class="auth-feature-icon"><AppIcon name="check-shield" /></span>
-            <div>
-              <strong>自动签到</strong>
-              <span>多平台账号集中管理，定时签到与额度追踪</span>
-            </div>
-          </div>
-          <div class="auth-feature">
-            <span class="auth-feature-icon"><AppIcon name="gateway" /></span>
-            <div>
-              <strong>API 反代</strong>
-              <span>一个 OpenAI 兼容入口，接入所有可用模型</span>
-            </div>
-          </div>
-          <div class="auth-feature">
-            <span class="auth-feature-icon"><AppIcon name="zap" /></span>
-            <div>
-              <strong>聚合路由</strong>
-              <span>多模型顺序回退、权重分流与会话粘性</span>
-            </div>
-          </div>
-          <div class="auth-feature">
-            <span class="auth-feature-icon"><AppIcon name="desktop" /></span>
-            <div>
-              <strong>桌面常驻</strong>
-              <span>数据保存在本机，关闭窗口后自动驻留托盘</span>
-            </div>
-          </div>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="auth-logo"><AppIcon name="brand-logo" /></span>
+        <div class="auth-brand-text">
+          <h1>AI福利自动签到系统</h1>
+          <p class="auth-subtitle">{{ isSetup ? "首次使用 · 创建管理员账号" : "统一管理与定时签到" }}</p>
         </div>
       </div>
 
-      <div class="auth-hero-foot">本地优先 · 数据保存在你的设备中</div>
-    </section>
+      <div v-if="error" class="notice notice-error">{{ error }}</div>
 
-    <section class="auth-panel">
-      <ThemeToggle cls="theme-toggle-auth" />
+      <template v-if="mode === null">
+        <div class="muted" style="padding: 20px 0"><span class="spinner spinner-sm"></span> 加载中…</div>
+      </template>
 
-      <div class="auth-card">
-        <div class="auth-card-head">
-          <span class="auth-card-kicker">{{ isSetup ? "FIRST RUN" : "WELCOME BACK" }}</span>
-          <h2>{{ isSetup ? "创建管理员账号" : "欢迎回来" }}</h2>
-          <p>{{ isSetup ? "完成初始化后即可开始管理账号与反代服务" : "登录后继续管理你的签到与模型路由" }}</p>
+      <template v-else-if="isSetup">
+        <div class="notice notice-info">
+          <AppIcon name="sparkle" cls="notice-icon" />
+          <span>系统中还没有任何账号，请创建管理员账号完成初始化。此后可在「设置 → 用户管理」中添加其他用户。</span>
         </div>
+        <form class="auth-form" @submit.prevent="submit">
+          <label class="auth-field">
+            <span class="auth-field-name"><AppIcon name="user" />管理员用户名</span>
+            <input v-model="username" name="username" required autofocus maxlength="32" autocomplete="username" placeholder="请输入用户名">
+          </label>
+          <label class="auth-field">
+            <span class="auth-field-name"><AppIcon name="key" />密码（至少 6 位）</span>
+            <input v-model="password" name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="请输入密码">
+          </label>
+          <label class="auth-field">
+            <span class="auth-field-name"><AppIcon name="lock" />确认密码</span>
+            <input v-model="password2" name="password2" type="password" required minlength="6" autocomplete="new-password" placeholder="请再次输入密码">
+          </label>
+          <button class="btn btn-primary btn-auth" type="submit" :disabled="submitting">
+            <AppIcon name="shield" />{{ submitting ? "正在创建…" : "创建管理员并进入系统" }}
+          </button>
+        </form>
+      </template>
 
-        <div v-if="error" class="notice notice-error">{{ error }}</div>
+      <template v-else>
+        <form class="auth-form" @submit.prevent="submit">
+          <label class="auth-field">
+            <span class="auth-field-name"><AppIcon name="user" />用户名</span>
+            <input v-model="username" name="username" required autofocus autocomplete="username" placeholder="请输入用户名">
+          </label>
+          <label class="auth-field">
+            <span class="auth-field-name"><AppIcon name="lock" />密码</span>
+            <input v-model="password" name="password" type="password" required autocomplete="current-password" placeholder="请输入密码">
+          </label>
+          <button class="btn btn-primary btn-auth" type="submit" :disabled="submitting">
+            <AppIcon name="logout" />{{ submitting ? "正在登录…" : "登 录" }}
+          </button>
+        </form>
+        <p class="auth-alt">
+          <AppIcon name="shield" cls="alt-icon" />
+          <span>本系统不开放注册，账号由管理员在系统内统一创建</span>
+        </p>
+      </template>
+    </div>
 
-        <template v-if="mode === null">
-          <div class="muted" style="padding: 20px 0"><span class="spinner spinner-sm"></span> 加载中…</div>
-        </template>
-
-        <template v-else-if="isSetup">
-          <div class="notice notice-info">
-            <AppIcon name="sparkle" cls="notice-icon" />
-            <span>系统中还没有任何账号，请创建管理员账号完成初始化。此后可在「设置 → 用户管理」中添加其他用户。</span>
-          </div>
-          <form class="auth-form" @submit.prevent="submit">
-            <label class="auth-field">
-              <span class="auth-field-name"><AppIcon name="user" />管理员用户名</span>
-              <input v-model="username" name="username" required autofocus maxlength="32" autocomplete="username" placeholder="请输入用户名">
-            </label>
-            <label class="auth-field">
-              <span class="auth-field-name"><AppIcon name="key" />密码（至少 6 位）</span>
-              <input v-model="password" name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="请输入密码">
-            </label>
-            <label class="auth-field">
-              <span class="auth-field-name"><AppIcon name="lock" />确认密码</span>
-              <input v-model="password2" name="password2" type="password" required minlength="6" autocomplete="new-password" placeholder="请再次输入密码">
-            </label>
-            <button class="btn btn-primary btn-auth" type="submit" :disabled="submitting">
-              <AppIcon name="shield" />{{ submitting ? "正在创建…" : "创建管理员并进入系统" }}
-            </button>
-          </form>
-        </template>
-
-        <template v-else>
-          <form class="auth-form" @submit.prevent="submit">
-            <label class="auth-field">
-              <span class="auth-field-name"><AppIcon name="user" />用户名</span>
-              <input v-model="username" name="username" required autofocus autocomplete="username" placeholder="请输入用户名">
-            </label>
-            <label class="auth-field">
-              <span class="auth-field-name"><AppIcon name="lock" />密码</span>
-              <input v-model="password" name="password" type="password" required autocomplete="current-password" placeholder="请输入密码">
-            </label>
-            <button class="btn btn-primary btn-auth" type="submit" :disabled="submitting">
-              <AppIcon name="logout" />{{ submitting ? "正在登录…" : "登 录" }}
-            </button>
-          </form>
-          <p class="auth-alt">
-            <AppIcon name="shield" cls="alt-icon" />
-            <span>本系统不开放注册，账号由管理员在系统内统一创建</span>
-          </p>
-        </template>
-      </div>
-
-      <p class="auth-foot">AI福利自动签到 · 本地控制台</p>
-    </section>
+    <p class="auth-foot">AI福利自动签到系统</p>
   </div>
 </template>

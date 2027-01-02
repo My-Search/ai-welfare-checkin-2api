@@ -59,6 +59,7 @@ desktop/
 2. Rust 选端口并启动 `resources/backend/awc-backend`，把数据目录、端口和随包
    Node 路径通过环境变量注入：
    - `AWC_DESKTOP=1`
+   - `AWC_DESKTOP_VERSION`（桌面壳 `Cargo.toml` 版本，用于面板检查桌面更新）
    - `DATA_DIR` / `AUTHS_DIR` / `LOG_DIR`
    - `PORT`
    - `ZCODE_NODE_PATH`
@@ -110,7 +111,16 @@ AWC_DATA_DIR=/tmp/awc-data ./AI福利自动签到
 - 浏览器回调仍由本机后端接收（如 Trae 的 `127.0.0.1:18080`）；若服务商限制
   桌面/WebView 登录，可继续用页面上的「粘贴回调链接」兜底。
 
-### 2.5 平台插件与验证码
+### 2.5 面板内检查与更新
+
+桌面版的面板「设置 → 版本与更新」检查的是独立发行线 `desktop-v*`，不会与
+服务端主体 `v*` 混淆。点击「下载安装包」后后端把当前平台安装包下载到
+`DATA_DIR/updates/` 并做大小与 SHA-256 校验（支持进度、取消与断点重下覆盖）；
+完成后点击「安装并重启」，桌面壳校验安装包路径只位于受控更新目录内，随后停止
+本地后端、启动安装器并退出应用（Windows 静默安装 `/S /R` 后自动重启；macOS
+打开 dmg；Linux 打开 deb 或运行新版 AppImage）。数据目录与账号配置不受影响。
+
+### 2.6 平台插件与验证码
 
 - 平台插件（本仓库平台包与外部 Python 插件）在冻结后端进程内运行，不依赖随包 Node。
 - 外部插件安装在用户数据目录的 `plugins/<key>/`，由插件中心本地 zip / GitHub 安装与管理，
@@ -248,7 +258,7 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
 | 数据 | `./data` 挂载卷 | 用户数据目录（见 2.3） |
 | 端口 | 8765 / 18080 映射 | 回环 8765（可顺延）+ 18080 回调 |
 | 前端 | Jinja + `static/app-*.js` | 同一套页面，由本机后端提供 |
-| 升级 | `docker compose up -d --build` | 安装新安装包，数据目录保留 |
+| 升级 | 面板一键更新容器镜像 | 面板下载安装包并一键安装重启，数据目录保留 |
 
 `Dockerfile`、`docker-compose.yml`、`.dockerignore` 里的镜像构建步骤没有为桌面
 改动；桌面新增文件全部在 `desktop/` 与 `.github/workflows/desktop.yml`。

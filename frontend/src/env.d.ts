@@ -15,6 +15,13 @@ interface Window {
     version?: string;
   };
   ZCODE_TOKENS_PER_CREDIT?: number;
+  /** 桌面壳注入的更新桥（见 desktop/src-tauri/src/main.rs） */
+  __AWC_DESKTOP__?: {
+    version?: string;
+    platform?: string;
+    arch?: string;
+    installUpdate(path: string): Promise<void>;
+  };
 }
 
 declare module "*.vue" {

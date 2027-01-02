@@ -273,12 +273,7 @@ jobs:
           elif [[ "$tag" == desktop-v* ]]; then
             gh release create "$tag" "${files[@]}" \
               --title "AI福利自动签到桌面版 v${version}" \
-              --notes "## AI福利自动签到桌面版 v${version}
-
-          - 修复桌面版插件更新提示「未知的内置平台包」
-          - 全新界面设计；关闭窗口默认驻留系统托盘，本地反代服务持续运行
-          - 修复聚合路由模型拖拽排序在桌面端失效；支持拖动把手与上下移动
-          - 同步补齐平台协议模板与 Trae v5 模板到冻结后端"
+              --generate-notes
           else
             gh release create "$tag" "${files[@]}" --generate-notes
           fi
