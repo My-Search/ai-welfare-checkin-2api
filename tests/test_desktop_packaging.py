@@ -172,7 +172,9 @@ def test_workflow_covers_three_platforms_and_artifacts():
     # 桌面版独立发行不能占用 GitHub Latest（主体更新检查走 /releases/latest）
     assert 'make_latest=false' in flow
     assert 'releases/tags/${tag}' in flow
-    assert 'releases/${release_id}' in flow
+    assert 'releases/${desktop_id}' in flow
+    assert 'make_latest=true' in flow
+    assert 'sys_tag' in flow
     assert "bundle/nsis/*.exe" in flow and "bundle/dmg/*.dmg" in flow
     assert "bundle/appimage/*.AppImage" in flow and "bundle/deb/*.deb" in flow
 

@@ -206,7 +206,8 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
   Tauri 打包 → 上传 artifact（保留 14 天）。
 - 推送 `desktop-v*` 标签时创建对应桌面版 Release；推送 `v*` 标签时安装包会汇总到
   对应 GitHub Release；已存在 Release 则覆盖上传同名文件。桌面版 Release 创建后会
-  标记为 `make_latest=false`，避免占用 GitHub Latest 干扰主体版本更新检查。
+  标记为 `make_latest=false`，并重新把最新主体正式版标记为 GitHub Latest，避免
+  占用 Latest 干扰主体版本更新检查。
 - 构建使用 `Swatinem/rust-cache` 缓存 `desktop/src-tauri/target`，显著缩短后续
   构建时间。
 

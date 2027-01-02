@@ -285,7 +285,16 @@ jobs:
           if [[ "$tag" == desktop-v* ]]; then
             # 桌面版是独立发版线，不能占 GitHub Latest；否则旧版系统更新检查
             # 走 /releases/latest 会读到 desktop-v*，标签解析失败导致无法更新。
-            release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.id')
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" \
+            desktop_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.id')
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${desktop_id}" \
               -f make_latest=false >/dev/null
+            # GitHub 取消 Latest 后仍可能回落到“最新创建的非预发布版”，
+            # 桌面版依然会被 /releases/latest 返回；这里显式把最新主体正式版钉为 Latest。
+            sys_tag=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '[.[] | select((.draft|not) and (.prerelease|not) and (.tag_name | test("^v?[0-9]+(\\.[0-9]+){1,3}$")))] | .[0].tag_name')
+            if [[ -n "$sys_tag" && "$sys_tag" != "null" ]]; then
+              sys_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${sys_tag}" --jq '.id')
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${sys_id}" \
+                -f make_latest=true >/dev/null
+            fi
           fi
