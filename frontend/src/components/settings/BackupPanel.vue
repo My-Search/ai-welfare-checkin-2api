@@ -498,69 +498,94 @@ defineExpose({ load: loadSync });
 <template>
   <div class="card settings-card">
     <h3><AppIcon name="refresh" /> WebDAV 数据同步</h3>
-    <p class="muted">
-      在两套部署（如本地 + 远程服务器）之间<strong>双向同步账号、分组与自定义提供商</strong>：
-      一处新增或删除，另一处也会同步过去。后台默认每 <strong>5 分钟</strong>自动检查一次，
-      也可随时点「立即同步」。<br>
-      <strong>安全</strong>：WebDAV 地址强制 <code>https</code>（仅本机回环可用 http）、
-      不跟随重定向（防止凭证被 302 带到明文地址）、校验 TLS 证书；
-      同步文件在<strong>上传前就用「同步口令」做 AES-256-GCM 端到端加密</strong>——
-      WebDAV 服务端与链路上的中间人只能看到密文，拿不到任何账号凭证。
-      WebDAV 密码与同步口令本身在本地库里也是加密存储的。<br>
-      ⚠️ 两台机器必须使用<strong>同一个同步口令</strong>，否则解密失败、同步中止（不会覆盖任何数据）。
+    <p class="settings-desc">
+      在两套部署（如本地 + 远程服务器）之间<strong>双向同步账号、分组与自定义提供商</strong>：一处新增或删除，另一处也会同步过去。后台默认每 <strong>5 分钟</strong>自动检查一次，也可随时点「立即同步」。
     </p>
+    <details class="settings-help">
+      <summary>安全与校验说明</summary>
+      <div class="settings-help-body">
+        <p><strong>安全</strong>：WebDAV 地址强制 <code>https</code>（仅本机回环可用 http）、不跟随重定向（防止凭证被 302 带到明文地址）、校验 TLS 证书；同步文件在<strong>上传前用「同步口令」做 AES-256-GCM 端到端加密</strong>，WebDAV 服务端与链路上的中间人只能看到密文。WebDAV 密码与同步口令在本地库里也是加密存储的。</p>
+        <p><strong>两台机器必须使用同一个同步口令</strong>，否则解密失败、同步中止（不会覆盖任何数据）。</p>
+      </div>
+    </details>
 
-    <div class="settings-row">
-      <label class="checkbox-inline">
-        <input v-model="sync.enabled" type="checkbox"> 启用自动同步
+    <div class="settings-form">
+      <label class="settings-check">
+        <input v-model="sync.enabled" type="checkbox">
+        <span class="settings-check-text">
+          <span>启用自动同步</span>
+          <span class="settings-check-hint">关闭后后台不再自动同步，「立即同步」仍可手动执行</span>
+        </span>
       </label>
-      <span class="muted" style="align-self:center;font-size:12.5px">关闭后后台不再自动同步，「立即同步」仍可手动执行</span>
-    </div>
 
-    <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
-      <label class="field-label" for="sync-url">WebDAV 地址（含目录，如 https://dav.example.com/remote.php/dav/files/me/）</label>
-      <input id="sync-url" v-model="sync.url" class="input" autocomplete="off" placeholder="https://dav.example.com/dav/">
-      <div style="display:flex;gap:10px;flex-wrap:wrap">
-        <input v-model="sync.username" class="input" autocomplete="off" placeholder="用户名" style="max-width:200px" aria-label="WebDAV 用户名">
-        <input v-model="sync.password" class="input" type="password" autocomplete="new-password" :placeholder="pwdPlaceholder" style="max-width:220px" aria-label="WebDAV 密码">
-        <input v-model="sync.directory" class="input" autocomplete="off" placeholder="子目录（可选，如 ai-checkin）" style="max-width:220px" aria-label="子目录">
+      <div class="settings-field is-wide">
+        <label for="sync-url">WebDAV 地址（含目录）</label>
+        <input id="sync-url" v-model="sync.url" class="input" autocomplete="off" placeholder="https://dav.example.com/remote.php/dav/files/me/">
       </div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-        <input v-model="sync.filename" class="input" autocomplete="off" placeholder="wc-checkin-sync.json" style="max-width:220px" aria-label="同步文件名">
-        <select v-model="sync.auth_type" class="input" style="max-width:130px" aria-label="认证方式">
-          <option value="basic">Basic 认证</option>
-          <option value="digest">Digest 认证</option>
-        </select>
-        <label class="field-label" for="sync-interval" style="margin:0">间隔</label>
-        <input id="sync-interval" v-model="sync.interval_minutes" class="input" type="number" min="1" max="1440" step="1" style="max-width:90px">
-        <span class="muted" style="font-size:12.5px">分钟</span>
-      </div>
-    </div>
 
-    <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px">
-      <label class="field-label" for="sync-passphrase">同步口令（两台机器必须相同，至少 8 位）</label>
-      <input id="sync-passphrase" v-model="sync.passphrase" class="input" type="password" autocomplete="new-password" :placeholder="passPlaceholder" style="max-width:320px">
-      <span class="muted" style="font-size:12.5px">
-        这是同步文件的<strong>端到端加密密钥</strong>，不会上传到 WebDAV。丢失或与另一台不一致时，
-        同步会报「口令不匹配」并中止——不会破坏任何一边的数据。
-      </span>
-    </div>
-
-    <details style="margin:10px 0">
-      <summary class="muted" style="cursor:pointer;font-size:13px">高级选项（自签证书 / 明文 http）</summary>
-      <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
-        <div>
-          <label class="field-label" for="sync-ca-bundle">CA 证书路径（自签证书时填服务器证书/CA 文件，推荐）</label>
-          <input id="sync-ca-bundle" v-model="sync.ca_bundle" class="input" autocomplete="off" placeholder="例如 /app/data/my-ca.pem（留空 = 用系统根证书）" style="max-width:420px">
+      <div class="settings-grid">
+        <div class="settings-field">
+          <label for="sync-username">用户名</label>
+          <input id="sync-username" v-model="sync.username" class="input" autocomplete="off" placeholder="WebDAV 用户名">
         </div>
-        <label class="checkbox-inline">
-          <input v-model="sync.allow_insecure_tls" type="checkbox">
-          跳过 TLS 证书校验 <span class="muted" style="font-size:12.5px">（⚠️ 不推荐：可被中间人冒充 WebDAV 服务器）</span>
-        </label>
-        <label class="checkbox-inline">
-          <input v-model="sync.allow_plain_http" type="checkbox">
-          允许远程明文 http <span class="muted" style="font-size:12.5px">（⚠️ 不推荐：WebDAV 口令会以明文过网）</span>
-        </label>
+        <div class="settings-field">
+          <label for="sync-password">密码</label>
+          <input id="sync-password" v-model="sync.password" class="input" type="password" autocomplete="new-password" :placeholder="pwdPlaceholder">
+        </div>
+        <div class="settings-field">
+          <label for="sync-directory">子目录（可选）</label>
+          <input id="sync-directory" v-model="sync.directory" class="input" autocomplete="off" placeholder="如 ai-checkin">
+        </div>
+      </div>
+
+      <div class="settings-grid">
+        <div class="settings-field">
+          <label for="sync-filename">同步文件名</label>
+          <input id="sync-filename" v-model="sync.filename" class="input" autocomplete="off" placeholder="wc-checkin-sync.json">
+        </div>
+        <div class="settings-field">
+          <label for="sync-auth-type">认证方式</label>
+          <select id="sync-auth-type" v-model="sync.auth_type" class="input">
+            <option value="basic">Basic 认证</option>
+            <option value="digest">Digest 认证</option>
+          </select>
+        </div>
+        <div class="settings-field">
+          <label for="sync-interval">同步间隔（分钟）</label>
+          <input id="sync-interval" v-model="sync.interval_minutes" class="input" type="number" min="1" max="1440" step="1">
+        </div>
+      </div>
+
+      <div class="settings-field is-medium">
+        <label for="sync-passphrase">同步口令（两台机器必须相同，至少 8 位）</label>
+        <input id="sync-passphrase" v-model="sync.passphrase" class="input" type="password" autocomplete="new-password" :placeholder="passPlaceholder">
+        <p class="settings-hint">这是同步文件的<strong>端到端加密密钥</strong>，不会上传到 WebDAV。丢失或与另一台不一致时，同步会报「口令不匹配」并中止——不会破坏任何一边的数据。</p>
+      </div>
+    </div>
+
+    <details class="settings-help">
+      <summary>高级选项（自签证书 / 明文 http）</summary>
+      <div class="settings-help-body">
+        <div class="settings-form" style="margin-top:0">
+          <div class="settings-field is-medium">
+            <label for="sync-ca-bundle">CA 证书路径（自签证书时填服务器证书 / CA 文件，推荐）</label>
+            <input id="sync-ca-bundle" v-model="sync.ca_bundle" class="input" autocomplete="off" placeholder="例如 /app/data/my-ca.pem（留空 = 用系统根证书）">
+          </div>
+          <label class="settings-check">
+            <input v-model="sync.allow_insecure_tls" type="checkbox">
+            <span class="settings-check-text">
+              <span>跳过 TLS 证书校验</span>
+              <span class="settings-check-hint">不推荐：可被中间人冒充 WebDAV 服务器</span>
+            </span>
+          </label>
+          <label class="settings-check">
+            <input v-model="sync.allow_plain_http" type="checkbox">
+            <span class="settings-check-text">
+              <span>允许远程明文 http</span>
+              <span class="settings-check-hint">不推荐：WebDAV 口令会以明文过网</span>
+            </span>
+          </label>
+        </div>
       </div>
     </details>
 
@@ -573,22 +598,22 @@ defineExpose({ load: loadSync });
       <button v-if="syncState?.has_snapshot" class="btn btn-ghost" type="button" :disabled="syncBusy.undo" @click="restoreSnapshot"><AppIcon name="history" /> 撤销上次删除</button>
       <button class="btn btn-danger-ghost push-right" type="button" @click="resetSync"><AppIcon name="trash" /> 清除同步配置</button>
     </div>
-    <div v-if="syncNotice" class="notice" :class="syncNotice.error ? 'notice-error' : 'notice-info'" style="white-space:pre-line">{{ syncNotice.text }}</div>
+    <div v-if="syncNotice" :class="syncNotice.error ? 'notice notice-error' : 'settings-note'" style="white-space:pre-line">{{ syncNotice.text }}</div>
   </div>
 
   <div class="card settings-card">
     <h3><AppIcon name="database" /> 数据导入 / 导出</h3>
-    <p class="muted">
-      导出为 <strong>加密</strong> JSON 备份（格式兼容 <strong>9router</strong> 备份的
-      <code>providerConnections</code>，但整体经 AES-256-GCM 加密，需口令才能导入）；
-      导入支持本系统加密备份、明文 9router 备份，以及 auto-checkin-master 的
-      <code>auths/*.json</code> 凭证。<br>
-      <strong>仅包含当前登录用户自己的数据</strong>，与其它用户互不影响。备份含账号凭证，
-      导出时请设置一个<strong>只有你知道的口令</strong>并妥善保管——口令丢失后备份无法恢复。<br>
-      导入/导出会<strong>再次核对登录密码</strong>，且只允许经 <strong>HTTPS</strong>
-      或本机直连进行——备份含全部账号凭证，明文链路上传输等同于凭证外泄。
+    <p class="settings-desc">
+      导出<strong>加密 JSON 备份</strong>，或导入本系统加密备份、明文 <strong>9router</strong> 备份与 auto-checkin-master 凭证；<strong>仅包含当前登录用户自己的数据</strong>。
     </p>
-    <div v-if="!transportOk" class="notice notice-error">
+    <details class="settings-help">
+      <summary>格式与安全说明</summary>
+      <div class="settings-help-body">
+        <p>导出格式兼容 9router 备份的 <code>providerConnections</code>，整体经 AES-256-GCM 加密，需口令才能导入；导入还支持 auto-checkin-master 的 <code>auths/*.json</code> 凭证。</p>
+        <p>备份含账号凭证，导出时请设置一个<strong>只有你知道的口令</strong>并妥善保管——口令丢失后备份无法恢复。导入 / 导出会<strong>再次核对登录密码</strong>，且只允许经 <strong>HTTPS</strong> 或本机直连进行。</p>
+      </div>
+    </details>
+    <div v-if="!transportOk" class="notice notice-error" style="margin-top:12px">
       <AppIcon name="x-circle" cls="notice-icon" />
       <span>
         当前是<strong>明文 HTTP</strong>链路（非本机访问），为防凭证外泄已停用导入/导出。
@@ -600,10 +625,14 @@ defineExpose({ load: loadSync });
       <button class="btn btn-ghost" type="button" :disabled="!transportOk" @click="pickFile"><AppIcon name="upload" /> 选择文件导入</button>
       <input ref="fileInput" type="file" accept=".json,application/json" multiple hidden @change="onFiles">
     </div>
-    <label class="checkbox-inline muted settings-check-line" title="先清空自己名下的全部账号与分组再导入">
-      <input v-model="replaceImport" type="checkbox"> 覆盖导入（清空我的账号/分组）
+    <label class="settings-check settings-check-line" title="先清空自己名下的全部账号与分组再导入">
+      <input v-model="replaceImport" type="checkbox">
+      <span class="settings-check-text">
+        <span>覆盖导入</span>
+        <span class="settings-check-hint">先清空自己名下的全部账号与分组再导入；建议先导出备份</span>
+      </span>
     </label>
-    <div class="settings-actions">
+    <div class="settings-actions" style="margin-top:16px">
       <button class="btn btn-danger-ghost" type="button" :disabled="cleaning" @click="cleanOrphans"><AppIcon name="trash" /> 清理孤儿账号</button>
     </div>
     <p class="settings-note">
@@ -691,7 +720,7 @@ defineExpose({ load: loadSync });
     </button>
   </AppModal>
 
-  <AppModal :open="importOpen" title="输入解密口令" size="sm" @update:open="(v: boolean) => { if (!v) closeImport(); }">
+  <AppModal :open="importOpen" :title="importEncrypted ? '输入解密口令' : '确认导入'" size="sm" @update:open="(v: boolean) => { if (!v) closeImport(); }">
     <div v-if="importError" class="notice notice-error">{{ importError }}</div>
     <p class="muted" style="margin-top:0">{{ importHint }}</p>
     <p v-if="pendingReplaceMask" class="muted" style="font-size:12.5px;margin-top:0">{{ pendingReplaceMask }}</p>
@@ -707,7 +736,7 @@ defineExpose({ load: loadSync });
       </div>
     </div>
     <button class="btn btn-primary" style="margin-top:14px;width:100%" type="button" :disabled="importBusy" @click="confirmImport">
-      <AppIcon name="upload" /> {{ importBusy ? "导入中…" : "解密并导入" }}
+      <AppIcon name="upload" /> {{ importBusy ? "导入中…" : (importEncrypted ? "解密并导入" : "确认导入") }}
     </button>
   </AppModal>
 </template>

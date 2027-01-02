@@ -365,7 +365,13 @@ onUnmounted(() => {
           :class="{ 'is-container': current?.mode === 'container', 'is-desktop': current?.mode === 'desktop' }"
         >{{ modeLabel }}</span>
       </div>
-      <button class="btn btn-primary btn-sm" type="button" :disabled="otherBusy || polling || desktopDownloading" @click="check()">
+      <button
+        class="btn btn-sm"
+        :class="result?.updateAvailable && !polling ? 'btn-ghost' : 'btn-primary'"
+        type="button"
+        :disabled="otherBusy || polling || desktopDownloading"
+        @click="check()"
+      >
         <AppIcon name="refresh" :class="{ 'v-spin': checking }" />
         {{ checking ? "检查中…" : "检查更新" }}
       </button>
@@ -491,7 +497,6 @@ onUnmounted(() => {
         <div>
           <div class="upd-found-title">
             发现新版本 <span class="upd-tag">v{{ result.latest }}</span>
-            <span class="muted upd-found-cur">当前 v{{ result.current }}</span>
           </div>
           <div class="muted upd-found-meta">
             <template v-if="result.releaseName && result.releaseName !== result.latestTag">{{ result.releaseName }} · </template>
@@ -596,7 +601,6 @@ onUnmounted(() => {
 .upd-found-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .upd-found-title { font-size: 15.5px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .upd-tag { font-size: 12.5px; font-weight: 700; color: var(--primary); background: var(--tint-blue-bg); border: 1px solid var(--border-accent); border-radius: 999px; padding: 1px 9px; }
-.upd-found-cur { font-weight: 400; }
 .upd-found-meta { font-size: 12.5px; margin-top: 4px; }
 .upd-apply-btn { white-space: nowrap; }
 .upd-block-reason { margin-bottom: 0; }

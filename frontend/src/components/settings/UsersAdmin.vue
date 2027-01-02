@@ -96,10 +96,10 @@ onMounted(load);
 <template>
   <div class="card settings-card">
     <div class="users-head">
-      <h3><AppIcon name="users" /> 用户管理</h3>
+      <h3><AppIcon name="users" /> 用户列表</h3>
       <button class="btn btn-primary btn-sm" type="button" @click="openCreate"><AppIcon name="user-plus" /> 添加用户</button>
     </div>
-    <p class="muted">本系统不开放注册，账号由管理员在此创建。管理员账号不可删除，但可修改用户名和密码。</p>
+    <p class="settings-desc">本系统不开放注册，账号由管理员在此创建。管理员账号不可删除，但可修改用户名和密码。</p>
     <div class="table-wrapper">
       <table class="table" id="users-table">
         <thead><tr><th>用户名</th><th>角色</th><th>创建时间</th><th class="th-actions">操作</th></tr></thead>

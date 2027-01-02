@@ -205,15 +205,20 @@ onMounted(() => {
 <template>
   <div class="card settings-card">
     <h3><AppIcon name="refresh" /> 插件自动更新</h3>
-    <p class="muted">
-      <strong>默认开启</strong>：后台每 {{ autoUpd.intervalHours }} 小时检查一次插件独立发行版（GitHub Releases），
-      发现新版本自动升级并立即生效，无需在插件中心手动点「更新」。<br>
-      关闭后不再自动检查与更新，仍可在插件中心手动「检查更新」并逐个更新。<br>
-      仅覆盖走插件发行索引的内置平台包；外部插件（zip / GitHub 安装）仍需手动「从来源更新」。
+    <p class="settings-desc">
+      <strong>默认开启</strong>：后台每 {{ autoUpd.intervalHours }} 小时检查一次插件独立发行版（GitHub Releases），发现新版本自动升级并立即生效，无需在插件中心手动更新。
     </p>
-    <div class="settings-row">
-      <label class="checkbox-inline muted">
-        <input v-model="autoUpd.enabled" type="checkbox"> 自动检查并更新插件
+    <details class="settings-help">
+      <summary>覆盖范围说明</summary>
+      <div class="settings-help-body">
+        <p>关闭后不再自动检查与更新，仍可在插件中心手动「检查更新」并逐个更新。</p>
+        <p>仅覆盖走插件发行索引的内置平台包；外部插件（zip / GitHub 安装）仍需手动「从来源更新」。</p>
+      </div>
+    </details>
+    <div class="settings-form">
+      <label class="settings-check">
+        <input v-model="autoUpd.enabled" type="checkbox">
+        <span class="settings-check-text">自动检查并更新插件</span>
       </label>
     </div>
     <div class="settings-actions">
@@ -226,28 +231,33 @@ onMounted(() => {
 
   <div class="card settings-card">
     <h3><AppIcon name="server" /> WorkBuddy 国际版</h3>
-    <p class="muted">
-      仅管理员可改，改完<strong>立即生效、无需重启</strong>。这些值影响<strong>所有用户</strong>：
-      后台「每日活跃」用哪个模型、是否走网页端云会话。<br>
-      ⚠️ 每日活跃模型应保持<strong>免费档</strong>（上游标 <code>x0.00</code>）——账号额度耗尽后
-      只有免费档还能调通，换成收费模型会让没额度的账号连每日活跃都跑不动。<br>
-      留空并保存 = 该值回到默认；也可以直接点「恢复默认值」把三项一起复位。
+    <p class="settings-desc">
+      影响<strong>所有用户</strong>：后台「每日活跃」用哪个模型、是否走网页端云会话。保存后立即生效，无需重启。
     </p>
-    <div class="settings-row">
-      <label class="field-label" for="wbintl-daily-model">每日活跃模型</label>
-      <input id="wbintl-daily-model" v-model="wb.daily_model" class="input" list="wbintl-model-list" maxlength="64" autocomplete="off" style="max-width:260px">
+    <div class="settings-callout settings-callout-warn">
+      <AppIcon name="help" />
+      <div>每日活跃模型应保持<strong>免费档</strong>（上游标 <code>x0.00</code>）——账号额度耗尽后，只有免费档还能调通，换成收费模型会让没额度的账号连每日活跃都跑不动。</div>
     </div>
-    <datalist id="wbintl-model-list">
-      <option v-for="m in wb.models" :key="m.id" :value="m.id">{{ wbModelLabel(m) }}</option>
-    </datalist>
-    <div class="settings-row">
-      <label class="checkbox-inline muted" title="关掉后只发一条桌面身分对话，不会计入官方每日活跃奖励">
-        <input v-model="wb.daily_web" type="checkbox"> 每日活跃走网页端云会话（只有真跑完才计入官方活跃奖励）
+    <div class="settings-form">
+      <div class="settings-field is-medium">
+        <label for="wbintl-daily-model">每日活跃模型</label>
+        <input id="wbintl-daily-model" v-model="wb.daily_model" class="input" list="wbintl-model-list" maxlength="64" autocomplete="off">
+        <p class="settings-hint">留空保存 = 回到默认；也可以点「恢复默认值」把三项一起复位。</p>
+      </div>
+      <datalist id="wbintl-model-list">
+        <option v-for="m in wb.models" :key="m.id" :value="m.id">{{ wbModelLabel(m) }}</option>
+      </datalist>
+      <label class="settings-check">
+        <input v-model="wb.daily_web" type="checkbox">
+        <span class="settings-check-text">
+          <span>每日活跃走网页端云会话</span>
+          <span class="settings-check-hint">关掉后只发一条桌面身份对话，不会计入官方每日活跃奖励</span>
+        </span>
       </label>
-    </div>
-    <div class="settings-row">
-      <label class="field-label" for="wbintl-web-timeout">网页会话等待上限（秒）</label>
-      <input id="wbintl-web-timeout" v-model="wb.web_turn_timeout" class="input" type="number" min="10" max="600" style="max-width:120px">
+      <div class="settings-field is-short">
+        <label for="wbintl-web-timeout">网页会话等待上限（秒）</label>
+        <input id="wbintl-web-timeout" v-model="wb.web_turn_timeout" class="input" type="number" min="10" max="600">
+      </div>
     </div>
     <div class="settings-actions">
       <button class="btn btn-primary" type="button" :disabled="wb.saving" @click="saveWb">
@@ -260,26 +270,31 @@ onMounted(() => {
 
   <div class="card settings-card">
     <h3><AppIcon name="refresh" /> 反代冷却消除</h3>
-    <p class="muted">
-      每个平台独立选择一种模式（改完<strong>立即生效、无需重启</strong>）。触发条件相同：
-      该平台下<strong>参与反代的账号全部进入冷却</strong>时，按所选模式处理——<br>
-      · <strong>关闭</strong>：不动冷却，保持既有行为；<br>
-      · <strong>无差别消除</strong>：把该平台所有账号<strong>全部解冷却</strong>、恢复可用。
-      ⚠️ 这解决的是「上游把整个平台的账号一起限额/风控，导致反代长时间全平台不可用」，
-      代价是<strong>上游真故障时会「冷却→清除→再冷却」反复重试</strong>；<br>
-      · <strong>有余额消除</strong>：只解<strong>额度快照仍有余额</strong>的账号；
-      额度确认为 0、或<strong>查不到额度</strong>的账号保持冷却，不会被放出来反复空打上游。<br>
-      登录失效（凭证过期）的账号在任何模式下都不会被清冷却——那是凭证问题，清了也不可用，请重新授权。<br>
-      默认全部关闭（保持既有行为）。
+    <p class="settings-desc">
+      每个平台独立选择一种模式：该平台下<strong>参与反代的账号全部进入冷却</strong>时触发，保存后立即生效、无需重启。
     </p>
-    <div class="settings-row" style="flex-wrap:wrap;gap:14px">
-      <div class="cooldown-mode-group">
-        <label v-for="c in cd.choices" :key="c.id" class="cooldown-mode">
-          <span class="cooldown-mode-name">{{ c.label }}</span>
-          <select v-model="cd.modes[c.id]" class="input cooldown-mode-select">
-            <option v-for="(text, value) in cd.labels" :key="value" :value="value">{{ text }}</option>
-          </select>
-        </label>
+    <details class="settings-help">
+      <summary>各模式说明</summary>
+      <div class="settings-help-body">
+        <ul>
+          <li><strong>关闭</strong>：不动冷却，保持既有行为。</li>
+          <li><strong>无差别消除</strong>：把该平台所有账号全部解冷却、恢复可用。适合上游把整个平台账号一起限额/风控的场景；上游真故障时会「冷却→清除→再冷却」反复重试。</li>
+          <li><strong>有余额消除</strong>：只解额度快照仍有余额的账号；额度确认为 0 或查不到额度的账号保持冷却，不会反复空打上游。</li>
+        </ul>
+        <p>登录失效（凭证过期）的账号在任何模式下都不会被清冷却，请重新授权。</p>
+      </div>
+    </details>
+    <div class="settings-form">
+      <div class="settings-field">
+        <span class="settings-field-label">平台冷却处理模式</span>
+        <div class="cooldown-mode-group">
+          <label v-for="c in cd.choices" :key="c.id" class="cooldown-mode">
+            <span class="cooldown-mode-name">{{ c.label }}</span>
+            <select v-model="cd.modes[c.id]" class="input cooldown-mode-select" :aria-label="`${c.label}冷却处理模式`">
+              <option v-for="(text, value) in cd.labels" :key="value" :value="value">{{ text }}</option>
+            </select>
+          </label>
+        </div>
       </div>
     </div>
     <div class="settings-actions">

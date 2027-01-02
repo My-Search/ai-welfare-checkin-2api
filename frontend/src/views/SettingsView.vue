@@ -21,7 +21,7 @@ const isAdmin = computed(() => !!session.user?.is_admin);
 const tabs = computed<Array<{ key: TabKey; label: string; icon: string }>>(() => [
   { key: "personal", label: "个人偏好", icon: "clock" },
   ...(isAdmin.value ? [
-    { key: "admin" as TabKey, label: "系统全局（管理）", icon: "server" },
+    { key: "admin" as TabKey, label: "系统全局", icon: "server" },
     { key: "users" as TabKey, label: "用户管理", icon: "users" },
   ] : []),
   { key: "backup", label: "数据与备份", icon: "database" },
@@ -96,12 +96,24 @@ onMounted(() => {
 
     <div class="card settings-card">
       <h3><AppIcon name="shield" /> 系统信息</h3>
-      <p class="muted">
-        <template v-if="aboutVersion && !isAdmin">当前版本：<strong>v{{ aboutVersion }}</strong>。<br></template>
-        数据存储：SQLite（挂载 <code>/app/data</code>）。<br>
-        平台支持：WorkBuddy（CodeBuddy 国内版/国际版）、Trae（trae.cn 国内版）、Qoder（qoder.com.cn 国内版）、ZCode（zcode.z.ai / z.ai 国际站）、商汤小浣熊、AutoClaw（国内版/国际版），以及自定义提供商（OpenAI 兼容中转，每提供商一个树上平台根）。<br>
-        Token 过期前 24 小时自动刷新（ZCode 的业务 JWT 更短命，临期即用 OAuth 凭证自动重换）；refreshToken 失效时需重新授权添加。
-      </p>
+      <dl class="settings-info">
+        <div v-if="aboutVersion && !isAdmin" class="settings-info-row">
+          <dt>当前版本</dt>
+          <dd><strong>v{{ aboutVersion }}</strong></dd>
+        </div>
+        <div class="settings-info-row">
+          <dt>数据存储</dt>
+          <dd>SQLite（挂载 <code>/app/data</code>）</dd>
+        </div>
+        <div class="settings-info-row">
+          <dt>平台支持</dt>
+          <dd>WorkBuddy（CodeBuddy 国内版/国际版）、Trae（trae.cn 国内版）、Qoder（qoder.com.cn 国内版）、ZCode（zcode.z.ai / z.ai 国际站）、商汤小浣熊、AutoClaw（国内版/国际版），以及自定义提供商（OpenAI 兼容中转，每提供商一个树上平台根）。</dd>
+        </div>
+        <div class="settings-info-row">
+          <dt>凭证刷新</dt>
+          <dd>Token 过期前 24 小时自动刷新（ZCode 的业务 JWT 更短命，临期即用 OAuth 凭证自动重换）；refreshToken 失效时需重新授权添加。</dd>
+        </div>
+      </dl>
     </div>
   </div>
 </template>

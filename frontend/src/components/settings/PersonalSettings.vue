@@ -110,6 +110,10 @@ async function saveRetention(): Promise<void> {
   }
 }
 
+function sameValue(a: string | number, b: string | number): boolean {
+  return String(a ?? "").trim() === String(b);
+}
+
 onMounted(load);
 
 defineExpose({ load });
@@ -118,39 +122,56 @@ defineExpose({ load });
 <template>
   <div class="card settings-card">
     <h3><AppIcon name="clock" /> 每日自动签到时间</h3>
-    <p class="muted">
-      使用 cron 表达式（分 时 日 月 周），容器时区默认 Asia/Shanghai。<strong>每个用户独立配置</strong>，仅对本人账号生效。<br>
-      「时」字段可用逗号列多个时间点，<strong>每个时间点各自动签到一次</strong>（默认 7:00 / 14:00 / 18:00 三次），
-      如 <code>30 7,14,18 * * *</code> = 每天 7:30、14:30、18:30。
+    <p class="settings-desc">
+      使用 cron 表达式（分 时 日 月 周），容器时区默认 Asia/Shanghai；<strong>每个用户独立配置</strong>，仅对本人账号生效。
     </p>
-    <div class="settings-row">
-      <input v-model="schedule" class="input" placeholder="0 7,14,18 * * *" style="max-width:240px" aria-label="签到 cron 表达式">
-    </div>
-    <div class="preset-row">
-      <span class="muted">快速选择：</span>
-      <button class="btn btn-ghost btn-sm" type="button" @click="schedule = '0 7,14,18 * * *'">每天 7:00 / 14:00 / 18:00</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="schedule = '0 7 * * *'">每天 07:00</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="schedule = '0 9 * * *'">每天 09:00</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="schedule = '0 7,14,18 * * 1-5'">工作日 三次</button>
+    <details class="settings-help">
+      <summary>多时间点写法说明</summary>
+      <div class="settings-help-body">
+        <p>「时」字段可用逗号列多个时间点，<strong>每个时间点各自动签到一次</strong>（默认 7:00 / 14:00 / 18:00 三次）。</p>
+        <p>例如 <code>30 7,14,18 * * *</code> = 每天 7:30、14:30、18:30 各签到一次。</p>
+      </div>
+    </details>
+
+    <div class="settings-form">
+      <div class="settings-field is-medium">
+        <label for="settings-schedule">签到时间（cron 表达式）</label>
+        <input id="settings-schedule" v-model="schedule" class="input" placeholder="0 7,14,18 * * *" autocomplete="off">
+        <div class="preset-row">
+          <span class="preset-label">快速选择</span>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(schedule, '0 7,14,18 * * *') }" type="button" :aria-pressed="sameValue(schedule, '0 7,14,18 * * *')" @click="schedule = '0 7,14,18 * * *'">每天 7:00 / 14:00 / 18:00</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(schedule, '0 7 * * *') }" type="button" :aria-pressed="sameValue(schedule, '0 7 * * *')" @click="schedule = '0 7 * * *'">每天 07:00</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(schedule, '0 9 * * *') }" type="button" :aria-pressed="sameValue(schedule, '0 9 * * *')" @click="schedule = '0 9 * * *'">每天 09:00</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(schedule, '0 7,14,18 * * 1-5') }" type="button" :aria-pressed="sameValue(schedule, '0 7,14,18 * * 1-5')" @click="schedule = '0 7,14,18 * * 1-5'">工作日三次</button>
+        </div>
+      </div>
     </div>
 
-    <h3 style="margin-top:18px"><AppIcon name="refresh" /> 随机偏移</h3>
-    <p class="muted">
-      在上述每个时间点基础上随机浮动，避免每天固定时刻触发。负数为提前、正数为延后，单位分钟；
-      填 0 或留空后保存表示不随机（未保存过的用户默认提前 30 分钟内随机）。<br>
-      多时间点表达式中<strong>每个时间点各自独立随机</strong>，如 <code>-20</code> 表示各时间点分别提前 0~20 分钟。
-      <strong>每个时间点的当天随机结果固定</strong>（按日期与时点生成，重启不会改变当天已定时刻）。
+    <div class="settings-subtitle"><AppIcon name="refresh" /> 随机偏移</div>
+    <p class="settings-desc">
+      在上述每个时间点基础上随机浮动，避免每天固定时刻触发；单位分钟，负数为提前、正数为延后。填 0 或留空后保存表示不随机。
     </p>
-    <div class="settings-row">
-      <input v-model="offset" class="input" type="number" step="1" placeholder="0" style="max-width:160px" aria-label="随机偏移分钟">
-      <span class="muted" style="align-self:center">分钟，如 -20 = 每个时间点各自提前 0~20 分钟随机</span>
-    </div>
-    <div class="preset-row">
-      <span class="muted">快速选择：</span>
-      <button class="btn btn-ghost btn-sm" type="button" @click="offset = 0">不随机</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="offset = -20">提前 20 分钟内</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="offset = -30">提前 30 分钟内</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="offset = 30">延后 30 分钟内</button>
+    <details class="settings-help">
+      <summary>随机规则说明</summary>
+      <div class="settings-help-body">
+        <p>未保存过的用户默认提前 30 分钟内随机。多时间点表达式中<strong>每个时间点各自独立随机</strong>，如 <code>-20</code> 表示各时间点分别提前 0~20 分钟。</p>
+        <p><strong>每个时间点的当天随机结果固定</strong>（按日期与时点生成，重启不会改变当天已定时刻）。</p>
+      </div>
+    </details>
+
+    <div class="settings-form">
+      <div class="settings-field is-short">
+        <label for="settings-offset">偏移分钟</label>
+        <input id="settings-offset" v-model="offset" class="input" type="number" step="1" placeholder="0">
+        <div class="preset-row">
+          <span class="preset-label">快速选择</span>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(offset, 0) }" type="button" :aria-pressed="sameValue(offset, 0)" @click="offset = 0">不随机</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(offset, -20) }" type="button" :aria-pressed="sameValue(offset, -20)" @click="offset = -20">提前 20 分钟内</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(offset, -30) }" type="button" :aria-pressed="sameValue(offset, -30)" @click="offset = -30">提前 30 分钟内</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(offset, 30) }" type="button" :aria-pressed="sameValue(offset, 30)" @click="offset = 30">延后 30 分钟内</button>
+        </div>
+        <p class="settings-hint">例如 -20 = 每个时间点各自提前 0~20 分钟随机</p>
+      </div>
     </div>
 
     <div class="settings-actions">
@@ -158,26 +179,36 @@ defineExpose({ load });
         <AppIcon name="check-circle" /> {{ savingSchedule ? "保存中…" : "保存" }}
       </button>
     </div>
-    <p v-if="preview" class="settings-note">{{ preview }}</p>
+    <p v-if="preview" class="settings-note">当前计划：{{ preview }}</p>
   </div>
 
   <div class="card settings-card">
     <h3><AppIcon name="trash" /> 日志清理</h3>
-    <p class="muted">
-      自动清理超过保留期的<strong>签到日志</strong>与<strong>反代调用日志</strong>，后台每 30 分钟检查一次。
-      <strong>每个用户独立配置</strong>，仅清理本人日志；填 0 表示永不清理（仍受每类日志最多保留 500 条的限制）。
+    <p class="settings-desc">
+      自动清理超过保留期的<strong>签到日志</strong>与<strong>反代调用日志</strong>，后台每 30 分钟检查一次；<strong>每个用户独立配置</strong>，仅清理本人日志。
     </p>
-    <div class="settings-row">
-      <input v-model="retention" class="input" type="number" min="0" step="1" placeholder="1" style="max-width:160px" aria-label="日志保留天数">
-      <span class="muted" style="align-self:center">天，超期日志将被自动删除</span>
+    <details class="settings-help">
+      <summary>保留上限说明</summary>
+      <div class="settings-help-body">
+        <p>填 0 表示永不清理（仍受每类日志最多保留 500 条的限制）。</p>
+      </div>
+    </details>
+
+    <div class="settings-form">
+      <div class="settings-field is-short">
+        <label for="settings-retention">保留天数</label>
+        <input id="settings-retention" v-model="retention" class="input" type="number" min="0" step="1" placeholder="1">
+        <div class="preset-row">
+          <span class="preset-label">快速选择</span>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(retention, 1) }" type="button" :aria-pressed="sameValue(retention, 1)" @click="retention = 1">保留 1 天</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(retention, 7) }" type="button" :aria-pressed="sameValue(retention, 7)" @click="retention = 7">保留 7 天</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(retention, 30) }" type="button" :aria-pressed="sameValue(retention, 30)" @click="retention = 30">保留 30 天</button>
+          <button class="btn btn-ghost btn-sm" :class="{ 'is-active': sameValue(retention, 0) }" type="button" :aria-pressed="sameValue(retention, 0)" @click="retention = 0">永不清理</button>
+        </div>
+        <p class="settings-hint">0 = 永不清理</p>
+      </div>
     </div>
-    <div class="preset-row">
-      <span class="muted">快速选择：</span>
-      <button class="btn btn-ghost btn-sm" type="button" @click="retention = 1">保留 1 天</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="retention = 7">保留 7 天</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="retention = 30">保留 30 天</button>
-      <button class="btn btn-ghost btn-sm" type="button" @click="retention = 0">永不清理</button>
-    </div>
+
     <div class="settings-actions">
       <button class="btn btn-primary" type="button" :disabled="savingRetention" @click="saveRetention">
         <AppIcon name="check-circle" /> {{ savingRetention ? "保存中…" : "保存" }}

@@ -973,11 +973,69 @@ img.platform-icon { display: block; object-fit: cover; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ---- settings ---- */
+/* 设置页统一设计系统：
+   - 卡片标题 h3（15px）> 小节标题 .settings-subtitle（13.5px，带分隔线）> 字段标签（12.5px）
+   - 字段统一「标签在上、控件在下、说明更弱」，控件左侧对齐；
+   - 卡片底部统一 .settings-actions：主操作在左、次要在右、危险操作最右且用红色语义；
+   - 详细说明折叠进 .settings-help，状态/预览用 .settings-note，避免和主操作抢注意力。 */
 .settings-card { margin-bottom: 16px; }
 .settings-card h3 { margin: 0 0 6px; font-size: 15px; display: flex; align-items: center; gap: 7px; }
 .settings-card h3 .icon { color: var(--primary); width: 16px; height: 16px; }
-.settings-row { display: flex; gap: 10px; margin: 14px 0 10px; }
 .settings-tab-pane > .settings-card { margin-bottom: 0; }
+.settings-desc { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--muted); max-width: 82ch; }
+.settings-desc strong { color: var(--text-2); font-weight: 600; }
+.settings-desc code, .settings-help-body code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+.settings-subtitle {
+  display: flex; align-items: center; gap: 6px;
+  margin: 16px 0 8px; padding-top: 14px; border-top: 1px dashed var(--border);
+  font-size: 13.5px; font-weight: 600; color: var(--text-2);
+}
+.settings-subtitle .icon { width: 14px; height: 14px; color: var(--muted); }
+.settings-form { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 16px; }
+.settings-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.settings-field > label, .settings-field-label { font-size: 12.5px; font-weight: 500; color: var(--text-2); line-height: 1.4; }
+.settings-field .input { width: 100%; max-width: 420px; }
+.settings-field.is-wide .input { max-width: 100%; }
+.settings-field.is-medium .input { max-width: 300px; }
+.settings-field.is-short .input { max-width: 160px; }
+.settings-hint { margin: 0; font-size: 12px; line-height: 1.6; color: var(--muted); }
+.settings-check { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: var(--text); line-height: 1.5; cursor: pointer; user-select: none; }
+.settings-check input { margin: 2px 0 0; accent-color: var(--primary); flex-shrink: 0; }
+.settings-check-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.settings-check-text > span:first-child { color: var(--text-2); }
+.settings-check input:checked + .settings-check-text > span:first-child { color: var(--text); font-weight: 600; }
+.settings-check-hint { font-size: 12px; line-height: 1.55; color: var(--muted); }
+.settings-help { margin: 10px 0 0; font-size: 12.5px; color: var(--muted); }
+.settings-help > summary {
+  display: inline-flex; align-items: center; gap: 4px; list-style: none;
+  cursor: pointer; user-select: none; font-size: 12px; color: var(--muted);
+}
+.settings-help > summary::-webkit-details-marker { display: none; }
+.settings-help > summary::before {
+  content: "›"; display: inline-block; font-size: 14px; line-height: 1;
+  transition: transform .15s ease;
+}
+.settings-help[open] > summary::before { transform: rotate(90deg); }
+.settings-help > summary:hover { color: var(--text-2); }
+.settings-help-body {
+  margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface-3); line-height: 1.7;
+}
+.settings-help-body p { margin: 0; }
+.settings-help-body p + p { margin-top: 6px; }
+.settings-help-body ul, .settings-bullets { margin: 0; padding-left: 18px; }
+.settings-help-body li, .settings-bullets li { margin: 2px 0; }
+.settings-callout {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin: 10px 0 0; padding: 9px 11px; border-radius: 8px;
+  font-size: 12.5px; line-height: 1.65; color: var(--text-2);
+}
+.settings-callout > .icon { width: 14px; height: 14px; flex-shrink: 0; margin-top: 3px; }
+.settings-callout-warn { background: var(--tint-amber-bg); border: 1px solid var(--border-amber); }
+.settings-callout-warn > .icon { color: var(--warn); }
+.settings-callout code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+.settings-row { display: flex; gap: 10px; margin: 14px 0 10px; }
 /* 设置卡片底部操作区：主操作（保存）固定在最左、不收缩不换行；
    次要 / 危险操作紧随其后，危险操作靠右区分状态。 */
 .settings-actions {
@@ -997,6 +1055,16 @@ img.platform-icon { display: block; object-fit: cover; }
 .settings-check-line { margin-top: 10px; }
 .settings-row > .muted { min-width: 0; overflow-wrap: anywhere; }
 .preset-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.preset-label { font-size: 12px; color: var(--muted); }
+.preset-row .btn.is-active {
+  background: var(--tint-blue-bg); color: var(--primary);
+  box-shadow: inset 0 0 0 1px var(--border-accent);
+}
+/* 系统信息：标签 / 值两级，代替一长段文字 */
+.settings-info { margin: 10px 0 0; display: flex; flex-direction: column; gap: 8px; }
+.settings-info-row { display: flex; gap: 10px; font-size: 13px; line-height: 1.65; }
+.settings-info-row dt { flex: 0 0 78px; margin: 0; color: var(--muted); }
+.settings-info-row dd { margin: 0; min-width: 0; color: var(--text-2); }
 
 /* ---- backup import/export ---- */
 .checkbox-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; user-select: none; }
@@ -1196,6 +1264,12 @@ img.platform-icon { display: block; object-fit: cover; }
   .settings-row { flex-direction: column; gap: 8px; }
   .settings-row .input { max-width: 100% !important; }
   .settings-actions .push-right { margin-left: 0; }
+  .settings-grid { grid-template-columns: 1fr; }
+  .settings-field .input,
+  .settings-field.is-short .input,
+  .settings-field.is-medium .input { max-width: 100%; }
+  .settings-info-row { flex-direction: column; gap: 2px; }
+  .settings-info-row dt { flex: none; }
   .preset-row { gap: 4px; }
   .preset-row .btn-sm { font-size: 11px; padding: 4px 7px; }
 
