@@ -124,7 +124,8 @@ def _member_view(m: dict, stat: dict | None = None,
         "enabled": bool(m.get("enabled")),
         "label": f"{m['platform']}/{m['model']}",
         "stats": stats,
-        "availability": availability or _empty_availability(m["platform"]),
+        "availability": availability or _empty_availability(
+            m["platform"], m["model"]),
     }
 
 
@@ -133,11 +134,15 @@ def _empty_stats() -> dict:
             "ttfb_samples": 0, "speed_samples": 0,
             "ttfb_ms": None, "speed_tps": None, "last_ttfb_ms": None,
             "last_speed_tps": None, "last_error": "", "last_at": None,
-            "updated_at": None}
+            "updated_at": None, "recent_samples": 0, "recent_success": 0,
+            "recent_success_rate": None, "recent_ttfb_ms": None,
+            "recent_speed_tps": None, "recent_ttfb_samples": 0,
+            "recent_speed_samples": 0}
 
 
-def _empty_availability(platform: str) -> dict:
-    return {"platform": platform, "state": pool.PLATFORM_AVAILABLE,
+def _empty_availability(platform: str, model: str = "") -> dict:
+    return {"platform": platform, "model": model,
+            "state": pool.PLATFORM_AVAILABLE,
             "reason": "", "accounts": 0, "ready_accounts": 0,
             "cooldown_until": None}
 
@@ -145,8 +150,7 @@ def _empty_availability(platform: str) -> dict:
 def _entry_view(e: dict, stats: dict | None = None,
                 with_stats: bool = True) -> dict:
     members = db.list_entry_members(e["id"], e["user_id"])
-    availability = pool.platform_availability_map(
-        e["user_id"], {m["platform"] for m in members})
+    availability = pool.member_availability_map(e["user_id"], members)
     mode = routing.routing_mode_of(e)
     return {
         "id": e["id"],
@@ -167,7 +171,7 @@ def _entry_view(e: dict, stats: dict | None = None,
         "members": [
             _member_view(m,
                          (stats or {}).get(m["id"]) if with_stats else None,
-                         availability.get(m["platform"]))
+                         availability.get(m["id"]))
             for m in members
         ],
     }
@@ -429,8 +433,7 @@ async def get_stats(eid: str, user=Depends(require_user)):
     members = db.list_entry_members(eid, uid)
     stats, availability = await asyncio.gather(
         run_in_threadpool(member_stats.snapshot, uid, eid, True),
-        run_in_threadpool(pool.platform_availability_map,
-                          uid, {m["platform"] for m in members}),
+        run_in_threadpool(pool.member_availability_map, uid, members),
     )
     return {"stats": stats, "availability": availability}
 

@@ -1,14 +1,17 @@
-"""入口模型成员的性能统计（管理页展示；不参与路由决策）。
+"""入口模型成员的性能统计（管理页展示 + 「健康值」路由排序）。
 
-聚合路由只保留顺序 / 粘性两种方式，成员统计不再用于排序，但仍会记录每次
-成员尝试的成败与性能，供管理页排障和观察：
+聚合路由的顺序 / 粘性方式不读取统计；「健康值」方式按每个成员**最近 30 次
+请求样本**排序（成功率 → 首字节 → tps）。统计同时供管理页排障观察：
 
 - ``attempts`` / ``success`` / ``failure``：成员被尝试的次数与成败；
 - ``ttfb_ms``：首字节耗时 EWMA。流式请求从发起到收到第一个上游 chunk；
   非流式请求没有首字节概念，退化为完整响应耗时（同样是「快慢」的可比量）；
 - ``speed_tps``：输出速度 EWMA（completion_tokens / 生成时长）。上游没报
   usage 时按输出字节数估算（bytes/4），只用于成员之间相对比较；
-- ``last_*`` / ``last_error``：最近一次样本与最近一次错误，供管理页排障。
+- ``last_*`` / ``last_error``：最近一次样本与最近一次错误，供管理页排障；
+- ``recent_json``：最近 30 个请求样本的滚动窗口（每项 ``[ok, ttfb_ms,
+  speed_tps]``，失败样本后两项为 null），持久化到 DB，重启后可继续用于
+  健康值排序；公开快照额外派生 ``recent_*`` 汇总字段。
 
 设计取舍：
 
@@ -18,6 +21,7 @@
 - **EWMA（alpha=0.3）**：近期表现占主导，又不被单次抖动带偏；不需要按时间
   窗口清理历史。（重置入口/成员的统计即清空这一行。）
 """
+import json
 import math
 import threading
 import time
@@ -26,6 +30,8 @@ from ... import db
 
 # EWMA 平滑系数：新样本权重。0.3 大约 5 次采样后基本追上最新水平。
 EWMA_ALPHA = 0.3
+# 健康值路由使用的最近样本窗口大小。
+RECENT_WINDOW = 30
 # 同一成员的 DB 落盘最小间隔（秒）
 _DB_THROTTLE = 3.0
 # 超时样本的耗时上限（毫秒）：上游可能把连接挂很久，一次超时不应把 EWMA
@@ -42,7 +48,7 @@ _WRITTEN: dict[tuple[str, str], float] = {}
 
 _COLUMNS = ("attempts", "success", "failure", "ttfb_ms", "ttfb_samples",
             "speed_tps", "speed_samples", "last_ttfb_ms", "last_speed_tps",
-            "last_error", "last_at", "updated_at")
+            "last_error", "last_at", "recent_json")
 
 
 def _blank() -> dict:
@@ -50,7 +56,8 @@ def _blank() -> dict:
             "ttfb_ms": None, "ttfb_samples": 0,
             "speed_tps": None, "speed_samples": 0,
             "last_ttfb_ms": None, "last_speed_tps": None,
-            "last_error": "", "last_at": None, "updated_at": None}
+            "last_error": "", "last_at": None, "recent_json": "[]",
+            "updated_at": None}
 
 
 def _num(value) -> float | None:
@@ -86,6 +93,59 @@ def _load_locked(user_id: str, entry_id: str) -> dict[str, dict]:
     return bucket
 
 
+def _recent_samples(row: dict) -> list:
+    raw = row.get("recent_json")
+    if isinstance(raw, list):
+        data = raw
+    else:
+        try:
+            data = json.loads(raw or "[]")
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(data, list):
+        return []
+    return [s for s in data
+            if isinstance(s, (list, tuple)) and len(s) >= 3][-RECENT_WINDOW:]
+
+
+def _recent_summary(row: dict) -> dict:
+    """把最近 30 个样本汇总成健康值排序/展示所需的指标。
+
+    成功率按窗口内全部样本计算；首字节与 tps 只统计成功样本（失败请求
+    的耗时是错误返回时间，不能当成生成性能）。窗口内没有有效数值时
+    对应指标为 None，由排序层放到并列末尾。
+    """
+    samples = _recent_samples(row)
+    total = len(samples)
+    if not total:
+        return {"recent_samples": 0, "recent_success": 0,
+                "recent_success_rate": None, "recent_ttfb_ms": None,
+                "recent_speed_tps": None, "recent_ttfb_samples": 0,
+                "recent_speed_samples": 0}
+    ok = 0
+    ttfbs: list[float] = []
+    speeds: list[float] = []
+    for sample in samples:
+        if not sample[0]:
+            continue
+        ok += 1
+        t = _num(sample[1])
+        if t is not None:
+            ttfbs.append(t)
+        v = _num(sample[2])
+        if v is not None:
+            speeds.append(v)
+    return {
+        "recent_samples": total,
+        "recent_success": ok,
+        "recent_success_rate": round(ok / total, 4),
+        "recent_ttfb_ms": round(sum(ttfbs) / len(ttfbs), 1) if ttfbs else None,
+        "recent_speed_tps": round(sum(speeds) / len(speeds), 2) if speeds else None,
+        "recent_ttfb_samples": len(ttfbs),
+        "recent_speed_samples": len(speeds),
+    }
+
+
 def _success_rate(row: dict) -> float | None:
     attempts = int(row.get("attempts") or 0)
     if attempts <= 0:
@@ -118,6 +178,7 @@ def _public(row: dict) -> dict:
         "last_error": row.get("last_error") or "",
         "last_at": row.get("last_at"),
         "updated_at": row.get("updated_at"),
+        **_recent_summary(row),
     }
 
 
@@ -191,6 +252,14 @@ def note_result(user_id: str, entry_id: str, member_id: str, *, ok: bool,
             row["last_ttfb_ms"] = timeout
         row["last_at"] = now
         row["updated_at"] = now
+        recent = _recent_samples(row)
+        recent.append([
+            1 if ok else 0,
+            round(ttfb, 1) if (ok and ttfb is not None) else None,
+            round(speed, 2) if (ok and speed is not None) else None,
+        ])
+        row["recent_json"] = json.dumps(
+            recent[-RECENT_WINDOW:], ensure_ascii=False, separators=(",", ":"))
 
         last = _WRITTEN.get(key, 0.0)
         if now - last >= _DB_THROTTLE:

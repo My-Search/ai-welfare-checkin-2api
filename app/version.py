@@ -6,7 +6,7 @@
 """
 import os
 
-DEFAULT_VERSION = "1.10.9"
+DEFAULT_VERSION = "1.10.10"
 
 
 def current_version() -> str:

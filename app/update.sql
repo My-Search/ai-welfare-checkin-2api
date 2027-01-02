@@ -546,3 +546,12 @@ ALTER TABLE entry_models ADD COLUMN last_sync_summary TEXT NOT NULL DEFAULT '';
 
 ALTER TABLE api_keys ADD COLUMN key_hash TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+
+-- ========================================
+-- VERSION:v1.5.2
+-- 聚合路由「健康值」：entry_member_stats 增加最近 30 次请求样本窗口。
+-- recent_json 为 JSON 数组，每项 [ok, ttfb_ms, speed_tps]；失败样本用 0 +
+-- null/null 记录，只参与成功率计算。旧行默认空窗口。
+-- ========================================
+
+ALTER TABLE entry_member_stats ADD COLUMN recent_json TEXT NOT NULL DEFAULT '[]';

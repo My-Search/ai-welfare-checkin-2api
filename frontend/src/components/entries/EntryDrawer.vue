@@ -331,17 +331,32 @@ function testInfo(m: EntryMember): { cls: string; text: string; title: string } 
 function availInfo(m: EntryMember): { text: string; title: string } | null {
   const a = m.availability || {};
   if (a.state !== "circuit_open") return null;
-  return { text: "熔断中", title: a.reason || "该平台账号均不可用，路由会跳过该成员" };
+  return { text: "熔断中", title: a.reason || "该平台下此模型没有可用账号，路由会跳过该成员" };
 }
 
 function statItems(m: EntryMember): Array<{ text: string; title: string }> {
   const s = m.stats || {};
+  const parts: Array<{ text: string; title: string }> = [];
+  const fmtMs = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`);
+  if (props.entry?.routing_mode === "health") {
+    const samples = s.recent_samples || 0;
+    if (!samples) return parts;
+    parts.push({
+      text: `成功率 ${(Number(s.recent_success_rate || 0) * 100).toFixed(0)}%`,
+      title: `最近 ${samples} 次请求成功 ${s.recent_success || 0} 次`,
+    });
+    if ((s.recent_ttfb_samples || 0) > 0) {
+      parts.push({ text: fmtMs(Number(s.recent_ttfb_ms || 0)), title: "最近样本平均首字节耗时" });
+    }
+    if ((s.recent_speed_samples || 0) > 0) {
+      parts.push({ text: `${Number(s.recent_speed_tps || 0).toFixed(1)} tok/s`, title: "最近样本平均输出速度" });
+    }
+    return parts;
+  }
   const hasTtfb = (s.ttfb_samples || 0) > 0;
   const hasSpeed = (s.speed_samples || 0) > 0;
-  const parts: Array<{ text: string; title: string }> = [];
   if (hasTtfb) {
-    const ttfb = (s.ttfb_ms || 0) >= 1000 ? `${((s.ttfb_ms || 0) / 1000).toFixed(1)}s` : `${Math.round(s.ttfb_ms || 0)}ms`;
-    parts.push({ text: ttfb, title: `平均首字节耗时（最近 ${Math.round(s.last_ttfb_ms || 0)}ms）` });
+    parts.push({ text: fmtMs(s.ttfb_ms || 0), title: `平均首字节耗时（最近 ${Math.round(s.last_ttfb_ms || 0)}ms）` });
   }
   if (hasSpeed) {
     parts.push({
@@ -668,7 +683,7 @@ async function addFromPicker(): Promise<void> {
           >
 
           <div class="routing-row">
-            <span class="routing-label"><AppIcon name="gateway" /> 路由方式<TipIcon text="顺序：从第一个成员开始依次尝试，某个成员全部账号失败才换下一个；权重不影响顺序。粘性：同一会话固定先用同一成员，权重越大越容易命中；失败后仍会回退到其余成员。" /></span>
+            <span class="routing-label"><AppIcon name="gateway" /> 路由方式<TipIcon text="顺序：从第一个成员开始依次尝试，某个成员全部账号失败才换下一个；权重不影响顺序。粘性：同一会话固定先用同一成员，权重越大越容易命中；失败后仍会回退到其余成员。健康值：按最近 30 次请求样本排序，成功率优先，其次首字节耗时越短、输出 tps 越高越优先。" /></span>
             <select class="input input-select" :value="routingMode" @change="onRoutingChange">
               <option v-for="(label, v) in ROUTING_MODES" :key="v" :value="v">{{ label }}</option>
             </select>

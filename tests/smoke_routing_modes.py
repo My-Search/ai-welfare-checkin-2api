@@ -3,7 +3,7 @@
 运行：python -m tests.smoke_routing_modes
 
 覆盖点：
-- 只保留 ordered / sticky 两种路由方式；
+- 路由方式：ordered / sticky / health（健康值）；
 - 顺序模式：永远从第一个成员开始，失败按配置顺序换下一个，权重不影响顺序；
 - 粘性模式：同一会话顺序稳定，权重越大越容易命中；
 - 旧 latency / speed 数据回落为 ordered，旧 sticky=1 仍按粘性；
@@ -78,9 +78,10 @@ async def main():
         else:
             print(f"  ✓ {msg}")
 
-    # ---- 1. 只保留顺序 / 粘性 ----
-    check(routing.ROUTING_MODES == (routing.ROUTING_ORDERED, routing.ROUTING_STICKY),
-          f"路由方式只剩 ordered / sticky（实际 {routing.ROUTING_MODES}）")
+    # ---- 1. 路由方式：顺序 / 粘性 / 健康值 ----
+    check(routing.ROUTING_MODES
+          == (routing.ROUTING_ORDERED, routing.ROUTING_STICKY, routing.ROUTING_HEALTH),
+          f"路由方式为 ordered / sticky / health（实际 {routing.ROUTING_MODES}）")
 
     eid = db.create_entry_model(uid, "router", routing_mode="ordered")
     m1 = db.add_entry_member(eid, uid, "workbuddy", "glm-5.2")
@@ -247,14 +248,14 @@ async def main():
         e["kind"] = pool.ERR_PLAN_LIMIT
         e["reason"] = "额度已用尽"
     entry4 = routing.find_entry(uid, "circuit")
-    availability = pool.platform_availability_map(
-        uid, {"workbuddy", "trae"})
-    check(availability["workbuddy"]["state"] == pool.PLATFORM_CIRCUIT_OPEN,
-          "平台下账号全不可用 → 平台状态熔断")
+    availability = pool.member_availability_map(uid, entry4["members"])
+    check(availability[c1]["state"] == pool.PLATFORM_CIRCUIT_OPEN
+          and availability[c2]["state"] == pool.PLATFORM_CIRCUIT_OPEN,
+          "平台下账号全不可用 → 该平台各成员模型状态熔断")
     order = [m["id"] for m, _ in routing.order_members(
         entry4, availability=availability)]
     check(order == [c3],
-          f"熔断平台下所有成员在排序前被跳过（实际 {order}）")
+          f"熔断成员在排序前被跳过（实际 {order}）")
 
     # account 的 name 与平台一致，直接记录 name 即可断言真实发往上游的平台
     upstream_calls: list[str] = []

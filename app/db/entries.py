@@ -171,7 +171,7 @@ def reorder_entry_models(user_id: str, ordered_ids: list[str]) -> None:
 # ---------------------------------------------------------------------------
 _STATS_COLUMNS = ("attempts", "success", "failure", "ttfb_ms", "ttfb_samples",
                   "speed_tps", "speed_samples", "last_ttfb_ms",
-                  "last_speed_tps", "last_error", "last_at")
+                  "last_speed_tps", "last_error", "last_at", "recent_json")
 
 
 def list_entry_member_stats(user_id: str, entry_id: str = "") -> list:
@@ -193,12 +193,14 @@ def upsert_entry_member_stats(user_id: str, entry_id: str, member_id: str,
         v = data.get(key)
         if key == "last_error":
             v = (v or "")[:200] or None
+        elif key == "recent_json":
+            v = v if isinstance(v, str) and v else "[]"
         vals.append(v)
     with db() as conn:
         conn.execute(
             "INSERT INTO entry_member_stats(user_id, entry_id, member_id, "
             + ", ".join(_STATS_COLUMNS) + ", updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(entry_id, member_id) DO UPDATE SET "
             + ", ".join(f"{k}=excluded.{k}" for k in _STATS_COLUMNS)
             + ", user_id=excluded.user_id, updated_at=excluded.updated_at",

@@ -116,7 +116,7 @@ function refreshStatsSoon(entryId: string): void {
       if (!entry) return;
       for (const m of entry.members) {
         if (res.stats && res.stats[m.id]) m.stats = res.stats[m.id];
-        if (res.availability && res.availability[m.platform]) m.availability = res.availability[m.platform];
+        if (res.availability && res.availability[m.id]) m.availability = res.availability[m.id];
       }
     } catch { /* 统计刷新失败不影响页面 */ }
   }, wait);
@@ -136,7 +136,7 @@ function refreshAvailabilitySoon(entryId: string): void {
       const entry = entries.value.find((x) => x.id === entryId);
       if (!entry) return;
       for (const m of entry.members) {
-        if (res.availability && res.availability[m.platform]) m.availability = res.availability[m.platform];
+        if (res.availability && res.availability[m.id]) m.availability = res.availability[m.id];
       }
     } catch { /* 状态刷新失败不影响页面 */ }
   }, 1000);

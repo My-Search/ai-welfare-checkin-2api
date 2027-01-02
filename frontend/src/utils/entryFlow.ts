@@ -3,6 +3,8 @@ export interface MemberStats {
   attempts?: number; success?: number; failure?: number; success_rate?: number | null;
   ttfb_ms?: number | null; speed_tps?: number | null; last_error?: string; last_at?: number | null;
   ttfb_samples?: number; speed_samples?: number; last_ttfb_ms?: number; last_speed_tps?: number;
+  recent_samples?: number; recent_success?: number; recent_success_rate?: number | null;
+  recent_ttfb_ms?: number | null; recent_speed_tps?: number | null;
   [k: string]: any;
 }
 export interface MemberTestResult { ok?: boolean; latency_ms?: number | null; account?: string; status?: string; error?: string }
@@ -83,10 +85,11 @@ export const EFFORT_LABELS: Record<string, string> = {
   none: "none（关闭思考）", minimal: "minimal", low: "low", medium: "medium",
   high: "high", xhigh: "xhigh", max: "max",
 };
-export const ROUTING_MODES: Record<string, string> = { ordered: "顺序", sticky: "粘性" };
+export const ROUTING_MODES: Record<string, string> = { ordered: "顺序", sticky: "粘性", health: "健康值" };
 export const ROUTING_NOTES: Record<string, string> = {
   ordered: "从第一个成员开始依次尝试，某个成员全部账号失败才换下一个；权重不影响顺序。",
   sticky: "同一会话优先固定命中同一成员（加权一致性哈希，权重越大越容易命中），失败仍会回退。",
+  health: "按每个成员最近 30 次请求样本排序：成功率从高到低，其次首字节耗时越短越优先，最后输出 tps 越高越优先；暂无样本的成员先采样一次。",
 };
 export const MEMBER_MODES: Record<string, string> = {
   manual: "手动（拖拽添加与排序）",

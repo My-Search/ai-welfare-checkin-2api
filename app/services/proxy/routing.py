@@ -10,13 +10,14 @@
     暂时没槽位）的成员挪到队尾，轮到它们时照常尝试；
   - ``sticky``（粘性）：整条尝试顺序都由会话上下文哈希算出（加权 HRW 全成员
     降序），会话固定先命中同一个成员，回退链也随会话分散（日志标注
-    ``sticky / sticky_fallback``）；满载不重排。
-  两种方式都保留「失败继续试下一个成员」的语义，只改变**先试谁**。
+    ``sticky / sticky_fallback``）；满载不重排；
+  - ``health``（健康值）：按成员最近 30 次请求样本排序——成功率高优先，
+    其次首字节耗时短优先，再次输出 tps 高优先；暂无样本的成员先采样一次。
+  三种方式都保留「失败继续试下一个成员」的语义，只改变**先试谁**。
 - **回退（failover）**：某个成员的所有**当前可用**账号都失败才换下一个成员；
-  平台下所有账号都不可用（登录失效 / 账号级风控或冷却 / 全部停用）时，
-  该平台的成员在排序前整体跳过；额度快照与并发满载不参与该判定。
-- **统计**：仍会记录成员级成败 / 首字节 / 输出速度，仅供管理页展示；
-  路由决策不再读取这些指标（性能类路由方式已下线）。
+  该成员「平台 + 模型」维度下所有账号都不可用（登录失效 / 账号级风控或冷却 /
+  该模型冷却 / 全部停用）时，该成员在排序前直接跳过；同平台其它模型不受影响。
+  额度快照与并发满载不参与该判定。
 
 粘性 key 的取法（与参考实现一致）：优先用客户端会话头，其次用「system prompt +
 前 3 条消息」的文本前缀哈希——同一会话后续轮次只在末尾追加，前缀不变，因此 key
@@ -33,13 +34,15 @@ from . import pool
 
 STRATEGY_FAILOVER = "failover"
 
-# 路由方式（入口模型级）：只保留顺序 / 粘性。
+# 路由方式（入口模型级）：顺序 / 粘性 / 健康值。
 ROUTING_ORDERED = "ordered"
 ROUTING_STICKY = "sticky"
-ROUTING_MODES = (ROUTING_ORDERED, ROUTING_STICKY)
+ROUTING_HEALTH = "health"
+ROUTING_MODES = (ROUTING_ORDERED, ROUTING_STICKY, ROUTING_HEALTH)
 ROUTING_LABELS = {
     ROUTING_ORDERED: "顺序",
     ROUTING_STICKY: "粘性",
+    ROUTING_HEALTH: "健康值",
 }
 # v1.0.9 曾提供过的最小首字节 / 最大输出速度：已下线，读旧数据时回落为顺序。
 LEGACY_PERF_MODES = ("latency", "speed")
@@ -176,6 +179,26 @@ def sticky_order(members: list[dict], key: str) -> list[dict]:
     return sorted(members, key=lambda m: _sticky_score(m, key), reverse=True)
 
 
+def _health_sort_key(member: dict, stats: dict) -> tuple:
+    """健康值路由的成员排序键（升序即优先级从高到低）。
+
+    1. 窗口内暂无样本的成员排在最前（优先采样一次；多个未知成员保持原顺序）；
+    2. 成功率从高到低；
+    3. 首字节均值从短到长（无有效数值视为最慢）；
+    4. 输出 tps 均值从高到低（无有效数值视为 0）。
+    """
+    row = stats.get(member.get("id") or "") or {}
+    if int(row.get("recent_samples") or 0) <= 0:
+        return (0, 0.0, 0.0, 0.0)
+    rate = row.get("recent_success_rate")
+    rate = float(rate) if rate is not None else 0.0
+    ttfb = row.get("recent_ttfb_ms")
+    ttfb = float(ttfb) if ttfb is not None else float("inf")
+    tps = row.get("recent_speed_tps")
+    tps = float(tps) if tps is not None else 0.0
+    return (1, -rate, ttfb, -tps)
+
+
 def order_members(entry: dict, sticky_key: str = "",
                   stats: dict | None = None,
                   availability: dict[str, dict] | None = None,
@@ -187,18 +210,22 @@ def order_members(entry: dict, sticky_key: str = "",
       仅把「并发满载」的成员整体挪到队尾（健康但暂时没槽位，让有空位的先走）；
     - ``sticky``：整条顺序都由会话哈希算出（加权 HRW 全成员降序），队头标
       ``sticky``，其后标 ``sticky_fallback``。会话固定命中同一个队头，回退链
-      也随会话分散；满载不做让位（严格按算出的顺序走）。
+      也随会话分散；满载不做让位（严格按算出的顺序走）；
+    - ``health``：按成员最近 30 次请求样本排序（成功率 → 首字节 → tps）；
+      暂无样本的成员排最前优先采样，多个未知成员保持原顺序；同样支持
+      满载让位（把满载成员挪到队尾）。
 
-    ``availability`` 为平台可用性快照（``pool.platform_availability_map``）。
-    **平台下所有账号都不可用**（登录失效 / 账号级风控或冷却 / 全部停用；
-    传了 ``model`` 时还包括该模型的真实失败冷却）的成员在排序前整体剔除，
-    避免同一平台的多个模型逐个空跑；有任一个可用账号的平台保留（``pick``
-    只会在可用账号里轮转）。额度快照与并发满载不参与剔除。未传时根据
-    ``user_id`` 读取一次；``user_id`` 也为空则不做平台过滤（纯排序）。
-    ``stats`` 仅为兼容旧调用保留（路由决策不再读取成员统计）。
+    ``availability`` 为**按成员**的可用性快照（``pool.member_availability_map``，
+    key = member_id）。某成员的「平台 + 模型」下所有账号都不可用（登录失效 /
+    账号级风控或冷却 / 该模型真实失败冷却 / 全部停用）时在排序前直接剔除；
+    同平台其它模型不受影响。额度快照与并发满载不参与剔除。未传时根据
+    ``user_id`` 读取一次；``user_id`` 也为空则不做成员过滤（纯排序）。
+
+    ``stats`` 为成员统计快照（``member_stats.snapshot``）；健康值模式会用它
+    排序，未传且有 ``user_id`` 时自动读取一次。其它模式不使用统计。
 
     ``overloaded`` 为并发满载平台集合（``pool.platforms_overloaded``）：
-    **满载不是不可用**，账号本身健康，只是槽位被其它请求占着。顺序模式下把
+    **满载不是不可用**，账号本身健康，只是槽位被其它请求占着。非粘性模式下把
     满载成员整体排到队尾（保持组内相对顺序），轮到它们时照常硬尝试；若全部
     成员都满载则保持原顺序。粘性模式不重排——会话顺序优先。
     """
@@ -206,12 +233,11 @@ def order_members(entry: dict, sticky_key: str = "",
     if not members:
         return []
     if availability is None and user_id:
-        availability = pool.platform_availability_map(
-            user_id, {m["platform"] for m in members})
+        availability = pool.member_availability_map(user_id, members)
     if availability:
         members = [
             m for m in members
-            if (availability.get(m["platform"]) or {}).get("state")
+            if (availability.get(m.get("id") or "") or {}).get("state")
             != pool.PLATFORM_CIRCUIT_OPEN
         ]
         if not members:
@@ -221,6 +247,12 @@ def order_members(entry: dict, sticky_key: str = "",
         ranked = sticky_order(members, sticky_key)
         return ([(ranked[0], ROUTE_STICKY)]
                 + [(m, ROUTE_STICKY_FALLBACK) for m in ranked[1:]])
+    if mode == ROUTING_HEALTH:
+        if stats is None and user_id:
+            from . import member_stats
+            stats = member_stats.snapshot(user_id, entry["id"])
+        stats = stats or {}
+        members = sorted(members, key=lambda m: _health_sort_key(m, stats))
     if overloaded:
         busy = [m for m in members if m["platform"] in overloaded]
         free = [m for m in members if m["platform"] not in overloaded]
@@ -301,8 +333,8 @@ def routing_mode_of(entry: dict) -> str:
       sticky 列）仍按粘性处理。
     """
     mode = (entry.get("routing_mode") or "").strip().lower()
-    if mode == ROUTING_STICKY:
-        return ROUTING_STICKY
+    if mode in (ROUTING_STICKY, ROUTING_HEALTH):
+        return mode
     if mode in LEGACY_PERF_MODES:
         return ROUTING_ORDERED
     return ROUTING_STICKY if entry.get("sticky") else ROUTING_ORDERED

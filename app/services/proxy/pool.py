@@ -700,6 +700,40 @@ def platform_availability_map(user_id: str, platforms,
                 for platform in sorted(wanted)}
 
 
+def member_availability_map(user_id: str, members) -> dict[str, dict]:
+    """按入口成员返回「平台 + 该成员模型」维度的可用性快照（key = member_id）。
+
+    与 ``platform_availability_map`` 的区别：同一平台可能配置多个模型，某模型
+    在所有账号上都进入冷却时，只跳过使用该模型的成员；同平台其它模型的成员
+    仍然可用。聚合路由排序/门禁与管理页成员徽章共用这条口径。
+    """
+    targets: dict[str, tuple[str, str]] = {}
+    for m in members or ():
+        mid = str(m.get("id") or "").strip()
+        platform = str(m.get("platform") or "").strip()
+        if not mid or not platform:
+            continue
+        targets[mid] = (platform, str(m.get("model") or "").strip())
+    if not user_id or not targets:
+        return {}
+    accounts = db.list_accounts(user_id)
+    now = time.time()
+    with _lock:
+        cache: dict[tuple[str, str], dict] = {}
+        out: dict[str, dict] = {}
+        for mid, (platform, model) in targets.items():
+            key = (platform, model)
+            snap = cache.get(key)
+            if snap is None:
+                snap = _platform_availability_locked(platform, accounts, now,
+                                                     model)
+                cache[key] = snap
+            item = dict(snap)
+            item["model"] = model
+            out[mid] = item
+        return out
+
+
 def platform_circuit_reason(user_id: str, platforms) -> str:
     """平台全部熔断时返回可读原因；任一平台可用或平台未熔断则返回空串。"""
     availability = platform_availability_map(user_id, platforms)

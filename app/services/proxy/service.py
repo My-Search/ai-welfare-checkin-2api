@@ -203,34 +203,34 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
         raise ProxyError(
             f"入口模型 {entry['name']} 没有可路由成员（请在聚合路由页添加并启用成员）",
             status=503, code="no_member")
-    availability = pool.platform_availability_map(
-        user_id, {m["platform"] for m in all_members})
-    # 并发满载平台快照：顺序模式把满载成员排到队尾（满载不是不可用，轮到
+    # 成员级可用性：按「平台 + 该成员模型」判定，某模型在所有账号上都
+    # 冷却/不可用时只跳过这个成员，同平台其它模型仍可路由。
+    availability = pool.member_availability_map(user_id, all_members)
+    # 并发满载平台快照：非粘性模式把满载成员排到队尾（满载不是不可用，轮到
     # 它们时照常硬尝试；粘性模式不重排，严格按会话算出的顺序走）。
     overloaded = pool.platforms_overloaded(
         {m["platform"] for m in all_members}, user_id)
     ordered = routing.order_members(
-        entry, sticky_key, availability=availability, overloaded=overloaded)
+        entry, sticky_key, availability=availability, overloaded=overloaded,
+        user_id=user_id)
     if not ordered:
-        message = pool.platform_circuit_reason(
-            user_id, {m["platform"] for m in all_members})
-        if message:
-            message = f"入口模型 {entry['name']}：{message}"
-            _log(user_id, key_id, key_name, None, requested, "error", stream,
-                 {"error": message}, routing.ROUTE_CIRCUIT_OPEN)
-            raise ProxyError(message, status=503, code="no_healthy_account")
-        raise ProxyError(
-            f"入口模型 {entry['name']} 没有可路由成员（请在聚合路由页添加并启用成员）",
-            status=503, code="no_member")
+        reasons: list[str] = []
+        for m in all_members:
+            av = availability.get(m.get("id") or "") or {}
+            if av.get("state") == pool.PLATFORM_CIRCUIT_OPEN:
+                item = f"{m['platform']}/{m['model']}（{av.get('reason') or '无可用账号'}）"
+                if item not in reasons:
+                    reasons.append(item)
+        message = "；".join(reasons[:4]) if reasons else "平台账号均不可用"
+        message = f"入口模型 {entry['name']}：{message}"
+        _log(user_id, key_id, key_name, None, requested, "error", stream,
+             {"error": message}, routing.ROUTE_CIRCUIT_OPEN)
+        raise ProxyError(message, status=503, code="no_healthy_account")
 
     # 思考强度覆盖：入口模型配置了就统一整个入口模型下的所有请求，
     # 请求侧传的强度按 effort_mode 决定是忽略还是保留。
     effort = routing.apply_effort_override(entry, body)
     source_by_member = {(m.get("id") or ""): src for m, src in ordered}
-    blocked_platforms = {
-        platform for platform, state in availability.items()
-        if state.get("state") == pool.PLATFORM_CIRCUIT_OPEN
-    }
     first_member_id = ordered[0][0].get("id") or ""
 
     flow_rec = {
@@ -251,7 +251,9 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
             "model": m["model"],
             "member_id": m.get("id") or "",
             "weight": m.get("weight") or 1,
-            "state": ("circuit_open" if m["platform"] in blocked_platforms
+            "state": ("circuit_open"
+                      if (availability.get(m.get("id") or "") or {}).get("state")
+                      == pool.PLATFORM_CIRCUIT_OPEN
                       else routing.STATE_OVERLOADED
                       if (m["platform"] in overloaded
                           and (m.get("id") or "") != first_member_id)
@@ -263,9 +265,10 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
             "note": ("平台并发已满，轮到后仍会尝试"
                      if m["platform"] in overloaded
                      and (m.get("id") or "") != first_member_id
-                     else (availability.get(m["platform"]) or {}).get("reason") or ""),
+                     else (availability.get(m.get("id") or "") or {}).get("reason") or ""),
             "source": (routing.ROUTE_CIRCUIT_OPEN
-                       if m["platform"] in blocked_platforms
+                       if (availability.get(m.get("id") or "") or {}).get("state")
+                       == pool.PLATFORM_CIRCUIT_OPEN
                        else source_by_member.get(m.get("id") or "", "")),
         } for m in all_members],
         "current": 0,
@@ -309,7 +312,14 @@ async def _chat_via_entry(entry: dict, requested: str, body: dict, stream: bool,
                                 requested, model, source, flow_rec,
                                 entry_id=entry["id"], member_id=member_id,
                                 ttfb_ms=outcome.get("ttfb_ms"))
-            flow_rec["members"][idx]["state"] = "failed"
+            if outcome.get("no_account"):
+                # 该成员模型当下没有可用账号：直接跳过，槽位标熔断且不计失败统计
+                flow_rec["members"][idx]["state"] = "circuit_open"
+                flow_rec["members"][idx]["note"] = _short(
+                    outcome.get("error") or "无可用账号", 80)
+                flow_bus.publish(user_id, flow_rec)
+            else:
+                flow_rec["members"][idx]["state"] = "failed"
             dirty_platforms.add(member["platform"])
             # 其余（含请求级错误 / 权益不足 / 风控）：跳过该成员继续下一个可用成员
             continue
@@ -377,7 +387,13 @@ async def _entry_stream(user_id, key_id, key_name, requested, entry, body,
                                         member_id=member_id)
 
             if not outcome["ok"]:
-                flow_rec["members"][idx]["state"] = "failed"
+                if outcome.get("no_account"):
+                    flow_rec["members"][idx]["state"] = "circuit_open"
+                    flow_rec["members"][idx]["note"] = _short(
+                        outcome.get("error") or "无可用账号", 80)
+                    flow_bus.publish(user_id, flow_rec)
+                else:
+                    flow_rec["members"][idx]["state"] = "failed"
                 last, last_source = outcome, source
                 dirty_platforms.add(platform)
                 continue
@@ -556,6 +572,13 @@ async def _run_member(platform: str, model: str, prefer: str, body: dict,
         # 其余（含权益不足 / 风控）：换号/换通道继续，直到没有可用账号
         continue
 
+    if n == 0:
+        # 「该平台下这个模型没有任何可用账号」：直接跳过该成员——不调用上游、
+        # 不记成员失败样本（这不是成员健康问题，账号冷却到期后自然恢复）。
+        last.update({"ok": False, "no_account": True,
+                     "error": last.get("error") or "无可用账号（冷却中或未启用）"})
+        last["attempts"] = 0
+        return last
     _record_member_failure(user_id, entry_id, member_id, last)
     last["attempts"] = max(1, len(tried))
     return last
@@ -683,8 +706,8 @@ def _record_member_failure(user_id: str, entry_id: str, member_id: str,
     多个账号属于内部细节；按账号记会把多账号平台的失败率放大数倍。请求级
     错误（参数/模型名）不算成员的问题（``skip=True``）。
 
-    「一个账号都没选到」（全部冷却）也记一次失败但标注原因：性能排序会把
-    长期不可用的成员排到最后，避免每个请求都在它身上先空转一次。
+    一个账号都没选到（该模型在该平台全部冷却/停用）时由 ``_run_member`` 直接
+    标记 ``no_account`` 跳过，不经过这里，不污染成员健康样本。
 
     超时/挂起（错误文案带 timeout 等标记）额外记一次**负速度样本**：等待了
     ``elapsed_ms`` 却输出 0 token。否则一个偶尔成功、经常挂起的成员会一直
