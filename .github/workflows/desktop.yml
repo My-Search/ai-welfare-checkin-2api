@@ -153,8 +153,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          # 托盘依赖用 Ayatana 版：libayatana-appindicator3-1 与旧 libappindicator3-1
+          # 互斥，两个 -dev 包同时装会 apt 解析冲突（exit 100）。
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev librsvg2-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             patchelf libarchive-tools libgtk-3-dev libfuse2 \
             gtk-update-icon-cache desktop-file-utils libgdk-pixbuf-2.0-0
           # 随包 Python 的 ELF 记录的是不带版本号的 libm.so 等，而 Ubuntu 上这些

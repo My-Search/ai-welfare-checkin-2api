@@ -166,6 +166,9 @@ def test_workflow_covers_three_platforms_and_artifacts():
     assert "macOS 预签名嵌套二进制" in flow
     assert "codesign" in flow
     assert "desktop/smoke_backend.py" in flow
+    # Linux 托盘只装 Ayatana 版依赖：与旧 libappindicator3-dev 互斥
+    assert "libayatana-appindicator3-dev" in flow
+    assert " libappindicator3-dev " not in flow
     assert "bundle/nsis/*.exe" in flow and "bundle/dmg/*.dmg" in flow
     assert "bundle/appimage/*.AppImage" in flow and "bundle/deb/*.deb" in flow
 

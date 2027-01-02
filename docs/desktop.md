@@ -135,7 +135,7 @@ AWC_DATA_DIR=/tmp/awc-data ./AI福利自动签到
   - Windows：MSVC Build Tools；WebView2 Runtime（Win10/11 一般自带，安装包内含
     bootstrapper）
   - macOS：Xcode Command Line Tools（x64 构建需在 Intel runner 或装 x86_64 target）
-  - Linux：`libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+  - Linux：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
     libarchive-tools libgtk-3-dev`
 
 ### 3.2 构建步骤
