@@ -1,12 +1,15 @@
 name: desktop-installers
 
-# 桌面安装包只在「手动触发」或「打 v* 标签」时构建：
+# 桌面安装包只在「手动触发」或「打标签」时构建：
+# - desktop-v*：只发布桌面安装包（推荐，不触发系统主体发版）；
+# - v*：兼容历史约定，随系统主体版本一起出桌面安装包。
 # 普通提交不跑，避免每个 PR 都编译 Rust / 下载 Tauri 打包工具。
 on:
   workflow_dispatch:
   push:
     tags:
       - "v*"
+      - "desktop-v*"
 
 permissions:
   contents: read
@@ -151,7 +154,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+            libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev librsvg2-dev \
             patchelf libarchive-tools libgtk-3-dev libfuse2 \
             gtk-update-icon-cache desktop-file-utils libgdk-pixbuf-2.0-0
           # 随包 Python 的 ELF 记录的是不带版本号的 libm.so 等，而 Ubuntu 上这些
@@ -223,7 +226,7 @@ jobs:
 
   release:
     name: 发布到 GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -240,10 +243,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
+          version="${tag#desktop-v}"
+          version="${version#v}"
           # 1) download-artifact 保留了上传时的目录层级（如 release/bundle/dmg/x.dmg），
           #    直接传 artifacts/* 会把目录交给 gh，报 "is a directory"；
           # 2) 中文产品名会被 GitHub 清洗成 "AI._1.0.0_x64-setup.exe"，所以统一
-          #    改名为 ASCII 且带平台的固定格式。
+          #    改名为 ASCII 且带平台/版本的固定格式。
           rm -rf upload && mkdir -p upload
           while IFS= read -r f; do
             base=$(basename "$f")
@@ -256,13 +261,22 @@ jobs:
               *.deb) plat=linux-x64 ;;
               *) continue ;;
             esac
-            cp "$f" "upload/AI-Welfare-Checkin-${tag}-${plat}.${ext}"
+            cp "$f" "upload/AI-Welfare-Checkin-${version}-${plat}.${ext}"
           done < <(find artifacts -type f -print)
           ls -l upload
           files=()
           while IFS= read -r f; do files+=("$f"); done < <(find upload -type f -print)
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber
+          elif [[ "$tag" == desktop-v* ]]; then
+            gh release create "$tag" "${files[@]}" \
+              --title "AI福利自动签到桌面版 v${version}" \
+              --notes "## AI福利自动签到桌面版 v${version}
+
+          - 修复桌面版插件更新提示「未知的内置平台包」
+          - 全新界面设计；关闭窗口默认驻留系统托盘，本地反代服务持续运行
+          - 修复聚合路由模型拖拽排序在桌面端失效；支持拖动把手与上下移动
+          - 同步补齐平台协议模板与 Trae v5 模板到冻结后端"
           else
             gh release create "$tag" "${files[@]}" --generate-notes
           fi

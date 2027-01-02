@@ -37,16 +37,20 @@ datas = [
     (str(ROOT / "captcha_node"), "captcha_node"),
     # 数据库结构账本：app/db/core.py 用 parents[1]/update.sql 定位
     (str(ROOT / "app" / "update.sql"), "app"),
-    # 平台协议模板 / 工具定义
-    (str(ROOT / "app" / "platforms" / "qoder" / "protocol" / "baseprompt.json"),
-     "app/platforms/qoder/protocol"),
-    (str(ROOT / "app" / "platforms" / "zcode" / "protocol" / "zcode_prompt.json"),
-     "app/platforms/zcode/protocol"),
-    (str(ROOT / "app" / "platforms" / "zcode" / "protocol" / "zcode_system.json"),
-     "app/platforms/zcode/protocol"),
-    (str(ROOT / "app" / "platforms" / "zen" / "opencode_tools.json"),
-     "app/platforms/zen"),
 ]
+
+# 平台插件的运行期资源：
+# 1) 每个内置平台包的 spec.py 必须落在真实文件系统上 —— overlays 安装独立更新包时
+#    会直接读取它做元数据校验（只收集 hiddenimports 时源码在 PYZ 里，桌面版会报
+#    「未知的内置平台包」）；
+# 2) 平台协议模板 / 工具定义等非 .py 资源（包括 trae/v5template.json）统一随包。
+_PLATFORM_ROOT = ROOT / "app" / "platforms"
+for _spec_py in sorted(_PLATFORM_ROOT.glob("*/spec.py")):
+    datas.append((str(_spec_py), f"app/platforms/{_spec_py.parent.name}"))
+for _asset in sorted(_PLATFORM_ROOT.rglob("*")):
+    if _asset.is_file() and _asset.suffix != ".py":
+        _rel = _asset.parent.relative_to(_PLATFORM_ROOT).as_posix()
+        datas.append((str(_asset), f"app/platforms/{_rel}" if _rel != "." else "app/platforms"))
 
 #: 平台/路由/运行时大量使用点路径延迟导入，静态分析看不到；显式收集。
 hiddenimports = (

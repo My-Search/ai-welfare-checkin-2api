@@ -780,15 +780,21 @@ async function addFromPicker(): Promise<void> {
                 },
               ]"
               :data-member="m.id"
-              :draggable="ruleMode ? 'false' : 'true'"
-              @dragstart="onMemberDragStart($event, m)"
-              @dragend="onMemberDragEnd"
+              draggable="false"
               @dragover="onMemberDragOver($event, m)"
               @dragleave="onMemberDragLeave(m)"
               @drop="onMemberDrop($event, m)"
             >
               <span class="member-main">
-                <span v-if="!ruleMode" class="member-grip" title="拖动排序">≡</span>
+                <span
+                  v-if="!ruleMode"
+                  class="member-grip"
+                  draggable="true"
+                  title="按住拖动调整模型顺序"
+                  aria-label="拖动调整模型顺序"
+                  @dragstart.stop="onMemberDragStart($event, m)"
+                  @dragend.stop="onMemberDragEnd"
+                ><AppIcon name="list" /></span>
                 <span class="member-index">{{ i + 1 }}</span>
                 <span v-if="!ruleMode" class="member-move">
                   <button type="button" class="icon-btn" title="上移" :disabled="i === 0" @click="moveMember(i, -1)"><AppIcon name="chevron-down" cls="flip" /></button>

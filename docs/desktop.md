@@ -64,7 +64,8 @@ desktop/
    - `ZCODE_NODE_PATH`
 3. 轮询 `GET /login`，就绪后导航到 `http://127.0.0.1:<port>/`；失败则启动页显示
    错误、日志入口与「重试启动」。
-4. 关闭窗口/菜单退出：Rust 关闭后端 stdin，`backend_main.py` 读到 EOF 后让
+4. 关闭窗口默认隐藏到系统托盘，本地后端与反代服务继续运行；从托盘菜单
+   「退出」或菜单退出时，Rust 关闭后端 stdin，`backend_main.py` 读到 EOF 后让
    uvicorn 正常 shutdown（停调度线程、落库）；5 秒未退出才杀进程树。
 
 ### 2.2 端口
@@ -192,8 +193,8 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
 
 工作流：`.github/workflows/desktop.yml`
 
-- **触发**：Actions 页面手动 `Run workflow`，或推送 `v*` 标签。
-  普通提交不构建，避免每个 PR 都编译 Rust / 下载打包工具。
+- **触发**：Actions 页面手动 `Run workflow`，或推送 `desktop-v*` / `v*` 标签。
+  推荐桌面独立发版使用 `desktop-v*`（不触发系统主体发版）；普通提交不构建。
 - **矩阵**：
   | Job | Runner | 产物 |
   |---|---|---|
@@ -203,8 +204,8 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
   | `linux-x64` | `ubuntu-22.04` | `.AppImage` + `.deb` |
 - 每个 Job 都先跑：PyInstaller 冻结 → `smoke_backend.py` → Vue 类型检查 →
   Tauri 打包 → 上传 artifact（保留 14 天）。
-- 推送 `v*` 标签时，全部安装包会汇总到对应 GitHub Release；已存在 Release 则
-  覆盖上传同名文件。
+- 推送 `desktop-v*` 标签时创建对应桌面版 Release；推送 `v*` 标签时安装包会汇总到
+  对应 GitHub Release；已存在 Release 则覆盖上传同名文件。
 - 构建使用 `Swatinem/rust-cache` 缓存 `desktop/src-tauri/target`，显著缩短后续
   构建时间。
 
@@ -280,5 +281,5 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
 - 改图标：替换 `desktop/build/icon.png` 后 `npm run icons`（生成 `src-tauri/icons/`）。
 - 改安装器行为：`desktop/src-tauri/tauri.conf.json` 的 `bundle.windows.nsis` /
   `bundle.macOS` / `bundle.linux`；改完至少验证对应平台安装/卸载/数据保留。
-- 发版：同步三处版本号 → 打 `v*` 标签 → Actions `desktop-installers` 自动出包并
+- 发版：同步三处版本号 → 打 `desktop-v*` 标签 → Actions `desktop-installers` 自动出包并
   发布 Release。

@@ -1,6 +1,6 @@
 {
   "name": "ai-welfare-checkin-desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "private": true,
   "description": "AI福利自动签到桌面版（Tauri + Vue3 + TypeScript）",

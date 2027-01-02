@@ -9,7 +9,7 @@ const router = createRouter({
     { path: "/login", name: "login", component: () => import("@/views/LoginView.vue"), meta: { public: true, title: "登录" } },
     { path: "/setup", name: "setup", component: () => import("@/views/LoginView.vue"), meta: { public: true, title: "初始化系统" } },
     { path: "/", redirect: "/dashboard" },
-    { path: "/dashboard", name: "dashboard", component: () => import("@/views/AccountsView.vue"), meta: { title: "控制台" } },
+    { path: "/dashboard", name: "dashboard", component: () => import("@/views/AccountsView.vue"), meta: { title: "账号管理" } },
     { path: "/proxy-view", name: "proxy", component: () => import("@/views/ProxyView.vue"), meta: { title: "API 反代" } },
     { path: "/entries-view", name: "entries", component: () => import("@/views/EntriesView.vue"), meta: { title: "聚合路由" } },
     { path: "/logs-view", name: "logs", component: () => import("@/views/LogsView.vue"), meta: { title: "签到日志" } },

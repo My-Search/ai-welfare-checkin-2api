@@ -52,6 +52,19 @@ def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 120.0) -> Non
 def main() -> None:
     if not BIN.is_file():
         raise SystemExit(f"找不到构建产物：{BIN}")
+    # 独立插件更新包安装时会直接读 app/platforms/<pkg>/spec.py 做校验；冻结后
+    # 这些文件必须真实落在 _internal 里（否则桌面版会报「未知的内置平台包」）。
+    internal = BIN.parent / "_internal"
+    required_assets = (
+        internal / "app" / "platforms" / "workbuddy" / "spec.py",
+        internal / "app" / "platforms" / "trae" / "spec.py",
+        internal / "app" / "platforms" / "qoder" / "spec.py",
+        internal / "app" / "platforms" / "autoclaw" / "spec.py",
+        internal / "app" / "platforms" / "qoder" / "protocol" / "baseprompt.json",
+        internal / "app" / "platforms" / "trae" / "v5template.json",
+    )
+    for asset in required_assets:
+        assert asset.is_file(), f"冻结包缺少平台运行期资源：{asset}"
     data = Path(tempfile.mkdtemp(prefix="awc-desktop-smoke-"))
     port = free_port()
     env = {

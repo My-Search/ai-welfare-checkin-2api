@@ -7,7 +7,8 @@
 //! 1. 建窗口加载本地 `index.html` 启动页；
 //! 2. 选回环空闲端口，拉起随包的 PyInstaller 后端（stdin/stdout 管道）；
 //! 3. 等 `/login` 可访问后导航到 `http://127.0.0.1:<port>/`；
-//! 4. 退出/关闭窗口时关 stdin，让 uvicorn 正常 shutdown，超时才杀进程树。
+//! 4. 关闭窗口默认隐藏到系统托盘，保持本地反代服务运行；托盘菜单「退出」或
+//!    显式退出时才关 stdin，让 uvicorn 正常 shutdown，超时才杀进程树。
 //!
 //! 外部链接（OAuth 登录页）一律交给系统浏览器；`window.open("about:blank")`
 //! 占位窗会在真正导航时打开系统浏览器并关闭占位窗，避免站内 WebView 卡在
@@ -31,6 +32,7 @@ use std::{
 use serde::Serialize;
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, WebviewWindowBuilder},
     AppHandle, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindow, WindowEvent,
 };
@@ -521,6 +523,14 @@ fn open_external(url: &Url) {
     }
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let nav_app = app.clone();
     let new_app = app.clone();
@@ -529,6 +539,9 @@ fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .inner_size(1280.0, 860.0)
         .min_inner_size(1000.0, 640.0)
         .visible(true)
+        // 必须关闭 Tauri 自带的文件拖放处理器，否则 Windows WebView2 会把
+        // HTML5 drag/drop 事件全部拦截，聚合路由里的模型/成员拖拽排序会失效。
+        .disable_drag_drop_handler()
         .on_navigation(move |url| {
             let port = nav_app.state::<DesktopState>().port.load(Ordering::SeqCst);
             if is_internal(&url, port) {
@@ -625,6 +638,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
         .build()?;
     app.set_menu(menu)?;
     app.on_menu_event(|app, event| match event.id().as_ref() {
+        "show_main" => show_main_window(app),
         "open_app" => {
             let state = app.state::<DesktopState>();
             let url = state
@@ -654,13 +668,50 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show = MenuItemBuilder::with_id("show_main", "显示主界面").build(app)?;
+    let open_app = MenuItemBuilder::with_id("open_app", "在浏览器中打开本地页面").build(app)?;
+    let open_data = MenuItemBuilder::with_id("open_data", "打开数据目录").build(app)?;
+    let open_logs = MenuItemBuilder::with_id("open_logs", "打开日志目录").build(app)?;
+    let restart = MenuItemBuilder::with_id("restart", "重启本地服务").build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", "退出").build(app)?;
+    let menu = MenuBuilder::new(app)
+        .item(&show)
+        .separator()
+        .item(&open_app)
+        .item(&open_data)
+        .item(&open_logs)
+        .separator()
+        .item(&restart)
+        .separator()
+        .item(&quit)
+        .build()?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .menu(&menu)
+        .tooltip(APP_TITLE)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .invoke_handler(tauri::generate_handler![
             backend_status,
@@ -720,13 +771,28 @@ fn main() {
                 let state = app.state::<DesktopState>();
                 write_log(&state, &format!("menu failed: {err}"));
             }
+            if let Err(err) = build_tray(app.handle()) {
+                let state = app.state::<DesktopState>();
+                write_log(&state, &format!("tray failed: {err}"));
+            }
 
             let close_app = app.handle().clone();
             window.on_window_event(move |event| {
-                if let WindowEvent::CloseRequested { .. } = event {
-                    let state = close_app.state::<DesktopState>();
-                    stop_backend(&state);
-                    close_app.exit(0);
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    // 托盘可用时，关闭按钮 = 隐藏到托盘，本地后端与反代继续服务；
+                    // 没有托盘（极简 Linux 桌面等）时回退到直接退出，避免窗口消失后找不回。
+                    if close_app.tray_by_id("main-tray").is_some() {
+                        api.prevent_close();
+                        if let Some(window) = close_app.get_webview_window("main") {
+                            let _ = window.hide();
+                        }
+                        let state = close_app.state::<DesktopState>();
+                        write_log(&state, "window hidden to tray");
+                    } else {
+                        let state = close_app.state::<DesktopState>();
+                        stop_backend(&state);
+                        close_app.exit(0);
+                    }
                 }
             });
 
@@ -735,10 +801,13 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build Tauri application")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            RunEvent::Exit => {
                 let state = app.state::<DesktopState>();
                 stop_backend(&state);
             }
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => show_main_window(app),
+            _ => {}
         });
 }

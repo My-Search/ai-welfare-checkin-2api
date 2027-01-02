@@ -53,11 +53,21 @@ def test_pyinstaller_spec_bundles_runtime_assets():
     spec = (ROOT / "desktop" / "backend.spec").read_text(encoding="utf-8")
     for needed in (
         '"static"', '"templates"', '"captcha_node"', '"update.sql"',
-        '"baseprompt.json"', '"uvicorn.protocols.http.h11_impl"',
+        '_PLATFORM_ROOT = ROOT / "app" / "platforms"',
+        'glob("*/spec.py")', 'rglob("*")', '.suffix != ".py"',
+        '"uvicorn.protocols.http.h11_impl"',
         'collect_submodules("app.platforms")', '"zstandard"',
         '"zstandard.backend_c"',
     ):
         assert needed in spec, f"PyInstaller spec 缺少 {needed}"
+    # 平台包资源必须真的存在（spec.py 给 overlays 做元数据校验；v5template 是 Trae v5 模板）
+    platform_root = ROOT / "app" / "platforms"
+    spec_files = {p.parent.name for p in platform_root.glob("*/spec.py")}
+    assert {"workbuddy", "trae", "qoder", "autoclaw"} <= spec_files
+    assets = {p.relative_to(platform_root).as_posix()
+              for p in platform_root.rglob("*") if p.is_file() and p.suffix != ".py"}
+    assert "trae/v5template.json" in assets
+    assert "qoder/protocol/baseprompt.json" in assets
     # 第三方插件运行时已移除，桌面包不再携带 Magpie/Node 资源。
     for gone in ('"host.mjs"', '"secret-store.mjs"', "plugin_runtime"):
         assert gone not in spec, f"PyInstaller spec 仍残留 {gone}"
@@ -101,6 +111,44 @@ def test_rust_shell_stops_backend_gracefully():
     assert "MAGPIE_RUNTIME" not in src
 
 
+def test_desktop_tray_close_and_html5_drag_drop():
+    """关闭到托盘、托盘菜单、HTML5 拖拽排序（Windows WebView2 需禁用 Tauri 拖放处理器）。"""
+    src = (ROOT / "desktop/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    for needed in (
+        "TrayIconBuilder::with_id(\"main-tray\")",
+        "show_main_window",
+        "window hidden to tray",
+        "disable_drag_drop_handler",
+        "tray_by_id(\"main-tray\")",
+        "RunEvent::Reopen",
+    ):
+        assert needed in src, needed
+    assert "api.prevent_close()" in src and "window.hide()" in src
+
+    cargo = (ROOT / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
+    assert 'features = ["tray-icon"]' in cargo
+
+    drawer = (ROOT / "frontend/src/components/entries/EntryDrawer.vue").read_text(encoding="utf-8")
+    assert 'class="member-grip"' in drawer and 'draggable="true"' in drawer
+    assert 'title="按住拖动调整模型顺序"' in drawer
+    assert 'draggable="false"' in drawer  # 整行不再触发误拖拽，只由把手发起
+
+
+def test_desktop_versions_and_release_tag_are_synced():
+    pkg = json.loads((ROOT / "desktop/package.json").read_text(encoding="utf-8"))
+    conf = json.loads((ROOT / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+    cargo = (ROOT / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
+    lock = (ROOT / "desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8")
+    assert pkg["version"] == conf["version"] == "1.1.0"
+    assert 'version = "1.1.0"' in cargo
+    assert 'name = "ai-welfare-checkin-desktop"\nversion = "1.1.0"' in lock
+
+    flow = (ROOT / ".github/workflows/desktop.yml").read_text(encoding="utf-8")
+    assert '"desktop-v*"' in flow
+    assert "refs/tags/desktop-v" in flow
+    assert 'tag#desktop-v' in flow
+
+
 def test_workflow_covers_three_platforms_and_artifacts():
     flow = (ROOT / ".github" / "workflows" / "desktop.yml").read_text(encoding="utf-8")
     for job in ("windows-x64", "macos-arm64", "macos-x64", "linux-x64"):
@@ -117,6 +165,7 @@ def test_workflow_covers_three_platforms_and_artifacts():
     assert "feat/plugin-system" not in flow
     assert "macOS 预签名嵌套二进制" in flow
     assert "codesign" in flow
+    assert "desktop/smoke_backend.py" in flow
     assert "bundle/nsis/*.exe" in flow and "bundle/dmg/*.dmg" in flow
     assert "bundle/appimage/*.AppImage" in flow and "bundle/deb/*.deb" in flow
 

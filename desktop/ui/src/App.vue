@@ -64,18 +64,28 @@ onUnmounted(() => {
 
 <template>
   <main class="wrap">
+    <div class="glow glow-a"></div>
+    <div class="glow glow-b"></div>
     <section class="card" :class="{ error: phase === 'error' }">
-      <div v-if="phase === 'starting'" class="spinner" aria-hidden="true"></div>
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2.5 4.5 5.5v5.2c0 4.9 3.2 8.6 7.5 10.8 4.3-2.2 7.5-5.9 7.5-10.8V5.5L12 2.5z"/>
+          <path d="m8.7 11.8 2.4 2.4 4.4-4.4"/>
+        </svg>
+      </span>
+      <span class="kicker">{{ phase === "error" ? "LOCAL SERVICE" : "STARTING WORKSPACE" }}</span>
       <h1>{{ phase === "error" ? "本地服务未能启动" : "AI福利自动签到" }}</h1>
-      <p v-if="phase === 'starting'">正在启动本地服务，首次启动可能需要几秒…</p>
+      <p v-if="phase === 'starting'" class="desc">正在启动本地服务，首次启动可能需要几秒…</p>
       <template v-else>
-        <p>请查看日志定位原因；修复后可重试启动。</p>
+        <p class="desc">请查看日志定位原因；修复后可重试启动。</p>
         <pre class="detail">{{ error || "未知错误" }}</pre>
         <div class="actions">
           <button class="primary" type="button" @click="retry">重试启动</button>
           <button class="secondary" type="button" @click="openLogDir">打开日志目录</button>
         </div>
       </template>
+      <div v-if="phase === 'starting'" class="progress" aria-hidden="true"><span></span></div>
+      <p class="tip">关闭窗口后将最小化到系统托盘，本地反代服务继续运行</p>
       <p v-if="dataDir" class="path">数据目录：{{ dataDir }}</p>
     </section>
   </main>
@@ -89,9 +99,9 @@ html,
 body {
   height: 100%;
   margin: 0;
-  background: #0e1116;
-  color: #e6edf3;
-  font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: #080d16;
+  color: #eef4fc;
+  font: 14px/1.6 "Inter", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 #app {
   height: 100%;
@@ -100,51 +110,112 @@ body {
 
 <style scoped>
 .wrap {
+  position: relative;
   height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
+  background:
+    radial-gradient(760px 420px at 82% -8%, rgba(62, 112, 245, 0.22), transparent 65%),
+    radial-gradient(640px 360px at 4% 108%, rgba(34, 211, 238, 0.09), transparent 65%),
+    #080d16;
+}
+.glow {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  filter: blur(10px);
+}
+.glow-a {
+  width: 420px;
+  height: 420px;
+  left: -140px;
+  top: -160px;
+  background: radial-gradient(circle, rgba(79, 131, 255, 0.32), transparent 68%);
+}
+.glow-b {
+  width: 380px;
+  height: 380px;
+  right: -120px;
+  bottom: -150px;
+  background: radial-gradient(circle, rgba(31, 182, 214, 0.18), transparent 68%);
 }
 .card {
-  width: min(620px, calc(100vw - 48px));
+  position: relative;
+  z-index: 1;
+  width: min(560px, calc(100vw - 48px));
+  padding: 34px 36px 28px;
   text-align: center;
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(16, 24, 38, 0.84);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(20px);
   transform: translateY(-4%);
 }
-.spinner {
-  width: 44px;
-  height: 44px;
-  margin: 0 auto 18px;
-  border-radius: 50%;
-  border: 3px solid rgba(255, 255, 255, 0.14);
-  border-top-color: #3b6ef6;
-  animation: spin 0.9s linear infinite;
+.logo {
+  width: 50px;
+  height: 50px;
+  margin: 0 auto 16px;
+  border-radius: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background: linear-gradient(135deg, #4f83ff 0%, #2f62e7 55%, #1fb6d6 130%);
+  box-shadow: 0 12px 30px rgba(55, 106, 244, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.25);
 }
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
+.logo svg { width: 27px; height: 27px; }
+.kicker {
+  display: block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: #7da7ff;
+  margin-bottom: 7px;
 }
 h1 {
-  font-size: 19px;
-  font-weight: 600;
-  margin: 0 0 8px;
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0 0 7px;
 }
-.card.error h1 {
-  color: #ff7b72;
+.card.error h1 { color: #ff8585; }
+.desc {
+  color: #8b99af;
+  font-size: 12.5px;
+  margin: 0 0 14px;
 }
-p {
-  color: #8b949e;
-  margin: 6px 0;
+.progress {
+  width: 180px;
+  height: 4px;
+  margin: 18px auto 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.progress span {
+  display: block;
+  width: 42%;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #5c8fff, #35c5df);
+  animation: slide 1.3s ease-in-out infinite;
+}
+@keyframes slide {
+  0% { transform: translateX(-115%); }
+  100% { transform: translateX(360%); }
 }
 .detail {
   white-space: pre-wrap;
   text-align: left;
-  margin: 16px 0;
+  margin: 14px 0;
   padding: 12px 14px;
-  border: 1px solid #30363d;
-  border-radius: 8px;
-  background: #0d1117;
-  color: #c9d1d9;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  background: #0a101b;
+  color: #c9d3e4;
   font-family: ui-monospace, Consolas, monospace;
   font-size: 12px;
   max-height: 220px;
@@ -157,25 +228,37 @@ p {
   margin-top: 16px;
 }
 button {
-  padding: 8px 18px;
-  border-radius: 8px;
-  font-size: 14px;
+  min-height: 36px;
+  padding: 8px 17px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 550;
   cursor: pointer;
+  transition: transform 0.14s ease, filter 0.14s ease;
 }
+button:active { transform: translateY(1px); }
 .primary {
-  border: 1px solid #3b6ef6;
-  background: #3b6ef6;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(135deg, #5588ff, #3a69ea);
   color: #fff;
+  box-shadow: 0 8px 20px rgba(53, 103, 242, 0.3);
 }
 .secondary {
-  border: 1px solid #30363d;
-  background: transparent;
-  color: #c9d1d9;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #c9d3e4;
+}
+.tip {
+  margin: 18px 0 0;
+  padding-top: 13px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  color: #73829a;
+  font-size: 11.5px;
 }
 .path {
-  margin-top: 18px;
-  font-size: 12px;
-  color: #6e7681;
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: #56647b;
   word-break: break-all;
 }
 </style>
