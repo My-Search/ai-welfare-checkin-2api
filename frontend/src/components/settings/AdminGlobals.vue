@@ -204,7 +204,7 @@ onMounted(() => {
 
 <template>
   <div class="card settings-card">
-    <h3><AppIcon name="refresh" /> 插件自动更新（全局设置）</h3>
+    <h3><AppIcon name="refresh" /> 插件自动更新</h3>
     <p class="muted">
       <strong>默认开启</strong>：后台每 {{ autoUpd.intervalHours }} 小时检查一次插件独立发行版（GitHub Releases），
       发现新版本自动升级并立即生效，无需在插件中心手动点「更新」。<br>
@@ -215,13 +215,17 @@ onMounted(() => {
       <label class="checkbox-inline muted">
         <input v-model="autoUpd.enabled" type="checkbox"> 自动检查并更新插件
       </label>
-      <button class="btn btn-primary" type="button" :disabled="autoUpd.saving" @click="saveAutoUpd"><AppIcon name="check-circle" /> 保存自动更新设置</button>
-      <span class="muted">{{ autoUpdStatus() }}</span>
     </div>
+    <div class="settings-actions">
+      <button class="btn btn-primary" type="button" :disabled="autoUpd.saving" @click="saveAutoUpd">
+        <AppIcon name="check-circle" /> {{ autoUpd.saving ? "保存中…" : "保存" }}
+      </button>
+    </div>
+    <p class="settings-note">{{ autoUpdStatus() }}</p>
   </div>
 
   <div class="card settings-card">
-    <h3><AppIcon name="server" /> WorkBuddy 国际版（全局设置）</h3>
+    <h3><AppIcon name="server" /> WorkBuddy 国际版</h3>
     <p class="muted">
       仅管理员可改，改完<strong>立即生效、无需重启</strong>。这些值影响<strong>所有用户</strong>：
       后台「每日活跃」用哪个模型、是否走网页端云会话。<br>
@@ -245,15 +249,17 @@ onMounted(() => {
       <label class="field-label" for="wbintl-web-timeout">网页会话等待上限（秒）</label>
       <input id="wbintl-web-timeout" v-model="wb.web_turn_timeout" class="input" type="number" min="10" max="600" style="max-width:120px">
     </div>
-    <div class="settings-row">
-      <button class="btn btn-primary" type="button" :disabled="wb.saving" @click="saveWb"><AppIcon name="check-circle" /> 保存国际版设置</button>
+    <div class="settings-actions">
+      <button class="btn btn-primary" type="button" :disabled="wb.saving" @click="saveWb">
+        <AppIcon name="check-circle" /> {{ wb.saving ? "保存中…" : "保存" }}
+      </button>
       <button class="btn btn-ghost" type="button" @click="resetWb"><AppIcon name="refresh" /> 恢复默认值</button>
-      <span class="muted">{{ wb.status }}</span>
     </div>
+    <p class="settings-note">{{ wb.status }}</p>
   </div>
 
   <div class="card settings-card">
-    <h3><AppIcon name="refresh" /> 反代冷却消除（全局设置）</h3>
+    <h3><AppIcon name="refresh" /> 反代冷却消除</h3>
     <p class="muted">
       每个平台独立选择一种模式（改完<strong>立即生效、无需重启</strong>）。触发条件相同：
       该平台下<strong>参与反代的账号全部进入冷却</strong>时，按所选模式处理——<br>
@@ -276,9 +282,11 @@ onMounted(() => {
         </label>
       </div>
     </div>
-    <div class="settings-row">
-      <button class="btn btn-primary" type="button" :disabled="cd.saving" @click="saveCd"><AppIcon name="check-circle" /> 保存冷却消除设置</button>
-      <span class="muted">{{ cd.status }}</span>
+    <div class="settings-actions">
+      <button class="btn btn-primary" type="button" :disabled="cd.saving" @click="saveCd">
+        <AppIcon name="check-circle" /> {{ cd.saving ? "保存中…" : "保存" }}
+      </button>
     </div>
+    <p class="settings-note">{{ cd.status }}</p>
   </div>
 </template>

@@ -12,7 +12,9 @@
     降序），会话固定先命中同一个成员，回退链也随会话分散（日志标注
     ``sticky / sticky_fallback``）；满载不重排；
   - ``health``（健康值）：按成员最近 30 次请求样本排序——成功率高优先，
-    其次首字节耗时短优先，再次输出 tps 高优先；暂无样本的成员先采样一次。
+    其次首字节耗时短优先，再次输出 tps 高优先；暂无样本的成员按
+    100% / 0ms / 0 tok/s 参与排序并优先采样一次；成功率未满 100% 且
+    超过冷却复检间隔没有新样本的成员，也会优先获得一次复检机会。
   三种方式都保留「失败继续试下一个成员」的语义，只改变**先试谁**。
 - **回退（failover）**：某个成员的所有**当前可用**账号都失败才换下一个成员；
   该成员「平台 + 模型」维度下所有账号都不可用（登录失效 / 账号级风控或冷却 /
@@ -46,6 +48,10 @@ ROUTING_LABELS = {
 }
 # v1.0.9 曾提供过的最小首字节 / 最大输出速度：已下线，读旧数据时回落为顺序。
 LEGACY_PERF_MODES = ("latency", "speed")
+
+# 健康值路由：成功率未满 100% 的成员，距上次尝试超过该间隔（秒）后
+# 会优先复检一次，避免一次失败后在 30 样本窗口里长期垫底、永不被重试。
+HEALTH_PROBE_INTERVAL = 300.0
 
 # 思考强度覆盖模式（入口模型级）：
 # - off   不干预，客户端传什么就用什么（默认）
@@ -179,13 +185,16 @@ def sticky_order(members: list[dict], key: str) -> list[dict]:
     return sorted(members, key=lambda m: _sticky_score(m, key), reverse=True)
 
 
-def _health_sort_key(member: dict, stats: dict) -> tuple:
+def _health_sort_key(member: dict, stats: dict, now: float | None = None) -> tuple:
     """健康值路由的成员排序键（升序即优先级从高到低）。
 
-    1. 窗口内暂无样本的成员排在最前（优先采样一次；多个未知成员保持原顺序）；
-    2. 成功率从高到低；
-    3. 首字节均值从短到长（无有效数值视为最慢）；
-    4. 输出 tps 均值从高到低（无有效数值视为 0）。
+    1. 窗口内暂无样本的成员视作「成功率 100%、首字节 0ms、速度 0」，
+       优先采样一次（多个未采样成员保持原顺序）；
+    2. 成功率未满 100% 且距上次尝试超过 ``HEALTH_PROBE_INTERVAL`` 的成员
+       优先复检一次，避免失败成员长期垫底、永不被重试（多个待复检成员
+       保持原顺序，试完一个刷新 last_at 后轮到下一个）；
+    3. 其余成员按 成功率从高到低 → 首字节均值从短到长（无有效数值视为
+       最慢）→ 输出 tps 均值从高到低（无有效数值视为 0）排序。
     """
     row = stats.get(member.get("id") or "") or {}
     if int(row.get("recent_samples") or 0) <= 0:
@@ -196,6 +205,14 @@ def _health_sort_key(member: dict, stats: dict) -> tuple:
     ttfb = float(ttfb) if ttfb is not None else float("inf")
     tps = row.get("recent_speed_tps")
     tps = float(tps) if tps is not None else 0.0
+    last_at = row.get("last_at")
+    if rate < 1.0 and last_at is not None:
+        try:
+            stale = (time.time() if now is None else now) - float(last_at)
+        except (TypeError, ValueError):
+            stale = 0.0
+        if stale >= HEALTH_PROBE_INTERVAL:
+            return (0, 1.0, 0.0, 0.0)
     return (1, -rate, ttfb, -tps)
 
 
@@ -212,8 +229,8 @@ def order_members(entry: dict, sticky_key: str = "",
       ``sticky``，其后标 ``sticky_fallback``。会话固定命中同一个队头，回退链
       也随会话分散；满载不做让位（严格按算出的顺序走）；
     - ``health``：按成员最近 30 次请求样本排序（成功率 → 首字节 → tps）；
-      暂无样本的成员排最前优先采样，多个未知成员保持原顺序；同样支持
-      满载让位（把满载成员挪到队尾）。
+      暂无样本的成员按 100% / 0ms / 0 tok/s 优先采样，成功率未满 100%
+      且超过复检间隔的成员优先复检；同样支持满载让位（把满载成员挪到队尾）。
 
     ``availability`` 为**按成员**的可用性快照（``pool.member_availability_map``，
     key = member_id）。某成员的「平台 + 模型」下所有账号都不可用（登录失效 /
@@ -252,7 +269,8 @@ def order_members(entry: dict, sticky_key: str = "",
             from . import member_stats
             stats = member_stats.snapshot(user_id, entry["id"])
         stats = stats or {}
-        members = sorted(members, key=lambda m: _health_sort_key(m, stats))
+        now = time.time()
+        members = sorted(members, key=lambda m: _health_sort_key(m, stats, now))
     if overloaded:
         busy = [m for m in members if m["platform"] in overloaded]
         free = [m for m in members if m["platform"] not in overloaded]

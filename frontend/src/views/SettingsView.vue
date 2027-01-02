@@ -21,7 +21,7 @@ const isAdmin = computed(() => !!session.user?.is_admin);
 const tabs = computed<Array<{ key: TabKey; label: string; icon: string }>>(() => [
   { key: "personal", label: "个人偏好", icon: "clock" },
   ...(isAdmin.value ? [
-    { key: "admin" as TabKey, label: "系统全局 (管理)", icon: "server" },
+    { key: "admin" as TabKey, label: "系统全局（管理）", icon: "server" },
     { key: "users" as TabKey, label: "用户管理", icon: "users" },
   ] : []),
   { key: "backup", label: "数据与备份", icon: "database" },
@@ -95,7 +95,7 @@ onMounted(() => {
     <UpdatePanel v-if="isAdmin" />
 
     <div class="card settings-card">
-      <h3><AppIcon name="shield" /> 关于</h3>
+      <h3><AppIcon name="shield" /> 系统信息</h3>
       <p class="muted">
         <template v-if="aboutVersion && !isAdmin">当前版本：<strong>v{{ aboutVersion }}</strong>。<br></template>
         数据存储：SQLite（挂载 <code>/app/data</code>）。<br>

@@ -1703,8 +1703,8 @@ const Entries = {
       const action = row.querySelector(".member-one-test");
       if (action) action.insertAdjacentElement("afterend", fresh);
       else {
-        const ops = row.querySelector(".member-ops");
-        if (ops) row.insertBefore(fresh, ops);
+        const sub = row.querySelector(".member-sub");
+        if (sub) sub.appendChild(fresh);
       }
     }
   },
@@ -1889,34 +1889,38 @@ const Entries = {
     const last = e.members.length - 1;
     const rule = this.ruleMode(e);
     return `<div class="member-row ${m.enabled ? "" : "off"}" data-member="${m.id}" draggable="${rule ? "false" : "true"}">
-      <span class="member-main">
-        ${rule ? "" : `<span class="member-grip" title="拖动排序">≡</span>`}
-        <span class="member-index">${index + 1}</span>
-        ${rule ? "" : `<span class="member-move">
-          <button class="icon-btn" title="上移" data-member-up="${m.id}" ${index === 0 ? "disabled" : ""}>${svgIcon("chevron-down", "flip")}</button>
-          <button class="icon-btn" title="下移" data-member-down="${m.id}" ${index === last ? "disabled" : ""}>${svgIcon("chevron-down")}</button>
-        </span>`}
-        ${platformIcon(m.platform)}
-        <span class="tag ${m.platform}">${esc(this.sourcePlatformLabel(m.platform))}</span>
-        <code class="member-model">${esc(m.model)}</code>
-        ${rule ? `<span class="member-rule" title="成员由规则同步维护；顺序按平台排序">规则</span>` : ""}
-      </span>
-      ${this.memberTestActionHtml(m)}
-      ${this.memberTestHtml(m)}
-      ${this.memberAvailabilityHtml(m)}
-      ${this.memberStatsHtml(m)}
-      <span class="member-ops">
-        <span class="member-weight" title="粘性模式下的命中权重：数值越大，同一会话越容易被分配到该成员；顺序模式按配置顺序，不受权重影响。默认 1。">
-          权重 <input class="input input-mini" type="number" min="1" max="1000"
-                      value="${m.weight}" data-weight="${m.id}">
+      <div class="member-top">
+        <span class="member-main">
+          ${rule ? "" : `<span class="member-grip" title="拖动排序">≡</span>`}
+          <span class="member-index">${index + 1}</span>
+          ${rule ? "" : `<span class="member-move">
+            <button class="icon-btn" title="上移" data-member-up="${m.id}" ${index === 0 ? "disabled" : ""}>${svgIcon("chevron-down", "flip")}</button>
+            <button class="icon-btn" title="下移" data-member-down="${m.id}" ${index === last ? "disabled" : ""}>${svgIcon("chevron-down")}</button>
+          </span>`}
+          ${platformIcon(m.platform)}
+          <span class="tag ${m.platform}">${esc(this.sourcePlatformLabel(m.platform))}</span>
+          <code class="member-model">${esc(m.model)}</code>
+          ${rule ? `<span class="member-rule" title="成员由规则同步维护；顺序按平台排序">规则</span>` : ""}
         </span>
-        <label class="switch" title="停用后该成员不参与路由，请求按顺序跳过它">
-          <input type="checkbox" ${m.enabled ? "checked" : ""} data-member-enabled="${m.id}">
-          <span class="switch-track" aria-hidden="true"></span>
-          <span class="switch-text">启用</span>
-        </label>
-        ${rule ? "" : `<button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>`}
-      </span>
+        <span class="member-ops">
+          <span class="member-weight" title="粘性模式下的命中权重：数值越大，同一会话越容易被分配到该成员；顺序模式按配置顺序，不受权重影响。默认 1。">
+            权重 <input class="input input-mini" type="number" min="1" max="1000"
+                        value="${m.weight}" data-weight="${m.id}">
+          </span>
+          <label class="switch" title="停用后该成员不参与路由，请求按顺序跳过它">
+            <input type="checkbox" ${m.enabled ? "checked" : ""} data-member-enabled="${m.id}">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-text">启用</span>
+          </label>
+          ${rule ? "" : `<button class="icon-btn danger" title="移除成员" data-member-del="${m.id}">${svgIcon("trash")}</button>`}
+        </span>
+      </div>
+      <div class="member-sub">
+        ${this.memberTestActionHtml(m)}
+        ${this.memberTestHtml(m)}
+        ${this.memberAvailabilityHtml(m)}
+        ${this.memberStatsHtml(m)}
+      </div>
     </div>`;
   },
 
@@ -1940,8 +1944,8 @@ const Entries = {
     if (old && fresh) row.replaceChild(fresh, old);
     else if (old) old.remove();
     else if (fresh) {
-      const ops = row.querySelector(".member-ops");
-      if (ops) row.insertBefore(fresh, ops);
+      const sub = row.querySelector(".member-sub");
+      if (sub) sub.appendChild(fresh);
     }
   },
 
@@ -1967,7 +1971,10 @@ const Entries = {
     else if (fresh) {
       const test = row.querySelector(".member-test");
       if (test) test.insertAdjacentElement("afterend", fresh);
-      else row.querySelector(".member-ops").insertAdjacentElement("beforebegin", fresh);
+      else {
+        const sub = row.querySelector(".member-sub");
+        if (sub) sub.appendChild(fresh);
+      }
     }
   },
 

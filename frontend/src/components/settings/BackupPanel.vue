@@ -107,7 +107,7 @@ function renderSyncStatus(res: SyncState, extra: string): void {
   const lines: string[] = [];
   if (extra) lines.push(extra);
   if (!res.configured) {
-    lines.push("尚未配置：填写地址、账号与同步口令后点「保存同步设置」。");
+    lines.push("尚未配置：填写地址、账号与同步口令后点「保存」。");
   } else {
     const parts: string[] = [];
     parts.push(res.enabled ? "自动同步已启用" : "自动同步已关闭");
@@ -564,12 +564,14 @@ defineExpose({ load: loadSync });
       </div>
     </details>
 
-    <div class="settings-row" style="flex-wrap:wrap;align-items:center">
-      <button class="btn btn-primary" type="button" :disabled="syncBusy.save" @click="saveSync"><AppIcon name="check-circle" /> 保存同步设置</button>
+    <div class="settings-actions">
+      <button class="btn btn-primary" type="button" :disabled="syncBusy.save" @click="saveSync">
+        <AppIcon name="check-circle" /> {{ syncBusy.save ? "保存中…" : "保存" }}
+      </button>
       <button class="btn btn-ghost" type="button" :disabled="syncBusy.test" @click="testSync"><AppIcon name="server" /> {{ syncBusy.test ? "测试中…" : "测试连接" }}</button>
       <button class="btn btn-ghost" type="button" :disabled="syncBusy.run" @click="runSync"><AppIcon name="refresh" /> {{ syncBusy.run ? "同步中…" : "立即同步" }}</button>
       <button v-if="syncState?.has_snapshot" class="btn btn-ghost" type="button" :disabled="syncBusy.undo" @click="restoreSnapshot"><AppIcon name="history" /> 撤销上次删除</button>
-      <button class="btn btn-ghost" type="button" @click="resetSync"><AppIcon name="trash" /> 清除同步配置</button>
+      <button class="btn btn-danger-ghost push-right" type="button" @click="resetSync"><AppIcon name="trash" /> 清除同步配置</button>
     </div>
     <div v-if="syncNotice" class="notice" :class="syncNotice.error ? 'notice-error' : 'notice-info'" style="white-space:pre-line">{{ syncNotice.text }}</div>
   </div>
@@ -593,21 +595,21 @@ defineExpose({ load: loadSync });
         请改用 <strong>HTTPS</strong> 访问本页（或在服务端配置 TLS 后重试）。
       </span>
     </div>
-    <div class="settings-row" style="flex-wrap:wrap">
+    <div class="settings-actions">
       <button class="btn btn-primary" type="button" :disabled="!transportOk" @click="openExport"><AppIcon name="download" /> 导出我的数据（加密）</button>
       <button class="btn btn-ghost" type="button" :disabled="!transportOk" @click="pickFile"><AppIcon name="upload" /> 选择文件导入</button>
       <input ref="fileInput" type="file" accept=".json,application/json" multiple hidden @change="onFiles">
-      <label class="checkbox-inline muted" title="先清空自己名下的全部账号与分组再导入">
-        <input v-model="replaceImport" type="checkbox"> 覆盖导入（清空我的账号/分组）
-      </label>
     </div>
-    <div class="settings-row" style="flex-wrap:wrap">
-      <button class="btn btn-ghost" type="button" :disabled="cleaning" @click="cleanOrphans"><AppIcon name="trash" /> 清理孤儿账号</button>
-      <span class="muted" style="font-size:13px">
-        孤儿账号 = 所属平台已不受支持、因此不会出现在「账号管理」树下的账号（含历史遗留脏数据）。
-        清理会连同其签到记录一并删除，操作不可恢复。
-      </span>
+    <label class="checkbox-inline muted settings-check-line" title="先清空自己名下的全部账号与分组再导入">
+      <input v-model="replaceImport" type="checkbox"> 覆盖导入（清空我的账号/分组）
+    </label>
+    <div class="settings-actions">
+      <button class="btn btn-danger-ghost" type="button" :disabled="cleaning" @click="cleanOrphans"><AppIcon name="trash" /> 清理孤儿账号</button>
     </div>
+    <p class="settings-note">
+      孤儿账号 = 所属平台已不受支持、因此不会出现在「账号管理」树下的账号（含历史遗留脏数据）。
+      清理会连同其签到记录一并删除，操作不可恢复。
+    </p>
 
     <div v-if="backupResult" class="backup-result">
       <template v-if="backupResult.kind === 'info'">

@@ -240,3 +240,75 @@ def test_no_account_member_skipped_without_failure_sample(uid, monkeypatch):
     st = member_stats.snapshot(uid, eid)
     assert (st.get(ghost) or {}).get("attempts", 0) == 0
     assert (st.get(real) or {}).get("attempts", 1) == 1
+
+
+def test_unsampled_member_defaults_are_optimistic(uid):
+    """未试过的成员按 100% / 0ms / 0 tok/s 展示与排序，避免从未被采样。"""
+    from app.routers.entry_router import _empty_stats
+
+    empty = _empty_stats()
+    assert empty["recent_samples"] == 0
+    assert empty["recent_success_rate"] == 1.0
+    assert empty["recent_ttfb_ms"] == 0.0
+    assert empty["recent_speed_tps"] == 0.0
+
+    # 入库一行但窗口为空（如历史数据/重置后）也按同一套默认值展示
+    raw = member_stats._blank()
+    raw["attempts"] = 1
+    row = member_stats._public(raw)
+    assert row["recent_samples"] == 0
+    assert row["recent_success_rate"] == 1.0
+    assert row["recent_ttfb_ms"] == 0.0
+    assert row["recent_speed_tps"] == 0.0
+
+    # 窗口有样本后以真实样本为准：全失败 = 0%，首字节/速度没有有效样本
+    aid = new_account(uid, "a1")
+    eid = db.create_entry_model(uid, "health-default")
+    mid = db.add_entry_member(eid, uid, "codearts", "m1")
+    member_stats.reset(eid, uid)
+    member_stats.note_result(uid, eid, mid, ok=False, error="boom")
+    st = member_stats.snapshot(uid, eid, True)[mid]
+    assert st["recent_samples"] == 1
+    assert st["recent_success_rate"] == 0.0
+    assert st["recent_ttfb_ms"] is None
+    assert st["recent_speed_tps"] is None
+    assert aid
+
+
+def test_health_probe_retries_stale_degraded_member(monkeypatch):
+    """成功率未满 100% 的成员超过复检间隔后优先复检一次，不会长期垫底。"""
+    def member(mid):
+        return {"id": mid, "platform": "p", "model": mid,
+                "enabled": 1, "sort_order": 0, "weight": 1}
+
+    entry = {"id": "entry-probe", "routing_mode": routing.ROUTING_HEALTH,
+             "members": [member("ok"), member("bad")]}
+    now = 10000.0
+    monkeypatch.setattr(routing.time, "time", lambda: now)
+
+    def stats(bad_last, bad_rate=0.0, bad_ttfb=None, bad_tps=None):
+        return {
+            "ok": {"recent_samples": 30, "recent_success_rate": 1.0,
+                   "recent_ttfb_ms": 100.0, "recent_speed_tps": 50.0,
+                   "last_at": now - 10},
+            "bad": {"recent_samples": 30, "recent_success_rate": bad_rate,
+                    "recent_ttfb_ms": bad_ttfb, "recent_speed_tps": bad_tps,
+                    "last_at": bad_last},
+        }
+
+    # 刚失败过：按正常健康值排在 100% 成员之后
+    ordered = [m["id"] for m, _ in routing.order_members(
+        entry, stats=stats(now - 10))]
+    assert ordered == ["ok", "bad"]
+
+    # 超过复检间隔：优先复检一次（即使成功率是 0%）
+    ordered = [m["id"] for m, _ in routing.order_members(
+        entry, stats=stats(now - routing.HEALTH_PROBE_INTERVAL - 1))]
+    assert ordered == ["bad", "ok"]
+
+    # 部分成功的成员长期未尝试同样会复检；刚试过则恢复正常排序
+    stale = stats(now - routing.HEALTH_PROBE_INTERVAL - 1, bad_rate=0.5,
+                  bad_ttfb=500.0, bad_tps=10.0)
+    assert [m["id"] for m, _ in routing.order_members(entry, stats=stale)] == ["bad", "ok"]
+    fresh = stats(now - 10, bad_rate=0.5, bad_ttfb=500.0, bad_tps=10.0)
+    assert [m["id"] for m, _ in routing.order_members(entry, stats=fresh)] == ["ok", "bad"]

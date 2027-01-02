@@ -11,7 +11,9 @@
 - ``last_*`` / ``last_error``：最近一次样本与最近一次错误，供管理页排障；
 - ``recent_json``：最近 30 个请求样本的滚动窗口（每项 ``[ok, ttfb_ms,
   speed_tps]``，失败样本后两项为 null），持久化到 DB，重启后可继续用于
-  健康值排序；公开快照额外派生 ``recent_*`` 汇总字段。
+  健康值排序；公开快照额外派生 ``recent_*`` 汇总字段。窗口内暂无样本时
+  按中性默认值返回：成功率 100%、首字节 0ms、速度 0 tok/s，避免新成员
+  因为「没有数据」被展示成未知或永远排在最后。
 
 设计取舍：
 
@@ -118,9 +120,12 @@ def _recent_summary(row: dict) -> dict:
     samples = _recent_samples(row)
     total = len(samples)
     if not total:
+        # 未采样 = 中性偏乐观的默认值：成功率 100%、首字节 0ms、速度 0。
+        # 路由层会把它排在已采样成员之前优先试一次；展示层也直接显示这组值，
+        # 避免出现「未试过但看起来最差」的误导。
         return {"recent_samples": 0, "recent_success": 0,
-                "recent_success_rate": None, "recent_ttfb_ms": None,
-                "recent_speed_tps": None, "recent_ttfb_samples": 0,
+                "recent_success_rate": 1.0, "recent_ttfb_ms": 0.0,
+                "recent_speed_tps": 0.0, "recent_ttfb_samples": 0,
                 "recent_speed_samples": 0}
     ok = 0
     ttfbs: list[float] = []

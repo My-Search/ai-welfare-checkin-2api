@@ -153,10 +153,12 @@ defineExpose({ load });
       <button class="btn btn-ghost btn-sm" type="button" @click="offset = 30">延后 30 分钟内</button>
     </div>
 
-    <div class="settings-row" style="align-items:center">
-      <button class="btn btn-primary" type="button" :disabled="savingSchedule" @click="save">保存</button>
-      <span class="muted">{{ preview }}</span>
+    <div class="settings-actions">
+      <button class="btn btn-primary" type="button" :disabled="savingSchedule" @click="save">
+        <AppIcon name="check-circle" /> {{ savingSchedule ? "保存中…" : "保存" }}
+      </button>
     </div>
+    <p v-if="preview" class="settings-note">{{ preview }}</p>
   </div>
 
   <div class="card settings-card">
@@ -176,8 +178,10 @@ defineExpose({ load });
       <button class="btn btn-ghost btn-sm" type="button" @click="retention = 30">保留 30 天</button>
       <button class="btn btn-ghost btn-sm" type="button" @click="retention = 0">永不清理</button>
     </div>
-    <div class="settings-row" style="align-items:center">
-      <button class="btn btn-primary" type="button" :disabled="savingRetention" @click="saveRetention">保存</button>
+    <div class="settings-actions">
+      <button class="btn btn-primary" type="button" :disabled="savingRetention" @click="saveRetention">
+        <AppIcon name="check-circle" /> {{ savingRetention ? "保存中…" : "保存" }}
+      </button>
     </div>
   </div>
 </template>

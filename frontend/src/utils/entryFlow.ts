@@ -89,7 +89,7 @@ export const ROUTING_MODES: Record<string, string> = { ordered: "顺序", sticky
 export const ROUTING_NOTES: Record<string, string> = {
   ordered: "从第一个成员开始依次尝试，某个成员全部账号失败才换下一个；权重不影响顺序。",
   sticky: "同一会话优先固定命中同一成员（加权一致性哈希，权重越大越容易命中），失败仍会回退。",
-  health: "按每个成员最近 30 次请求样本排序：成功率从高到低，其次首字节耗时越短越优先，最后输出 tps 越高越优先；暂无样本的成员先采样一次。",
+  health: "按每个成员最近 30 次请求样本排序：成功率从高到低，其次首字节耗时越短越优先，最后输出 tps 越高越优先；未试过的成员按 100% / 0ms / 0 tok/s 优先采样，成功率未满 100% 且 5 分钟未再尝试的成员优先复检一次。",
 };
 export const MEMBER_MODES: Record<string, string> = {
   manual: "手动（拖拽添加与排序）",

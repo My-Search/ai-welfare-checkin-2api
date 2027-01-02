@@ -977,6 +977,25 @@ img.platform-icon { display: block; object-fit: cover; }
 .settings-card h3 { margin: 0 0 6px; font-size: 15px; display: flex; align-items: center; gap: 7px; }
 .settings-card h3 .icon { color: var(--primary); width: 16px; height: 16px; }
 .settings-row { display: flex; gap: 10px; margin: 14px 0 10px; }
+.settings-tab-pane > .settings-card { margin-bottom: 0; }
+/* 设置卡片底部操作区：主操作（保存）固定在最左、不收缩不换行；
+   次要 / 危险操作紧随其后，危险操作靠右区分状态。 */
+.settings-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: 14px 0 0;
+}
+.settings-actions .btn, .settings-row > .btn {
+  flex: 0 0 auto; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+}
+.settings-actions .push-right { margin-left: auto; }
+/* 保存后的预览 / 状态说明：独立成行、允许换行，不与按钮抢宽度 */
+.settings-note {
+  margin: 8px 0 0; font-size: 12.5px; line-height: 1.65; color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.settings-check-line { margin-top: 10px; }
+.settings-row > .muted { min-width: 0; overflow-wrap: anywhere; }
 .preset-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 
 /* ---- backup import/export ---- */
@@ -1176,6 +1195,7 @@ img.platform-icon { display: block; object-fit: cover; }
   .settings-card h3 { font-size: 14px; }
   .settings-row { flex-direction: column; gap: 8px; }
   .settings-row .input { max-width: 100% !important; }
+  .settings-actions .push-right { margin-left: 0; }
   .preset-row { gap: 4px; }
   .preset-row .btn-sm { font-size: 11px; padding: 4px 7px; }
 
@@ -1740,15 +1760,19 @@ img.platform-icon { display: block; object-fit: cover; }
 .member-list { display: grid; gap: 6px; }
 .member-list.drop-into { outline: 2px dashed var(--primary); outline-offset: 2px; background: var(--drop-bg-2); border-radius: 9px; }
 .member-list.drop-into .rt-idle { border-color: var(--primary); color: var(--primary); background: var(--drop-bg); }
-/* 成员行：两段式——第一段「序号 / 平台 / 模型名」占满可用宽度，
-   第二段「权重 / 启用 / 删除」贴右。窄屏时第二段整段换行，不会把
-   权重输入框压成半截，也不会把模型名挤到自己一行。 */
+/* 成员行：固定两行结构，所有成员行高度/对齐一致，不因统计胶囊数量
+   不同而出现「有的行换行、有的行单行」。
+   第一行「序号 / 平台 / 模型名」占满左侧，右侧固定「权重 / 启用 / 删除」；
+   第二行「测活 / 状态 / 健康值胶囊」统一缩进排列。 */
 .member-row {
-  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  display: flex; flex-direction: column; align-items: stretch; gap: 6px;
+  padding: 7px 10px;
   background: var(--surface-4); border: 1px solid var(--border); border-radius: 9px;
-  flex-wrap: wrap;
+  min-width: 0;
 }
-.member-main { display: flex; align-items: center; gap: 8px; flex: 1 1 14em; min-width: 0; }
+.member-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.member-main { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+.member-sub { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-left: 30px; min-width: 0; }
 .member-row.off { opacity: .6; }
 .member-row.dragging { opacity: .5; }
 /* 平台徽章不被模型名挤成两行；空间不足时收窄模型名的省略号即可 */
@@ -1824,7 +1848,7 @@ img.platform-icon { display: block; object-fit: cover; }
 }
 .rule-actions .muted { font-size: 11.5px; line-height: 1.5; }
 .member-ops { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
-.member-ops .icon-btn { margin-left: auto; }
+.member-ops .icon-btn { margin-left: 0; }
 .checkbox-inline { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text); cursor: pointer; }
 /* 移动端排序按钮（桌面端拖拽即可，不占位） */
 .member-move { display: none; gap: 2px; flex-shrink: 0; }
@@ -1998,19 +2022,19 @@ body.rt-drawer-open { overflow: hidden; }
   .member-move .icon-btn { padding: 4px 5px; }
   .member-move .icon-btn .icon { width: 16px; height: 16px; }
 
-  /* 成员行固定两行：第一行「序号 / 平台 / 模型名」，第二行「权重 / 启用 / 删除」。
-     窄屏下让权重和模型名挤在同一行会把权重输入框压成半截，模型名还会被
-     挤到自己单独一行。用单列 grid 而不是 flex 折行：flex 的 basis:100%
-     在收缩时按内容算最小宽度，会把整行撑出卡片（出现横向滚动条）。 */
-  .member-row { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 5px; }
+  /* 成员行移动端固定三行且所有行一致：
+     第一行「序号 / 平台 / 模型名」铺满；第二行「权重 / 启用 / 删除」；
+     第三行「测活 / 状态 / 健康值胶囊」。 */
+  .member-top { flex-wrap: wrap; gap: 6px; }
+  .member-main { flex: 1 1 100%; width: auto; min-width: 0; }
   /* 平台文字标签与左侧图标重复，窄屏省下宽度给模型名 */
-  .member-row > .member-main > .tag { display: none; }
-  .member-main { width: auto; min-width: 0; }
+  .member-main > .tag { display: none; }
   .member-model { flex: 1 1 auto; }
   .member-ops {
     margin-left: 0; padding-left: 30px;   /* 与第一行的平台图标左边缘对齐 */
-    min-width: 0;
+    width: 100%; min-width: 0;
   }
+  .member-sub { padding-left: 30px; }
   .member-ops .icon-btn { padding: 4px 5px; }
   .member-ops .icon-btn .icon { width: 16px; height: 16px; }
   /* 抽屉占满整屏时收紧内边距，把宽度留给成员行 */

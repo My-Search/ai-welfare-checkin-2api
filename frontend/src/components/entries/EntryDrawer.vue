@@ -339,18 +339,34 @@ function statItems(m: EntryMember): Array<{ text: string; title: string }> {
   const parts: Array<{ text: string; title: string }> = [];
   const fmtMs = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`);
   if (props.entry?.routing_mode === "health") {
-    const samples = s.recent_samples || 0;
-    if (!samples) return parts;
+    const samples = Number(s.recent_samples || 0);
+    const untried = samples <= 0;
+    // 未试过的成员统一显示「成功率 100% / 0ms / 0 tok/s」并按同一组值参与
+    // 健康值排序，避免新成员永远排最后；已试过但全失败的成员没有有效首字节
+    // / 速度样本，也按 0 展示，保证每一行结构一致。
+    const hasTtfb = (Number(s.recent_ttfb_samples || 0) > 0);
+    const hasSpeed = (Number(s.recent_speed_samples || 0) > 0);
+    const rate = untried ? 1 : Number(s.recent_success_rate || 0);
+    const ttfb = untried || !hasTtfb ? 0 : Number(s.recent_ttfb_ms || 0);
+    const speed = untried || !hasSpeed ? 0 : Number(s.recent_speed_tps || 0);
     parts.push({
-      text: `成功率 ${(Number(s.recent_success_rate || 0) * 100).toFixed(0)}%`,
-      title: `最近 ${samples} 次请求成功 ${s.recent_success || 0} 次`,
+      text: `成功率 ${(rate * 100).toFixed(0)}%`,
+      title: untried
+        ? "暂无请求样本：按 100% 成功率参与健康值排序，优先采样"
+        : `最近 ${samples} 次请求成功 ${s.recent_success || 0} 次`,
     });
-    if ((s.recent_ttfb_samples || 0) > 0) {
-      parts.push({ text: fmtMs(Number(s.recent_ttfb_ms || 0)), title: "最近样本平均首字节耗时" });
-    }
-    if ((s.recent_speed_samples || 0) > 0) {
-      parts.push({ text: `${Number(s.recent_speed_tps || 0).toFixed(1)} tok/s`, title: "最近样本平均输出速度" });
-    }
+    parts.push({
+      text: fmtMs(ttfb),
+      title: untried
+        ? "暂无请求样本：首字节按 0ms 参与排序"
+        : (hasTtfb ? "最近样本平均首字节耗时" : "最近样本没有成功的首字节记录，按 0ms 参与排序"),
+    });
+    parts.push({
+      text: `${speed.toFixed(1)} tok/s`,
+      title: untried
+        ? "暂无请求样本：输出速度按 0 tok/s 参与排序"
+        : (hasSpeed ? "最近样本平均输出速度" : "最近样本没有有效的速度记录，按 0 tok/s 参与排序"),
+    });
     return parts;
   }
   const hasTtfb = (s.ttfb_samples || 0) > 0;
@@ -683,7 +699,7 @@ async function addFromPicker(): Promise<void> {
           >
 
           <div class="routing-row">
-            <span class="routing-label"><AppIcon name="gateway" /> 路由方式<TipIcon text="顺序：从第一个成员开始依次尝试，某个成员全部账号失败才换下一个；权重不影响顺序。粘性：同一会话固定先用同一成员，权重越大越容易命中；失败后仍会回退到其余成员。健康值：按最近 30 次请求样本排序，成功率优先，其次首字节耗时越短、输出 tps 越高越优先。" /></span>
+            <span class="routing-label"><AppIcon name="gateway" /> 路由方式<TipIcon text="顺序：从第一个成员开始依次尝试，某个成员全部账号失败才换下一个；权重不影响顺序。粘性：同一会话固定先用同一成员，权重越大越容易命中；失败后仍会回退到其余成员。健康值：按最近 30 次请求样本排序，成功率优先，其次首字节耗时越短、输出 tps 越高越优先。未试过的成员按 100% / 0ms / 0 tok/s 优先采样；成功率未满 100% 且 5 分钟未再尝试的成员会优先复检一次。" /></span>
             <select class="input input-select" :value="routingMode" @change="onRoutingChange">
               <option v-for="(label, v) in ROUTING_MODES" :key="v" :value="v">{{ label }}</option>
             </select>
@@ -800,55 +816,59 @@ async function addFromPicker(): Promise<void> {
               @dragleave="onMemberDragLeave(m)"
               @drop="onMemberDrop($event, m)"
             >
-              <span class="member-main">
-                <span
-                  v-if="!ruleMode"
-                  class="member-grip"
-                  draggable="true"
-                  title="按住拖动调整模型顺序"
-                  aria-label="拖动调整模型顺序"
-                  @dragstart.stop="onMemberDragStart($event, m)"
-                  @dragend.stop="onMemberDragEnd"
-                ><AppIcon name="list" /></span>
-                <span class="member-index">{{ i + 1 }}</span>
-                <span v-if="!ruleMode" class="member-move">
-                  <button type="button" class="icon-btn" title="上移" :disabled="i === 0" @click="moveMember(i, -1)"><AppIcon name="chevron-down" cls="flip" /></button>
-                  <button type="button" class="icon-btn" title="下移" :disabled="i === entry.members.length - 1" @click="moveMember(i, 1)"><AppIcon name="chevron-down" /></button>
+              <div class="member-top">
+                <span class="member-main">
+                  <span
+                    v-if="!ruleMode"
+                    class="member-grip"
+                    draggable="true"
+                    title="按住拖动调整模型顺序"
+                    aria-label="拖动调整模型顺序"
+                    @dragstart.stop="onMemberDragStart($event, m)"
+                    @dragend.stop="onMemberDragEnd"
+                  ><AppIcon name="list" /></span>
+                  <span class="member-index">{{ i + 1 }}</span>
+                  <span v-if="!ruleMode" class="member-move">
+                    <button type="button" class="icon-btn" title="上移" :disabled="i === 0" @click="moveMember(i, -1)"><AppIcon name="chevron-down" cls="flip" /></button>
+                    <button type="button" class="icon-btn" title="下移" :disabled="i === entry.members.length - 1" @click="moveMember(i, 1)"><AppIcon name="chevron-down" /></button>
+                  </span>
+                  <PlatformIcon :platform="m.platform" cls="" />
+                  <span class="tag" :class="m.platform">{{ sourcePlatformLabel(m.platform) }}</span>
+                  <code class="member-model">{{ m.model }}</code>
+                  <span v-if="ruleMode" class="member-rule" title="成员由规则同步维护；顺序按平台排序">规则</span>
                 </span>
-                <PlatformIcon :platform="m.platform" cls="" />
-                <span class="tag" :class="m.platform">{{ sourcePlatformLabel(m.platform) }}</span>
-                <code class="member-model">{{ m.model }}</code>
-                <span v-if="ruleMode" class="member-rule" title="成员由规则同步维护；顺序按平台排序">规则</span>
-              </span>
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm member-one-test"
-                draggable="false"
-                :disabled="testingOne.has(m.id)"
-                :title="testingOne.has(m.id) ? '正在单独测活…' : MEMBER_ONE_TEST_TIP"
-                :aria-label="testingOne.has(m.id) ? '正在单独测活' : MEMBER_ONE_TEST_TIP"
-                :aria-busy="testingOne.has(m.id) ? 'true' : 'false'"
-                @click.stop="testMember(m)"
-              >
-                <span v-if="testingOne.has(m.id)" class="spinner spinner-sm" aria-hidden="true"></span>
-                <template v-else><AppIcon name="pulse" /><span>测活</span></template>
-              </button>
-              <span v-if="testInfo(m)" class="member-test" :class="testInfo(m)?.cls" :title="testInfo(m)?.title">{{ testInfo(m)?.text }}</span>
-              <span v-if="availInfo(m)" class="member-availability" :title="availInfo(m)?.title">{{ availInfo(m)?.text }}</span>
-              <span v-if="statItems(m).length" class="member-stats">
-                <span v-for="s in statItems(m)" :key="s.title" class="member-stat" :title="s.title">{{ s.text }}</span>
-              </span>
-              <span class="member-ops">
-                <span class="member-weight" title="粘性模式下的命中权重：数值越大，同一会话越容易被分配到该成员；顺序模式按配置顺序，不受权重影响。默认 1。">
-                  权重 <input class="input input-mini" type="number" min="1" max="1000" :value="m.weight" @change="onWeightChange(m, $event)">
+                <span class="member-ops">
+                  <span class="member-weight" title="粘性模式下的命中权重：数值越大，同一会话越容易被分配到该成员；顺序模式按配置顺序，不受权重影响。默认 1。">
+                    权重 <input class="input input-mini" type="number" min="1" max="1000" :value="m.weight" @change="onWeightChange(m, $event)">
+                  </span>
+                  <label class="switch" title="停用后该成员不参与路由，请求按顺序跳过它">
+                    <input type="checkbox" :checked="m.enabled" @change="onMemberEnabledChange(m, $event)">
+                    <span class="switch-track" aria-hidden="true"></span>
+                    <span class="switch-text">启用</span>
+                  </label>
+                  <button v-if="!ruleMode" type="button" class="icon-btn danger" title="移除成员" @click="removeMember(m)"><AppIcon name="trash" /></button>
                 </span>
-                <label class="switch" title="停用后该成员不参与路由，请求按顺序跳过它">
-                  <input type="checkbox" :checked="m.enabled" @change="onMemberEnabledChange(m, $event)">
-                  <span class="switch-track" aria-hidden="true"></span>
-                  <span class="switch-text">启用</span>
-                </label>
-                <button v-if="!ruleMode" type="button" class="icon-btn danger" title="移除成员" @click="removeMember(m)"><AppIcon name="trash" /></button>
-              </span>
+              </div>
+              <div class="member-sub">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm member-one-test"
+                  draggable="false"
+                  :disabled="testingOne.has(m.id)"
+                  :title="testingOne.has(m.id) ? '正在单独测活…' : MEMBER_ONE_TEST_TIP"
+                  :aria-label="testingOne.has(m.id) ? '正在单独测活' : MEMBER_ONE_TEST_TIP"
+                  :aria-busy="testingOne.has(m.id) ? 'true' : 'false'"
+                  @click.stop="testMember(m)"
+                >
+                  <span v-if="testingOne.has(m.id)" class="spinner spinner-sm" aria-hidden="true"></span>
+                  <template v-else><AppIcon name="pulse" /><span>测活</span></template>
+                </button>
+                <span v-if="testInfo(m)" class="member-test" :class="testInfo(m)?.cls" :title="testInfo(m)?.title">{{ testInfo(m)?.text }}</span>
+                <span v-if="availInfo(m)" class="member-availability" :title="availInfo(m)?.title">{{ availInfo(m)?.text }}</span>
+                <span v-if="statItems(m).length" class="member-stats">
+                  <span v-for="s in statItems(m)" :key="s.title" class="member-stat" :title="s.title">{{ s.text }}</span>
+                </span>
+              </div>
             </div>
           </div>
         </div>

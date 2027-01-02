@@ -135,8 +135,9 @@ def _empty_stats() -> dict:
             "ttfb_ms": None, "speed_tps": None, "last_ttfb_ms": None,
             "last_speed_tps": None, "last_error": "", "last_at": None,
             "updated_at": None, "recent_samples": 0, "recent_success": 0,
-            "recent_success_rate": None, "recent_ttfb_ms": None,
-            "recent_speed_tps": None, "recent_ttfb_samples": 0,
+            # 未采样成员的展示/排序默认值：成功率 100%、首字节 0ms、速度 0。
+            "recent_success_rate": 1.0, "recent_ttfb_ms": 0.0,
+            "recent_speed_tps": 0.0, "recent_ttfb_samples": 0,
             "recent_speed_samples": 0}
 
 
