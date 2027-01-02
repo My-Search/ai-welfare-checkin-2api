@@ -421,7 +421,8 @@ async function saveEdit(): Promise<void> {
   if (!name) { ui.toast("名称不能为空", "err"); return; }
   try {
     if (edit.type === "account") {
-      const rawMc = edit.max_concurrency.trim();
+      // <input type="number"> 的 v-model 会把输入值自动转成 number，统一按字符串处理再校验
+      const rawMc = String(edit.max_concurrency ?? "").trim();
       let maxConcurrency: number | null = null;
       if (rawMc !== "") {
         const n = Number(rawMc);
