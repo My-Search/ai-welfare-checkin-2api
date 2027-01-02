@@ -29,7 +29,8 @@ desktop/
 ├── backend.spec          # PyInstaller onedir 配置（资源/hidden imports）
 ├── smoke_backend.py      # 冻结后端冒烟（启动/建库/静态资源/退出）
 ├── prepare_vendor.py     # CI 把官方 Node 可执行文件复制进安装包
-├── build/icon.png        # 应用图标源（tauri icon 生成各平台图标）
+├── build/icon.svg        # 应用图标源（与页面 favicon 同一 brand-logo 路径）
+├── build/icon.png        # 由 icon.svg 生成，tauri icon 再生成各平台图标
 ├── ui/                   # Vue3 + TypeScript 启动页（Vite）
 ├── tauri-ui/             # Vite 构建产物（git 忽略，Tauri frontendDist）
 └── src-tauri/
@@ -38,7 +39,7 @@ desktop/
     ├── entitlements.mac.plist
     ├── capabilities/     # Tauri 权限（主窗口 core:default）
     ├── icons/            # tauri icon 生成
-    └── src/main.rs       # Rust：单实例、启动后端、菜单、外链、优雅退出
+    └── src/main.rs       # Rust：单实例、启动后端、托盘、外链、优雅退出
 ```
 
 构建产物（全部 git 忽略）：
@@ -73,8 +74,9 @@ desktop/
 
 - 管理面优先 **8765**（与 Docker 默认一致），被占用则顺延到 8766–8864，并把选中
   端口写进 `DATA_DIR/desktop.json`；之后启动优先复用，外部反代客户端地址稳定。
-- 菜单「在浏览器中打开本地页面」会在系统浏览器打开当前地址；反代 Base URL 即
-  `http://127.0.0.1:<port>/v1`。
+- Windows/Linux 不创建窗口菜单栏（顶部不会出现「应用 / 编辑」一栏），托盘菜单提供
+  「在浏览器中打开本地页面 / 打开数据目录 / 打开日志目录 / 重启本地服务 / 退出」；
+  macOS 保留系统菜单栏用于标准编辑快捷键。反代 Base URL 即 `http://127.0.0.1:<port>/v1`。
 
 ### 2.3 数据目录
 
@@ -113,12 +115,19 @@ AWC_DATA_DIR=/tmp/awc-data ./AI福利自动签到
 
 ### 2.5 面板内检查与更新
 
-桌面版的面板「设置 → 版本与更新」检查的是独立发行线 `desktop-v*`，不会与
-服务端主体 `v*` 混淆。点击「下载安装包」后后端把当前平台安装包下载到
-`DATA_DIR/updates/` 并做大小与 SHA-256 校验（支持进度、取消与断点重下覆盖）；
-完成后点击「安装并重启」，桌面壳校验安装包路径只位于受控更新目录内，随后停止
-本地后端、启动安装器并退出应用（Windows 静默安装 `/S /R` 后自动重启；macOS
-打开 dmg；Linux 打开 deb 或运行新版 AppImage）。数据目录与账号配置不受影响。
+桌面安装包随服务端主体 `v*` Release 一起发布，作为附件挂在同一个 Release 下
+（不再单独创建 `desktop-v*` Release）。安装包文件名固定为
+`AI-Welfare-Checkin-<桌面版本>-<平台>.<后缀>`，面板「设置 → 版本与更新」从
+附件名读取当前最新桌面版本，再与桌面壳里的 `AWC_DESKTOP_VERSION` 比较；同时
+兼容历史独立的 `desktop-v*` Release，便于旧版过渡。点击「下载安装包」后后端把
+当前平台安装包下载到 `DATA_DIR/updates/` 并做大小与 SHA-256 校验（支持进度、
+取消与断点重下覆盖）；完成后点击「安装并重启」，桌面壳校验安装包路径只位于受控
+更新目录内，随后停止本地后端、启动安装器并退出应用（Windows 静默安装 `/S /R`
+后自动重启；macOS 打开 dmg；Linux 打开 deb 或运行新版 AppImage）。数据目录与
+账号配置不受影响。
+
+> 版本过渡：1.2.0 及更早版本的更新检查只认 `desktop-v*` 标签，需手动安装一次
+> 1.2.1+（从主体 Release 附件下载）；从 1.2.1 起即可在面板内直接检查并更新后续版本。
 
 ### 2.6 平台插件与验证码
 
@@ -203,8 +212,8 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
 
 工作流：`.github/workflows/desktop.yml`
 
-- **触发**：Actions 页面手动 `Run workflow`，或推送 `desktop-v*` / `v*` 标签。
-  推荐桌面独立发版使用 `desktop-v*`（不触发系统主体发版）；普通提交不构建。
+- **触发**：Actions 页面手动 `Run workflow`（只构建、不上传），或推送主体版本
+  标签 `v*`（随主体 Release 一起发桌面安装包）；普通提交不构建。
 - **矩阵**：
   | Job | Runner | 产物 |
   |---|---|---|
@@ -214,10 +223,10 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
   | `linux-x64` | `ubuntu-22.04` | `.AppImage` + `.deb` |
 - 每个 Job 都先跑：PyInstaller 冻结 → `smoke_backend.py` → Vue 类型检查 →
   Tauri 打包 → 上传 artifact（保留 14 天）。
-- 推送 `desktop-v*` 标签时创建对应桌面版 Release；推送 `v*` 标签时安装包会汇总到
-  对应 GitHub Release；已存在 Release 则覆盖上传同名文件。桌面版 Release 创建后会
-  标记为 `make_latest=false`，并重新把最新主体正式版标记为 GitHub Latest，避免
-  占用 Latest 干扰主体版本更新检查。
+- 推送 `v*` 标签时，`release.yml` 先构建镜像并创建主体 Release；`desktop.yml`
+  的发布 job 等待该 Release 出现后，把 5 个平台安装包按桌面版本重命名并上传到
+  同一个 Release（先删除该 Release 上旧的 `AI-Welfare-Checkin-*` 附件，再覆盖上传）。
+  Latest 仍由主体 Release 占据，不再有独立桌面版 Release。
 - 构建使用 `Swatinem/rust-cache` 缓存 `desktop/src-tauri/target`，显著缩短后续
   构建时间。
 
@@ -269,9 +278,9 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
 
 | 现象 | 处理 |
 |---|---|
-| 启动页一直转圈 | 菜单「打开日志目录」看 `desktop.log`；确认安装包 `resources/backend/awc-backend` 存在；端口冲突会顺延，不会卡住 |
+| 启动页一直转圈 | 托盘菜单「打开日志目录」看 `desktop.log`；确认安装包 `resources/backend/awc-backend` 存在；端口冲突会顺延，不会卡住 |
 | 「后端启动即退出」 | 多为冻结包缺资源。看 `desktop.log` 末尾；本地重新跑 `smoke_backend.py` 复现 |
-| 页面打不开但进程在 | 菜单「在浏览器中打开本地页面」；看 `desktop.json` 的端口是否被别的程序占用 |
+| 页面打不开但进程在 | 托盘菜单「在浏览器中打开本地页面」；看 `desktop.json` 的端口是否被别的程序占用 |
 | Windows 提示缺少 WebView2 | 安装包已带 bootstrapper（需联网）；也可手动装 Evergreen WebView2 Runtime |
 | macOS 提示「已损坏 / 无法验证」 | 未签名/未公证，右键打开或 `xattr -dr com.apple.quarantine` |
 | Linux 启动报 WebKit 相关错误 | 安装 `libwebkit2gtk-4.1-0`（AppImage）或直接装 deb 让依赖自动处理 |
@@ -290,8 +299,13 @@ desktop/src-tauri/target/<triple>/release/bundle/dmg/*.dmg
   `prepare_vendor.py` 会自动取该版本。
 - 升级 Tauri/CLI/Vue/Vite：`desktop/package.json` 与 `Cargo.toml` 同步更新，
   跑 `npm run ui:typecheck` + 三平台构建。
-- 改图标：替换 `desktop/build/icon.png` 后 `npm run icons`（生成 `src-tauri/icons/`）。
+- 改图标：先改 `desktop/build/icon.svg`（与页面 `frontend/index.html` / `templates/base.html`
+  的 favicon 保持同一 brand-logo 路径），再生成 `desktop/build/icon.png`
+  （如 `convert -background none -density 384 desktop/build/icon.svg -resize 1024x1024 PNG32:desktop/build/icon.png`），
+  最后 `cd desktop && npm run icons` 生成 `src-tauri/icons/`；`tests/test_desktop_packaging.py`
+  会校验页面 favicon 与图标源路径一致。
 - 改安装器行为：`desktop/src-tauri/tauri.conf.json` 的 `bundle.windows.nsis` /
   `bundle.macOS` / `bundle.linux`；改完至少验证对应平台安装/卸载/数据保留。
-- 发版：同步三处版本号 → 打 `desktop-v*` 标签 → Actions `desktop-installers` 自动出包并
-  发布 Release。
+- 发版：同步主体版本 `app/version.py`、桌面三处版本号 → 打 `vX.Y.Z` 标签 →
+  `release.yml` 建主体 Release、`desktop-installers` 出 5 个平台安装包并上传到同一
+  Release 附件（文件名里的版本号来自桌面版本号）。

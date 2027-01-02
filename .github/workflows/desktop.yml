@@ -1,15 +1,13 @@
 name: desktop-installers
 
-# 桌面安装包只在「手动触发」或「打标签」时构建：
-# - desktop-v*：只发布桌面安装包（推荐，不触发系统主体发版）；
-# - v*：兼容历史约定，随系统主体版本一起出桌面安装包。
+# 桌面安装包只在「手动触发」或主体版本标签 v* 时构建，并作为附件挂到同一个
+# 主体 GitHub Release 下（不再单独创建 desktop-v* Release）。
 # 普通提交不跑，避免每个 PR 都编译 Rust / 下载 Tauri 打包工具。
 on:
   workflow_dispatch:
   push:
     tags:
       - "v*"
-      - "desktop-v*"
 
 permissions:
   contents: read
@@ -227,8 +225,8 @@ jobs:
           retention-days: 14
 
   release:
-    name: 发布到 GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v')
+    name: 上传安装包到主体 Release
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -240,17 +238,18 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: 创建或更新 Release
+      - name: 上传安装包到主体 Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          version="${tag#desktop-v}"
-          version="${version#v}"
+          desktop_version=$(node -p "require('./desktop/package.json').version")
+          echo "主体标签: ${tag}，桌面版本: ${desktop_version}"
           # 1) download-artifact 保留了上传时的目录层级（如 release/bundle/dmg/x.dmg），
           #    直接传 artifacts/* 会把目录交给 gh，报 "is a directory"；
           # 2) 中文产品名会被 GitHub 清洗成 "AI._1.0.0_x64-setup.exe"，所以统一
-          #    改名为 ASCII 且带平台/版本的固定格式。
+          #    改名为 ASCII 且带桌面版本/平台的固定格式；桌面更新按此文件名识别版本。
           rm -rf upload && mkdir -p upload
           while IFS= read -r f; do
             base=$(basename "$f")
@@ -263,33 +262,30 @@ jobs:
               *.deb) plat=linux-x64 ;;
               *) continue ;;
             esac
-            cp "$f" "upload/AI-Welfare-Checkin-${version}-${plat}.${ext}"
+            cp "$f" "upload/AI-Welfare-Checkin-${desktop_version}-${plat}.${ext}"
           done < <(find artifacts -type f -print)
           ls -l upload
           files=()
-          while IFS= read -r f; do files+=("$f"); done < <(find upload -type f -print)
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${files[@]}" --clobber
-          elif [[ "$tag" == desktop-v* ]]; then
-            gh release create "$tag" "${files[@]}" \
-              --title "AI福利自动签到桌面版 v${version}" \
-              --generate-notes
-          else
-            gh release create "$tag" "${files[@]}" --generate-notes
+          while IFS= read -r f; do files+=("$f"); done < <(find upload -type f -print | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::没有可上传的桌面安装包"
+            exit 1
           fi
-          if [[ "$tag" == desktop-v* ]]; then
-            # 桌面版是独立发版线，不能占 GitHub Latest；否则旧版系统更新检查
-            # 走 /releases/latest 会读到 desktop-v*，标签解析失败导致无法更新。
-            desktop_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.id')
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${desktop_id}" \
-              -f make_latest=false >/dev/null
-            # GitHub 取消 Latest 后仍可能回落到“最新创建的非预发布版”，
-            # 桌面版依然会被 /releases/latest 返回；这里显式把最新主体正式版钉为 Latest。
-            sys_tag=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              --jq '[.[] | select((.draft|not) and (.prerelease|not) and (.tag_name | test("^v?[0-9]+(\\.[0-9]+){1,3}$")))] | .[0].tag_name')
-            if [[ -n "$sys_tag" && "$sys_tag" != "null" ]]; then
-              sys_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${sys_tag}" --jq '.id')
-              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${sys_id}" \
-                -f make_latest=true >/dev/null
-            fi
+          # 主体 Release 由 release.yml 在镜像构建完成后创建；桌面构建先完成时等待它。
+          ready=0
+          for _ in $(seq 1 120); do
+            if gh release view "$tag" >/dev/null 2>&1; then ready=1; break; fi
+            sleep 10
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::主体 Release ${tag} 在等待时间内未创建，无法上传桌面安装包"
+            exit 1
           fi
+          # 一个主体 Release 只保留当前桌面版本的安装包，重跑/升级时先删旧附件。
+          gh release view "$tag" --json assets --jq '.assets[].name' \
+            | grep -E '^AI-Welfare-Checkin-' \
+            | while IFS= read -r old; do
+                [ -n "$old" ] || continue
+                gh release delete-asset "$tag" "$old" --yes
+              done || true
+          gh release upload "$tag" "${files[@]}" --clobber

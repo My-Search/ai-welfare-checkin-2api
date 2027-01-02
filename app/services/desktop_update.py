@@ -1,9 +1,10 @@
-"""桌面客户端更新：检查 `desktop-v*` 发行版、下载并校验当前平台安装包。
+"""桌面客户端更新：检查桌面安装包、下载并校验当前平台安装包。
 
 桌面壳（Tauri）启动冻结后端时会设置 ``AWC_DESKTOP=1`` 与
-``AWC_DESKTOP_VERSION=<桌面壳版本>``。桌面版是独立于服务端主体（``v*``）
-的发行线，因此这里单独解析 ``desktop-vX.Y.Z`` 标签，避免把主体 Release
-或插件 Release 当成桌面客户端版本。
+``AWC_DESKTOP_VERSION=<桌面壳版本>``。桌面安装包随服务端主体 ``vX.Y.Z``
+Release 一起发布，文件名带桌面版本号（``AI-Welfare-Checkin-<版本>-<平台>.<后缀>``），
+这里从 Release 资产名识别桌面版本；同时兼容历史独立的 ``desktop-vX.Y.Z``
+Release，避免升级过渡期读不到旧发行线。
 
 下载完成后由前端调用桌面壳注入的 ``window.__AWC_DESKTOP__.installUpdate(path)``
 启动安装器并退出应用；后端只负责网络请求、落盘与校验，路径严格限制在
@@ -28,6 +29,11 @@ from . import updater
 
 _DESKTOP_TAG_RE = re.compile(
     r"^desktop-v(\d+(?:\.\d+){1,3})(?:[-+][0-9A-Za-z.\-]+)?$")
+_DESKTOP_ASSET_RE = re.compile(
+    r"^AI-Welfare-Checkin-(\d+(?:\.\d+){1,3})-"
+    r"(windows-x64|macos-arm64|macos-x64|linux-x64)\.(?:exe|dmg|AppImage|deb)$",
+    re.IGNORECASE,
+)
 _DOWNLOAD_TIMEOUT = httpx.Timeout(30.0, connect=15.0, read=120.0)
 _CHUNK_SIZE = 256 * 1024
 
@@ -148,23 +154,67 @@ def _pick_asset(assets: Any, target: str) -> dict[str, Any] | None:
     return None
 
 
+def _version_tuple(version_text: str) -> tuple[int, ...]:
+    parts = [int(x) for x in version_text.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def _main_release_desktop_assets(assets: Any) -> tuple[tuple[int, ...], list[dict[str, Any]]] | None:
+    """从主体 Release 资产里挑出桌面安装包：以文件名中的版本号为准。"""
+    if not isinstance(assets, list):
+        return None
+    best: tuple[int, ...] | None = None
+    best_version = ""
+    matched: list[dict[str, Any]] = []
+    for raw in assets:
+        if not isinstance(raw, dict):
+            continue
+        m = _DESKTOP_ASSET_RE.match(str(raw.get("name") or "").strip())
+        if not m:
+            continue
+        parsed = _version_tuple(m.group(1))
+        if best is None or parsed > best:
+            best, best_version, matched = parsed, m.group(1), [raw]
+        elif parsed == best:
+            matched.append(raw)
+    if best is None:
+        return None
+    # 统一用补零后的版本号（如 1.2 -> 1.2.0）作为桌面版本
+    return _version_tuple(best_version), matched
+
+
 def _desktop_entry(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict) or raw.get("draft") or raw.get("prerelease"):
         return None
     tag = str(raw.get("tag_name") or "").strip()
+    assets = raw.get("assets") if isinstance(raw.get("assets"), list) else []
     parsed = parse_version(tag)
-    if parsed is None:
-        return None
+    if parsed is not None:
+        line = "desktop"
+        chosen_assets = assets
+    else:
+        # 主体 v* Release：只挑出带桌面安装包资产的 Release；桌面版本身
+        # 的版本号从安装包文件名读取，不能用主体版本号（如 1.10.8）比较。
+        if updater.parse_version(tag) is None:
+            return None
+        picked = _main_release_desktop_assets(assets)
+        if picked is None:
+            return None
+        parsed, chosen_assets = picked
+        line = "main"
     version_text = ".".join(str(x) for x in parsed)
     return {
         "tag": tag,
         "version": version_text,
         "parsed": parsed,
+        "line": line,
         "name": str(raw.get("name") or tag),
         "notes": str(raw.get("body") or "").strip(),
         "url": str(raw.get("html_url") or ""),
         "publishedAt": str(raw.get("published_at") or ""),
-        "assets": raw.get("assets") if isinstance(raw.get("assets"), list) else [],
+        "assets": chosen_assets,
     }
 
 
@@ -193,8 +243,20 @@ def _fetch_releases() -> list[dict[str, Any]]:
                 collected.append(entry)
         if len(data) < 100:
             break
-    collected.sort(key=lambda item: item["parsed"], reverse=True)
-    return collected
+    # 同一桌面版本可能同时出现在主体 Release 和历史 desktop-v* Release：
+    # 优先主体 Release，其次按发布时间新到旧；每个版本只保留一条。
+    collected.sort(
+        key=lambda item: (item["parsed"], item["line"] == "main", item["publishedAt"]),
+        reverse=True,
+    )
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in collected:
+        if item["version"] in seen:
+            continue
+        seen.add(item["version"])
+        unique.append(item)
+    return unique
 
 
 def _cached_releases(force: bool = False) -> list[dict[str, Any]]:

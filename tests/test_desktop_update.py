@@ -1,4 +1,4 @@
-"""桌面版客户端更新：desktop-v* Release 解析、平台安装包选择、下载校验与 API。"""
+"""桌面版客户端更新：主体 Release 安装包识别、平台选择、下载校验与 API。"""
 import hashlib
 import shutil
 import tempfile
@@ -119,6 +119,71 @@ def test_check_updates_desktop_mode(monkeypatch):
     assert desktop_update.current_info()["version"] == "1.1.0"
 
 
+def test_check_updates_reads_desktop_installers_from_main_release(monkeypatch):
+    """桌面版安装包挂在主体 v* Release 下，版本号按安装包文件名识别。"""
+    monkeypatch.setenv("AWC_DESKTOP", "1")
+    monkeypatch.setenv("AWC_DESKTOP_VERSION", "1.2.0")
+    monkeypatch.setattr(desktop_update, "platform_target", lambda: "windows-x64")
+    main_assets = [
+        _asset("AI-Welfare-Checkin-1.2.1-windows-x64.exe", size=10),
+        _asset("AI-Welfare-Checkin-1.2.1-macos-arm64.dmg"),
+        _asset("AI-Welfare-Checkin-1.2.1-macos-x64.dmg"),
+        _asset("AI-Welfare-Checkin-1.2.1-linux-x64.deb"),
+        _asset("AI-Welfare-Checkin-1.2.1-linux-x64.AppImage"),
+    ]
+    releases = [
+        _release("v1.10.9", []),  # 主体 Release 没带桌面安装包，跳过
+        _release("v1.10.8", main_assets, notes="### 桌面版\n- 修复菜单栏与图标"),
+        _release("desktop-v1.2.0", [
+            _asset("AI-Welfare-Checkin-1.2.0-windows-x64.exe"),
+        ]),
+        _release("v1.10.7", []),
+        _release("desktop-v1.3.0", [], prerelease=True),
+        _release("v1.10.10", [_asset("AI-Welfare-Checkin-1.3.0-windows-x64.exe")], draft=True),
+        _release("v1.11.0", [_asset("AI-Welfare-Checkin-1.3.0-windows-x64.exe")], prerelease=True),
+    ]
+    monkeypatch.setattr(updater, "_api_get", lambda url: releases)
+    res = desktop_update.check_updates(force=True)
+    assert res["mode"] == "desktop"
+    assert res["latest"] == "1.2.1" and res["latestTag"] == "v1.10.8"
+    assert res["current"] == "1.2.0"
+    assert res["updateAvailable"] is True
+    assert res["canUpdate"] is True and res["reason"] == ""
+    assert res["releaseUrl"].endswith("/releases/tag/v1.10.8")
+    assert "修复菜单栏与图标" in res["notes"]
+    assert [e["version"] for e in res["changelog"]] == ["1.2.1"]
+    asset = desktop_update._pick_asset(main_assets, "windows-x64")
+    assert asset and asset["name"] == "AI-Welfare-Checkin-1.2.1-windows-x64.exe"
+
+
+def test_main_release_preferred_when_same_desktop_version_duplicated(monkeypatch):
+    monkeypatch.setenv("AWC_DESKTOP", "1")
+    monkeypatch.setenv("AWC_DESKTOP_VERSION", "1.2.0")
+    monkeypatch.setattr(desktop_update, "platform_target", lambda: "windows-x64")
+    releases = [
+        _release("desktop-v1.2.1", [_asset("AI-Welfare-Checkin-1.2.1-windows-x64.exe")]),
+        _release("v1.10.8", [_asset("AI-Welfare-Checkin-1.2.1-windows-x64.exe")]),
+    ]
+    monkeypatch.setattr(updater, "_api_get", lambda url: releases)
+    res = desktop_update.check_updates(force=True)
+    assert res["latest"] == "1.2.1"
+    assert res["latestTag"] == "v1.10.8"
+
+
+def test_main_release_missing_platform_asset_reports_reason(monkeypatch):
+    monkeypatch.setenv("AWC_DESKTOP", "1")
+    monkeypatch.setenv("AWC_DESKTOP_VERSION", "1.0.0")
+    monkeypatch.setattr(desktop_update, "platform_target", lambda: "macos-arm64")
+    monkeypatch.setattr(updater, "_api_get", lambda url: [
+        _release("v1.10.8", [_asset("AI-Welfare-Checkin-1.2.1-windows-x64.exe")]),
+    ])
+    res = desktop_update.check_updates(force=True)
+    assert res["latest"] == "1.2.1" and res["latestTag"] == "v1.10.8"
+    assert res["updateAvailable"] is True
+    assert res["canUpdate"] is False
+    assert "macos-arm64" in res["reason"]
+
+
 def test_check_updates_missing_platform_asset_reports_reason(monkeypatch):
     monkeypatch.setenv("AWC_DESKTOP", "1")
     monkeypatch.setenv("AWC_DESKTOP_VERSION", "1.0.0")
@@ -151,10 +216,10 @@ def _setup_download(monkeypatch, payload: bytes):
     monkeypatch.setenv("AWC_DESKTOP_VERSION", "1.0.0")
     monkeypatch.setattr(desktop_update, "platform_target", lambda: "windows-x64")
     digest = "sha256:" + hashlib.sha256(payload).hexdigest()
-    asset = _asset("AI-Welfare-Checkin-1.2.0-windows-x64.exe",
+    asset = _asset("AI-Welfare-Checkin-1.2.1-windows-x64.exe",
                    size=len(payload), digest=digest)
     monkeypatch.setattr(updater, "_api_get", lambda url: [
-        _release("desktop-v1.2.0", [asset]),
+        _release("v1.10.8", [asset]),
     ])
     return root, asset
 
@@ -182,18 +247,18 @@ def test_desktop_download_verifies_and_reuses_ready_file(monkeypatch):
     try:
         st = desktop_update.start_download()
         assert st["state"] == "downloading"
-        assert st["target_version"] == "1.2.0"
+        assert st["target_version"] == "1.2.1"
         _wait_idle()
         done = desktop_update.status()
         assert done["state"] == "ready"
         assert done["percent"] == 100 and done["error"] == ""
         path = Path(done["path"])
         assert path.parent == root / "updates" and path.read_bytes() == payload
-        assert calls == ["AI-Welfare-Checkin-1.2.0-windows-x64.exe"]
+        assert calls == ["AI-Welfare-Checkin-1.2.1-windows-x64.exe"]
 
         again = desktop_update.start_download()
         assert again["state"] == "ready"
-        assert calls == ["AI-Welfare-Checkin-1.2.0-windows-x64.exe"], "已校验文件应复用"
+        assert calls == ["AI-Welfare-Checkin-1.2.1-windows-x64.exe"], "已校验文件应复用"
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

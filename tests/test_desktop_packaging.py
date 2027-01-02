@@ -139,14 +139,14 @@ def test_desktop_versions_and_release_tag_are_synced():
     conf = json.loads((ROOT / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
     cargo = (ROOT / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
     lock = (ROOT / "desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8")
-    assert pkg["version"] == conf["version"] == "1.2.0"
-    assert 'version = "1.2.0"' in cargo
-    assert 'name = "ai-welfare-checkin-desktop"\nversion = "1.2.0"' in lock
+    assert pkg["version"] == conf["version"] == "1.2.1"
+    assert 'version = "1.2.1"' in cargo
+    assert 'name = "ai-welfare-checkin-desktop"\nversion = "1.2.1"' in lock
 
     flow = (ROOT / ".github/workflows/desktop.yml").read_text(encoding="utf-8")
-    assert '"desktop-v*"' in flow
-    assert "refs/tags/desktop-v" in flow
-    assert 'tag#desktop-v' in flow
+    assert '"v*"' in flow
+    assert '"desktop-v*"' not in flow
+    assert "refs/tags/v" in flow and "refs/tags/desktop-v" not in flow
 
 
 def test_workflow_covers_three_platforms_and_artifacts():
@@ -169,14 +169,47 @@ def test_workflow_covers_three_platforms_and_artifacts():
     # Linux 托盘只装 Ayatana 版依赖：与旧 libappindicator3-dev 互斥
     assert "libayatana-appindicator3-dev" in flow
     assert " libappindicator3-dev " not in flow
-    # 桌面版独立发行不能占用 GitHub Latest（主体更新检查走 /releases/latest）
-    assert 'make_latest=false' in flow
-    assert 'releases/tags/${tag}' in flow
-    assert 'releases/${desktop_id}' in flow
-    assert 'make_latest=true' in flow
-    assert 'sys_tag' in flow
+    # 桌面安装包作为附件上传到同一个主体 v* Release，不再单独创建 desktop-v* Release
+    assert "上传安装包到主体 Release" in flow
+    assert "gh release upload \"$tag\"" in flow
+    assert "gh release delete-asset" in flow
+    assert "releases/tags/${tag}" not in flow
+    assert "make_latest=false" not in flow
+    assert "desktop_version=$(node -p" in flow
     assert "bundle/nsis/*.exe" in flow and "bundle/dmg/*.dmg" in flow
     assert "bundle/appimage/*.AppImage" in flow and "bundle/deb/*.deb" in flow
+
+
+def test_windows_linux_do_not_create_window_menu_bar():
+    """Windows/Linux 不创建窗口顶部菜单栏；托盘菜单事件仍要全局注册。"""
+    src = (ROOT / "desktop/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    assert '#[cfg(target_os = "macos")]\nfn build_menu' in src
+    assert "register_menu_events(app.handle());" in src
+    setup = src[src.index(".setup(|app| {"):src.index("let close_app")]
+    assert "register_menu_events(app.handle());" in setup
+    assert "            #[cfg(target_os = \"macos\")]\n            {\n                if let Err(err) = build_menu(app.handle())" in setup
+
+
+def test_desktop_icon_matches_page_favicon():
+    """安装包图标源必须与页面 favicon 使用同一个 brand-logo 路径，避免两套图案。"""
+    import re
+    import urllib.parse
+
+    def favicon_path(text: str) -> str:
+        m = re.search(r'<link rel="icon" href="(data:image/svg\+xml,[^"]+)"', text)
+        assert m, "缺少 favicon"
+        svg = urllib.parse.unquote(m.group(1))
+        d = re.search(r"<path[^>]*\bd='([^']+)'", svg) or re.search(r'<path[^>]*\bd="([^"]+)"', svg)
+        assert d, "favicon 缺少 path"
+        return d.group(1)
+
+    page_path = favicon_path((ROOT / "frontend/index.html").read_text(encoding="utf-8"))
+    desktop_page_path = favicon_path((ROOT / "desktop/ui/index.html").read_text(encoding="utf-8"))
+    template_path = favicon_path((ROOT / "templates/base.html").read_text(encoding="utf-8"))
+    assert "87.853 87.956-343.639 343.743z" in page_path, "favicon path 不应被截断"
+    assert page_path == template_path == desktop_page_path
+    icon_svg = (ROOT / "desktop/build/icon.svg").read_text(encoding="utf-8")
+    assert page_path in icon_svg
 
 
 def test_docker_deployment_entry_is_untouched():

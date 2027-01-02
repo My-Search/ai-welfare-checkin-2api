@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Tauri 桌面壳：只负责窗口、菜单与 Python 后端的进程生命周期。
+//! Tauri 桌面壳：只负责窗口、托盘菜单与 Python 后端的进程生命周期。
+//! Windows/Linux 不创建窗口菜单栏（避免顶部多出一栏「应用 / 编辑」），
+//! 所有操作收进系统托盘菜单；macOS 保留系统菜单栏以维持标准编辑快捷键。
 //!
 //! 应用本身仍是同一套 FastAPI + 静态页面；服务器部署（Docker/compose）不经过
 //! 本文件。启动顺序：
@@ -30,8 +32,10 @@ use std::{
 };
 
 use serde::Serialize;
+#[cfg(target_os = "macos")]
+use tauri::menu::{PredefinedMenuItem, SubmenuBuilder};
 use tauri::{
-    menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder},
+    menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, WebviewWindowBuilder},
     AppHandle, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindow, WindowEvent,
@@ -746,6 +750,38 @@ fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .build()
 }
 
+fn register_menu_events(app: &AppHandle) {
+    app.on_menu_event(|app, event| match event.id().as_ref() {
+        "show_main" => show_main_window(app),
+        "open_app" => {
+            let state = app.state::<DesktopState>();
+            let url = state
+                .status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .url
+                .clone();
+            if !url.is_empty() {
+                if let Ok(parsed) = Url::parse(&url) {
+                    open_external(&parsed);
+                }
+            }
+        }
+        "open_data" => {
+            let state = app.state::<DesktopState>();
+            let _ = open::that(&state.data_dir);
+        }
+        "open_logs" => {
+            let state = app.state::<DesktopState>();
+            let _ = open::that(&state.log_dir);
+        }
+        "restart" => launch(app.clone()),
+        "quit" => app.exit(0),
+        _ => {}
+    });
+}
+
+#[cfg(target_os = "macos")]
 fn build_menu(app: &AppHandle) -> tauri::Result<()> {
     let open_data = MenuItemBuilder::with_id("open_data", "打开数据目录").build(app)?;
     let open_logs = MenuItemBuilder::with_id("open_logs", "打开日志目录").build(app)?;
@@ -783,34 +819,6 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
         .item(&edit_menu)
         .build()?;
     app.set_menu(menu)?;
-    app.on_menu_event(|app, event| match event.id().as_ref() {
-        "show_main" => show_main_window(app),
-        "open_app" => {
-            let state = app.state::<DesktopState>();
-            let url = state
-                .status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .url
-                .clone();
-            if !url.is_empty() {
-                if let Ok(parsed) = Url::parse(&url) {
-                    open_external(&parsed);
-                }
-            }
-        }
-        "open_data" => {
-            let state = app.state::<DesktopState>();
-            let _ = open::that(&state.data_dir);
-        }
-        "open_logs" => {
-            let state = app.state::<DesktopState>();
-            let _ = open::that(&state.log_dir);
-        }
-        "restart" => launch(app.clone()),
-        "quit" => app.exit(0),
-        _ => {}
-    });
     Ok(())
 }
 
@@ -914,9 +922,13 @@ fn main() {
                 .loading_url
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(loading_url);
-            if let Err(err) = build_menu(app.handle()) {
-                let state = app.state::<DesktopState>();
-                write_log(&state, &format!("menu failed: {err}"));
+            register_menu_events(app.handle());
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(err) = build_menu(app.handle()) {
+                    let state = app.state::<DesktopState>();
+                    write_log(&state, &format!("menu failed: {err}"));
+                }
             }
             if let Err(err) = build_tray(app.handle()) {
                 let state = app.state::<DesktopState>();
